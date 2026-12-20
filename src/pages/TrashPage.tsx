@@ -1,7 +1,6 @@
 import { useCallback, useEffect, useState } from "react";
 import {
   Check,
-  ExternalLink,
   Film,
   Image as ImageIcon,
   Loader2,
@@ -158,13 +157,6 @@ export function TrashPage({
           >
             <RefreshCw className={`h-3.5 w-3.5 ${loading ? "animate-spin" : ""}`} />
             {t("common.refresh")}
-          </button>
-          <button
-            onClick={() => void bridge.openTrashWindow()}
-            className="flex items-center gap-1.5 rounded-xl border border-zinc-700 bg-zinc-900 px-3 py-2 text-xs font-medium text-zinc-200 hover:bg-zinc-800 cursor-pointer"
-          >
-            <ExternalLink className="h-3.5 w-3.5" />
-            {t("trash.openWeb")}
           </button>
           <button
             onClick={() => setConfirmKind("empty")}

@@ -1,7 +1,6 @@
 import { useEffect, useRef, useState, type MouseEvent } from "react";
 import {
   Copy,
-  ExternalLink,
   Folder,
   FolderOpen,
   MoreVertical,
@@ -170,16 +169,6 @@ export function AlbumsPage({ activeAccountEmail = "", refreshSignal, onOpenAlbum
           onSelect: () => {
             void navigator.clipboard.writeText(album.title).catch(() => {});
             onToast?.(t("albums.copiedName"));
-          },
-        },
-        {
-          id: "open-web",
-          label: t("albums.openWeb"),
-          icon: <ExternalLink className="h-3.5 w-3.5" />,
-          onSelect: () => {
-            void bridge.openExternalUrl(
-              `https://photos.google.com/album/${encodeURIComponent(album.albumKey)}`
-            );
           },
         },
         { id: "sep-1", separator: true },

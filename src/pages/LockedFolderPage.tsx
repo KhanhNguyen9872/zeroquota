@@ -1,7 +1,6 @@
 import { useCallback, useEffect, useState } from "react";
 import {
   Check,
-  ExternalLink,
   Film,
   Loader2,
   Lock,
@@ -152,13 +151,6 @@ export function LockedFolderPage({
             <RefreshCw className={`h-3.5 w-3.5 ${loading ? "animate-spin" : ""}`} />
             {t("common.refresh")}
           </button>
-          <button
-            onClick={() => void bridge.openLockedFolderWindow()}
-            className="flex items-center gap-1.5 rounded-xl border border-zinc-700 bg-zinc-900 px-3 py-2 text-xs font-medium text-zinc-200 hover:bg-zinc-800 cursor-pointer"
-          >
-            <ExternalLink className="h-3.5 w-3.5" />
-            {t("locked.openWeb")}
-          </button>
         </div>
       </div>
 
@@ -168,15 +160,6 @@ export function LockedFolderPage({
             <div>{error}</div>
             {isAuthHint && <div className="mt-1 text-rose-200/80">{t("locked.reauthHint")}</div>}
           </div>
-          {isAuthHint && (
-            <button
-              onClick={() => void bridge.openLockedFolderWindow()}
-              className="flex shrink-0 items-center gap-1.5 rounded-lg bg-amber-400 px-3 py-1.5 font-semibold text-zinc-950 hover:bg-amber-300 cursor-pointer"
-            >
-              <ExternalLink className="h-3.5 w-3.5" />
-              {t("locked.openWeb")}
-            </button>
-          )}
         </div>
       )}
 
