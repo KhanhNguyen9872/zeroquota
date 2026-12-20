@@ -1,0 +1,24 @@
+{
+  "schemaVersion": 1,
+  "upstreams": {
+    "gotohp": {
+      "repo": "https://github.com/xob0t/gotohp.git",
+      "ref": "v0.11.1",
+      "license": "MIT",
+      "role": "sidecar-cli-build"
+    },
+    "google-photos-toolkit": {
+      "repo": "https://github.com/xob0t/Google-Photos-Toolkit.git",
+      "ref": "v3.3.2",
+      "license": "MIT",
+      "role": "rpc-reference"
+    }
+  },
+  "tools": {
+    "exiftool": {
+      "version": "13.69",
+      "wingetId": "OliverBetz.ExifTool",
+      "role": "exif-metadata-engine"
+    }
+  }
+}

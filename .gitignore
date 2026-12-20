@@ -1,0 +1,28 @@
+# Upstream clones & built sidecars
+.vendor/
+src-tauri/binaries/
+
+# Rust / Tauri build outputs
+target/
+src-tauri/target/
+
+# Node / Frontend
+node_modules/
+dist/
+
+# Local databases & secrets
+*.db
+*.db-journal
+*.db-wal
+*.db-shm
+*.sqlite
+*.sqlite3
+*.sqlite-journal
+*.sqlite-wal
+*.sqlite-shm
+.env
+.env.*
+
+# OS metadata
+.DS_Store
+Thumbs.db
