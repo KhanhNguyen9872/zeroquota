@@ -332,11 +332,36 @@ export interface CacheStats {
 }
 
 export interface ToolsStatus {
+  appVersion?: string;
   exiftoolPath: string | null;
   exiftoolVersion: string | null;
   gotohpPath: string | null;
   syncRunning: boolean;
   dataDir: string;
+}
+
+export interface UpdateInfo {
+  currentVersion: string;
+  latestVersion: string;
+  hasUpdate: boolean;
+  tagName: string;
+  releaseName: string;
+  changelog: string;
+  publishedAt: string | null;
+  releaseUrl: string;
+  assetName: string | null;
+  assetUrl: string | null;
+  assetSize: number | null;
+  platform: string;
+}
+
+export interface UpdateProgress {
+  stage: string;
+  downloadedBytes: number;
+  totalBytes: number;
+  percent: number;
+  filePath: string | null;
+  message: string | null;
 }
 
 export interface AccountImportReport {

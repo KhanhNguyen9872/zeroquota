@@ -1,16 +1,18 @@
 import { useEffect, useState } from "react";
-import { Bug, FolderOpen, HardDrive, Languages, Minus, Moon, Palette, Plus, RotateCcw, Save, Sun, Trash2, Wrench } from "lucide-react";
+import { Bug, FolderOpen, HardDrive, Languages, Loader2, Minus, Moon, Palette, Plus, RefreshCw, RotateCcw, Save, Sun, Trash2, Wrench } from "lucide-react";
 import { bridge, isTauri } from "../lib/bridge";
 import { buildBlankBugReportUrl } from "../lib/errorReporter";
 import { formatBytes } from "../lib/format";
 import { useI18n, type Language, type ThemeMode } from "../lib/i18n";
-import type { AppSettings, CacheStats, ToolsStatus } from "../lib/types";
+import type { AppSettings, CacheStats, ToolsStatus, UpdateInfo } from "../lib/types";
 import { ConfirmDialog } from "../components/ConfirmDialog";
 
 interface SettingsPageProps {
   isActive?: boolean;
   settings: AppSettings | null;
   onSaved: (s: AppSettings) => void;
+  updateInfo?: UpdateInfo | null;
+  onCheckUpdates?: () => Promise<UpdateInfo | null>;
 }
 
 function ToggleRow({
@@ -57,8 +59,16 @@ function ToggleRow({
   );
 }
 
-export function SettingsPage({ isActive = true, settings, onSaved }: SettingsPageProps) {
+export function SettingsPage({
+  isActive = true,
+  settings,
+  onSaved,
+  updateInfo,
+  onCheckUpdates,
+}: SettingsPageProps) {
   const { lang, setLang, theme, setTheme, t } = useI18n();
+  const [checkingUpdate, setCheckingUpdate] = useState(false);
+  const [updateMsg, setUpdateMsg] = useState("");
   const [form, setForm] = useState<AppSettings | null>(settings);
   const [dirty, setDirty] = useState(false);
   const [tools, setTools] = useState<ToolsStatus | null>(null);
@@ -700,7 +710,47 @@ export function SettingsPage({ isActive = true, settings, onSaved }: SettingsPag
               {tools.exiftoolVersion ? `ExifTool ${tools.exiftoolVersion}` : t("settings.notInstalled")}
             </span>
           </div>
+          {tools.appVersion && (
+            <div className="flex flex-wrap items-center gap-2">
+              <span>
+                {t("update.versionLabel")}{" "}
+                <span className="font-mono text-zinc-200">v{tools.appVersion}</span>
+              </span>
+              {updateInfo?.hasUpdate && (
+                <span className="rounded-full bg-emerald-500/15 px-2 py-0.5 text-[10px] font-semibold text-emerald-400">
+                  {t("update.badgeNew", { version: `v${updateInfo.latestVersion}` })}
+                </span>
+              )}
+              {updateMsg && <span className="text-[11px] text-emerald-400">{updateMsg}</span>}
+            </div>
+          )}
           <div className="flex flex-wrap items-center gap-2 pt-2">
+            {onCheckUpdates && (
+              <button
+                type="button"
+                disabled={checkingUpdate}
+                onClick={async () => {
+                  setCheckingUpdate(true);
+                  setUpdateMsg("");
+                  try {
+                    const info = await onCheckUpdates();
+                    if (info && !info.hasUpdate) {
+                      setUpdateMsg(t("update.upToDate", { version: `v${info.currentVersion}` }));
+                    }
+                  } finally {
+                    setCheckingUpdate(false);
+                  }
+                }}
+                className="flex items-center gap-1.5 rounded-lg border border-zinc-700 bg-zinc-900 px-3 py-1.5 text-[11px] font-medium text-zinc-200 hover:bg-zinc-800 cursor-pointer disabled:opacity-50"
+              >
+                {checkingUpdate ? (
+                  <Loader2 className="h-3.5 w-3.5 animate-spin text-emerald-400" />
+                ) : (
+                  <RefreshCw className="h-3.5 w-3.5 text-emerald-400" />
+                )}
+                {checkingUpdate ? t("update.checking") : t("update.checkButton")}
+              </button>
+            )}
             <button
               type="button"
               onClick={() => void bridge.openExternalUrl(buildBlankBugReportUrl())}

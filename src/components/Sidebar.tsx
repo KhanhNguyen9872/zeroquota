@@ -9,7 +9,7 @@ import {
   X,
 } from "lucide-react";
 import { useI18n, type TranslationKey } from "../lib/i18n";
-import type { PageId } from "../lib/types";
+import type { PageId, UpdateInfo } from "../lib/types";
 
 interface SidebarProps {
   active: PageId;
@@ -19,6 +19,8 @@ interface SidebarProps {
   autoSyncEnabled: boolean;
   syncRunning: boolean;
   onToggleAutoSync: (enabled: boolean) => void;
+  updateInfo?: UpdateInfo | null;
+  onOpenUpdate?: () => void;
   mobileOpen: boolean;
   onCloseMobile: () => void;
 }
@@ -41,6 +43,8 @@ export function Sidebar({
   autoSyncEnabled,
   syncRunning,
   onToggleAutoSync,
+  updateInfo,
+  onOpenUpdate,
   mobileOpen,
   onCloseMobile,
 }: SidebarProps) {
@@ -137,6 +141,16 @@ export function Sidebar({
               {webEnabled ? t("common.online") : t("common.off")}
             </span>
           </div>
+          {updateInfo?.hasUpdate && onOpenUpdate && (
+            <button
+              type="button"
+              onClick={onOpenUpdate}
+              className="mt-1 flex w-full items-center justify-center gap-1.5 rounded-lg border border-emerald-500/40 bg-emerald-500/15 px-2 py-1.5 text-[11px] font-semibold text-emerald-400 hover:bg-emerald-500/25 transition cursor-pointer"
+            >
+              <Sparkles className="h-3 w-3" />
+              {t("update.badgeNew", { version: `v${updateInfo.latestVersion}` })}
+            </button>
+          )}
         </div>
       </aside>
     </>

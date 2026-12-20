@@ -1,5 +1,7 @@
 <div align="center">
 
+<img src="docs/logo.png" alt="ZeroQuota Logo" width="96" height="96" />
+
 # ZeroQuota
 
 **A fast, modern desktop client for Google Photos — with automatic sync, Takeout import, and smart storage reclamation.**
@@ -52,20 +54,32 @@ ZeroQuota brings a responsive, desktop-native experience to Google Photos across
 - **Auto-Sync & Drag-and-Drop** — Watch local folders for automatic background backups, drag and drop files, folders, or ZIP archives anywhere in the window, and manage a live transfer queue with pause, resume, retry, and history.
 - **Smart Takeout Import** — Import Google Takeout ZIP archives or extracted folders with automatic duplicate skipping and accurate date/timestamp preservation.
 - **Multi-Account & Easy Portability** — Manage multiple Google accounts with isolated libraries, watched folders, queues, and history. Sign in via the built-in window, or import/export accounts via JSON file or clipboard.
-- **Fast & Offline-Ready** — Local metadata and bounded thumbnail caching keep browsing smooth even when offline, plus an optional LAN WebUI for browser access.
-- **Built-in Safety & Diagnostics** — Yes/No confirmations before destructive actions, automatic error capture, and one-click pre-filled GitHub issue reporting.
+- **Fast & Offline-Ready** — Unified configurable cache folder (thumbnails, photos/video streams, and metadata with max size limit & live folder migration), smart background/foreground resync, plus an optional LAN WebUI for browser access.
+- **Built-in Updater & Safety** — Automatic GitHub Release update checks with changelog overlay and one-click installer, Yes/No confirmations before destructive actions, error capture, and pre-filled GitHub issue reporting.
 
 ---
 
 ## Download & Install
 
-Grab the latest prebuilt binary from [GitHub Releases](https://github.com/KhanhNguyen9872/zeroquota/releases):
+Grab the latest installer from [GitHub Releases](https://github.com/KhanhNguyen9872/zeroquota/releases):
 
 | Platform | Available Downloads |
 |---|---|
-| **Windows** | Setup installer (`.exe` / `.msi`) or portable `.zip` |
+| **Windows** | NSIS setup installer (`.exe`), Windows Installer (`.msi`), or portable `.zip` |
 | **macOS** (Apple Silicon) | Disk image (`_aarch64.dmg`) |
-| **Linux** | `.AppImage` or Debian/Ubuntu `.deb` |
+| **Linux** | `.AppImage`, Debian/Ubuntu `.deb`, or Fedora/RHEL `.rpm` |
+
+Or install in one line:
+
+**Windows (PowerShell):**
+```powershell
+irm https://raw.githubusercontent.com/KhanhNguyen9872/zeroquota/main/scripts/install.ps1 | iex
+```
+
+**macOS / Linux:**
+```bash
+curl -fsSL https://raw.githubusercontent.com/KhanhNguyen9872/zeroquota/main/scripts/install.sh | bash
+```
 
 > **Tip:** Installing [ExifTool](https://exiftool.org/) is recommended for reliable date/timestamp preservation on imported and reclaimed media.
 

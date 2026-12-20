@@ -30,6 +30,12 @@
   "bundle": {
     "active": true,
     "targets": "all",
+    "publisher": "KhanhNguyen9872",
+    "homepage": "https://github.com/KhanhNguyen9872/zeroquota",
+    "category": "Photography",
+    "copyright": "Copyright © 2026 KhanhNguyen9872",
+    "shortDescription": "Modern desktop client for Google Photos with smart sync and quota management.",
+    "longDescription": "ZeroQuota is a cross-platform desktop client for Google Photos featuring automatic background sync, smart Takeout import, offline browsing, unified configurable caching, and Drive quota reclamation.",
     "externalBin": [
       "binaries/gotohp-cli"
     ],
@@ -40,6 +46,50 @@
       "icons/icon.icns",
       "icons/icon.ico",
       "icons/icon.png"
-    ]
+    ],
+    "windows": {
+      "nsis": {
+        "installMode": "both",
+        "languages": [
+          "English",
+          "Vietnamese"
+        ],
+        "displayLanguageSelector": true,
+        "compression": "lzma"
+      },
+      "wix": {
+        "language": "en-US",
+        "upgradeCode": "6f4a9c2e-8b3d-4e5a-9c1f-2a7b4d6e8f01"
+      }
+    },
+    "macOS": {
+      "minimumSystemVersion": "11.0",
+      "dmg": {
+        "windowSize": {
+          "width": 660,
+          "height": 400
+        },
+        "appPosition": {
+          "x": 180,
+          "y": 170
+        },
+        "applicationFolderPosition": {
+          "x": 480,
+          "y": 170
+        }
+      }
+    },
+    "linux": {
+      "deb": {
+        "section": "graphics",
+        "priority": "optional"
+      },
+      "rpm": {
+        "release": "1"
+      },
+      "appimage": {
+        "bundleMediaFramework": false
+      }
+    }
   }
 }

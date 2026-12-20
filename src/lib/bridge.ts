@@ -17,6 +17,7 @@ import type {
   TakeoutReport,
   TakeoutRunRecord,
   ToolsStatus,
+  UpdateInfo,
   UploadQueueSnapshot,
   UploadSummary,
 } from "./types";
@@ -499,6 +500,17 @@ export const bridge = {
     if (isTauri()) return tauriInvoke("open_cache_dir");
   },
 
+  checkForUpdates: (): Promise<UpdateInfo> =>
+    isTauri() ? tauriInvoke("check_for_updates") : apiFetch("/api/updates/check"),
+
+  downloadAndInstallUpdate: (
+    assetUrl: string,
+    assetName: string
+  ): Promise<{ filePath: string; exiting: boolean }> =>
+    isTauri()
+      ? tauriInvoke("download_and_install_update", { assetUrl, assetName })
+      : Promise.reject(new Error("In-app installer is only available in the Desktop app.")),
+
   subscribeEvents: async (onEvent: (kind: string, payload: unknown) => void): Promise<() => void> => {
     if (isTauri()) {
       const { listen } = await import("@tauri-apps/api/event");
@@ -515,6 +527,7 @@ export const bridge = {
         listen("network:status", (e) => onEvent("network:status", e.payload)),
         listen("sync:state", (e) => onEvent("sync:state", e.payload)),
         listen("takeout:done", (e) => onEvent("takeout:done", e.payload)),
+        listen("update:progress", (e) => onEvent("update:progress", e.payload)),
       ]);
       return () => unsubs.forEach((u) => u());
     }

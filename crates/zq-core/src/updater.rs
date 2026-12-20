@@ -1,0 +1,508 @@
+use futures_util::StreamExt;
+use serde::{Deserialize, Serialize};
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+use tokio::io::AsyncWriteExt;
+
+pub const GITHUB_REPO: &str = "KhanhNguyen9872/zeroquota";
+pub const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UpdateInfo {
+    pub current_version: String,
+    pub latest_version: String,
+    pub has_update: bool,
+    pub tag_name: String,
+    pub release_name: String,
+    pub changelog: String,
+    pub published_at: Option<String>,
+    pub release_url: String,
+    pub asset_name: Option<String>,
+    pub asset_url: Option<String>,
+    pub asset_size: Option<u64>,
+    pub platform: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UpdateProgress {
+    pub stage: String,
+    pub downloaded_bytes: u64,
+    pub total_bytes: u64,
+    pub percent: u8,
+    pub file_path: Option<String>,
+    pub message: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+struct GitHubRelease {
+    tag_name: String,
+    name: Option<String>,
+    body: Option<String>,
+    published_at: Option<String>,
+    html_url: String,
+    #[serde(default)]
+    assets: Vec<GitHubAsset>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+struct GitHubAsset {
+    name: String,
+    browser_download_url: String,
+    size: u64,
+}
+
+pub fn parse_semver(s: &str) -> (u64, u64, u64) {
+    let trimmed = s.trim().trim_start_matches('v').trim_start_matches('V');
+    let core = trimmed
+        .split(['-', '+'])
+        .next()
+        .unwrap_or(trimmed);
+    let mut parts = core.split('.');
+    let major = parts.next().and_then(|p| p.parse::<u64>().ok()).unwrap_or(0);
+    let minor = parts.next().and_then(|p| p.parse::<u64>().ok()).unwrap_or(0);
+    let patch = parts.next().and_then(|p| p.parse::<u64>().ok()).unwrap_or(0);
+    (major, minor, patch)
+}
+
+pub fn is_newer_version(current: &str, latest: &str) -> bool {
+    parse_semver(latest) > parse_semver(current)
+}
+
+fn current_platform_label() -> String {
+    format!("{}-{}", std::env::consts::OS, std::env::consts::ARCH)
+}
+
+fn pick_asset_for_platform<'a>(
+    assets: &'a [GitHubAsset],
+    os: &str,
+    arch: &str,
+) -> Option<&'a GitHubAsset> {
+    let arch_matches = |name_lc: &str| -> bool {
+        if arch == "aarch64" || arch == "arm64" {
+            name_lc.contains("aarch64") || name_lc.contains("arm64")
+        } else {
+            name_lc.contains("x64") || name_lc.contains("x86_64") || name_lc.contains("amd64")
+        }
+    };
+
+    let pick_ranked = |checks: &[fn(&str) -> bool]| -> Option<&'a GitHubAsset> {
+        for check in checks {
+            let matching: Vec<&GitHubAsset> = assets
+                .iter()
+                .filter(|a| check(&a.name.to_lowercase()))
+                .collect();
+            if matching.is_empty() {
+                continue;
+            }
+            if matching.len() == 1 {
+                return Some(matching[0]);
+            }
+            if let Some(a) = matching
+                .iter()
+                .copied()
+                .find(|a| arch_matches(&a.name.to_lowercase()))
+            {
+                return Some(a);
+            }
+            return Some(matching[0]);
+        }
+        None
+    };
+
+    match os {
+        "windows" => pick_ranked(&[
+            |n| n.ends_with("-setup.exe") || n.ends_with(".exe"),
+            |n| n.ends_with(".msi"),
+            |n| n.contains("portable") && n.ends_with(".zip"),
+            |n| n.ends_with(".zip"),
+        ]),
+        "macos" => pick_ranked(&[
+            |n| n.ends_with(".dmg"),
+            |n| n.ends_with(".pkg"),
+            |n| n.ends_with(".app.tar.gz"),
+            |n| n.ends_with(".zip") && (n.contains("mac") || n.contains("darwin")),
+        ]),
+        "linux" => pick_ranked(&[
+            |n| n.ends_with(".appimage"),
+            |n| n.ends_with(".deb"),
+            |n| n.ends_with(".rpm"),
+        ]),
+        _ => assets.first(),
+    }
+}
+
+fn build_http_client(proxy: Option<&str>, timeout_secs: u64) -> Result<reqwest::Client, String> {
+    let mut builder = reqwest::Client::builder()
+        .timeout(Duration::from_secs(timeout_secs))
+        .user_agent(format!("ZeroQuota/{CURRENT_VERSION}"));
+    if let Some(p) = proxy.map(str::trim).filter(|s| !s.is_empty()) {
+        if let Ok(pr) = reqwest::Proxy::all(p) {
+            builder = builder.proxy(pr);
+        }
+    }
+    builder.build().map_err(|e| e.to_string())
+}
+
+pub async fn check_github_update(proxy: Option<&str>) -> Result<UpdateInfo, String> {
+    let client = build_http_client(proxy, 15)?;
+    let latest_url = format!("https://api.github.com/repos/{GITHUB_REPO}/releases/latest");
+    let resp = client
+        .get(&latest_url)
+        .header(reqwest::header::ACCEPT, "application/vnd.github+json")
+        .send()
+        .await
+        .map_err(|e| format!("Failed to reach GitHub: {e}"))?;
+
+    let release: GitHubRelease = if resp.status() == reqwest::StatusCode::NOT_FOUND {
+        let list_url = format!("https://api.github.com/repos/{GITHUB_REPO}/releases?per_page=1");
+        let list_resp = client
+            .get(&list_url)
+            .header(reqwest::header::ACCEPT, "application/vnd.github+json")
+            .send()
+            .await
+            .map_err(|e| format!("Failed to reach GitHub releases: {e}"))?;
+        if !list_resp.status().is_success() {
+            return Err(format!("GitHub API returned HTTP {}", list_resp.status()));
+        }
+        let mut items: Vec<GitHubRelease> = list_resp
+            .json()
+            .await
+            .map_err(|e| format!("Invalid GitHub release JSON: {e}"))?;
+        if items.is_empty() {
+            return Ok(UpdateInfo {
+                current_version: CURRENT_VERSION.to_string(),
+                latest_version: CURRENT_VERSION.to_string(),
+                has_update: false,
+                tag_name: format!("v{CURRENT_VERSION}"),
+                release_name: format!("ZeroQuota v{CURRENT_VERSION}"),
+                changelog: String::new(),
+                published_at: None,
+                release_url: format!("https://github.com/{GITHUB_REPO}/releases"),
+                asset_name: None,
+                asset_url: None,
+                asset_size: None,
+                platform: current_platform_label(),
+            });
+        }
+        items.remove(0)
+    } else if !resp.status().is_success() {
+        return Err(format!("GitHub API returned HTTP {}", resp.status()));
+    } else {
+        resp.json()
+            .await
+            .map_err(|e| format!("Invalid GitHub release JSON: {e}"))?
+    };
+
+    let latest_version = release
+        .tag_name
+        .trim()
+        .trim_start_matches('v')
+        .trim_start_matches('V')
+        .to_string();
+    let has_update = is_newer_version(CURRENT_VERSION, &latest_version);
+    let asset = pick_asset_for_platform(
+        &release.assets,
+        std::env::consts::OS,
+        std::env::consts::ARCH,
+    );
+
+    Ok(UpdateInfo {
+        current_version: CURRENT_VERSION.to_string(),
+        latest_version,
+        has_update,
+        tag_name: release.tag_name.clone(),
+        release_name: release
+            .name
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| format!("ZeroQuota {}", release.tag_name)),
+        changelog: release.body.unwrap_or_default(),
+        published_at: release.published_at,
+        release_url: release.html_url,
+        asset_name: asset.map(|a| a.name.clone()),
+        asset_url: asset.map(|a| a.browser_download_url.clone()),
+        asset_size: asset.map(|a| a.size),
+        platform: current_platform_label(),
+    })
+}
+
+fn sanitize_asset_filename(name: &str) -> String {
+    let base = Path::new(name)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("zeroquota-update");
+    let cleaned: String = base
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || matches!(*c, '.' | '-' | '_'))
+        .collect();
+    if cleaned.is_empty() {
+        "zeroquota-update".to_string()
+    } else {
+        cleaned
+    }
+}
+
+pub async fn download_update_asset<F>(
+    asset_url: &str,
+    asset_name: &str,
+    proxy: Option<&str>,
+    mut on_progress: F,
+) -> Result<PathBuf, String>
+where
+    F: FnMut(UpdateProgress),
+{
+    let safe_name = sanitize_asset_filename(asset_name);
+    let dir = std::env::temp_dir().join("zeroquota-updates");
+    tokio::fs::create_dir_all(&dir)
+        .await
+        .map_err(|e| format!("Failed creating temp update directory: {e}"))?;
+    let final_path = dir.join(&safe_name);
+    let part_path = dir.join(format!("{safe_name}.part"));
+
+    let client = build_http_client(proxy, 600)?;
+    let resp = client
+        .get(asset_url)
+        .send()
+        .await
+        .map_err(|e| format!("Download failed: {e}"))?;
+    if !resp.status().is_success() {
+        return Err(format!("Download returned HTTP {}", resp.status()));
+    }
+    let total_bytes = resp.content_length().unwrap_or(0);
+    on_progress(UpdateProgress {
+        stage: "downloading".to_string(),
+        downloaded_bytes: 0,
+        total_bytes,
+        percent: 0,
+        file_path: None,
+        message: None,
+    });
+
+    let mut file = tokio::fs::File::create(&part_path)
+        .await
+        .map_err(|e| format!("Failed creating temp file: {e}"))?;
+    let mut stream = resp.bytes_stream();
+    let mut downloaded = 0u64;
+    let mut last_emit = Instant::now();
+
+    while let Some(chunk_res) = stream.next().await {
+        let chunk = match chunk_res {
+            Ok(c) => c,
+            Err(e) => {
+                drop(file);
+                let _ = tokio::fs::remove_file(&part_path).await;
+                return Err(format!("Download stream interrupted: {e}"));
+            }
+        };
+        if let Err(e) = file.write_all(&chunk).await {
+            drop(file);
+            let _ = tokio::fs::remove_file(&part_path).await;
+            return Err(format!("Failed writing update file: {e}"));
+        }
+        downloaded = downloaded.saturating_add(chunk.len() as u64);
+        if last_emit.elapsed() >= Duration::from_millis(120) {
+            let percent = if total_bytes > 0 {
+                ((downloaded.saturating_mul(100)) / total_bytes).min(99) as u8
+            } else {
+                0
+            };
+            on_progress(UpdateProgress {
+                stage: "downloading".to_string(),
+                downloaded_bytes: downloaded,
+                total_bytes,
+                percent,
+                file_path: None,
+                message: None,
+            });
+            last_emit = Instant::now();
+        }
+    }
+
+    file.flush()
+        .await
+        .map_err(|e| format!("Failed flushing update file: {e}"))?;
+    drop(file);
+
+    if final_path.exists() {
+        let _ = tokio::fs::remove_file(&final_path).await;
+    }
+    tokio::fs::rename(&part_path, &final_path)
+        .await
+        .map_err(|e| format!("Failed finalizing update file: {e}"))?;
+
+    on_progress(UpdateProgress {
+        stage: "downloaded".to_string(),
+        downloaded_bytes: downloaded,
+        total_bytes: total_bytes.max(downloaded),
+        percent: 100,
+        file_path: Some(final_path.to_string_lossy().to_string()),
+        message: None,
+    });
+
+    Ok(final_path)
+}
+
+/// Launches the downloaded platform installer.
+/// Returns `Ok(true)` if the running app should exit so the installer can replace binaries.
+pub fn launch_installer(file_path: &Path) -> Result<bool, String> {
+    let ext = file_path
+        .extension()
+        .and_then(|s| s.to_str())
+        .unwrap_or("")
+        .to_lowercase();
+
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        match ext.as_str() {
+            "exe" => {
+                std::process::Command::new(file_path)
+                    .spawn()
+                    .map_err(|e| format!("Failed launching installer: {e}"))?;
+                return Ok(true);
+            }
+            "msi" => {
+                std::process::Command::new("msiexec")
+                    .args(["/i", &file_path.to_string_lossy()])
+                    .spawn()
+                    .map_err(|e| format!("Failed launching MSI installer: {e}"))?;
+                return Ok(true);
+            }
+            _ => {
+                std::process::Command::new("explorer")
+                    .arg(format!("/select,{}", file_path.to_string_lossy()))
+                    .creation_flags(0x0800_0000)
+                    .spawn()
+                    .map_err(|e| format!("Failed revealing update file: {e}"))?;
+                return Ok(false);
+            }
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        let _ = ext;
+        std::process::Command::new("open")
+            .arg(file_path)
+            .spawn()
+            .map_err(|e| format!("Failed opening installer: {e}"))?;
+        return Ok(false);
+    }
+
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if ext == "appimage" {
+            let mut perms = std::fs::metadata(file_path)
+                .map_err(|e| e.to_string())?
+                .permissions();
+            perms.set_mode(0o755);
+            std::fs::set_permissions(file_path, perms).map_err(|e| e.to_string())?;
+
+            if let Some(current_ai) = std::env::var_os("APPIMAGE").map(PathBuf::from) {
+                if current_ai.exists() && std::fs::copy(file_path, &current_ai).is_ok() {
+                    let _ = std::fs::set_permissions(
+                        &current_ai,
+                        std::fs::Permissions::from_mode(0o755),
+                    );
+                    std::process::Command::new(&current_ai)
+                        .spawn()
+                        .map_err(|e| format!("Failed relaunching AppImage: {e}"))?;
+                    return Ok(true);
+                }
+            }
+            std::process::Command::new(file_path)
+                .spawn()
+                .map_err(|e| format!("Failed launching AppImage: {e}"))?;
+            return Ok(true);
+        }
+        std::process::Command::new("xdg-open")
+            .arg(file_path)
+            .spawn()
+            .map_err(|e| format!("Failed opening package: {e}"))?;
+        return Ok(false);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_semver_comparison() {
+        assert_eq!(parse_semver("v0.1.1"), (0, 1, 1));
+        assert_eq!(parse_semver("1.2.3-beta.1"), (1, 2, 3));
+        assert!(is_newer_version("0.1.1", "v0.1.2"));
+        assert!(!is_newer_version("v0.1.1", "0.1.1"));
+        assert!(is_newer_version("0.1.9", "0.2.0"));
+        assert!(is_newer_version("0.1.2", "0.1.10"));
+        assert!(!is_newer_version("0.2.0", "0.1.9"));
+    }
+
+    #[test]
+    fn test_pick_asset_for_platform() {
+        let assets = vec![
+            GitHubAsset {
+                name: "zeroquota-windows-x64-portable.zip".into(),
+                browser_download_url: "https://example.com/win.zip".into(),
+                size: 100,
+            },
+            GitHubAsset {
+                name: "ZeroQuota_0.1.2_x64_en-US.msi".into(),
+                browser_download_url: "https://example.com/win.msi".into(),
+                size: 200,
+            },
+            GitHubAsset {
+                name: "ZeroQuota_0.1.2_x64-setup.exe".into(),
+                browser_download_url: "https://example.com/win.exe".into(),
+                size: 150,
+            },
+            GitHubAsset {
+                name: "ZeroQuota_0.1.2_aarch64.dmg".into(),
+                browser_download_url: "https://example.com/mac-arm.dmg".into(),
+                size: 300,
+            },
+            GitHubAsset {
+                name: "ZeroQuota_0.1.2_amd64.deb".into(),
+                browser_download_url: "https://example.com/linux.deb".into(),
+                size: 250,
+            },
+            GitHubAsset {
+                name: "ZeroQuota_0.1.2_amd64.AppImage".into(),
+                browser_download_url: "https://example.com/linux.AppImage".into(),
+                size: 400,
+            },
+        ];
+
+        assert_eq!(
+            pick_asset_for_platform(&assets, "windows", "x86_64").map(|a| a.name.as_str()),
+            Some("ZeroQuota_0.1.2_x64-setup.exe")
+        );
+        assert_eq!(
+            pick_asset_for_platform(&assets, "macos", "aarch64").map(|a| a.name.as_str()),
+            Some("ZeroQuota_0.1.2_aarch64.dmg")
+        );
+        assert_eq!(
+            pick_asset_for_platform(&assets, "linux", "x86_64").map(|a| a.name.as_str()),
+            Some("ZeroQuota_0.1.2_amd64.AppImage")
+        );
+
+        let deb_rpm_only = vec![
+            GitHubAsset {
+                name: "ZeroQuota_0.1.2-1.x86_64.rpm".into(),
+                browser_download_url: "https://example.com/linux.rpm".into(),
+                size: 260,
+            },
+            GitHubAsset {
+                name: "ZeroQuota_0.1.2_amd64.deb".into(),
+                browser_download_url: "https://example.com/linux.deb".into(),
+                size: 250,
+            },
+        ];
+        assert_eq!(
+            pick_asset_for_platform(&deb_rpm_only, "linux", "x86_64").map(|a| a.name.as_str()),
+            Some("ZeroQuota_0.1.2_amd64.deb")
+        );
+    }
+}

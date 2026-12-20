@@ -11,10 +11,13 @@ import type {
   QuotaDetails,
   StorageQuota,
   ToolsStatus,
+  UpdateInfo,
+  UpdateProgress,
 } from "./lib/types";
 import { Sidebar } from "./components/Sidebar";
 import { TopBar } from "./components/TopBar";
 import { QuotaModal } from "./components/QuotaModal";
+import { UpdateModal } from "./components/UpdateModal";
 import { ErrorBanner } from "./components/ErrorBanner";
 import { PhotosPage } from "./pages/PhotosPage";
 
@@ -66,6 +69,9 @@ export function App() {
   const [spaceBytes, setSpaceBytes] = useState(0);
   const [bannerDismissed, setBannerDismissed] = useState(false);
   const [quotaModalOpen, setQuotaModalOpen] = useState(false);
+  const [updateInfo, setUpdateInfo] = useState<UpdateInfo | null>(null);
+  const [updateModalOpen, setUpdateModalOpen] = useState(false);
+  const [updateProgress, setUpdateProgress] = useState<UpdateProgress | null>(null);
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
   const [online, setOnline] = useState(
     typeof navigator !== "undefined" ? navigator.onLine : true
@@ -139,6 +145,8 @@ export function App() {
         if (kind === "network:status") {
           const data = payload as { online?: boolean };
           if (typeof data?.online === "boolean") setOnline(data.online);
+        } else if (kind === "update:progress") {
+          setUpdateProgress(payload as UpdateProgress);
         } else if (kind === "sync:state") {
           const data = payload as { enabled?: boolean; running?: boolean };
           if (typeof data?.enabled === "boolean") {
@@ -335,6 +343,48 @@ export function App() {
     [setLang]
   );
 
+  const handleCheckForUpdates = useCallback(
+    async (silent = false): Promise<UpdateInfo | null> => {
+      try {
+        const info = await bridge.checkForUpdates();
+        setUpdateInfo(info);
+        if (info.hasUpdate) {
+          let skipped = "";
+          try {
+            skipped = localStorage.getItem("zq_skipped_update_version") || "";
+          } catch {
+            // ignore
+          }
+          if (!silent || skipped !== info.tagName) {
+            setUpdateProgress(null);
+            setUpdateModalOpen(true);
+          }
+        } else if (!silent) {
+          showToast(tRef.current("update.upToDate", { version: `v${info.currentVersion}` }));
+        }
+        return info;
+      } catch (e) {
+        if (!silent) {
+          showToast(
+            tRef.current("update.checkFailed", {
+              error: e instanceof Error ? e.message : String(e),
+            })
+          );
+        }
+        return null;
+      }
+    },
+    [showToast]
+  );
+
+  // Silent startup update check against GitHub Releases (3s settle delay)
+  useEffect(() => {
+    const timer = window.setTimeout(() => {
+      void handleCheckForUpdates(true);
+    }, 3000);
+    return () => window.clearTimeout(timer);
+  }, [handleCheckForUpdates]);
+
   const handleToggleAutoSync = useCallback(
     async (enabled: boolean) => {
       try {
@@ -390,6 +440,11 @@ export function App() {
         autoSyncEnabled={Boolean(settings?.autoSyncEnabled)}
         syncRunning={Boolean(tools?.syncRunning)}
         onToggleAutoSync={handleToggleAutoSync}
+        updateInfo={updateInfo}
+        onOpenUpdate={() => {
+          setUpdateProgress(null);
+          setUpdateModalOpen(true);
+        }}
         mobileOpen={mobileMenuOpen}
         onCloseMobile={() => setMobileMenuOpen(false)}
       />
@@ -530,6 +585,8 @@ export function App() {
                     setSettings(s);
                     bridge.toolsStatus().then(setTools).catch(() => {});
                   }}
+                  updateInfo={updateInfo}
+                  onCheckUpdates={() => handleCheckForUpdates(false)}
                 />
               </KeepAlivePane>
             )}
@@ -564,6 +621,21 @@ export function App() {
         onClose={() => setQuotaModalOpen(false)}
         onLoaded={setQuotaDetails}
         onOpenReclaimer={() => setPage("reclaimer")}
+      />
+
+      <UpdateModal
+        open={updateModalOpen}
+        update={updateInfo}
+        progress={updateProgress}
+        onClose={() => setUpdateModalOpen(false)}
+        onSkipVersion={(tag) => {
+          try {
+            localStorage.setItem("zq_skipped_update_version", tag);
+          } catch {
+            // ignore
+          }
+          setUpdateModalOpen(false);
+        }}
       />
     </div>
   );

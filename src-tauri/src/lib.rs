@@ -1110,11 +1110,81 @@ fn tools_status(state: State<'_, Arc<AppState>>) -> CmdResult<serde_json::Value>
     let (et_path, et_ver) = state.cached_exiftool_version();
     let gotohp_path = zq_core::uploader::detect_gotohp_binary();
     Ok(json!({
+        "appVersion": zq_core::updater::CURRENT_VERSION,
         "exiftoolPath": et_path.map(|p| p.to_string_lossy().to_string()),
         "exiftoolVersion": et_ver,
         "gotohpPath": gotohp_path.map(|p| p.to_string_lossy().to_string()),
         "syncRunning": state.sync_manager.is_running(),
         "dataDir": state.paths.data_dir.to_string_lossy().to_string(),
+    }))
+}
+
+#[tauri::command]
+fn get_app_version() -> CmdResult<String> {
+    Ok(zq_core::updater::CURRENT_VERSION.to_string())
+}
+
+#[tauri::command]
+async fn check_for_updates(state: State<'_, Arc<AppState>>) -> CmdResult<zq_core::updater::UpdateInfo> {
+    let settings = state.settings();
+    let proxy = (!settings.proxy_url.trim().is_empty()).then_some(settings.proxy_url.as_str());
+    zq_core::updater::check_github_update(proxy).await
+}
+
+#[tauri::command]
+async fn download_and_install_update(
+    app: AppHandle,
+    state: State<'_, Arc<AppState>>,
+    asset_url: String,
+    asset_name: String,
+) -> CmdResult<serde_json::Value> {
+    let settings = state.settings();
+    let proxy = (!settings.proxy_url.trim().is_empty()).then_some(settings.proxy_url.as_str());
+    let st_ev = state.inner().clone();
+    let path = zq_core::updater::download_update_asset(&asset_url, &asset_name, proxy, move |p| {
+        st_ev.emit(
+            "update:progress",
+            serde_json::to_value(&p).unwrap_or(json!({})),
+        );
+    })
+    .await?;
+
+    state.emit(
+        "update:progress",
+        json!({
+            "stage": "installing",
+            "downloadedBytes": 0,
+            "totalBytes": 0,
+            "percent": 100,
+            "filePath": path.to_string_lossy().to_string(),
+            "message": null
+        }),
+    );
+
+    let should_exit = zq_core::updater::launch_installer(&path)?;
+    state.emit(
+        "update:progress",
+        json!({
+            "stage": "ready",
+            "downloadedBytes": 0,
+            "totalBytes": 0,
+            "percent": 100,
+            "filePath": path.to_string_lossy().to_string(),
+            "message": null
+        }),
+    );
+
+    if should_exit {
+        let app_c = app.clone();
+        tauri::async_runtime::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(800)).await;
+            app_c.exit(0);
+        });
+    }
+
+    Ok(json!({
+        "filePath": path.to_string_lossy().to_string(),
+        "exiting": should_exit,
     }))
 }
 
@@ -1452,6 +1522,9 @@ pub fn run() {
             get_settings,
             save_settings,
             tools_status,
+            get_app_version,
+            check_for_updates,
+            download_and_install_update,
         ])
         .run(tauri::generate_context!())
         .expect("error running ZeroQuota Tauri application");

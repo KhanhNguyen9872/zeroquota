@@ -141,6 +141,7 @@ pub fn build_router(state: Arc<AppState>, dist_dir: Option<PathBuf>) -> Router {
         .route("/cache/clear", post(api_cache_clear))
         .route("/cache/dir", post(api_cache_set_dir))
         .route("/tools/status", get(api_tools_status))
+        .route("/updates/check", get(api_check_updates))
         .route("/ws", get(api_ws));
 
     let settings_for_cors = state.settings();
@@ -1474,12 +1475,22 @@ async fn api_tools_status(State(state): State<Arc<AppState>>) -> impl IntoRespon
     let (et_path, et_ver) = state.cached_exiftool_version();
     let gotohp_path = crate::uploader::detect_gotohp_binary();
     Json(json!({
+        "appVersion": crate::updater::CURRENT_VERSION,
         "exiftoolPath": et_path.map(|p| p.to_string_lossy().to_string()),
         "exiftoolVersion": et_ver,
         "gotohpPath": gotohp_path.map(|p| p.to_string_lossy().to_string()),
         "syncRunning": state.sync_manager.is_running(),
         "dataDir": state.paths.data_dir.to_string_lossy().to_string(),
     }))
+}
+
+async fn api_check_updates(State(state): State<Arc<AppState>>) -> impl IntoResponse {
+    let settings = state.settings();
+    let proxy = (!settings.proxy_url.trim().is_empty()).then_some(settings.proxy_url.as_str());
+    match crate::updater::check_github_update(proxy).await {
+        Ok(info) => Json(info).into_response(),
+        Err(e) => bad_req(e).into_response(),
+    }
 }
 
 async fn api_ws(State(state): State<Arc<AppState>>, ws: WebSocketUpgrade) -> impl IntoResponse {
