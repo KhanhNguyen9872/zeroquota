@@ -493,12 +493,41 @@ impl AppState {
         self.db.get_settings().unwrap_or_default()
     }
 
+    pub fn scan_all_enabled_folders(self: &Arc<Self>) -> Result<UploadQueueSnapshot, String> {
+        let email = self.active_email().ok();
+        let folders = self
+            .db
+            .list_sync_folders(email.as_deref())
+            .map_err(|e| e.to_string())?;
+        for folder in folders.into_iter().filter(|f| f.enabled) {
+            let album = if folder.create_album {
+                std::path::Path::new(&folder.folder_path)
+                    .file_name()
+                    .map(|n| n.to_string_lossy().to_string())
+            } else {
+                None
+            };
+            let _ = self.enqueue_upload_paths(
+                vec![PathBuf::from(folder.folder_path)],
+                album,
+                "autosync",
+                Some(folder.id),
+                Some(folder.account_email),
+            );
+        }
+        Ok(self.queue_snapshot())
+    }
+
     pub async fn set_auto_sync_enabled(self: &Arc<Self>, enabled: bool) -> Result<AppSettings, String> {
         let mut settings = self.settings();
         settings.auto_sync_enabled = enabled;
         self.db.save_settings(&settings).map_err(|e| e.to_string())?;
         if enabled {
             let _ = self.start_auto_sync().await;
+            let st = self.clone();
+            tokio::spawn(async move {
+                let _ = st.scan_all_enabled_folders();
+            });
         } else {
             self.sync_manager.stop().await;
         }
@@ -721,6 +750,124 @@ impl AppState {
                 }
             }
         }
+    }
+
+    /// Shared manual Sync Library entry point for both Tauri and WebUI.
+    /// Uses ultra-fast smart delta when the library is already populated and synced within 6 hours;
+    /// runs a full reconcile when `force_full`, empty, >6h stale, or clicked again within 60s.
+    pub async fn manual_sync_library(
+        self: &Arc<Self>,
+        force_full: bool,
+    ) -> Result<serde_json::Value, String> {
+        let email = self.active_email()?;
+        let _sync_guard = self.library_sync_lock.lock().await;
+        let email_key = email.trim().to_lowercase();
+        let now = Database::now_ms();
+        let ts = {
+            self.sync_timestamps
+                .lock()
+                .ok()
+                .and_then(|g| g.get(&email_key).copied())
+                .unwrap_or_default()
+        };
+        let last_synced_at = self
+            .db
+            .active_account()
+            .ok()
+            .flatten()
+            .and_then(|a| a.last_synced_at)
+            .unwrap_or(0);
+        let cached_count = self.db.count_media_for_account(&email).unwrap_or(0);
+        let last_full_effective = if ts.last_full_ms > 0 {
+            ts.last_full_ms
+        } else {
+            last_synced_at
+        };
+        let run_full = force_full
+            || cached_count == 0
+            || (now - last_full_effective >= FULL_RECONCILE_INTERVAL_MS)
+            || (ts.last_smart_ms > 0 && now - ts.last_smart_ms < 60_000);
+
+        let payload = if run_full {
+            let st_db = self.clone();
+            let st_ev = self.clone();
+            let email_cb = email.clone();
+            let (items, albums, quota) = self
+                .rpc_with_refresh(&email, move |rpc| {
+                    let st_db = st_db.clone();
+                    let st_ev = st_ev.clone();
+                    let em = email_cb.clone();
+                    async move {
+                        let cb = move |p: crate::rpc::client::SyncProgress| {
+                            st_ev.emit(
+                                "library:sync_progress",
+                                serde_json::to_value(&p).unwrap_or(json!({})),
+                            );
+                        };
+                        crate::rpc::client::sync_library_to_db_with_progress(
+                            &st_db.db,
+                            &rpc,
+                            &em,
+                            500,
+                            Some(&cb),
+                        )
+                        .await
+                    }
+                })
+                .await?;
+            self.invalidate_quota_details_cache().await;
+            self.record_library_sync(&email, true, true);
+            let (space_count, space_bytes) = self
+                .db
+                .get_space_consuming_stats(Some(&email))
+                .unwrap_or((0, 0));
+            json!({
+                "items": items,
+                "albums": albums,
+                "quota": quota,
+                "spaceConsumingCount": space_count,
+                "spaceConsumingBytes": space_bytes,
+                "full": true,
+            })
+        } else {
+            let st_db = self.clone();
+            let email_cb = email.clone();
+            let report = self
+                .rpc_with_refresh(&email, move |rpc| {
+                    let st_db = st_db.clone();
+                    let em = email_cb.clone();
+                    async move {
+                        crate::rpc::client::sync_library_smart_delta(
+                            &st_db.db,
+                            &rpc,
+                            &em,
+                            25,
+                            true,
+                        )
+                        .await
+                    }
+                })
+                .await?;
+            if report.quota_changed {
+                self.invalidate_quota_details_cache().await;
+            }
+            self.record_library_sync(&email, false, true);
+            let (space_count, space_bytes) = self
+                .db
+                .get_space_consuming_stats(Some(&email))
+                .unwrap_or((0, 0));
+            json!({
+                "items": report.items_upserted,
+                "albums": report.albums_updated,
+                "quota": report.quota,
+                "spaceConsumingCount": space_count,
+                "spaceConsumingBytes": space_bytes,
+                "full": false,
+            })
+        };
+
+        self.emit("library:synced", payload.clone());
+        Ok(payload)
     }
 
     pub fn rpc_client_for(&self, email: &str) -> Result<GooglePhotosRpcClient, String> {

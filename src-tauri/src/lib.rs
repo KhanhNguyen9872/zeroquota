@@ -17,7 +17,7 @@ use zq_core::db::{
 use zq_core::keyring_store::StoredWebSession;
 use zq_core::quota_details::QuotaDetails;
 use zq_core::reclaimer::{self, LiveReclaimCloudClient, ReclaimProgressCallback};
-use zq_core::rpc::{client::sync_library_to_db_with_progress, types::RichMediaDetails, GooglePhotosRpcClient};
+use zq_core::rpc::{types::RichMediaDetails, GooglePhotosRpcClient};
 use zq_core::sync_engine::UploadQueueSnapshot;
 use zq_core::takeout::{run_smart_takeout_import, TakeoutReport};
 use zq_core::uploader::UploadSummary;
@@ -278,43 +278,14 @@ fn query_photos(state: State<'_, Arc<AppState>>, mut filter: PhotoFilter) -> Cmd
 }
 
 #[tauri::command]
-async fn sync_library(state: State<'_, Arc<AppState>>) -> CmdResult<serde_json::Value> {
-    let email = state.active_email()?;
-    let _sync_guard = state.library_sync_lock.lock().await;
-    let st_db = state.inner().clone();
-    let st_ev = state.inner().clone();
-    let email_cb = email.clone();
-    let (items, albums, quota) = state
-        .rpc_with_refresh(&email, move |rpc| {
-            let st_db = st_db.clone();
-            let st_ev = st_ev.clone();
-            let em = email_cb.clone();
-            async move {
-                let cb = move |p: zq_core::rpc::client::SyncProgress| {
-                    st_ev.emit(
-                        "library:sync_progress",
-                        serde_json::to_value(&p).unwrap_or(json!({})),
-                    );
-                };
-                sync_library_to_db_with_progress(&st_db.db, &rpc, &em, 500, Some(&cb)).await
-            }
-        })
-        .await?;
-    state.invalidate_quota_details_cache().await;
-    state.record_library_sync(&email, true, true);
-    let (space_count, space_bytes) = state
-        .db
-        .get_space_consuming_stats(Some(&email))
-        .unwrap_or((0, 0));
-    let payload = json!({
-        "items": items,
-        "albums": albums,
-        "quota": quota,
-        "spaceConsumingCount": space_count,
-        "spaceConsumingBytes": space_bytes,
-    });
-    state.emit("library:synced", payload.clone());
-    Ok(payload)
+async fn sync_library(
+    state: State<'_, Arc<AppState>>,
+    force_full: Option<bool>,
+) -> CmdResult<serde_json::Value> {
+    state
+        .inner()
+        .manual_sync_library(force_full.unwrap_or(false))
+        .await
 }
 
 #[tauri::command]
@@ -717,13 +688,19 @@ fn get_upload_queue(state: State<'_, Arc<AppState>>) -> CmdResult<UploadQueueSna
 }
 
 #[tauri::command]
-fn pause_upload_queue(state: State<'_, Arc<AppState>>) -> CmdResult<UploadQueueSnapshot> {
-    Ok(state.pause_queue())
+fn pause_upload_queue(app: AppHandle, state: State<'_, Arc<AppState>>) -> CmdResult<UploadQueueSnapshot> {
+    let snap = state.pause_queue();
+    let s = state.settings();
+    refresh_tray(&app, &s.language, s.auto_sync_enabled, true);
+    Ok(snap)
 }
 
 #[tauri::command]
-fn resume_upload_queue(state: State<'_, Arc<AppState>>) -> CmdResult<UploadQueueSnapshot> {
-    Ok(state.inner().resume_queue())
+fn resume_upload_queue(app: AppHandle, state: State<'_, Arc<AppState>>) -> CmdResult<UploadQueueSnapshot> {
+    let snap = state.inner().resume_queue();
+    let s = state.settings();
+    refresh_tray(&app, &s.language, s.auto_sync_enabled, false);
+    Ok(snap)
 }
 
 #[tauri::command]
@@ -994,41 +971,72 @@ async fn import_takeout(
 }
 
 #[tauri::command]
+fn scan_all_sync_folders(state: State<'_, Arc<AppState>>) -> CmdResult<UploadQueueSnapshot> {
+    state.inner().scan_all_enabled_folders()
+}
+
+#[tauri::command]
 fn get_settings(state: State<'_, Arc<AppState>>) -> CmdResult<AppSettings> {
     Ok(state.settings())
 }
 
-fn tray_labels(lang: &str, auto_sync: bool) -> (&'static str, &'static str, &'static str, &'static str) {
+struct TrayLabels {
+    show: &'static str,
+    toggle_sync: &'static str,
+    toggle_pause: &'static str,
+    scan_folders: &'static str,
+    sync_library: &'static str,
+    quit: &'static str,
+    tooltip: &'static str,
+}
+
+fn tray_labels(lang: &str, auto_sync: bool, queue_paused: bool) -> TrayLabels {
     if lang.eq_ignore_ascii_case("vi") {
-        (
-            "Mở ZeroQuota",
-            if auto_sync {
+        TrayLabels {
+            show: "Mở ZeroQuota",
+            toggle_sync: if auto_sync {
                 "✓ Tự động đồng bộ: Bật"
             } else {
                 "Tự động đồng bộ: Tắt"
             },
-            "Thoát ZeroQuota",
-            if auto_sync {
-                "ZeroQuota — Tự động đồng bộ: Bật"
+            toggle_pause: if queue_paused {
+                "Tiếp tục tải lên"
             } else {
-                "ZeroQuota — Tự động đồng bộ: Tắt"
+                "Tạm dừng tải lên"
             },
-        )
+            scan_folders: "Quét thư mục ngay",
+            sync_library: "Đồng bộ thư viện ngay",
+            quit: "Thoát ZeroQuota",
+            tooltip: match (auto_sync, queue_paused) {
+                (true, true) => "ZeroQuota — Tự động đồng bộ: Bật (Tạm dừng)",
+                (true, false) => "ZeroQuota — Tự động đồng bộ: Bật",
+                (false, true) => "ZeroQuota — Tự động đồng bộ: Tắt (Tạm dừng)",
+                (false, false) => "ZeroQuota — Tự động đồng bộ: Tắt",
+            },
+        }
     } else {
-        (
-            "Open ZeroQuota",
-            if auto_sync {
+        TrayLabels {
+            show: "Open ZeroQuota",
+            toggle_sync: if auto_sync {
                 "✓ Auto-Sync: On"
             } else {
                 "Auto-Sync: Off"
             },
-            "Quit ZeroQuota",
-            if auto_sync {
-                "ZeroQuota — Auto-Sync: On"
+            toggle_pause: if queue_paused {
+                "Resume Uploads"
             } else {
-                "ZeroQuota — Auto-Sync: Off"
+                "Pause Uploads"
             },
-        )
+            scan_folders: "Scan Folders Now",
+            sync_library: "Sync Library Now",
+            quit: "Quit ZeroQuota",
+            tooltip: match (auto_sync, queue_paused) {
+                (true, true) => "ZeroQuota — Auto-Sync: On (Paused)",
+                (true, false) => "ZeroQuota — Auto-Sync: On",
+                (false, true) => "ZeroQuota — Auto-Sync: Off (Paused)",
+                (false, false) => "ZeroQuota — Auto-Sync: Off",
+            },
+        }
     }
 }
 
@@ -1036,19 +1044,27 @@ fn build_tray_menu(
     app: &AppHandle,
     lang: &str,
     auto_sync: bool,
+    queue_paused: bool,
 ) -> tauri::Result<(Menu<tauri::Wry>, &'static str)> {
-    let (show_label, sync_label, quit_label, tooltip) = tray_labels(lang, auto_sync);
-    let show_i = MenuItem::with_id(app, "show", show_label, true, None::<&str>)?;
-    let sync_i = MenuItem::with_id(app, "toggle_sync", sync_label, true, None::<&str>)?;
-    let sep = PredefinedMenuItem::separator(app)?;
-    let quit_i = MenuItem::with_id(app, "quit", quit_label, true, None::<&str>)?;
-    let menu = Menu::with_items(app, &[&show_i, &sync_i, &sep, &quit_i])?;
-    Ok((menu, tooltip))
+    let labels = tray_labels(lang, auto_sync, queue_paused);
+    let show_i = MenuItem::with_id(app, "show", labels.show, true, None::<&str>)?;
+    let sep1 = PredefinedMenuItem::separator(app)?;
+    let sync_i = MenuItem::with_id(app, "toggle_sync", labels.toggle_sync, true, None::<&str>)?;
+    let pause_i = MenuItem::with_id(app, "toggle_queue_pause", labels.toggle_pause, true, None::<&str>)?;
+    let scan_i = MenuItem::with_id(app, "scan_folders_now", labels.scan_folders, true, None::<&str>)?;
+    let lib_i = MenuItem::with_id(app, "sync_library_now", labels.sync_library, true, None::<&str>)?;
+    let sep2 = PredefinedMenuItem::separator(app)?;
+    let quit_i = MenuItem::with_id(app, "quit", labels.quit, true, None::<&str>)?;
+    let menu = Menu::with_items(
+        app,
+        &[&show_i, &sep1, &sync_i, &pause_i, &scan_i, &lib_i, &sep2, &quit_i],
+    )?;
+    Ok((menu, labels.tooltip))
 }
 
-fn refresh_tray(app: &AppHandle, lang: &str, auto_sync: bool) {
+fn refresh_tray(app: &AppHandle, lang: &str, auto_sync: bool, queue_paused: bool) {
     if let Some(tray) = app.tray_by_id("main-tray") {
-        if let Ok((menu, tooltip)) = build_tray_menu(app, lang, auto_sync) {
+        if let Ok((menu, tooltip)) = build_tray_menu(app, lang, auto_sync, queue_paused) {
             let _ = tray.set_menu(Some(menu));
             let _ = tray.set_tooltip(Some(tooltip));
         }
@@ -1062,7 +1078,8 @@ async fn set_auto_sync(
     enabled: bool,
 ) -> CmdResult<AppSettings> {
     let updated = state.inner().set_auto_sync_enabled(enabled).await?;
-    refresh_tray(&app, &updated.language, updated.auto_sync_enabled);
+    let paused = state.queue_pause.load(Ordering::Relaxed);
+    refresh_tray(&app, &updated.language, updated.auto_sync_enabled, paused);
     Ok(updated)
 }
 
@@ -1079,7 +1096,8 @@ async fn save_settings(
         settings.web_token = uuid::Uuid::new_v4().simple().to_string();
     }
     state.db.save_settings(&settings).map_err(|e| e.to_string())?;
-    refresh_tray(&app, &settings.language, settings.auto_sync_enabled);
+    let paused = state.queue_pause.load(Ordering::Relaxed);
+    refresh_tray(&app, &settings.language, settings.auto_sync_enabled, paused);
     let _ = zq_core::autostart::set_auto_start(settings.auto_start_enabled);
     if settings.web_enabled {
         let _ = web::start_web_server(state.inner().clone(), &settings.web_host, settings.web_port).await;
@@ -1352,10 +1370,12 @@ pub fn run() {
         })
         .setup(move |app| {
             let boot_settings = boot_state.settings();
+            let boot_paused = boot_state.queue_pause.load(Ordering::Relaxed);
             let (menu, tooltip) = build_tray_menu(
                 app.handle(),
                 &boot_settings.language,
                 boot_settings.auto_sync_enabled,
+                boot_paused,
             )?;
             let _tray = TrayIconBuilder::with_id("main-tray")
                 .icon(app.default_window_icon().unwrap().clone())
@@ -1370,8 +1390,33 @@ pub fn run() {
                         tauri::async_runtime::spawn(async move {
                             let next = !st.settings().auto_sync_enabled;
                             if let Ok(updated) = st.set_auto_sync_enabled(next).await {
-                                refresh_tray(&app_c, &updated.language, updated.auto_sync_enabled);
+                                let paused = st.queue_pause.load(Ordering::Relaxed);
+                                refresh_tray(&app_c, &updated.language, updated.auto_sync_enabled, paused);
                             }
+                        });
+                    }
+                    "toggle_queue_pause" => {
+                        let app_c = app.clone();
+                        let st = app.state::<Arc<AppState>>().inner().clone();
+                        let is_paused = st.queue_pause.load(Ordering::Relaxed);
+                        if is_paused {
+                            let _ = st.resume_queue();
+                        } else {
+                            let _ = st.pause_queue();
+                        }
+                        let s = st.settings();
+                        refresh_tray(&app_c, &s.language, s.auto_sync_enabled, !is_paused);
+                    }
+                    "scan_folders_now" => {
+                        let st = app.state::<Arc<AppState>>().inner().clone();
+                        tauri::async_runtime::spawn(async move {
+                            let _ = st.scan_all_enabled_folders();
+                        });
+                    }
+                    "sync_library_now" => {
+                        let st = app.state::<Arc<AppState>>().inner().clone();
+                        tauri::async_runtime::spawn(async move {
+                            let _ = st.smart_resync_library(0, true).await;
                         });
                     }
                     "quit" => app.exit(0),
@@ -1395,11 +1440,17 @@ pub fn run() {
 
             // Forward AppState events to Tauri frontend
             let app_handle = app.handle().clone();
+            let st_ev_tray = boot_state.clone();
             let mut ev_rx = boot_state.events_tx.subscribe();
             tauri::async_runtime::spawn(async move {
                 loop {
                     match ev_rx.recv().await {
                         Ok(ev) => {
+                            if ev.kind == "sync:state" || ev.kind == "queue:updated" {
+                                let s = st_ev_tray.settings();
+                                let paused = st_ev_tray.queue_pause.load(Ordering::Relaxed);
+                                refresh_tray(&app_handle, &s.language, s.auto_sync_enabled, paused);
+                            }
                             let _ = app_handle.emit(&ev.kind, &ev.payload);
                         }
                         Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
@@ -1515,6 +1566,7 @@ pub fn run() {
             toggle_sync_folder,
             remove_sync_folder,
             scan_sync_folder,
+            scan_all_sync_folders,
             set_auto_sync,
             list_sync_history,
             list_takeout_runs,

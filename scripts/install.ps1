@@ -7,6 +7,20 @@ param(
 $ErrorActionPreference = "Stop"
 $Repo = "KhanhNguyen9872/zeroquota"
 
+$OsArch = try {
+  [System.Runtime.InteropServices.RuntimeInformation]::OSArchitecture.ToString().ToLower()
+} catch {
+  $env:PROCESSOR_ARCHITECTURE.ToLower()
+}
+
+$ArchKey = switch ($OsArch) {
+  "arm64" { "arm64" }
+  "aarch64" { "arm64" }
+  "x86" { "x86" }
+  default { "x64" }
+}
+
+Write-Host "[ZeroQuota] Detected Windows architecture: $ArchKey" -ForegroundColor Cyan
 Write-Host "[ZeroQuota] Fetching latest release from $Repo..." -ForegroundColor Cyan
 $Headers = @{
   "User-Agent" = "ZeroQuota-Installer"
@@ -27,18 +41,27 @@ if (-not $Release) {
 $Version = $Release.tag_name
 Write-Host "[ZeroQuota] Latest version: $Version" -ForegroundColor Green
 
+$ArchPattern = switch ($ArchKey) {
+  "arm64" { "(arm64|aarch64)" }
+  "x86" { "([_-]x86|i686|win32)" }
+  default { "(x64|x86_64|amd64)" }
+}
+
 $Asset = $null
 if ($Portable) {
-  $Asset = $Release.assets | Where-Object { $_.name -match "portable\.zip$" } | Select-Object -First 1
+  $Asset = $Release.assets | Where-Object { $_.name -match "$ArchPattern.*portable\.zip$" } | Select-Object -First 1
 } else {
-  $Asset = $Release.assets | Where-Object { $_.name -match "-setup\.exe$" -or $_.name -match "\.exe$" } | Select-Object -First 1
+  $Asset = $Release.assets | Where-Object { $_.name -match "$ArchPattern.*-setup\.exe$" } | Select-Object -First 1
   if (-not $Asset) {
-    $Asset = $Release.assets | Where-Object { $_.name -match "\.msi$" } | Select-Object -First 1
+    $Asset = $Release.assets | Where-Object { $_.name -match "$ArchPattern.*\.exe$" } | Select-Object -First 1
+  }
+  if (-not $Asset) {
+    $Asset = $Release.assets | Where-Object { $_.name -match "$ArchPattern.*\.msi$" } | Select-Object -First 1
   }
 }
 
 if (-not $Asset) {
-  throw "No compatible Windows asset found in release $Version."
+  throw "No compatible Windows ($ArchKey) asset found in release $Version."
 }
 
 $TmpDir = Join-Path $env:TEMP "zeroquota-install"
@@ -67,4 +90,4 @@ if ($Asset.name.ToLower().EndsWith(".msi")) {
   Start-Process -FilePath $OutFile -ArgumentList $Args -Wait
 }
 
-Write-Host "[ZeroQuota] Installation complete ($Version)!" -ForegroundColor Green
+Write-Host "[ZeroQuota] Installation complete ($Version, $ArchKey)!" -ForegroundColor Green

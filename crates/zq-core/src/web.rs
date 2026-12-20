@@ -24,7 +24,7 @@ use crate::keyring_store::StoredWebSession;
 use crate::reclaimer::{
     self, LiveReclaimCloudClient, ReclaimProgressCallback,
 };
-use crate::rpc::{client::sync_library_to_db_with_progress, GooglePhotosRpcClient};
+use crate::rpc::GooglePhotosRpcClient;
 use crate::state::AppState;
 use crate::takeout::run_smart_takeout_import;
 
@@ -132,6 +132,7 @@ pub fn build_router(state: Arc<AppState>, dist_dir: Option<PathBuf>) -> Router {
         .route("/sync/folders/toggle", post(api_toggle_sync_folder))
         .route("/sync/folders/remove", delete(api_remove_sync_folder))
         .route("/sync/scan", post(api_scan_sync_folder))
+        .route("/sync/scan-all", post(api_scan_all_sync_folders))
         .route("/sync/toggle", post(api_toggle_auto_sync))
         .route("/sync/history", get(api_sync_history))
         .route("/takeout/runs", get(api_takeout_runs))
@@ -402,48 +403,8 @@ async fn api_query_photos(
 }
 
 async fn api_sync_library(State(state): State<Arc<AppState>>) -> impl IntoResponse {
-    let email = match state.active_email() {
-        Ok(e) => e,
-        Err(e) => return bad_req(e).into_response(),
-    };
-    let _sync_guard = state.library_sync_lock.lock().await;
-    let st_db = state.clone();
-    let st_ev = state.clone();
-    let email_cb = email.clone();
-    match state
-        .rpc_with_refresh(&email, move |rpc| {
-            let st_db = st_db.clone();
-            let st_ev = st_ev.clone();
-            let em = email_cb.clone();
-            async move {
-                let cb = move |p: crate::rpc::client::SyncProgress| {
-                    st_ev.emit(
-                        "library:sync_progress",
-                        serde_json::to_value(&p).unwrap_or(json!({})),
-                    );
-                };
-                sync_library_to_db_with_progress(&st_db.db, &rpc, &em, 500, Some(&cb)).await
-            }
-        })
-        .await
-    {
-        Ok((items, albums, quota)) => {
-            state.invalidate_quota_details_cache().await;
-            state.record_library_sync(&email, true, true);
-            let (space_count, space_bytes) = state
-                .db
-                .get_space_consuming_stats(Some(&email))
-                .unwrap_or((0, 0));
-            let payload = json!({
-                "items": items,
-                "albums": albums,
-                "quota": quota,
-                "spaceConsumingCount": space_count,
-                "spaceConsumingBytes": space_bytes,
-            });
-            state.emit("library:synced", payload.clone());
-            Json(payload).into_response()
-        }
+    match state.manual_sync_library(false).await {
+        Ok(payload) => Json(payload).into_response(),
         Err(e) => internal_err(e).into_response(),
     }
 }
@@ -1426,6 +1387,13 @@ async fn api_get_settings(State(state): State<Arc<AppState>>) -> impl IntoRespon
 #[derive(Deserialize)]
 struct ToggleAutoSyncReq {
     enabled: bool,
+}
+
+async fn api_scan_all_sync_folders(State(state): State<Arc<AppState>>) -> impl IntoResponse {
+    match state.scan_all_enabled_folders() {
+        Ok(snap) => Json(snap).into_response(),
+        Err(e) => internal_err(e).into_response(),
+    }
 }
 
 async fn api_toggle_auto_sync(

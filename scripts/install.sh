@@ -37,7 +37,7 @@ if [[ "$OS" == "Darwin" ]]; then
   if [[ -z "$MATCH" ]]; then
     MATCH="$(pick_url '\.dmg$')"
   fi
-  [[ -n "$MATCH" ]] || { echo "[ZeroQuota] No macOS .dmg found in ${TAG}." >&2; exit 1; }
+  [[ -n "$MATCH" ]] || { echo "[ZeroQuota] No macOS (${ARCH}) .dmg found in ${TAG}." >&2; exit 1; }
   NAME="${MATCH%%$'\t'*}"
   URL="${MATCH#*$'\t'}"
   DMG_PATH="${TMP_DIR}/${NAME}"
@@ -58,9 +58,15 @@ if [[ "$OS" == "Darwin" ]]; then
 fi
 
 if [[ "$OS" == "Linux" ]]; then
+  if [[ "$ARCH" == "aarch64" || "$ARCH" == "arm64" ]]; then
+    ARCH_RE='(aarch64|arm64)'
+  else
+    ARCH_RE='(amd64|x86_64|x64)'
+  fi
+
   PKG_CHOICE="${ZEROQUOTA_PKG:-auto}"
   if [[ "$PKG_CHOICE" == "deb" ]] || { [[ "$PKG_CHOICE" == "auto" ]] && command -v apt-get >/dev/null 2>&1; }; then
-    MATCH="$(pick_url '\.deb$')"
+    MATCH="$(pick_url "${ARCH_RE}.*\.deb$")"
     if [[ -n "$MATCH" ]]; then
       NAME="${MATCH%%$'\t'*}"
       URL="${MATCH#*$'\t'}"
@@ -74,7 +80,7 @@ if [[ "$OS" == "Linux" ]]; then
   fi
 
   if [[ "$PKG_CHOICE" == "rpm" ]] || { [[ "$PKG_CHOICE" == "auto" ]] && command -v dnf >/dev/null 2>&1; }; then
-    MATCH="$(pick_url '\.rpm$')"
+    MATCH="$(pick_url "${ARCH_RE}.*\.rpm$")"
     if [[ -n "$MATCH" ]]; then
       NAME="${MATCH%%$'\t'*}"
       URL="${MATCH#*$'\t'}"
@@ -87,8 +93,8 @@ if [[ "$OS" == "Linux" ]]; then
     fi
   fi
 
-  MATCH="$(pick_url '\.AppImage$')"
-  [[ -n "$MATCH" ]] || { echo "[ZeroQuota] No compatible Linux asset found in ${TAG}." >&2; exit 1; }
+  MATCH="$(pick_url "${ARCH_RE}.*\.AppImage$")"
+  [[ -n "$MATCH" ]] || { echo "[ZeroQuota] No compatible Linux (${ARCH}) asset found in ${TAG}." >&2; exit 1; }
   NAME="${MATCH%%$'\t'*}"
   URL="${MATCH#*$'\t'}"
   INSTALL_DIR="${HOME}/.local/bin"

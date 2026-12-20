@@ -821,8 +821,119 @@ pub async fn sync_library_to_db(
     sync_library_to_db_with_progress(db, rpc, account_email, max_pages, None).await
 }
 
+const ENRICH_BATCH_SIZE: usize = 1000;
+const ENRICH_CONCURRENCY: usize = 4;
+const ALBUM_CONCURRENCY: usize = 6;
+
+async fn enrich_pending_parallel(
+    db: &Database,
+    rpc: &GooglePhotosRpcClient,
+    account_email: &str,
+    max_items: usize,
+    on_batch: impl Fn(usize),
+) -> Result<usize, RpcError> {
+    let pending = db.list_keys_needing_enrichment(account_email, max_items as i64)?;
+    if pending.is_empty() {
+        return Ok(0);
+    }
+
+    let chunks: Vec<Vec<String>> = pending
+        .chunks(ENRICH_BATCH_SIZE)
+        .map(|c| c.to_vec())
+        .collect();
+
+    let mut stream = futures_util::stream::iter(chunks)
+        .map(|chunk| async move {
+            match rpc.get_batch_media_info(&chunk).await {
+                Ok(info) => Ok((chunk, info)),
+                Err(_) => {
+                    // Fallback to smaller 200-key sub-batches if Google rejects a 1000-key payload.
+                    let mut all_info = Vec::new();
+                    for sub in chunk.chunks(200) {
+                        let sub_vec = sub.to_vec();
+                        match rpc.get_batch_media_info(&sub_vec).await {
+                            Ok(info) => all_info.extend(info),
+                            Err(e) => return Err(e),
+                        }
+                    }
+                    Ok((chunk, all_info))
+                }
+            }
+        })
+        .buffer_unordered(ENRICH_CONCURRENCY);
+
+    let mut enriched = 0usize;
+    while let Some(res) = stream.next().await {
+        let (chunk, info_list) = res?;
+        if !info_list.is_empty() {
+            db.update_media_enrichment_batch(&info_list)?;
+        }
+        let returned_keys: std::collections::HashSet<&str> = info_list
+            .iter()
+            .map(|i| i.media_key.as_str())
+            .collect();
+        let missing: Vec<String> = chunk
+            .into_iter()
+            .filter(|k| !returned_keys.contains(k.as_str()))
+            .collect();
+        if !missing.is_empty() {
+            let _ = db.mark_enrichment_fallback(&missing);
+        }
+        enriched += info_list.len();
+        on_batch(enriched);
+    }
+
+    Ok(enriched)
+}
+
+async fn fetch_album_memberships_parallel(
+    db: &Database,
+    rpc: &GooglePhotosRpcClient,
+    albums: Vec<(String, Option<String>)>,
+) -> usize {
+    if albums.is_empty() {
+        return 0;
+    }
+    let mut stream = futures_util::stream::iter(albums)
+        .map(|(album_key, auth_key)| async move {
+            let mut mkeys = Vec::new();
+            let mut ap: Option<String> = None;
+            let mut visited_ap: std::collections::HashSet<String> =
+                std::collections::HashSet::new();
+            for _ in 0..50 {
+                if let Some(ref pid) = ap {
+                    if !visited_ap.insert(pid.clone()) {
+                        break;
+                    }
+                }
+                if let Ok(items_page) = rpc
+                    .get_album_page(&album_key, ap.as_deref(), auth_key.as_deref())
+                    .await
+                {
+                    mkeys.extend(items_page.items.into_iter().map(|i| i.media_key));
+                    ap = items_page.next_page_id;
+                    if ap.is_none() {
+                        break;
+                    }
+                } else {
+                    break;
+                }
+            }
+            (album_key, mkeys)
+        })
+        .buffer_unordered(ALBUM_CONCURRENCY);
+
+    let mut updated = 0usize;
+    while let Some((album_key, mkeys)) = stream.next().await {
+        if db.set_album_membership(&album_key, &mkeys).is_ok() {
+            updated += 1;
+        }
+    }
+    updated
+}
+
 /// Syncs quota, full library timeline (with loop guard + stale pruning when complete),
-/// batch quota enrichment (`EWgK9e`), and albums into SQLite, emitting live `SyncProgress`.
+/// parallel batch quota enrichment (`EWgK9e`), and parallel albums into SQLite, emitting live `SyncProgress`.
 pub async fn sync_library_to_db_with_progress(
     db: &Database,
     rpc: &GooglePhotosRpcClient,
@@ -842,7 +953,11 @@ pub async fn sync_library_to_db_with_progress(
         }
     };
 
-    let quota = rpc.get_storage_quota().await?;
+    let (quota_res, first_page_res) = tokio::join!(
+        rpc.get_storage_quota(),
+        rpc.get_items_by_taken_date(None, "both", None, 500)
+    );
+    let quota = quota_res?;
     db.update_account_quota(
         account_email,
         quota.total_used,
@@ -857,31 +972,55 @@ pub async fn sync_library_to_db_with_progress(
     let mut pages_fetched = 0usize;
     let mut timeline_complete = false;
 
-    for _ in 0..max_pages {
-        if let Some(ref pid) = page_id {
-            if !visited_pages.insert(pid.clone()) {
+    if max_pages > 0 {
+        let first_page = first_page_res?;
+        if first_page.items.is_empty() {
+            timeline_complete = true;
+        } else {
+            pages_fetched = 1;
+            for it in &first_page.items {
+                if !it.media_key.is_empty() {
+                    seen_keys.insert(it.media_key.clone());
+                }
+            }
+            total_items += db.upsert_media_items(account_email, &first_page.items)?;
+            emit("timeline", pages_fetched, total_items, 0, 0);
+            page_id = first_page.next_page_id;
+            if page_id.is_none() {
+                timeline_complete = true;
+            }
+        }
+    }
+
+    if !timeline_complete {
+        for _ in 1..max_pages {
+            if let Some(ref pid) = page_id {
+                if !visited_pages.insert(pid.clone()) {
+                    break;
+                }
+            } else {
                 break;
             }
-        }
-        let page = rpc
-            .get_items_by_taken_date(None, "both", page_id.as_deref(), 500)
-            .await?;
-        if page.items.is_empty() {
-            timeline_complete = true;
-            break;
-        }
-        pages_fetched += 1;
-        for it in &page.items {
-            if !it.media_key.is_empty() {
-                seen_keys.insert(it.media_key.clone());
+            let page = rpc
+                .get_items_by_taken_date(None, "both", page_id.as_deref(), 500)
+                .await?;
+            if page.items.is_empty() {
+                timeline_complete = true;
+                break;
             }
-        }
-        total_items += db.upsert_media_items(account_email, &page.items)?;
-        emit("timeline", pages_fetched, total_items, 0, 0);
-        page_id = page.next_page_id;
-        if page_id.is_none() {
-            timeline_complete = true;
-            break;
+            pages_fetched += 1;
+            for it in &page.items {
+                if !it.media_key.is_empty() {
+                    seen_keys.insert(it.media_key.clone());
+                }
+            }
+            total_items += db.upsert_media_items(account_email, &page.items)?;
+            emit("timeline", pages_fetched, total_items, 0, 0);
+            page_id = page.next_page_id;
+            if page_id.is_none() {
+                timeline_complete = true;
+                break;
+            }
         }
     }
 
@@ -889,26 +1028,13 @@ pub async fn sync_library_to_db_with_progress(
         let _ = db.prune_missing_media_for_account(account_email, &seen_keys);
     }
 
-    // Batch-enrich quota flags (`takesUpSpace`, `spaceTaken`, `fileName`, `size`)
-    let mut enriched = 0usize;
-    loop {
-        let pending = db.list_keys_needing_enrichment(account_email, 100)?;
-        if pending.is_empty() || enriched >= 250_000 {
-            break;
-        }
-        let info_list = rpc.get_batch_media_info(&pending).await?;
-        if info_list.is_empty() {
-            break;
-        }
-        db.update_media_enrichment_batch(&info_list)?;
-        enriched += info_list.len();
-        emit("enriching", pages_fetched, total_items, enriched, 0);
-        if info_list.len() < pending.len() {
-            break;
-        }
-    }
+    // Parallel batch-enrich quota flags (`takesUpSpace`, `spaceTaken`, `fileName`, `size`)
+    let enriched = enrich_pending_parallel(db, rpc, account_email, 250_000, |e| {
+        emit("enriching", pages_fetched, total_items, e, 0);
+    })
+    .await?;
 
-    // Sync albums and memberships (metadata-only; skip re-fetching unchanged albums)
+    // Sync albums and memberships concurrently (metadata-only; skip re-fetching unchanged albums)
     let existing_albums: std::collections::HashMap<String, i64> = db
         .list_albums(Some(account_email))
         .unwrap_or_default()
@@ -918,6 +1044,7 @@ pub async fn sync_library_to_db_with_progress(
     let mut alb_page: Option<String> = None;
     let mut visited_alb_pages: std::collections::HashSet<String> = std::collections::HashSet::new();
     let mut total_albums = 0usize;
+    let mut albums_to_fetch: Vec<(String, Option<String>)> = Vec::new();
     for _ in 0..200 {
         if let Some(ref pid) = alb_page {
             if !visited_alb_pages.insert(pid.clone()) {
@@ -937,35 +1064,14 @@ pub async fn sync_library_to_db_with_progress(
                     continue;
                 }
             }
-            let mut mkeys = Vec::new();
-            let mut ap: Option<String> = None;
-            let mut visited_ap: std::collections::HashSet<String> = std::collections::HashSet::new();
-            for _ in 0..50 {
-                if let Some(ref pid) = ap {
-                    if !visited_ap.insert(pid.clone()) {
-                        break;
-                    }
-                }
-                if let Ok(items_page) = rpc
-                    .get_album_page(&alb.media_key, ap.as_deref(), alb.auth_key.as_deref())
-                    .await
-                {
-                    mkeys.extend(items_page.items.into_iter().map(|i| i.media_key));
-                    ap = items_page.next_page_id;
-                    if ap.is_none() {
-                        break;
-                    }
-                } else {
-                    break;
-                }
-            }
-            let _ = db.set_album_membership(&alb.media_key, &mkeys);
+            albums_to_fetch.push((alb.media_key.clone(), alb.auth_key.clone()));
         }
         alb_page = page.next_page_id;
         if alb_page.is_none() {
             break;
         }
     }
+    let _ = fetch_album_memberships_parallel(db, rpc, albums_to_fetch).await;
 
     Ok((total_items, total_albums, quota))
 }
@@ -982,9 +1088,9 @@ pub struct SmartSyncReport {
     pub quota: StorageQuota,
 }
 
-/// Lightweight incremental sync: checks storage quota, walks recent timeline pages until it hits
-/// an already-synced unchanged page (1 RPC when idle), enriches pending items (bounded to 2,000),
-/// and optionally refreshes albums when changes occurred or `refresh_albums` is true.
+/// Lightweight incremental sync: checks storage quota and first timeline page concurrently,
+/// walks recent pages until hitting an already-synced unchanged page (1 round-trip when idle),
+/// enriches pending items in parallel (bounded to 5,000), and refreshes albums concurrently.
 pub async fn sync_library_smart_delta(
     db: &Database,
     rpc: &GooglePhotosRpcClient,
@@ -1001,7 +1107,11 @@ pub async fn sync_library_smart_delta(
                 .map(|a| (a.total_used, a.total_available, a.used_by_gphotos))
         });
 
-    let quota = rpc.get_storage_quota().await?;
+    let (quota_res, first_page_res) = tokio::join!(
+        rpc.get_storage_quota(),
+        rpc.get_items_by_taken_date(None, "both", None, 100)
+    );
+    let quota = quota_res?;
     db.update_account_quota(
         account_email,
         quota.total_used,
@@ -1016,47 +1126,50 @@ pub async fn sync_library_smart_delta(
     let mut items_upserted = 0usize;
     let mut page_id: Option<String> = None;
     let mut visited_pages: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut keep_walking = max_delta_pages > 0;
 
-    for _ in 0..max_delta_pages {
-        if let Some(ref pid) = page_id {
-            if !visited_pages.insert(pid.clone()) {
-                break;
+    if keep_walking {
+        let first_page = first_page_res?;
+        if first_page.items.is_empty() || db.has_unchanged_media_batch(account_email, &first_page.items)? {
+            keep_walking = false;
+        } else {
+            items_upserted += db.upsert_media_items(account_email, &first_page.items)?;
+            changed = true;
+            page_id = first_page.next_page_id;
+            if page_id.is_none() {
+                keep_walking = false;
             }
-        }
-        let page = rpc
-            .get_items_by_taken_date(None, "both", page_id.as_deref(), 100)
-            .await?;
-        if page.items.is_empty() {
-            break;
-        }
-        if db.has_unchanged_media_batch(account_email, &page.items)? {
-            break;
-        }
-        items_upserted += db.upsert_media_items(account_email, &page.items)?;
-        changed = true;
-        page_id = page.next_page_id;
-        if page_id.is_none() {
-            break;
         }
     }
 
-    // Enrich newly inserted / still-pending items in a bounded pass so background ticks stay light.
-    let mut enriched = 0usize;
-    for _ in 0..20 {
-        let pending = db.list_keys_needing_enrichment(account_email, 100)?;
-        if pending.is_empty() {
-            break;
+    if keep_walking {
+        for _ in 1..max_delta_pages {
+            if let Some(ref pid) = page_id {
+                if !visited_pages.insert(pid.clone()) {
+                    break;
+                }
+            } else {
+                break;
+            }
+            let page = rpc
+                .get_items_by_taken_date(None, "both", page_id.as_deref(), 100)
+                .await?;
+            if page.items.is_empty() || db.has_unchanged_media_batch(account_email, &page.items)? {
+                break;
+            }
+            items_upserted += db.upsert_media_items(account_email, &page.items)?;
+            changed = true;
+            page_id = page.next_page_id;
+            if page_id.is_none() {
+                break;
+            }
         }
-        let info_list = rpc.get_batch_media_info(&pending).await?;
-        if info_list.is_empty() {
-            break;
-        }
-        db.update_media_enrichment_batch(&info_list)?;
-        enriched += info_list.len();
+    }
+
+    // Parallel bounded enrichment so newly inserted or still-pending items catch up quickly.
+    let enriched = enrich_pending_parallel(db, rpc, account_email, 5000, |_| {}).await?;
+    if enriched > 0 {
         changed = true;
-        if info_list.len() < pending.len() {
-            break;
-        }
     }
 
     let mut albums_updated = 0usize;
@@ -1070,6 +1183,7 @@ pub async fn sync_library_smart_delta(
         let mut alb_page: Option<String> = None;
         let mut visited_alb_pages: std::collections::HashSet<String> =
             std::collections::HashSet::new();
+        let mut albums_to_fetch: Vec<(String, Option<String>)> = Vec::new();
         for _ in 0..200 {
             if let Some(ref pid) = alb_page {
                 if !visited_alb_pages.insert(pid.clone()) {
@@ -1097,39 +1211,16 @@ pub async fn sync_library_smart_delta(
                     albums_updated += 1;
                     changed = true;
                 }
-                if !needs_members_fetch {
-                    continue;
+                if needs_members_fetch {
+                    albums_to_fetch.push((alb.media_key.clone(), alb.auth_key.clone()));
                 }
-                let mut mkeys = Vec::new();
-                let mut ap: Option<String> = None;
-                let mut visited_ap: std::collections::HashSet<String> =
-                    std::collections::HashSet::new();
-                for _ in 0..50 {
-                    if let Some(ref pid) = ap {
-                        if !visited_ap.insert(pid.clone()) {
-                            break;
-                        }
-                    }
-                    if let Ok(items_page) = rpc
-                        .get_album_page(&alb.media_key, ap.as_deref(), alb.auth_key.as_deref())
-                        .await
-                    {
-                        mkeys.extend(items_page.items.into_iter().map(|i| i.media_key));
-                        ap = items_page.next_page_id;
-                        if ap.is_none() {
-                            break;
-                        }
-                    } else {
-                        break;
-                    }
-                }
-                let _ = db.set_album_membership(&alb.media_key, &mkeys);
             }
             alb_page = page.next_page_id;
             if alb_page.is_none() {
                 break;
             }
         }
+        let _ = fetch_album_memberships_parallel(db, rpc, albums_to_fetch).await;
     }
 
     Ok(SmartSyncReport {

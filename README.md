@@ -63,11 +63,11 @@ ZeroQuota brings a responsive, desktop-native experience to Google Photos across
 
 Grab the latest installer from [GitHub Releases](https://github.com/KhanhNguyen9872/zeroquota/releases):
 
-| Platform | Available Downloads |
-|---|---|
-| **Windows** | NSIS setup installer (`.exe`), Windows Installer (`.msi`), or portable `.zip` |
-| **macOS** (Apple Silicon) | Disk image (`_aarch64.dmg`) |
-| **Linux** | `.AppImage`, Debian/Ubuntu `.deb`, or Fedora/RHEL `.rpm` |
+| Platform | Architectures | Available Downloads |
+|---|---|---|
+| **Windows** | `x64`, `x86` (32-bit), `ARM64` | Nullsoft setup installer (`.exe`), `.msi` (`x64`/`x86`), or portable `.zip` |
+| **macOS** | Apple Silicon (`arm64`), Intel (`x64`) | Disk image (`_aarch64.dmg` / `_x64.dmg`) |
+| **Linux** | `x64` (`amd64`), `ARM64` (`aarch64`) | `.AppImage`, Debian/Ubuntu `.deb`, or Fedora/RHEL `.rpm` |
 
 Or install in one line:
 

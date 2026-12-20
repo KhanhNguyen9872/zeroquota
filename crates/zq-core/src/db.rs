@@ -665,7 +665,7 @@ impl Database {
                 "UPDATE media_items SET
                     filename = COALESCE(?2, filename),
                     size_bytes = COALESCE(?3, size_bytes),
-                    takes_up_space = COALESCE(?4, takes_up_space),
+                    takes_up_space = COALESCE(?4, takes_up_space, 0),
                     space_taken = COALESCE(?5, space_taken),
                     is_original_quality = COALESCE(?6, is_original_quality),
                     updated_at = ?7
@@ -681,6 +681,30 @@ impl Database {
                     info.is_original_quality.map(|b| b as i64),
                     now,
                 ])?;
+            }
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Marks keys that Google omitted from an `EWgK9e` batch response so they do not remain
+    /// `takes_up_space IS NULL` and loop indefinitely on every sync.
+    pub fn mark_enrichment_fallback(&self, media_keys: &[String]) -> Result<(), DbError> {
+        if media_keys.is_empty() {
+            return Ok(());
+        }
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction()?;
+        let now = Self::now_ms();
+        {
+            let mut stmt = tx.prepare(
+                "UPDATE media_items SET
+                    takes_up_space = COALESCE(takes_up_space, 0),
+                    updated_at = ?2
+                 WHERE media_key = ?1",
+            )?;
+            for mk in media_keys {
+                stmt.execute(params![mk, now])?;
             }
         }
         tx.commit()?;

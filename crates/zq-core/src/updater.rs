@@ -79,58 +79,80 @@ fn pick_asset_for_platform<'a>(
     os: &str,
     arch: &str,
 ) -> Option<&'a GitHubAsset> {
+    let has_any_arch_token = |name_lc: &str| -> bool {
+        [
+            "aarch64", "arm64", "x86_64", "x64", "amd64", "_x86", "-x86", "i686", "win32",
+            "386",
+        ]
+        .iter()
+        .any(|tok| name_lc.contains(tok))
+    };
+
     let arch_matches = |name_lc: &str| -> bool {
-        if arch == "aarch64" || arch == "arm64" {
-            name_lc.contains("aarch64") || name_lc.contains("arm64")
-        } else {
-            name_lc.contains("x64") || name_lc.contains("x86_64") || name_lc.contains("amd64")
+        let is_arm64 = name_lc.contains("aarch64") || name_lc.contains("arm64");
+        let is_x64 = name_lc.contains("x86_64") || name_lc.contains("x64") || name_lc.contains("amd64");
+        let is_x86 = !is_x64
+            && !is_arm64
+            && (name_lc.contains("_x86")
+                || name_lc.contains("-x86")
+                || name_lc.contains("i686")
+                || name_lc.contains("win32")
+                || name_lc.contains("386"));
+
+        match arch {
+            "aarch64" | "arm64" => is_arm64,
+            "x86" | "i686" | "i386" => is_x86,
+            "x86_64" | "amd64" => is_x64,
+            _ => false,
         }
     };
 
-    let pick_ranked = |checks: &[fn(&str) -> bool]| -> Option<&'a GitHubAsset> {
-        for check in checks {
-            let matching: Vec<&GitHubAsset> = assets
-                .iter()
-                .filter(|a| check(&a.name.to_lowercase()))
-                .collect();
-            if matching.is_empty() {
-                continue;
-            }
-            if matching.len() == 1 {
-                return Some(matching[0]);
-            }
-            if let Some(a) = matching
-                .iter()
-                .copied()
-                .find(|a| arch_matches(&a.name.to_lowercase()))
-            {
-                return Some(a);
-            }
-            return Some(matching[0]);
-        }
-        None
-    };
-
-    match os {
-        "windows" => pick_ranked(&[
+    let checks: &[fn(&str) -> bool] = match os {
+        "windows" => &[
             |n| n.ends_with("-setup.exe") || n.ends_with(".exe"),
             |n| n.ends_with(".msi"),
             |n| n.contains("portable") && n.ends_with(".zip"),
             |n| n.ends_with(".zip"),
-        ]),
-        "macos" => pick_ranked(&[
+        ],
+        "macos" => &[
             |n| n.ends_with(".dmg"),
             |n| n.ends_with(".pkg"),
             |n| n.ends_with(".app.tar.gz"),
             |n| n.ends_with(".zip") && (n.contains("mac") || n.contains("darwin")),
-        ]),
-        "linux" => pick_ranked(&[
+        ],
+        "linux" => &[
             |n| n.ends_with(".appimage"),
             |n| n.ends_with(".deb"),
             |n| n.ends_with(".rpm"),
-        ]),
-        _ => assets.first(),
+        ],
+        _ => return assets.first(),
+    };
+
+    // Pass 1: exact architecture match across ranked formats
+    for check in checks {
+        if let Some(a) = assets
+            .iter()
+            .find(|a| {
+                let n = a.name.to_lowercase();
+                check(&n) && arch_matches(&n)
+            })
+        {
+            return Some(a);
+        }
     }
+    // Pass 2: arch-agnostic asset only (never hand an incompatible arch binary)
+    for check in checks {
+        if let Some(a) = assets
+            .iter()
+            .find(|a| {
+                let n = a.name.to_lowercase();
+                check(&n) && !has_any_arch_token(&n)
+            })
+        {
+            return Some(a);
+        }
+    }
+    None
 }
 
 fn build_http_client(proxy: Option<&str>, timeout_secs: u64) -> Result<reqwest::Client, String> {
@@ -445,18 +467,28 @@ mod tests {
         let assets = vec![
             GitHubAsset {
                 name: "zeroquota-windows-x64-portable.zip".into(),
-                browser_download_url: "https://example.com/win.zip".into(),
+                browser_download_url: "https://example.com/win-x64.zip".into(),
                 size: 100,
             },
             GitHubAsset {
                 name: "ZeroQuota_0.1.2_x64_en-US.msi".into(),
-                browser_download_url: "https://example.com/win.msi".into(),
+                browser_download_url: "https://example.com/win-x64.msi".into(),
                 size: 200,
             },
             GitHubAsset {
                 name: "ZeroQuota_0.1.2_x64-setup.exe".into(),
-                browser_download_url: "https://example.com/win.exe".into(),
+                browser_download_url: "https://example.com/win-x64.exe".into(),
                 size: 150,
+            },
+            GitHubAsset {
+                name: "ZeroQuota_0.1.2_x86-setup.exe".into(),
+                browser_download_url: "https://example.com/win-x86.exe".into(),
+                size: 140,
+            },
+            GitHubAsset {
+                name: "ZeroQuota_0.1.2_arm64-setup.exe".into(),
+                browser_download_url: "https://example.com/win-arm64.exe".into(),
+                size: 145,
             },
             GitHubAsset {
                 name: "ZeroQuota_0.1.2_aarch64.dmg".into(),
@@ -464,14 +496,24 @@ mod tests {
                 size: 300,
             },
             GitHubAsset {
+                name: "ZeroQuota_0.1.2_x64.dmg".into(),
+                browser_download_url: "https://example.com/mac-x64.dmg".into(),
+                size: 310,
+            },
+            GitHubAsset {
                 name: "ZeroQuota_0.1.2_amd64.deb".into(),
-                browser_download_url: "https://example.com/linux.deb".into(),
+                browser_download_url: "https://example.com/linux-x64.deb".into(),
                 size: 250,
             },
             GitHubAsset {
                 name: "ZeroQuota_0.1.2_amd64.AppImage".into(),
-                browser_download_url: "https://example.com/linux.AppImage".into(),
+                browser_download_url: "https://example.com/linux-x64.AppImage".into(),
                 size: 400,
+            },
+            GitHubAsset {
+                name: "ZeroQuota_0.1.2_aarch64.AppImage".into(),
+                browser_download_url: "https://example.com/linux-arm64.AppImage".into(),
+                size: 390,
             },
         ];
 
@@ -480,13 +522,47 @@ mod tests {
             Some("ZeroQuota_0.1.2_x64-setup.exe")
         );
         assert_eq!(
+            pick_asset_for_platform(&assets, "windows", "x86").map(|a| a.name.as_str()),
+            Some("ZeroQuota_0.1.2_x86-setup.exe")
+        );
+        assert_eq!(
+            pick_asset_for_platform(&assets, "windows", "aarch64").map(|a| a.name.as_str()),
+            Some("ZeroQuota_0.1.2_arm64-setup.exe")
+        );
+        assert_eq!(
             pick_asset_for_platform(&assets, "macos", "aarch64").map(|a| a.name.as_str()),
             Some("ZeroQuota_0.1.2_aarch64.dmg")
+        );
+        assert_eq!(
+            pick_asset_for_platform(&assets, "macos", "x86_64").map(|a| a.name.as_str()),
+            Some("ZeroQuota_0.1.2_x64.dmg")
         );
         assert_eq!(
             pick_asset_for_platform(&assets, "linux", "x86_64").map(|a| a.name.as_str()),
             Some("ZeroQuota_0.1.2_amd64.AppImage")
         );
+        assert_eq!(
+            pick_asset_for_platform(&assets, "linux", "aarch64").map(|a| a.name.as_str()),
+            Some("ZeroQuota_0.1.2_aarch64.AppImage")
+        );
+
+        let linux_arm_alt = vec![GitHubAsset {
+            name: "ZeroQuota_0.1.2_arm64.deb".into(),
+            browser_download_url: "https://example.com/linux-arm64.deb".into(),
+            size: 250,
+        }];
+        assert_eq!(
+            pick_asset_for_platform(&linux_arm_alt, "linux", "aarch64").map(|a| a.name.as_str()),
+            Some("ZeroQuota_0.1.2_arm64.deb")
+        );
+
+        // Must NOT hand x64/arm64 installer to incompatible x86 machine
+        let no_x86 = vec![GitHubAsset {
+            name: "ZeroQuota_0.1.2_x64-setup.exe".into(),
+            browser_download_url: "https://example.com/win-x64.exe".into(),
+            size: 150,
+        }];
+        assert!(pick_asset_for_platform(&no_x86, "windows", "x86").is_none());
 
         let deb_rpm_only = vec![
             GitHubAsset {

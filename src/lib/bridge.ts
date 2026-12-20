@@ -431,6 +431,11 @@ export const bridge = {
       ? tauriInvoke("scan_sync_folder", { id })
       : apiFetch("/api/sync/scan", { method: "POST", body: JSON.stringify({ id }) }),
 
+  scanAllSyncFolders: (): Promise<UploadQueueSnapshot> =>
+    isTauri()
+      ? tauriInvoke("scan_all_sync_folders")
+      : apiFetch("/api/sync/scan-all", { method: "POST" }),
+
   listSyncHistory: (): Promise<SyncHistoryRecord[]> =>
     isTauri() ? tauriInvoke("list_sync_history") : apiFetch("/api/sync/history"),
 

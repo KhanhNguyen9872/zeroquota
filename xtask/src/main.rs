@@ -77,12 +77,26 @@ fn host_target_triple() -> String {
 }
 
 fn target_to_go_env(triple: &str) -> (&'static str, &'static str, &'static str) {
-    if triple.contains("windows") {
-        ("windows", if triple.contains("aarch64") { "arm64" } else { "amd64" }, ".exe")
-    } else if triple.contains("darwin") || triple.contains("apple") {
-        ("darwin", if triple.contains("aarch64") { "arm64" } else { "amd64" }, "")
+    let goarch = if triple.contains("aarch64") || triple.contains("arm64") {
+        "arm64"
+    } else if triple.starts_with("i686")
+        || triple.starts_with("i586")
+        || triple.starts_with("i386")
+        || triple.contains("x86-")
+        || triple == "x86"
+    {
+        "386"
+    } else if triple.starts_with("armv7") || triple.starts_with("arm-") {
+        "arm"
     } else {
-        ("linux", if triple.contains("aarch64") { "arm64" } else { "amd64" }, "")
+        "amd64"
+    };
+    if triple.contains("windows") {
+        ("windows", goarch, ".exe")
+    } else if triple.contains("darwin") || triple.contains("apple") {
+        ("darwin", goarch, "")
+    } else {
+        ("linux", goarch, "")
     }
 }
 
@@ -268,22 +282,26 @@ fn cmd_build_sidecar(root: &Path, target_override: Option<&str>) -> Result<(), S
             .map_err(|e| format!("failed creating {}: {e}", parent.display()))?;
     }
 
+    let mut go_cmd = Command::new("go");
+    go_cmd
+        .current_dir(&gotohp_dir)
+        .env("GOOS", goos)
+        .env("GOARCH", goarch);
+    if is_cross {
+        go_cmd.env("CGO_ENABLED", "0");
+    }
     run_cmd(
-        Command::new("go")
-            .current_dir(&gotohp_dir)
-            .env("GOOS", goos)
-            .env("GOARCH", goarch)
-            .args([
-                "build",
-                "-tags",
-                "cli",
-                "-trimpath",
-                "-ldflags",
-                "-s -w",
-                "-o",
-                out.to_str().ok_or("non-utf8 sidecar path")?,
-                ".",
-            ]),
+        go_cmd.args([
+            "build",
+            "-tags",
+            "cli",
+            "-trimpath",
+            "-ldflags",
+            "-s -w",
+            "-o",
+            out.to_str().ok_or("non-utf8 sidecar path")?,
+            ".",
+        ]),
         &format!("go build gotohp-cli ({goos}/{goarch}) -> {}", out.display()),
     )?;
 
@@ -317,30 +335,54 @@ fn pnpm_cmd() -> Command {
     }
 }
 
-fn cmd_build(root: &Path, bundle: bool) -> Result<(), String> {
+fn cmd_build(
+    root: &Path,
+    bundle: bool,
+    target_override: Option<&str>,
+    bundles_override: Option<&str>,
+) -> Result<(), String> {
     cmd_fetch(root, false)?;
-    cmd_build_sidecar(root, None)?;
+    cmd_build_sidecar(root, target_override)?;
     run_cmd(
         pnpm_cmd().current_dir(root).args(["run", "build"]),
         "pnpm run build",
     )?;
     if bundle {
-        run_cmd(
-            pnpm_cmd().current_dir(root).args(["exec", "tauri", "build"]),
-            "pnpm exec tauri build",
-        )?;
+        let mut cmd = pnpm_cmd();
+        cmd.current_dir(root).args(["exec", "tauri", "build"]);
+        let mut label = String::from("pnpm exec tauri build");
+        if let Some(t) = target_override.filter(|s| !s.trim().is_empty()) {
+            cmd.args(["--target", t]);
+            label.push_str(&format!(" --target {t}"));
+        }
+        if let Some(b) = bundles_override.filter(|s| !s.trim().is_empty()) {
+            cmd.args(["--bundles", b]);
+            label.push_str(&format!(" --bundles {b}"));
+        }
+        run_cmd(&mut cmd, &label)?;
     } else {
-        run_cmd(
-            Command::new("cargo")
-                .current_dir(root)
-                .args(["build", "--release", "-p", "zeroquota", "--features", "custom-protocol"]),
-            "cargo build --release -p zeroquota --features custom-protocol",
-        )?;
-        let triple = host_target_triple();
-        let src_sidecar = sidecar_path(root, &triple);
-        let sidecar_name = if cfg!(windows) { "gotohp-cli.exe" } else { "gotohp-cli" };
-        let dst_sidecar = root.join("target").join("release").join(sidecar_name);
+        let mut cmd = Command::new("cargo");
+        cmd.current_dir(root)
+            .args(["build", "--release", "-p", "zeroquota", "--features", "custom-protocol"]);
+        let mut label = String::from("cargo build --release -p zeroquota --features custom-protocol");
+        if let Some(t) = target_override.filter(|s| !s.trim().is_empty()) {
+            cmd.args(["--target", t]);
+            label.push_str(&format!(" --target {t}"));
+        }
+        run_cmd(&mut cmd, &label)?;
+        let host_triple = host_target_triple();
+        let triple = target_override.unwrap_or(&host_triple);
+        let src_sidecar = sidecar_path(root, triple);
+        let (_, _, ext) = target_to_go_env(triple);
+        let sidecar_name = format!("gotohp-cli{ext}");
+        let dst_dir = if let Some(t) = target_override.filter(|s| !s.trim().is_empty()) {
+            root.join("target").join(t).join("release")
+        } else {
+            root.join("target").join("release")
+        };
+        let dst_sidecar = dst_dir.join(sidecar_name);
         if src_sidecar.is_file() {
+            fs::create_dir_all(&dst_dir).ok();
             fs::copy(&src_sidecar, &dst_sidecar)
                 .map_err(|e| format!("failed staging sidecar to {}: {e}", dst_sidecar.display()))?;
             println!("[xtask] Staged sidecar: {}", dst_sidecar.display());
@@ -357,14 +399,15 @@ Usage:
   cargo xtask check-tools                 Verify required local toolchain & ExifTool
   cargo xtask fetch [--force]             Shallow-clone pinned upstreams from upstream.lock.json into .vendor/
   cargo xtask build-sidecar [--target T]  Compile gotohp-cli sidecar into src-tauri/binaries/
-  cargo xtask build [--bundle]            Fetch, build sidecar, build frontend, build release binary (or Tauri installer with --bundle)
+  cargo xtask build [--bundle] [--target T] [--bundles B]
+                                          Fetch, build sidecar, build frontend, build release binary or Tauri installers
   cargo xtask help                        Show this message"
     );
 }
 
-fn parse_target_arg(args: &[String]) -> Option<&str> {
+fn parse_flag_arg<'a>(args: &'a [String], flag: &str) -> Option<&'a str> {
     args.windows(2)
-        .find(|w| w[0] == "--target")
+        .find(|w| w[0] == flag)
         .map(|w| w[1].as_str())
 }
 
@@ -376,8 +419,13 @@ fn main() -> ExitCode {
     let res = match sub {
         "check-tools" => cmd_check_tools(&root),
         "fetch" => cmd_fetch(&root, args.iter().any(|a| a == "--force")),
-        "build-sidecar" => cmd_build_sidecar(&root, parse_target_arg(&args)),
-        "build" => cmd_build(&root, args.iter().any(|a| a == "--bundle")),
+        "build-sidecar" => cmd_build_sidecar(&root, parse_flag_arg(&args, "--target")),
+        "build" => cmd_build(
+            &root,
+            args.iter().any(|a| a == "--bundle"),
+            parse_flag_arg(&args, "--target"),
+            parse_flag_arg(&args, "--bundles"),
+        ),
         "help" | "-h" | "--help" => {
             print_help();
             Ok(())

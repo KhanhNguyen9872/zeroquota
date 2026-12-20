@@ -550,6 +550,8 @@ export function App() {
                   activeAccountEmail={activeAccount?.email}
                   autoSyncEnabled={Boolean(settings?.autoSyncEnabled)}
                   onToggleAutoSync={handleToggleAutoSync}
+                  onSyncLibrary={handleSyncLibrary}
+                  syncing={syncing}
                 />
               </KeepAlivePane>
             )}
