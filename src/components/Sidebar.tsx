@@ -2,9 +2,11 @@ import {
   Folder,
   FolderSync,
   Images,
+  Lock,
   PackageOpen,
   Settings,
   Sparkles,
+  Trash2,
   Users,
   X,
 } from "lucide-react";
@@ -28,6 +30,8 @@ interface SidebarProps {
 const NAV_ITEMS: Array<{ id: PageId; labelKey: TranslationKey; icon: typeof Images }> = [
   { id: "photos", labelKey: "nav.photos", icon: Images },
   { id: "albums", labelKey: "nav.albums", icon: Folder },
+  { id: "trash", labelKey: "nav.trash", icon: Trash2 },
+  { id: "locked", labelKey: "nav.locked", icon: Lock },
   { id: "reclaimer", labelKey: "nav.reclaimer", icon: Sparkles },
   { id: "sync", labelKey: "nav.sync", icon: FolderSync },
   { id: "takeout", labelKey: "nav.takeout", icon: PackageOpen },

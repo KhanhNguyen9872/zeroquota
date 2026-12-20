@@ -168,6 +168,39 @@ pub fn parse_trash_page(data: &Value) -> TrashPage {
     }
 }
 
+pub fn parse_locked_folder_page(data: &Value) -> LockedFolderPage {
+    let next_page_id = get_str(idx(data, 0));
+    let items = idx(data, 1)
+        .and_then(|v| v.as_array())
+        .map(|arr| {
+            arr.iter()
+                .map(|item| {
+                    let media_arr = idx(item, 1);
+                    let tail = item.as_array().and_then(|a| a.last());
+                    let duration = tail
+                        .and_then(|t| t.get("76647426"))
+                        .and_then(|v| get_i64(idx(v, 0)));
+                    MediaItem {
+                        media_key: get_str(idx(item, 0)).unwrap_or_default(),
+                        thumb: media_arr.and_then(|m| get_str(idx(m, 0))),
+                        res_width: media_arr.and_then(|m| get_i64(idx(m, 1))),
+                        res_height: media_arr.and_then(|m| get_i64(idx(m, 2))),
+                        timestamp: get_i64(idx(item, 2)),
+                        dedup_key: get_str(idx(item, 3)),
+                        creation_timestamp: get_i64(idx(item, 5)),
+                        duration,
+                        ..Default::default()
+                    }
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    LockedFolderPage {
+        items,
+        next_page_id,
+    }
+}
+
 pub fn parse_bulk_media_info(data: &Value) -> Vec<BulkMediaInfo> {
     let Some(arr) = data.as_array() else {
         return Vec::new();
@@ -490,5 +523,44 @@ mod tests {
         assert_eq!(parsed[1].takes_up_space, Some(false));
         assert_eq!(parsed[1].space_taken, Some(0));
         assert_eq!(parsed[1].is_original_quality, Some(false));
+    }
+
+    #[test]
+    fn test_parse_locked_folder_page() {
+        let data = json!([
+            "next_tok_123",
+            [
+                [
+                    "AF1QipLOCK1",
+                    ["https://lh3.googleusercontent.com/lock1", 1080, 1920],
+                    1700000000000_i64,
+                    "DK_LOCK1",
+                    25200000,
+                    1700000005000_i64,
+                    { "76647426": [12345] }
+                ],
+                [
+                    "AF1QipLOCK2",
+                    null,
+                    1700000010000_i64,
+                    "DK_LOCK2",
+                    25200000,
+                    1700000015000_i64
+                ]
+            ]
+        ]);
+        let page = parse_locked_folder_page(&data);
+        assert_eq!(page.next_page_id.as_deref(), Some("next_tok_123"));
+        assert_eq!(page.items.len(), 2);
+        assert_eq!(page.items[0].media_key, "AF1QipLOCK1");
+        assert_eq!(page.items[0].dedup_key.as_deref(), Some("DK_LOCK1"));
+        assert_eq!(page.items[0].thumb.as_deref(), Some("https://lh3.googleusercontent.com/lock1"));
+        assert_eq!(page.items[0].res_width, Some(1080));
+        assert_eq!(page.items[0].res_height, Some(1920));
+        assert_eq!(page.items[0].duration, Some(12345));
+        assert_eq!(page.items[1].media_key, "AF1QipLOCK2");
+        assert_eq!(page.items[1].dedup_key.as_deref(), Some("DK_LOCK2"));
+        assert!(page.items[1].thumb.is_none());
+        assert!(page.items[1].duration.is_none());
     }
 }

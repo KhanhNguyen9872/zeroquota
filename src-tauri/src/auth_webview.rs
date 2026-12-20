@@ -10,6 +10,7 @@ const EMBEDDED_SETUP_URL: &str = "https://accounts.google.com/EmbeddedSetup";
 const SERVICE_LOGIN_PHOTOS_URL: &str =
     "https://accounts.google.com/ServiceLogin?service=lh2&continue=https%3A%2F%2Fphotos.google.com%2F";
 const PHOTOS_TRASH_URL: &str = "https://photos.google.com/trash";
+const PHOTOS_LOCKED_URL: &str = "https://photos.google.com/lockedfolder";
 
 /// Opens Google sign-in once in a compact mini-window.
 /// - When `web_only` is true ("Link Library"), tries silent `weblogin` → `MergeSession` minting
@@ -86,6 +87,29 @@ pub async fn open_trash_window(app: AppHandle, state: Arc<AppState>) -> Result<(
         .center()
         .build()
         .map_err(|e| format!("failed opening trash window: {e}"))?;
+    Ok(())
+}
+
+pub async fn open_locked_folder_window(app: AppHandle, state: Arc<AppState>) -> Result<(), String> {
+    if let Some(existing) = app.get_webview_window("google-locked") {
+        let _ = existing.set_focus();
+        return Ok(());
+    }
+    let url: tauri::Url = PHOTOS_LOCKED_URL
+        .parse()
+        .map_err(|e| format!("invalid url: {e}"))?;
+    let is_vi = state.settings().language.eq_ignore_ascii_case("vi");
+    let title = if is_vi {
+        "Thư mục khoá (Ảnh bí mật) — Google Photos"
+    } else {
+        "Locked Folder — Google Photos"
+    };
+    WebviewWindowBuilder::new(&app, "google-locked", WebviewUrl::External(url))
+        .title(title)
+        .inner_size(1024.0, 720.0)
+        .center()
+        .build()
+        .map_err(|e| format!("failed opening locked folder window: {e}"))?;
     Ok(())
 }
 

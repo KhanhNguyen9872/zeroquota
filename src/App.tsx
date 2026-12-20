@@ -25,6 +25,12 @@ import { PhotosPage } from "./pages/PhotosPage";
 const AlbumsPage = lazy(() =>
   import("./pages/AlbumsPage").then((m) => ({ default: m.AlbumsPage }))
 );
+const TrashPage = lazy(() =>
+  import("./pages/TrashPage").then((m) => ({ default: m.TrashPage }))
+);
+const LockedFolderPage = lazy(() =>
+  import("./pages/LockedFolderPage").then((m) => ({ default: m.LockedFolderPage }))
+);
 const ReclaimerPage = lazy(() =>
   import("./pages/ReclaimerPage").then((m) => ({ default: m.ReclaimerPage }))
 );
@@ -553,6 +559,28 @@ export function App() {
                     setActiveAlbumFilter(albumKey);
                     setPage("photos");
                   }}
+                  onToast={showToast}
+                />
+              </KeepAlivePane>
+            )}
+            {mountedPages.has("trash") && (
+              <KeepAlivePane active={page === "trash"}>
+                <TrashPage
+                  isActive={page === "trash"}
+                  activeAccountEmail={activeAccount?.email || ""}
+                  refreshSignal={refreshSignal}
+                  onChanged={refreshAll}
+                  onToast={showToast}
+                />
+              </KeepAlivePane>
+            )}
+            {mountedPages.has("locked") && (
+              <KeepAlivePane active={page === "locked"}>
+                <LockedFolderPage
+                  isActive={page === "locked"}
+                  activeAccountEmail={activeAccount?.email || ""}
+                  refreshSignal={refreshSignal}
+                  onChanged={refreshAll}
                   onToast={showToast}
                 />
               </KeepAlivePane>

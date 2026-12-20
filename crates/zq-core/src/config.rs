@@ -72,6 +72,7 @@ impl AppPaths {
 pub struct AppSettings {
     pub upload_threads: u32,
     pub reclaim_threads: u32,
+    pub reclaim_auto_empty_trash: bool,
     pub proxy_url: String,
     pub exiftool_path: String,
     pub use_quota: bool,
@@ -129,6 +130,7 @@ impl Default for AppSettings {
         Self {
             upload_threads: 3,
             reclaim_threads: 6,
+            reclaim_auto_empty_trash: false,
             proxy_url: String::new(),
             exiftool_path: crate::exif::detect_exiftool_path()
                 .map(|p| p.to_string_lossy().to_string())

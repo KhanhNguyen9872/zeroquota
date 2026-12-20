@@ -305,6 +305,7 @@ export interface UploadQueueSnapshot {
 export interface AppSettings {
   uploadThreads: number;
   reclaimThreads?: number;
+  reclaimAutoEmptyTrash?: boolean;
   proxyUrl: string;
   exiftoolPath: string;
   useQuota: boolean;
@@ -408,9 +409,37 @@ export interface ErrorReportResult {
   deviceInfo: ErrorDeviceInfo;
 }
 
+export interface CloudMediaItem {
+  mediaKey: string;
+  timestamp: number | null;
+  timezoneOffset: number | null;
+  creationTimestamp: number | null;
+  dedupKey: string | null;
+  thumb: string | null;
+  resWidth: number | null;
+  resHeight: number | null;
+  isArchived: boolean | null;
+  isFavorite: boolean | null;
+  duration: number | null;
+  isLivePhoto: boolean | null;
+  isOwned: boolean | null;
+}
+
+export interface TrashPageResult {
+  items: CloudMediaItem[];
+  nextPageId: string | null;
+}
+
+export interface LockedFolderPageResult {
+  items: CloudMediaItem[];
+  nextPageId: string | null;
+}
+
 export type PageId =
   | "photos"
   | "albums"
+  | "trash"
+  | "locked"
   | "reclaimer"
   | "sync"
   | "takeout"

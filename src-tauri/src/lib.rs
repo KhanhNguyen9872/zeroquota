@@ -56,6 +56,181 @@ async fn open_trash_window(app: AppHandle, state: State<'_, Arc<AppState>>) -> C
 }
 
 #[tauri::command]
+async fn open_locked_folder_window(app: AppHandle, state: State<'_, Arc<AppState>>) -> CmdResult<()> {
+    auth_webview::open_locked_folder_window(app, state.inner().clone()).await
+}
+
+#[tauri::command]
+async fn list_trash_items(
+    state: State<'_, Arc<AppState>>,
+    page_id: Option<String>,
+) -> CmdResult<zq_core::rpc::types::TrashPage> {
+    let email = state.active_email()?;
+    let pid = page_id.filter(|s| !s.trim().is_empty());
+    let page = state
+        .rpc_with_refresh(&email, move |rpc| {
+            let pid = pid.clone();
+            async move { rpc.get_trash_items(pid.as_deref()).await }
+        })
+        .await?;
+    state.register_ephemeral_thumbs(&email, &page.items).await;
+    Ok(page)
+}
+
+#[tauri::command]
+async fn restore_trash_items(
+    state: State<'_, Arc<AppState>>,
+    dedup_keys: Vec<String>,
+) -> CmdResult<usize> {
+    if dedup_keys.is_empty() {
+        return Ok(0);
+    }
+    let email = state.active_email()?;
+    let count = dedup_keys.len();
+    let dks = dedup_keys.clone();
+    state
+        .rpc_with_refresh(&email, move |rpc| {
+            let dks = dks.clone();
+            async move { rpc.restore_from_trash(&dks).await }
+        })
+        .await?;
+    let st = state.inner().clone();
+    tokio::spawn(async move {
+        let _ = st.smart_resync_library(0, false).await;
+    });
+    Ok(count)
+}
+
+#[tauri::command]
+async fn delete_trash_permanently(
+    state: State<'_, Arc<AppState>>,
+    dedup_keys: Vec<String>,
+) -> CmdResult<usize> {
+    if dedup_keys.is_empty() {
+        return Ok(0);
+    }
+    let email = state.active_email()?;
+    let count = dedup_keys.len();
+    let dks = dedup_keys.clone();
+    state
+        .rpc_with_refresh(&email, move |rpc| {
+            let dks = dks.clone();
+            async move { rpc.delete_permanently_from_trash(&dks).await }
+        })
+        .await?;
+    Ok(count)
+}
+
+#[tauri::command]
+async fn empty_trash(state: State<'_, Arc<AppState>>) -> CmdResult<usize> {
+    let email = state.active_email()?;
+    let mut page_id: Option<String> = None;
+    let mut visited = std::collections::HashSet::<String>::new();
+    let mut all_dks: Vec<String> = Vec::new();
+    for _ in 0..200 {
+        if let Some(ref pid) = page_id {
+            if !visited.insert(pid.clone()) {
+                break;
+            }
+        }
+        let pid_req = page_id.clone();
+        let page = state
+            .rpc_with_refresh(&email, move |rpc| {
+                let p = pid_req.clone();
+                async move { rpc.get_trash_items(p.as_deref()).await }
+            })
+            .await?;
+        for it in page.items {
+            if let Some(dk) = it.dedup_key.filter(|s| !s.is_empty()) {
+                all_dks.push(dk);
+            }
+        }
+        page_id = page.next_page_id.filter(|s| !s.is_empty());
+        if page_id.is_none() {
+            break;
+        }
+    }
+    if all_dks.is_empty() {
+        return Ok(0);
+    }
+    let total = all_dks.len();
+    let dks = all_dks.clone();
+    state
+        .rpc_with_refresh(&email, move |rpc| {
+            let dks = dks.clone();
+            async move { rpc.delete_permanently_from_trash(&dks).await }
+        })
+        .await?;
+    Ok(total)
+}
+
+#[tauri::command]
+async fn list_locked_folder_items(
+    state: State<'_, Arc<AppState>>,
+    page_id: Option<String>,
+) -> CmdResult<zq_core::rpc::types::LockedFolderPage> {
+    let email = state.active_email()?;
+    let pid = page_id.filter(|s| !s.trim().is_empty());
+    let page = state
+        .rpc_with_refresh(&email, move |rpc| {
+            let pid = pid.clone();
+            async move { rpc.get_locked_folder_items(pid.as_deref()).await }
+        })
+        .await?;
+    state.register_ephemeral_thumbs(&email, &page.items).await;
+    Ok(page)
+}
+
+#[tauri::command]
+async fn move_to_locked_folder(
+    state: State<'_, Arc<AppState>>,
+    dedup_keys: Vec<String>,
+    media_keys: Option<Vec<String>>,
+) -> CmdResult<usize> {
+    if dedup_keys.is_empty() {
+        return Ok(0);
+    }
+    let email = state.active_email()?;
+    let count = dedup_keys.len();
+    let dks = dedup_keys.clone();
+    state
+        .rpc_with_refresh(&email, move |rpc| {
+            let dks = dks.clone();
+            async move { rpc.move_to_locked_folder(&dks).await }
+        })
+        .await?;
+    if let Some(mks) = media_keys {
+        let _ = state.db.delete_media_by_keys(&mks);
+        state.invalidate_photo_details(&mks).await;
+    }
+    Ok(count)
+}
+
+#[tauri::command]
+async fn remove_from_locked_folder(
+    state: State<'_, Arc<AppState>>,
+    dedup_keys: Vec<String>,
+) -> CmdResult<usize> {
+    if dedup_keys.is_empty() {
+        return Ok(0);
+    }
+    let email = state.active_email()?;
+    let count = dedup_keys.len();
+    let dks = dedup_keys.clone();
+    state
+        .rpc_with_refresh(&email, move |rpc| {
+            let dks = dks.clone();
+            async move { rpc.remove_from_locked_folder(&dks).await }
+        })
+        .await?;
+    let st = state.inner().clone();
+    tokio::spawn(async move {
+        let _ = st.smart_resync_library(0, false).await;
+    });
+    Ok(count)
+}
+
+#[tauri::command]
 fn list_accounts(state: State<'_, Arc<AppState>>) -> CmdResult<Vec<AccountRecord>> {
     state.db.list_accounts().map_err(|e| e.to_string())
 }
@@ -742,7 +917,7 @@ async fn start_reclaim(
     let jid = job.id.clone();
     let total_items = job.total_items;
     tokio::spawn(async move {
-        let cloud = LiveReclaimCloudClient::new(st.clone(), email);
+        let cloud = LiveReclaimCloudClient::new(st.clone(), email.clone());
         let settings = st.settings();
         let et = st.exiftool_path();
         let tz = settings.default_timezone_offset_hours;
@@ -761,11 +936,68 @@ async fn start_reclaim(
             st.reclaim_stop.clone(),
             tz,
             concurrency,
-            Some(cb),
+            Some(cb.clone()),
         )
         .await
         {
-            Ok(_) => {
+            Ok(job_after) => {
+                if job_after.status == "await_trash_purge"
+                    && settings.reclaim_auto_empty_trash
+                    && !st.reclaim_stop.load(Ordering::Relaxed)
+                    && !st.reclaim_pause.load(Ordering::Relaxed)
+                {
+                    match reclaimer::purge_job_items_from_trash(
+                        &st.db,
+                        &cloud,
+                        &jid,
+                        Some(cb.clone()),
+                    )
+                    .await
+                    {
+                        Ok(_) => {
+                            let mut opts = settings.to_upload_options(Some(email), None);
+                            opts.use_quota = false;
+                            opts.saver = false;
+                            opts.recursive = false;
+                            opts.delete_from_host = false;
+                            if let Err(e) = reclaimer::run_reclaim_finalize(
+                                &st.db,
+                                &cloud,
+                                st.uploader.as_ref(),
+                                &jid,
+                                true,
+                                &opts,
+                                st.reclaim_pause.clone(),
+                                st.reclaim_stop.clone(),
+                                concurrency,
+                                Some(cb),
+                            )
+                            .await
+                            {
+                                let msg = e.to_string();
+                                let _ = st.db.update_reclaim_job_status(&jid, "failed");
+                                let _ = zq_core::diagnostics::append_error_log(
+                                    &st.paths.logs_dir,
+                                    "reclaimer",
+                                    &msg,
+                                    None,
+                                    Some(&format!("job_id={jid}")),
+                                );
+                                st.emit("reclaim:updated", json!({ "jobId": jid, "ok": false, "error": msg }));
+                                return;
+                            }
+                        }
+                        Err(e) => {
+                            let _ = zq_core::diagnostics::append_error_log(
+                                &st.paths.logs_dir,
+                                "reclaimer:auto_empty_trash",
+                                &e.to_string(),
+                                None,
+                                Some(&format!("job_id={jid}")),
+                            );
+                        }
+                    }
+                }
                 st.emit("reclaim:updated", json!({ "jobId": jid, "ok": true }));
             }
             Err(e) => {
@@ -822,6 +1054,12 @@ async fn resume_reclaim(state: State<'_, Arc<AppState>>, job_id: String) -> CmdR
     }
     state.reclaim_pause.store(false, Ordering::Relaxed);
     state.reclaim_stop.store(false, Ordering::Relaxed);
+    let items = state.db.list_reclaim_items(&job_id).unwrap_or_default();
+    let is_phase2 = reclaimer::should_resume_phase2(&items);
+    let next_status = if is_phase2 { "reuploading" } else { "running" };
+    let _ = state.db.update_reclaim_job_status(&job_id, next_status);
+    state.emit("reclaim:updated", json!({ "jobId": job_id, "status": next_status }));
+    let total_items = items.len() as i64;
     let st = state.inner().clone();
     tokio::spawn(async move {
         let cloud = LiveReclaimCloudClient::new(st.clone(), email.clone());
@@ -829,13 +1067,11 @@ async fn resume_reclaim(state: State<'_, Arc<AppState>>, job_id: String) -> CmdR
         let settings = st.settings();
         let tz = settings.default_timezone_offset_hours;
         let concurrency = settings.reclaim_threads.clamp(1, 16) as usize;
-        let items = st.db.list_reclaim_items(&job_id).unwrap_or_default();
-        let total_items = items.len() as i64;
         let st_cb = st.clone();
         let cb: ReclaimProgressCallback = Arc::new(move |ev| {
             st_cb.emit("reclaim:progress", serde_json::to_value(&ev).unwrap_or(json!({})));
         });
-        let res = if reclaimer::should_resume_phase2(&items) {
+        let res = if is_phase2 {
             let mut opts = settings.to_upload_options(Some(email), None);
             opts.use_quota = false;
             opts.saver = false;
@@ -855,7 +1091,7 @@ async fn resume_reclaim(state: State<'_, Arc<AppState>>, job_id: String) -> CmdR
             )
             .await
         } else {
-            reclaimer::run_reclaim_stage_to_trash(
+            let stage_res = reclaimer::run_reclaim_stage_to_trash(
                 &st.db,
                 &cloud,
                 et.as_deref(),
@@ -865,9 +1101,58 @@ async fn resume_reclaim(state: State<'_, Arc<AppState>>, job_id: String) -> CmdR
                 st.reclaim_stop.clone(),
                 tz,
                 concurrency,
-                Some(cb),
+                Some(cb.clone()),
             )
-            .await
+            .await;
+            match stage_res {
+                Ok(job_after)
+                    if job_after.status == "await_trash_purge"
+                        && settings.reclaim_auto_empty_trash
+                        && !st.reclaim_stop.load(Ordering::Relaxed)
+                        && !st.reclaim_pause.load(Ordering::Relaxed) =>
+                {
+                    match reclaimer::purge_job_items_from_trash(
+                        &st.db,
+                        &cloud,
+                        &job_id,
+                        Some(cb.clone()),
+                    )
+                    .await
+                    {
+                        Ok(_) => {
+                            let mut opts = settings.to_upload_options(Some(email), None);
+                            opts.use_quota = false;
+                            opts.saver = false;
+                            opts.recursive = false;
+                            opts.delete_from_host = false;
+                            reclaimer::run_reclaim_finalize(
+                                &st.db,
+                                &cloud,
+                                st.uploader.as_ref(),
+                                &job_id,
+                                true,
+                                &opts,
+                                st.reclaim_pause.clone(),
+                                st.reclaim_stop.clone(),
+                                concurrency,
+                                Some(cb),
+                            )
+                            .await
+                        }
+                        Err(e) => {
+                            let _ = zq_core::diagnostics::append_error_log(
+                                &st.paths.logs_dir,
+                                "reclaimer:auto_empty_trash",
+                                &e.to_string(),
+                                None,
+                                Some(&format!("job_id={job_id}")),
+                            );
+                            Ok(job_after)
+                        }
+                    }
+                }
+                other => other,
+            }
         };
         match res {
             Ok(_) => {
@@ -1597,6 +1882,14 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             open_mobile_login,
             open_trash_window,
+            open_locked_folder_window,
+            list_trash_items,
+            restore_trash_items,
+            delete_trash_permanently,
+            empty_trash,
+            list_locked_folder_items,
+            move_to_locked_folder,
+            remove_from_locked_folder,
             list_accounts,
             add_account_manual,
             set_active_account,

@@ -80,6 +80,20 @@ export function ReclaimerPage({
   const [activeJobId, setActiveJobId] = useState<string | null>(null);
   const [items, setItems] = useState<ReclaimItemRecord[]>([]);
   const [liveProgress, setLiveProgress] = useState<ReclaimProgressEvent | null>(null);
+  const [activeTransfers, setActiveTransfers] = useState<
+    Record<
+      number,
+      {
+        filename: string;
+        pct: number;
+        downloadedBytes: number;
+        totalBytes: number;
+        step: string;
+      }
+    >
+  >({});
+  const lastItemsFetchRef = useRef(0);
+  const pendingItemsTimerRef = useRef<number | null>(null);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
   const [confirmKind, setConfirmKind] = useState<null | "start" | "stop" | "force">(null);
@@ -153,24 +167,88 @@ export function ReclaimerPage({
 
   useEffect(() => {
     let cleanup: (() => void) | undefined;
+    const scheduleItemsRefresh = (jobId: string, immediate = false) => {
+      const now = Date.now();
+      const elapsed = now - lastItemsFetchRef.current;
+      if (immediate || elapsed >= 350) {
+        if (pendingItemsTimerRef.current !== null) {
+          window.clearTimeout(pendingItemsTimerRef.current);
+          pendingItemsTimerRef.current = null;
+        }
+        lastItemsFetchRef.current = now;
+        bridge.listReclaimItems(jobId).then(setItems).catch(() => {});
+      } else if (pendingItemsTimerRef.current === null) {
+        pendingItemsTimerRef.current = window.setTimeout(() => {
+          pendingItemsTimerRef.current = null;
+          lastItemsFetchRef.current = Date.now();
+          bridge.listReclaimItems(jobId).then(setItems).catch(() => {});
+        }, 350 - elapsed);
+      }
+    };
     bridge
       .subscribeEvents((kind, payload) => {
         if (kind === "reclaim:progress") {
           const ev = payload as ReclaimProgressEvent;
           setLiveProgress(ev);
+          // Immediately patch job status/counters so UI never stays stuck on "Paused" while running.
+          setJobs((prev) =>
+            prev.map((j) =>
+              j.id === ev.jobId
+                ? {
+                    ...j,
+                    status: ev.status || j.status,
+                    completedItems:
+                      typeof ev.completed === "number" ? ev.completed : j.completedItems,
+                    failedItems: typeof ev.failed === "number" ? ev.failed : j.failedItems,
+                  }
+                : j
+            )
+          );
           if (ev.jobId === activeJobId) {
-            bridge.listReclaimItems(ev.jobId).then(setItems).catch(() => {});
+            const isChunk = ev.step === "downloading";
+            if (
+              ["done", "paused", "paused_offline", "stopped", "await_trash_purge", "failed", "completed_with_errors"].includes(
+                ev.status
+              ) &&
+              ev.itemId === null
+            ) {
+              setActiveTransfers({});
+            } else if (ev.itemId !== null) {
+              setActiveTransfers((prev) => {
+                if (ev.step === "done" || ev.step === "failed") {
+                  if (!(ev.itemId! in prev)) return prev;
+                  const next = { ...prev };
+                  delete next[ev.itemId!];
+                  return next;
+                }
+                return {
+                  ...prev,
+                  [ev.itemId!]: {
+                    filename: ev.filename || String(ev.itemId),
+                    pct: ev.itemPercent || 0,
+                    downloadedBytes: ev.downloadedBytes || 0,
+                    totalBytes: ev.totalBytes || 0,
+                    step: ev.step,
+                  },
+                };
+              });
+            }
+            scheduleItemsRefresh(ev.jobId, !isChunk);
           }
           if (ev.status === "failed" && ev.message) {
             setError(ev.message);
           }
-          if (["done", "paused", "stopped", "await_trash_purge", "failed"].includes(ev.status)) {
+          if (
+            ["done", "paused", "paused_offline", "stopped", "await_trash_purge", "failed", "completed_with_errors"].includes(
+              ev.status
+            )
+          ) {
             loadJobs();
           }
         } else if (kind === "reclaim:updated") {
           loadJobs();
           if (activeJobId) {
-            bridge.listReclaimItems(activeJobId).then(setItems).catch(() => {});
+            scheduleItemsRefresh(activeJobId, true);
           }
         }
       })
@@ -179,6 +257,10 @@ export function ReclaimerPage({
       });
     return () => {
       if (cleanup) cleanup();
+      if (pendingItemsTimerRef.current !== null) {
+        window.clearTimeout(pendingItemsTimerRef.current);
+        pendingItemsTimerRef.current = null;
+      }
     };
   }, [activeJobId]);
 
@@ -248,6 +330,28 @@ export function ReclaimerPage({
     }
   };
 
+  const resume = async (jobId: string) => {
+    setBusy(true);
+    setError("");
+    const hasPhase1 = items.some((i) =>
+      ["pending", "downloading", "verified", "exif_fixed"].includes(i.state)
+    );
+    const hasPhase2 = items.some((i) =>
+      ["await_trash_purge", "reuploading", "restoring", "restoring_albums"].includes(i.state)
+    );
+    const optimisticStatus = !hasPhase1 && hasPhase2 ? "reuploading" : "running";
+    setJobs((prev) => prev.map((j) => (j.id === jobId ? { ...j, status: optimisticStatus } : j)));
+    try {
+      await bridge.resumeReclaim(jobId);
+      await loadJobs();
+    } catch (e) {
+      setError(String(e));
+      await loadJobs();
+    } finally {
+      setBusy(false);
+    }
+  };
+
   const finalize = async (jobId: string, skipTrashCheck = false) => {
     setBusy(true);
     setError("");
@@ -271,31 +375,120 @@ export function ReclaimerPage({
       ? Math.round((activeJob.completedItems / activeJob.totalItems) * 100)
       : 0;
 
-  const formatProgressMessage = (ev: ReclaimProgressEvent): string => {
-    const name = ev.filename || "";
-    switch (ev.step) {
-      case "downloading":
-        return name ? t("reclaim.prog.downloading", { name }) : ev.message;
-      case "exif":
-        return name ? t("reclaim.prog.exif", { name }) : ev.message;
-      case "trashing":
-        return t("reclaim.prog.trashing");
-      case "reuploading":
-        return name ? t("reclaim.prog.reuploading", { name }) : ev.message;
-      case "restoring":
-        return name ? t("reclaim.prog.restoring", { name }) : ev.message;
-      case "done":
-        return name ? t("reclaim.prog.done", { name }) : ev.message;
-      case "paused":
-        return t("reclaim.prog.paused");
-      case "paused_offline":
-        return t("reclaim.prog.paused_offline");
-      case "stopped":
-        return t("reclaim.prog.stopped");
-      default:
-        return ev.message;
+  const overallStage = useMemo(() => {
+    if (!activeJob || items.length === 0) return null;
+    const total = items.length;
+    const step = currentProgress?.step || activeJob.status;
+    const isPhase2 =
+      activeJob.status === "reuploading" ||
+      step === "reuploading" ||
+      step === "restoring" ||
+      step === "restoring_albums";
+    const isEmptyTrash = step === "emptying_trash";
+    const isTrash = step === "trashing";
+    const isExif = step === "exif";
+
+    if (isPhase2) {
+      const doneCount = items.filter((i) => i.state === "done").length;
+      const pct = Math.min(100, Math.round((doneCount / total) * 100));
+      return {
+        label: t("reclaim.overallReupload"),
+        doneCount,
+        total,
+        pct,
+        showBytes: false,
+        doneBytes: 0,
+        totalBytes: 0,
+      };
     }
-  };
+    if (isEmptyTrash) {
+      const doneCount = items.filter((i) =>
+        ["await_trash_purge", "reuploading", "restoring", "done"].includes(i.state)
+      ).length;
+      return {
+        label: t("reclaim.overallEmptyTrash"),
+        doneCount,
+        total,
+        pct: Math.min(100, Math.round((doneCount / total) * 100)),
+        showBytes: false,
+        doneBytes: 0,
+        totalBytes: 0,
+      };
+    }
+    if (isTrash) {
+      const doneCount = items.filter((i) =>
+        ["await_trash_purge", "reuploading", "restoring", "done"].includes(i.state)
+      ).length;
+      return {
+        label: t("reclaim.overallTrash"),
+        doneCount,
+        total,
+        pct: Math.min(100, Math.round((doneCount / total) * 100)),
+        showBytes: false,
+        doneBytes: 0,
+        totalBytes: 0,
+      };
+    }
+    if (isExif) {
+      const doneCount = items.filter((i) =>
+        ["exif_fixed", "trashing", "await_trash_purge", "reuploading", "restoring", "done"].includes(
+          i.state
+        )
+      ).length;
+      return {
+        label: t("reclaim.overallExif"),
+        doneCount,
+        total,
+        pct: Math.min(100, Math.round((doneCount / total) * 100)),
+        showBytes: false,
+        doneBytes: 0,
+        totalBytes: 0,
+      };
+    }
+    const verifiedStates = new Set([
+      "verified",
+      "exif_fixed",
+      "trashing",
+      "await_trash_purge",
+      "reuploading",
+      "restoring",
+      "done",
+    ]);
+    let doneCount = 0;
+    let totalBytes = 0;
+    let doneBytes = 0;
+    for (const it of items) {
+      const sz = Math.max(0, it.sizeBytes || 0);
+      totalBytes += sz;
+      if (verifiedStates.has(it.state)) {
+        doneCount += 1;
+        doneBytes += sz;
+      } else {
+        const tr = activeTransfers[it.id];
+        if (tr && tr.step === "downloading") {
+          doneBytes += sz > 0 ? Math.min(tr.downloadedBytes, sz) : tr.downloadedBytes;
+        }
+      }
+    }
+    const pct =
+      totalBytes > 0
+        ? Math.min(100, Math.round((doneBytes / totalBytes) * 100))
+        : Math.min(100, Math.round((doneCount / total) * 100));
+    return {
+      label: t("reclaim.overallDownload"),
+      doneCount,
+      total,
+      pct,
+      showBytes: totalBytes > 0,
+      doneBytes,
+      totalBytes,
+    };
+  }, [activeJob, items, currentProgress?.step, activeTransfers, t]);
+
+  const activeWorkerEntries = Object.values(activeTransfers);
+
+  const isRunning =
+    activeJob?.status === "running" || activeJob?.status === "reuploading";
 
   return (
     <div className="h-full overflow-auto p-4 sm:p-6 space-y-5">
@@ -663,8 +856,9 @@ export function ReclaimerPage({
                   )}
                   {(activeJob.status === "paused" || activeJob.status === "paused_offline" || activeJob.status === "stopped" || activeJob.status === "failed") && (
                     <button
-                      onClick={() => bridge.resumeReclaim(activeJob.id)}
-                      className="flex items-center gap-1.5 rounded-lg bg-emerald-500 px-3 py-1.5 text-xs font-semibold text-zinc-950 hover:bg-emerald-400 cursor-pointer"
+                      onClick={() => void resume(activeJob.id)}
+                      disabled={busy}
+                      className="flex items-center gap-1.5 rounded-lg bg-emerald-500 px-3 py-1.5 text-xs font-semibold text-zinc-950 hover:bg-emerald-400 disabled:opacity-50 cursor-pointer"
                     >
                       <Play className="h-3.5 w-3.5" /> {t("reclaim.resume")}
                     </button>
@@ -727,31 +921,51 @@ export function ReclaimerPage({
                 })}
               </div>
 
-              {currentProgress && currentProgress.filename && (
-                <div className="rounded-xl border border-zinc-800 bg-zinc-900/50 p-3 space-y-2">
-                  <div className="flex items-center justify-between text-xs">
-                    <span className="flex items-center gap-2 font-medium text-zinc-100 truncate">
-                      {currentProgress.isVideo ? (
-                        <Film className="h-3.5 w-3.5 text-sky-400 shrink-0" />
-                      ) : (
-                        <ImageIcon className="h-3.5 w-3.5 text-emerald-400 shrink-0" />
-                      )}
-                      <span className="truncate">{formatProgressMessage(currentProgress)}</span>
-                    </span>
-                    <span className="text-[11px] text-zinc-400 shrink-0 ml-2">
-                      {currentProgress.totalBytes
-                        ? `${formatBytes(currentProgress.downloadedBytes)} / ${formatBytes(currentProgress.totalBytes)}`
-                        : `${currentProgress.itemPercent}%`}
-                    </span>
+              {overallStage &&
+                ["running", "reuploading", "paused", "paused_offline", "stopped"].includes(
+                  activeJob.status
+                ) && (
+                  <div className="rounded-xl border border-zinc-800 bg-zinc-900/50 p-3 space-y-2">
+                    <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+                      <span className="flex items-center gap-2 font-medium text-zinc-100">
+                        {isRunning ? (
+                          <Loader2 className="h-3.5 w-3.5 animate-spin text-emerald-400 shrink-0" />
+                        ) : (
+                          <Pause className="h-3.5 w-3.5 text-zinc-400 shrink-0" />
+                        )}
+                        <span>
+                          {overallStage.label} · {overallStage.doneCount}/{overallStage.total} ({overallStage.pct}%)
+                        </span>
+                      </span>
+                      <span className="text-[11px] text-zinc-400 shrink-0">
+                        {overallStage.showBytes
+                          ? `${formatBytes(overallStage.doneBytes)} / ${formatBytes(overallStage.totalBytes)}`
+                          : isRunning && activeWorkerEntries.length > 0
+                          ? t("reclaim.activeWorkers", { count: activeWorkerEntries.length })
+                          : `${overallStage.pct}%`}
+                      </span>
+                    </div>
+                    <div className="h-2 w-full overflow-hidden rounded-full bg-zinc-800">
+                      <div
+                        className="h-full rounded-full bg-emerald-400 transition-all duration-200"
+                        style={{ width: `${overallStage.pct}%` }}
+                      />
+                    </div>
+                    {isRunning && activeWorkerEntries.length > 0 && (
+                      <div className="truncate text-[11px] text-zinc-400">
+                        {activeWorkerEntries
+                          .slice(0, 3)
+                          .map((w) => `${w.filename} (${w.pct}%)`)
+                          .join(" · ")}
+                        {activeWorkerEntries.length > 3
+                          ? ` · ${t("reclaim.moreActive", {
+                              count: activeWorkerEntries.length - 3,
+                            })}`
+                          : ""}
+                      </div>
+                    )}
                   </div>
-                  <div className="h-1.5 w-full overflow-hidden rounded-full bg-zinc-800">
-                    <div
-                      className="h-full rounded-full bg-emerald-400 transition-all duration-200"
-                      style={{ width: `${currentProgress.itemPercent}%` }}
-                    />
-                  </div>
-                </div>
-              )}
+                )}
 
               {activeJob.status === "paused_offline" && (
                 <div className="rounded-xl border border-rose-500/30 bg-rose-500/10 p-3 text-xs text-rose-200">

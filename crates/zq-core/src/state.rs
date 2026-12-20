@@ -388,6 +388,7 @@ pub struct AppState {
     quota_details_cache: Mutex<Option<(String, i64, QuotaDetails)>>,
     media_stream_cache: Mutex<HashMap<String, (i64, Vec<String>)>>,
     photo_details_cache: Mutex<HashMap<String, (i64, crate::rpc::types::RichMediaDetails)>>,
+    ephemeral_thumbs: Mutex<HashMap<String, (String, String)>>,
     thumb_write_counter: Arc<AtomicU64>,
     exiftool_ver_cache: std::sync::Mutex<Option<(String, Option<String>)>>,
     pub library_sync_lock: Arc<Mutex<()>>,
@@ -440,6 +441,7 @@ impl AppState {
             quota_details_cache: Mutex::new(None),
             media_stream_cache: Mutex::new(HashMap::new()),
             photo_details_cache: Mutex::new(HashMap::new()),
+            ephemeral_thumbs: Mutex::new(HashMap::new()),
             thumb_write_counter: Arc::new(AtomicU64::new(0)),
             exiftool_ver_cache: std::sync::Mutex::new(None),
             library_sync_lock: Arc::new(Mutex::new(())),
@@ -475,6 +477,7 @@ impl AppState {
             quota_details_cache: Mutex::new(None),
             media_stream_cache: Mutex::new(HashMap::new()),
             photo_details_cache: Mutex::new(HashMap::new()),
+            ephemeral_thumbs: Mutex::new(HashMap::new()),
             thumb_write_counter: Arc::new(AtomicU64::new(0)),
             exiftool_ver_cache: std::sync::Mutex::new(None),
             library_sync_lock: Arc::new(Mutex::new(())),
@@ -1401,6 +1404,26 @@ impl AppState {
         }
     }
 
+    pub async fn register_ephemeral_thumbs(
+        &self,
+        email: &str,
+        items: &[crate::rpc::types::MediaItem],
+    ) {
+        let mut guard = self.ephemeral_thumbs.lock().await;
+        if guard.len() > 5_000 {
+            guard.clear();
+        }
+        for it in items {
+            if !it.media_key.is_empty() {
+                if let Some(ref url) = it.thumb {
+                    if !url.trim().is_empty() {
+                        guard.insert(it.media_key.clone(), (email.to_string(), url.clone()));
+                    }
+                }
+            }
+        }
+    }
+
     /// Fetches a Google Photos thumbnail (or full-resolution photo when `full = true`).
     /// Never caches non-image responses (e.g. HTML sign-in redirects) to disk.
     pub async fn fetch_or_cache_thumb(
@@ -1441,11 +1464,16 @@ impl AppState {
             let _ = tokio::fs::remove_file(&cache_path).await;
         }
 
-        let (email, base_url) = self
-            .db
-            .get_media_thumb(&decoded)
-            .map_err(|e| e.to_string())?
-            .ok_or_else(|| "Thumbnail not found in cache".to_string())?;
+        let (email, base_url) = match self.db.get_media_thumb(&decoded).map_err(|e| e.to_string())? {
+            Some(pair) => pair,
+            None => self
+                .ephemeral_thumbs
+                .lock()
+                .await
+                .get(&decoded)
+                .cloned()
+                .ok_or_else(|| "Thumbnail not found in cache".to_string())?,
+        };
         if base_url.trim().is_empty() {
             return Err("Empty thumbnail URL".into());
         }

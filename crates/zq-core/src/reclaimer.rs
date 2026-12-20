@@ -78,6 +78,7 @@ pub trait ReclaimCloudClient: Send + Sync {
         on_progress: Box<dyn FnMut(u64, Option<u64>) + Send>,
     ) -> Result<u64, ReclaimError>;
     async fn move_to_trash(&self, dedup_keys: &[String]) -> Result<(), ReclaimError>;
+    async fn delete_permanently(&self, dedup_keys: &[String]) -> Result<(), ReclaimError>;
     async fn is_trash_empty(&self) -> Result<bool, ReclaimError>;
     async fn add_to_album(&self, media_keys: &[String], album_key: &str) -> Result<(), ReclaimError>;
     async fn resolve_dedup_key(&self, media_key: &str) -> Result<Option<String>, ReclaimError>;
@@ -262,6 +263,17 @@ impl ReclaimCloudClient for LiveReclaimCloudClient {
             .rpc_with_refresh(&self.email, move |rpc| {
                 let dks = dks.clone();
                 async move { rpc.move_items_to_trash(&dks).await }
+            })
+            .await
+            .map_err(|m| rpc_api_err("XwAOJf", m))
+    }
+
+    async fn delete_permanently(&self, dedup_keys: &[String]) -> Result<(), ReclaimError> {
+        let dks = dedup_keys.to_vec();
+        self.state
+            .rpc_with_refresh(&self.email, move |rpc| {
+                let dks = dks.clone();
+                async move { rpc.delete_permanently_from_trash(&dks).await }
             })
             .await
             .map_err(|m| rpc_api_err("XwAOJf", m))
@@ -1186,6 +1198,61 @@ pub async fn run_reclaim_stage_to_trash(
     Ok(db.get_reclaim_job(job_id)?.unwrap_or(job))
 }
 
+/// Permanently deletes ONLY the items belonging to `job_id` that are currently in `await_trash_purge`.
+/// Never touches unrelated items already in the user's Trash.
+pub async fn purge_job_items_from_trash(
+    db: &Database,
+    cloud: &dyn ReclaimCloudClient,
+    job_id: &str,
+    on_progress: Option<ReclaimProgressCallback>,
+) -> Result<usize, ReclaimError> {
+    let items = db.list_reclaim_items(job_id)?;
+    let total = items.len() as i64;
+    let completed = items.iter().filter(|i| i.state == "done").count() as i64;
+    let failed = items.iter().filter(|i| i.state == "failed").count() as i64;
+    let dedup_keys: Vec<String> = items
+        .into_iter()
+        .filter(|i| i.state == "await_trash_purge" && !i.dedup_key.is_empty())
+        .map(|i| i.dedup_key)
+        .collect();
+    if dedup_keys.is_empty() {
+        return Ok(0);
+    }
+
+    emit_progress(
+        &on_progress,
+        ReclaimProgressEvent {
+            job_id: job_id.to_string(),
+            status: "running".to_string(),
+            item_id: None,
+            filename: None,
+            is_video: false,
+            step: "emptying_trash".to_string(),
+            item_percent: 50,
+            downloaded_bytes: 0,
+            total_bytes: None,
+            completed,
+            failed,
+            total,
+            message: format!("Permanently deleting {} job item(s) from Trash", dedup_keys.len()),
+        },
+    );
+
+    let chunks: Vec<Vec<String>> = dedup_keys.chunks(250).map(|c| c.to_vec()).collect();
+    let mut stream = futures_util::stream::iter(chunks)
+        .map(|chunk| async move {
+            cloud.delete_permanently(&chunk).await?;
+            Ok::<usize, ReclaimError>(chunk.len())
+        })
+        .buffer_unordered(3);
+
+    let mut deleted = 0usize;
+    while let Some(res) = stream.next().await {
+        deleted += res?;
+    }
+    Ok(deleted)
+}
+
 /// Runs Phase 2 of the Reclaimer pipeline after Trash is emptied:
 /// Verifies Trash is empty (unless `skip_trash_check` is explicitly set), re-uploads all local
 /// verified copies concurrently via `UploadEngine` (`--use-quota=false --saver=false`), restores
@@ -1646,6 +1713,7 @@ mod tests {
 
     struct MockCloud {
         trashed: Mutex<Vec<String>>,
+        permanently_deleted: Mutex<Vec<String>>,
         restored_albums: Mutex<Vec<(String, String)>>,
         restored_favorites: Mutex<Vec<String>>,
         restored_archived: Mutex<Vec<String>>,
@@ -1680,6 +1748,13 @@ mod tests {
         }
         async fn move_to_trash(&self, dedup_keys: &[String]) -> Result<(), ReclaimError> {
             self.trashed.lock().unwrap().extend_from_slice(dedup_keys);
+            Ok(())
+        }
+        async fn delete_permanently(&self, dedup_keys: &[String]) -> Result<(), ReclaimError> {
+            self.permanently_deleted
+                .lock()
+                .unwrap()
+                .extend_from_slice(dedup_keys);
             Ok(())
         }
         async fn is_trash_empty(&self) -> Result<bool, ReclaimError> {
@@ -1784,6 +1859,7 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let cloud = MockCloud {
             trashed: Mutex::new(Vec::new()),
+            permanently_deleted: Mutex::new(Vec::new()),
             restored_albums: Mutex::new(Vec::new()),
             restored_favorites: Mutex::new(Vec::new()),
             restored_archived: Mutex::new(Vec::new()),
@@ -1878,6 +1954,7 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let cloud = MockCloud {
             trashed: Mutex::new(Vec::new()),
+            permanently_deleted: Mutex::new(Vec::new()),
             restored_albums: Mutex::new(Vec::new()),
             restored_favorites: Mutex::new(Vec::new()),
             restored_archived: Mutex::new(Vec::new()),
@@ -1922,6 +1999,7 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let cloud = MockCloud {
             trashed: Mutex::new(Vec::new()),
+            permanently_deleted: Mutex::new(Vec::new()),
             restored_albums: Mutex::new(Vec::new()),
             restored_favorites: Mutex::new(Vec::new()),
             restored_archived: Mutex::new(Vec::new()),
@@ -2042,6 +2120,9 @@ mod tests {
                 self.trashed.lock().unwrap().extend_from_slice(dedup_keys);
                 Ok(())
             }
+            async fn delete_permanently(&self, _dedup_keys: &[String]) -> Result<(), ReclaimError> {
+                Ok(())
+            }
             async fn is_trash_empty(&self) -> Result<bool, ReclaimError> {
                 Ok(true)
             }
@@ -2123,5 +2204,59 @@ mod tests {
         assert_eq!(cloud.restored_albums.load(Ordering::Relaxed), 12);
         assert_eq!(cloud.restored_ts.load(Ordering::Relaxed), 12);
         assert!(!tmp.path().join(&job.id).exists());
+    }
+
+    #[tokio::test]
+    async fn test_reclaim_auto_empty_trash_hands_free() {
+        let db = Database::open_in_memory().unwrap();
+        db.upsert_account("op@gmail.com", Some(true), Some(true), true)
+            .unwrap();
+        db.upsert_media_items(
+            "op@gmail.com",
+            &[MediaItem {
+                media_key: "mk_auto".into(),
+                dedup_key: Some("dk_auto".into()),
+                timestamp: Some(1_700_000_000_000),
+                ..Default::default()
+            }],
+        )
+        .unwrap();
+        db.update_media_enrichment(
+            "mk_auto",
+            Some("auto.jpg"),
+            Some(13),
+            Some(true),
+            Some(13),
+            Some(true),
+        )
+        .unwrap();
+        let job = create_job_from_space_consuming(&db, "op@gmail.com", None).unwrap();
+        let tmp = tempfile::tempdir().unwrap();
+        let cloud = MockCloud {
+            trashed: Mutex::new(Vec::new()),
+            permanently_deleted: Mutex::new(Vec::new()),
+            restored_albums: Mutex::new(Vec::new()),
+            restored_favorites: Mutex::new(Vec::new()),
+            restored_archived: Mutex::new(Vec::new()),
+            restored_descriptions: Mutex::new(Vec::new()),
+            restored_timestamps: Mutex::new(Vec::new()),
+            trash_empty: AtomicBool::new(false),
+        };
+        let pause = Arc::new(AtomicBool::new(false));
+        let stop = Arc::new(AtomicBool::new(false));
+
+        let s1 = run_reclaim_stage_to_trash(&db, &cloud, None, tmp.path(), &job.id, pause.clone(), stop.clone(), 7, 2, None)
+            .await
+            .unwrap();
+        assert_eq!(s1.status, "await_trash_purge");
+        let purged = purge_job_items_from_trash(&db, &cloud, &job.id, None).await.unwrap();
+        assert_eq!(purged, 1);
+        assert_eq!(*cloud.permanently_deleted.lock().unwrap(), vec!["dk_auto".to_string()]);
+
+        let s2 = run_reclaim_finalize(&db, &cloud, &MockUploadEngine, &job.id, true, &UploadOptions::default(), pause, stop, 2, None)
+            .await
+            .unwrap();
+        assert_eq!(s2.status, "done");
+        assert_eq!(s2.completed_items, 1);
     }
 }

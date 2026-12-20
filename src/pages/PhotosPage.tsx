@@ -13,6 +13,7 @@ import {
   Heart,
   Image as ImageIcon,
   Loader2,
+  Lock,
   Maximize2,
   RotateCcw,
   Search,
@@ -347,7 +348,7 @@ export function PhotosPage({
   const [containerWidth, setContainerWidth] = useState(960);
   const [menu, setMenu] = useState<ContextMenuState | null>(null);
   const [confirmAction, setConfirmAction] = useState<{
-    kind: "trash" | "reclaim" | "remove_from_album";
+    kind: "trash" | "reclaim" | "remove_from_album" | "lock";
     targets: PhotoRecord[];
   } | null>(null);
 
@@ -813,6 +814,21 @@ export function PhotosPage({
     onChanged();
   };
 
+  const handleLockTargets = async (targets: PhotoRecord[]) => {
+    const dks = targets.map((t) => t.dedupKey).filter(Boolean);
+    const mks = targets.map((t) => t.mediaKey);
+    if (dks.length === 0) return;
+    try {
+      await bridge.moveToLockedFolder(dks, mks);
+      onToast?.(t("photos.lockedToast", { count: mks.length }));
+      setSelected(new Set());
+      loadPage(0, false);
+      onChanged();
+    } catch (e) {
+      onToast?.(String(e));
+    }
+  };
+
   const handleReclaimTargets = async (targets: PhotoRecord[]) => {
     const mks = targets.map((t) => t.mediaKey);
     await bridge.startReclaim(mks.length > 0 ? mks : undefined);
@@ -934,6 +950,12 @@ export function PhotosPage({
           label: t("photos.reclaimStorage"),
           icon: <Sparkles className="h-3.5 w-3.5 text-emerald-400" />,
           onSelect: () => setConfirmAction({ kind: "reclaim", targets }),
+        },
+        {
+          id: "lock",
+          label: t("photos.moveToLocked"),
+          icon: <Lock className="h-3.5 w-3.5 text-amber-400" />,
+          onSelect: () => setConfirmAction({ kind: "lock", targets }),
         },
         { id: "sep-danger", separator: true },
         {
@@ -1298,6 +1320,13 @@ export function PhotosPage({
             </button>
             <button
               disabled={batchBusy}
+              onClick={() => setConfirmAction({ kind: "lock", targets: selectedItems })}
+              className="flex items-center gap-1.5 rounded-lg border border-amber-500/40 bg-amber-500/15 px-2.5 py-1 font-medium text-amber-200 hover:bg-amber-500/25 disabled:opacity-50 cursor-pointer"
+            >
+              <Lock className="h-3.5 w-3.5" /> {t("photos.moveToLocked")}
+            </button>
+            <button
+              disabled={batchBusy}
               onClick={() => setConfirmAction({ kind: "trash", targets: selectedItems })}
               className="flex items-center gap-1.5 rounded-lg border border-rose-500/40 bg-rose-500/15 px-2.5 py-1 font-medium text-rose-200 hover:bg-rose-500/25 disabled:opacity-50 cursor-pointer"
             >
@@ -1497,6 +1526,21 @@ export function PhotosPage({
           const targets = confirmAction?.targets || [];
           setConfirmAction(null);
           await handleTrashTargets(targets);
+        }}
+      />
+
+      <ConfirmDialog
+        open={confirmAction?.kind === "lock"}
+        title={t("photos.confirmLockTitle", { count: confirmAction?.targets.length || 0 })}
+        description={t("photos.confirmLockDesc")}
+        confirmLabel={t("photos.confirmLockBtn")}
+        cancelLabel={t("common.no")}
+        danger={false}
+        onCancel={() => setConfirmAction(null)}
+        onConfirm={async () => {
+          const targets = confirmAction?.targets || [];
+          setConfirmAction(null);
+          await handleLockTargets(targets);
         }}
       />
 

@@ -113,6 +113,13 @@ pub fn build_router(state: Arc<AppState>, dist_dir: Option<PathBuf>) -> Router {
         .route("/albums", get(api_list_albums))
         .route("/albums/create", post(api_create_album))
         .route("/albums/delete", post(api_delete_album))
+        .route("/trash", get(api_list_trash_items))
+        .route("/trash/restore", post(api_restore_trash_items))
+        .route("/trash/delete", post(api_delete_trash_permanently))
+        .route("/trash/empty", post(api_empty_trash))
+        .route("/locked", get(api_list_locked_folder_items))
+        .route("/locked/move", post(api_move_to_locked_folder))
+        .route("/locked/remove", post(api_remove_from_locked_folder))
         .route("/diagnostics/error", post(api_report_error))
         .route("/upload", post(api_upload_paths))
         .route("/queue", get(api_get_queue))
@@ -907,6 +914,218 @@ async fn api_delete_album(
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
+struct PageIdQuery {
+    page_id: Option<String>,
+}
+
+async fn api_list_trash_items(
+    State(state): State<Arc<AppState>>,
+    Query(q): Query<PageIdQuery>,
+) -> impl IntoResponse {
+    let email = match state.active_email() {
+        Ok(e) => e,
+        Err(e) => return bad_req(e).into_response(),
+    };
+    let pid = q.page_id.filter(|s| !s.trim().is_empty());
+    match state
+        .rpc_with_refresh(&email, move |rpc| {
+            let p = pid.clone();
+            async move { rpc.get_trash_items(p.as_deref()).await }
+        })
+        .await
+    {
+        Ok(page) => {
+            state.register_ephemeral_thumbs(&email, &page.items).await;
+            Json(page).into_response()
+        }
+        Err(e) => internal_err(e).into_response(),
+    }
+}
+
+async fn api_restore_trash_items(
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<KeysReq>,
+) -> impl IntoResponse {
+    let email = match state.active_email() {
+        Ok(e) => e,
+        Err(e) => return bad_req(e).into_response(),
+    };
+    let count = req.dedup_keys.len();
+    let dks = req.dedup_keys;
+    match state
+        .rpc_with_refresh(&email, move |rpc| {
+            let d = dks.clone();
+            async move { rpc.restore_from_trash(&d).await }
+        })
+        .await
+    {
+        Ok(()) => {
+            let st = state.clone();
+            tokio::spawn(async move {
+                let _ = st.smart_resync_library(0, false).await;
+            });
+            Json(json!({ "ok": true, "count": count })).into_response()
+        }
+        Err(e) => internal_err(e).into_response(),
+    }
+}
+
+async fn api_delete_trash_permanently(
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<KeysReq>,
+) -> impl IntoResponse {
+    let email = match state.active_email() {
+        Ok(e) => e,
+        Err(e) => return bad_req(e).into_response(),
+    };
+    let count = req.dedup_keys.len();
+    let dks = req.dedup_keys;
+    match state
+        .rpc_with_refresh(&email, move |rpc| {
+            let d = dks.clone();
+            async move { rpc.delete_permanently_from_trash(&d).await }
+        })
+        .await
+    {
+        Ok(()) => Json(json!({ "ok": true, "count": count })).into_response(),
+        Err(e) => internal_err(e).into_response(),
+    }
+}
+
+async fn api_empty_trash(State(state): State<Arc<AppState>>) -> impl IntoResponse {
+    let email = match state.active_email() {
+        Ok(e) => e,
+        Err(e) => return bad_req(e).into_response(),
+    };
+    let mut page_id: Option<String> = None;
+    let mut visited = std::collections::HashSet::<String>::new();
+    let mut all_dks: Vec<String> = Vec::new();
+    for _ in 0..200 {
+        if let Some(ref pid) = page_id {
+            if !visited.insert(pid.clone()) {
+                break;
+            }
+        }
+        let pid_req = page_id.clone();
+        match state
+            .rpc_with_refresh(&email, move |rpc| {
+                let p = pid_req.clone();
+                async move { rpc.get_trash_items(p.as_deref()).await }
+            })
+            .await
+        {
+            Ok(page) => {
+                for it in page.items {
+                    if let Some(dk) = it.dedup_key.filter(|s| !s.is_empty()) {
+                        all_dks.push(dk);
+                    }
+                }
+                page_id = page.next_page_id.filter(|s| !s.is_empty());
+                if page_id.is_none() {
+                    break;
+                }
+            }
+            Err(e) => return internal_err(e).into_response(),
+        }
+    }
+    if all_dks.is_empty() {
+        return Json(json!({ "ok": true, "count": 0 })).into_response();
+    }
+    let total = all_dks.len();
+    match state
+        .rpc_with_refresh(&email, move |rpc| {
+            let d = all_dks.clone();
+            async move { rpc.delete_permanently_from_trash(&d).await }
+        })
+        .await
+    {
+        Ok(()) => Json(json!({ "ok": true, "count": total })).into_response(),
+        Err(e) => internal_err(e).into_response(),
+    }
+}
+
+async fn api_list_locked_folder_items(
+    State(state): State<Arc<AppState>>,
+    Query(q): Query<PageIdQuery>,
+) -> impl IntoResponse {
+    let email = match state.active_email() {
+        Ok(e) => e,
+        Err(e) => return bad_req(e).into_response(),
+    };
+    let pid = q.page_id.filter(|s| !s.trim().is_empty());
+    match state
+        .rpc_with_refresh(&email, move |rpc| {
+            let p = pid.clone();
+            async move { rpc.get_locked_folder_items(p.as_deref()).await }
+        })
+        .await
+    {
+        Ok(page) => {
+            state.register_ephemeral_thumbs(&email, &page.items).await;
+            Json(page).into_response()
+        }
+        Err(e) => internal_err(e).into_response(),
+    }
+}
+
+async fn api_move_to_locked_folder(
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<KeysReq>,
+) -> impl IntoResponse {
+    let email = match state.active_email() {
+        Ok(e) => e,
+        Err(e) => return bad_req(e).into_response(),
+    };
+    let count = req.dedup_keys.len();
+    let dks = req.dedup_keys;
+    match state
+        .rpc_with_refresh(&email, move |rpc| {
+            let d = dks.clone();
+            async move { rpc.move_to_locked_folder(&d).await }
+        })
+        .await
+    {
+        Ok(()) => {
+            if let Some(mks) = req.media_keys {
+                let _ = state.db.delete_media_by_keys(&mks);
+                state.invalidate_photo_details(&mks).await;
+            }
+            Json(json!({ "ok": true, "count": count })).into_response()
+        }
+        Err(e) => internal_err(e).into_response(),
+    }
+}
+
+async fn api_remove_from_locked_folder(
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<KeysReq>,
+) -> impl IntoResponse {
+    let email = match state.active_email() {
+        Ok(e) => e,
+        Err(e) => return bad_req(e).into_response(),
+    };
+    let count = req.dedup_keys.len();
+    let dks = req.dedup_keys;
+    match state
+        .rpc_with_refresh(&email, move |rpc| {
+            let d = dks.clone();
+            async move { rpc.remove_from_locked_folder(&d).await }
+        })
+        .await
+    {
+        Ok(()) => {
+            let st = state.clone();
+            tokio::spawn(async move {
+                let _ = st.smart_resync_library(0, false).await;
+            });
+            Json(json!({ "ok": true, "count": count })).into_response()
+        }
+        Err(e) => internal_err(e).into_response(),
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
 struct RemoveFromAlbumReq {
     album_key: String,
     media_keys: Vec<String>,
@@ -1085,7 +1304,7 @@ async fn api_reclaim_start(
     let jid = job.id.clone();
     let total_items = job.total_items;
     tokio::spawn(async move {
-        let cloud = LiveReclaimCloudClient::new(st.clone(), email);
+        let cloud = LiveReclaimCloudClient::new(st.clone(), email.clone());
         let settings = st.settings();
         let et = st.exiftool_path();
         let tz = settings.default_timezone_offset_hours;
@@ -1104,11 +1323,68 @@ async fn api_reclaim_start(
             st.reclaim_stop.clone(),
             tz,
             concurrency,
-            Some(cb),
+            Some(cb.clone()),
         )
         .await
         {
-            Ok(_) => {
+            Ok(job_after) => {
+                if job_after.status == "await_trash_purge"
+                    && settings.reclaim_auto_empty_trash
+                    && !st.reclaim_stop.load(Ordering::Relaxed)
+                    && !st.reclaim_pause.load(Ordering::Relaxed)
+                {
+                    match reclaimer::purge_job_items_from_trash(
+                        &st.db,
+                        &cloud,
+                        &jid,
+                        Some(cb.clone()),
+                    )
+                    .await
+                    {
+                        Ok(_) => {
+                            let mut opts = settings.to_upload_options(Some(email), None);
+                            opts.use_quota = false;
+                            opts.saver = false;
+                            opts.recursive = false;
+                            opts.delete_from_host = false;
+                            if let Err(e) = reclaimer::run_reclaim_finalize(
+                                &st.db,
+                                &cloud,
+                                st.uploader.as_ref(),
+                                &jid,
+                                true,
+                                &opts,
+                                st.reclaim_pause.clone(),
+                                st.reclaim_stop.clone(),
+                                concurrency,
+                                Some(cb),
+                            )
+                            .await
+                            {
+                                let msg = e.to_string();
+                                let _ = st.db.update_reclaim_job_status(&jid, "failed");
+                                let _ = crate::diagnostics::append_error_log(
+                                    &st.paths.logs_dir,
+                                    "reclaimer",
+                                    &msg,
+                                    None,
+                                    Some(&format!("job_id={jid}")),
+                                );
+                                st.emit("reclaim:updated", json!({ "jobId": jid, "ok": false, "error": msg }));
+                                return;
+                            }
+                        }
+                        Err(e) => {
+                            let _ = crate::diagnostics::append_error_log(
+                                &st.paths.logs_dir,
+                                "reclaimer:auto_empty_trash",
+                                &e.to_string(),
+                                None,
+                                Some(&format!("job_id={jid}")),
+                            );
+                        }
+                    }
+                }
                 st.emit("reclaim:updated", json!({ "jobId": jid, "ok": true }));
             }
             Err(e) => {
@@ -1172,6 +1448,12 @@ async fn api_reclaim_resume(
     }
     state.reclaim_pause.store(false, Ordering::Relaxed);
     state.reclaim_stop.store(false, Ordering::Relaxed);
+    let items = state.db.list_reclaim_items(&req.job_id).unwrap_or_default();
+    let is_phase2 = reclaimer::should_resume_phase2(&items);
+    let next_status = if is_phase2 { "reuploading" } else { "running" };
+    let _ = state.db.update_reclaim_job_status(&req.job_id, next_status);
+    state.emit("reclaim:updated", json!({ "jobId": req.job_id, "status": next_status }));
+    let total_items = items.len() as i64;
     let st = state.clone();
     let jid = req.job_id.clone();
     tokio::spawn(async move {
@@ -1180,13 +1462,11 @@ async fn api_reclaim_resume(
         let settings = st.settings();
         let tz = settings.default_timezone_offset_hours;
         let concurrency = settings.reclaim_threads.clamp(1, 16) as usize;
-        let items = st.db.list_reclaim_items(&jid).unwrap_or_default();
-        let total_items = items.len() as i64;
         let st_cb = st.clone();
         let cb: ReclaimProgressCallback = Arc::new(move |ev| {
             st_cb.emit("reclaim:progress", serde_json::to_value(&ev).unwrap_or(json!({})));
         });
-        let res = if reclaimer::should_resume_phase2(&items) {
+        let res = if is_phase2 {
             let mut opts = settings.to_upload_options(Some(email), None);
             opts.use_quota = false;
             opts.saver = false;
@@ -1206,7 +1486,7 @@ async fn api_reclaim_resume(
             )
             .await
         } else {
-            reclaimer::run_reclaim_stage_to_trash(
+            let stage_res = reclaimer::run_reclaim_stage_to_trash(
                 &st.db,
                 &cloud,
                 et.as_deref(),
@@ -1216,9 +1496,58 @@ async fn api_reclaim_resume(
                 st.reclaim_stop.clone(),
                 tz,
                 concurrency,
-                Some(cb),
+                Some(cb.clone()),
             )
-            .await
+            .await;
+            match stage_res {
+                Ok(job_after)
+                    if job_after.status == "await_trash_purge"
+                        && settings.reclaim_auto_empty_trash
+                        && !st.reclaim_stop.load(Ordering::Relaxed)
+                        && !st.reclaim_pause.load(Ordering::Relaxed) =>
+                {
+                    match reclaimer::purge_job_items_from_trash(
+                        &st.db,
+                        &cloud,
+                        &jid,
+                        Some(cb.clone()),
+                    )
+                    .await
+                    {
+                        Ok(_) => {
+                            let mut opts = settings.to_upload_options(Some(email), None);
+                            opts.use_quota = false;
+                            opts.saver = false;
+                            opts.recursive = false;
+                            opts.delete_from_host = false;
+                            reclaimer::run_reclaim_finalize(
+                                &st.db,
+                                &cloud,
+                                st.uploader.as_ref(),
+                                &jid,
+                                true,
+                                &opts,
+                                st.reclaim_pause.clone(),
+                                st.reclaim_stop.clone(),
+                                concurrency,
+                                Some(cb),
+                            )
+                            .await
+                        }
+                        Err(e) => {
+                            let _ = crate::diagnostics::append_error_log(
+                                &st.paths.logs_dir,
+                                "reclaimer:auto_empty_trash",
+                                &e.to_string(),
+                                None,
+                                Some(&format!("job_id={jid}")),
+                            );
+                            Ok(job_after)
+                        }
+                    }
+                }
+                other => other,
+            }
         };
         match res {
             Ok(_) => {

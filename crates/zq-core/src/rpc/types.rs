@@ -150,6 +150,13 @@ pub struct TrashPage {
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
+pub struct LockedFolderPage {
+    pub items: Vec<MediaItem>,
+    pub next_page_id: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
 pub struct RemoteMatch {
     pub hash: String,
     pub media_key: Option<String>,

@@ -5,6 +5,7 @@ import type {
   AppSettings,
   CacheStats,
   ErrorReportResult,
+  LockedFolderPageResult,
   PhotoFilter,
   PhotoQueryResult,
   QuotaDetails,
@@ -17,6 +18,7 @@ import type {
   TakeoutReport,
   TakeoutRunRecord,
   ToolsStatus,
+  TrashPageResult,
   UpdateInfo,
   UploadQueueSnapshot,
   UploadSummary,
@@ -515,6 +517,60 @@ export const bridge = {
     isTauri()
       ? tauriInvoke("download_and_install_update", { assetUrl, assetName })
       : Promise.reject(new Error("In-app installer is only available in the Desktop app.")),
+
+  openLockedFolderWindow: async (): Promise<void> => {
+    if (isTauri()) {
+      return tauriInvoke("open_locked_folder_window");
+    }
+    window.open("https://photos.google.com/lockedfolder", "_blank", "noopener,noreferrer");
+  },
+
+  listTrashItems: (pageId?: string | null): Promise<TrashPageResult> =>
+    isTauri()
+      ? tauriInvoke("list_trash_items", { pageId: pageId || null })
+      : apiFetch(`/api/trash${pageId ? `?pageId=${encodeURIComponent(pageId)}` : ""}`),
+
+  restoreTrashItems: (dedupKeys: string[]): Promise<number> =>
+    isTauri()
+      ? tauriInvoke("restore_trash_items", { dedupKeys })
+      : apiFetch<{ count: number }>("/api/trash/restore", {
+          method: "POST",
+          body: JSON.stringify({ dedupKeys }),
+        }).then((r) => r.count),
+
+  deleteTrashPermanently: (dedupKeys: string[]): Promise<number> =>
+    isTauri()
+      ? tauriInvoke("delete_trash_permanently", { dedupKeys })
+      : apiFetch<{ count: number }>("/api/trash/delete", {
+          method: "POST",
+          body: JSON.stringify({ dedupKeys }),
+        }).then((r) => r.count),
+
+  emptyTrash: (): Promise<number> =>
+    isTauri()
+      ? tauriInvoke("empty_trash")
+      : apiFetch<{ count: number }>("/api/trash/empty", { method: "POST" }).then((r) => r.count),
+
+  listLockedFolderItems: (pageId?: string | null): Promise<LockedFolderPageResult> =>
+    isTauri()
+      ? tauriInvoke("list_locked_folder_items", { pageId: pageId || null })
+      : apiFetch(`/api/locked${pageId ? `?pageId=${encodeURIComponent(pageId)}` : ""}`),
+
+  moveToLockedFolder: (dedupKeys: string[], mediaKeys?: string[]): Promise<number> =>
+    isTauri()
+      ? tauriInvoke("move_to_locked_folder", { dedupKeys, mediaKeys })
+      : apiFetch<{ count: number }>("/api/locked/move", {
+          method: "POST",
+          body: JSON.stringify({ dedupKeys, mediaKeys }),
+        }).then((r) => r.count),
+
+  removeFromLockedFolder: (dedupKeys: string[]): Promise<number> =>
+    isTauri()
+      ? tauriInvoke("remove_from_locked_folder", { dedupKeys })
+      : apiFetch<{ count: number }>("/api/locked/remove", {
+          method: "POST",
+          body: JSON.stringify({ dedupKeys }),
+        }).then((r) => r.count),
 
   subscribeEvents: async (onEvent: (kind: string, payload: unknown) => void): Promise<() => void> => {
     if (isTauri()) {

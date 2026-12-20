@@ -87,6 +87,18 @@ pub(crate) fn build_batch_media_info_payload(media_keys: &[String]) -> Value {
     ]]]])
 }
 
+pub(crate) fn build_permanent_delete_payload(dedup_keys: &[String]) -> Value {
+    json!([null, 2, dedup_keys, 2])
+}
+
+pub(crate) fn build_move_to_locked_payload(dedup_keys: &[String]) -> Value {
+    json!([dedup_keys, []])
+}
+
+pub(crate) fn build_remove_from_locked_payload(dedup_keys: &[String]) -> Value {
+    json!([dedup_keys])
+}
+
 impl GooglePhotosRpcClient {
     pub fn new(cookie_header: String, wiz: WizSession, proxy_url: Option<&str>) -> Result<Self, RpcError> {
         let mut builder = reqwest::Client::builder()
@@ -695,6 +707,45 @@ impl GooglePhotosRpcClient {
         Ok(())
     }
 
+    pub async fn delete_permanently_from_trash(&self, dedup_keys: &[String]) -> Result<(), RpcError> {
+        if dedup_keys.is_empty() {
+            return Ok(());
+        }
+        for chunk in dedup_keys.chunks(250) {
+            let chunk_vec = chunk.to_vec();
+            self.call_rpc("XwAOJf", build_permanent_delete_payload(&chunk_vec)).await?;
+        }
+        Ok(())
+    }
+
+    pub async fn get_locked_folder_items(&self, page_id: Option<&str>) -> Result<LockedFolderPage, RpcError> {
+        let payload = json!([page_id]);
+        let val = self.call_rpc("nMFwOc", payload).await?;
+        Ok(parser::parse_locked_folder_page(&val))
+    }
+
+    pub async fn move_to_locked_folder(&self, dedup_keys: &[String]) -> Result<(), RpcError> {
+        if dedup_keys.is_empty() {
+            return Ok(());
+        }
+        for chunk in dedup_keys.chunks(100) {
+            let chunk_vec = chunk.to_vec();
+            self.call_rpc("StLnCe", build_move_to_locked_payload(&chunk_vec)).await?;
+        }
+        Ok(())
+    }
+
+    pub async fn remove_from_locked_folder(&self, dedup_keys: &[String]) -> Result<(), RpcError> {
+        if dedup_keys.is_empty() {
+            return Ok(());
+        }
+        for chunk in dedup_keys.chunks(100) {
+            let chunk_vec = chunk.to_vec();
+            self.call_rpc("Pp2Xxe", build_remove_from_locked_payload(&chunk_vec)).await?;
+        }
+        Ok(())
+    }
+
     pub async fn set_items_timestamp(&self, items: &[(String, i64, i64)]) -> Result<(), RpcError> {
         if items.is_empty() {
             return Ok(());
@@ -1283,6 +1334,23 @@ mod tests {
             array_indices,
             vec![24, 35],
             "EWgK9e field mask must place empty arrays strictly at indices 24 and 35"
+        );
+    }
+
+    #[test]
+    fn test_trash_and_locked_payload_shapes() {
+        let keys = vec!["dk1".to_string(), "dk2".to_string()];
+        assert_eq!(
+            build_permanent_delete_payload(&keys),
+            json!([null, 2, ["dk1", "dk2"], 2])
+        );
+        assert_eq!(
+            build_move_to_locked_payload(&keys),
+            json!([["dk1", "dk2"], []])
+        );
+        assert_eq!(
+            build_remove_from_locked_payload(&keys),
+            json!([["dk1", "dk2"]])
         );
     }
 }

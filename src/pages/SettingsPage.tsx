@@ -85,6 +85,7 @@ export function SettingsPage({
   const [clearScopeConfirm, setClearScopeConfirm] = useState<"all" | "thumbs" | "media" | "metadata" | null>(null);
   const [savedMsg, setSavedMsg] = useState("");
   const [confirmDeleteHost, setConfirmDeleteHost] = useState(false);
+  const [confirmAutoEmptyTrash, setConfirmAutoEmptyTrash] = useState(false);
 
   const patchForm = (next: AppSettings) => {
     setDirty(true);
@@ -381,6 +382,15 @@ export function SettingsPage({
             hint={t("settings.autoStartHint")}
             checked={form.autoStartEnabled}
             onChange={(v) => patchForm({ ...form, autoStartEnabled: v })}
+          />
+          <ToggleRow
+            label={t("settings.reclaimAutoEmptyTrash")}
+            hint={t("settings.reclaimAutoEmptyTrashHint")}
+            checked={Boolean(form.reclaimAutoEmptyTrash)}
+            onChange={(v) => {
+              if (v) setConfirmAutoEmptyTrash(true);
+              else patchForm({ ...form, reclaimAutoEmptyTrash: false });
+            }}
           />
         </div>
 
@@ -837,6 +847,20 @@ export function SettingsPage({
         onConfirm={() => {
           setConfirmDeleteHost(false);
           patchForm({ ...form, deleteFromHost: true });
+        }}
+      />
+
+      <ConfirmDialog
+        open={confirmAutoEmptyTrash}
+        title={t("settings.confirmAutoEmptyTrashTitle")}
+        description={t("settings.confirmAutoEmptyTrashDesc")}
+        confirmLabel={t("settings.confirmAutoEmptyTrashBtn")}
+        cancelLabel={t("common.no")}
+        danger
+        onCancel={() => setConfirmAutoEmptyTrash(false)}
+        onConfirm={() => {
+          setConfirmAutoEmptyTrash(false);
+          patchForm({ ...form, reclaimAutoEmptyTrash: true });
         }}
       />
 
