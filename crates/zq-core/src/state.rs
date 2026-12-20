@@ -59,38 +59,54 @@ fn recompute_queue_stats(snap: &mut UploadQueueSnapshot) {
     snap.failed = snap.items.iter().filter(|i| i.status == "failed").count();
 }
 
-fn load_cookie_header_into_jar(jar: &Jar, cookie_header: &str, url_str: &str) {
+fn is_host_only_cookie(name: &str) -> bool {
+    matches!(name, "OSID" | "__Secure-OSID" | "COMPASS" | "LSID" | "ACCOUNT_CHOOSER")
+        || name.starts_with("__Host-")
+}
+
+fn load_cookies_scoped(jar: &Jar, cookie_header: &str, url_str: &str, shared_domain: bool, host_only: bool) {
     let Ok(url) = reqwest::Url::parse(url_str) else {
         return;
     };
-    let domain_attr = match url.host_str() {
-        Some("www.google.com") | Some("google.com") => "; Domain=.google.com; Path=/; Secure",
-        _ => "; Path=/; Secure",
-    };
     for pair in cookie_header.split(';') {
         let trimmed = pair.trim();
-        if trimmed.is_empty() || !trimmed.contains('=') {
+        let Some((name, _)) = trimmed.split_once('=') else {
             continue;
-        }
-        // __Host- cookies must NOT have a Domain attribute per RFC 6265bis
-        if trimmed.starts_with("__Host-") {
+        };
+        let is_ho = is_host_only_cookie(name.trim());
+        if is_ho && host_only {
             jar.add_cookie_str(&format!("{trimmed}; Path=/; Secure"), &url);
-        } else {
-            jar.add_cookie_str(&format!("{trimmed}{domain_attr}"), &url);
+        } else if !is_ho && shared_domain {
+            jar.add_cookie_str(&format!("{trimmed}; Domain=.google.com; Path=/; Secure"), &url);
         }
     }
 }
 
-fn build_jar_client_from_session(session: &StoredWebSession, proxy: Option<&str>) -> reqwest::Client {
+fn build_jar_from_session(session: &StoredWebSession) -> Arc<Jar> {
     let jar = Arc::new(Jar::default());
-    load_cookie_header_into_jar(&jar, &session.cookie_header, "https://www.google.com/");
-    load_cookie_header_into_jar(&jar, &session.cookie_header, "https://photos.google.com/");
+    // 1. Shared `.google.com` cookies only (NEVER put host-only OSID/LSID/__Host-* on .google.com!)
+    load_cookies_scoped(&jar, &session.cookie_header, "https://www.google.com/", true, false);
+    // 2. Host-only cookies scoped strictly to their exact origin
+    load_cookies_scoped(&jar, &session.cookie_header, "https://photos.google.com/", false, true);
     if let Some(ref acc) = session.accounts_cookie_header {
-        load_cookie_header_into_jar(&jar, acc, "https://accounts.google.com/");
+        load_cookies_scoped(&jar, acc, "https://www.google.com/", true, false);
+        load_cookies_scoped(&jar, acc, "https://accounts.google.com/", false, true);
     }
     if let Some(ref fife) = session.fife_cookie_header {
-        load_cookie_header_into_jar(&jar, fife, "https://photos.fife.usercontent.google.com/");
+        load_cookies_scoped(&jar, fife, "https://www.google.com/", true, false);
+        load_cookies_scoped(
+            &jar,
+            fife,
+            "https://photos.fife.usercontent.google.com/",
+            false,
+            true,
+        );
     }
+    jar
+}
+
+fn build_jar_client_from_session(session: &StoredWebSession, proxy: Option<&str>) -> reqwest::Client {
+    let jar = build_jar_from_session(session);
     let mut builder = reqwest::Client::builder()
         .cookie_provider(jar)
         .redirect(reqwest::redirect::Policy::limited(10))
@@ -1072,4 +1088,59 @@ async fn run_queue_worker(state: Arc<AppState>) {
         state.emit_queue();
     }
     state.queue_running.store(false, Ordering::SeqCst);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use reqwest::cookie::CookieStore;
+
+    #[test]
+    fn test_jar_isolates_host_only_osid_cookies() {
+        let session = StoredWebSession {
+            cookie_header: "SID=shared_sid; OSID=photos_osid; __Secure-OSID=photos_sec_osid; COMPASS=p_comp".to_string(),
+            wiz: crate::rpc::types::WizSession {
+                at: "at".into(),
+                f_sid: "fsid".into(),
+                bl: "bl".into(),
+                path: "/_/PhotosUi/".into(),
+                account: "op@gmail.com".into(),
+                rapt: None,
+            },
+            accounts_cookie_header: Some("SID=shared_sid; LSID=acc_lsid; __Host-1PLSID=acc_h1".to_string()),
+            fife_cookie_header: Some("SID=shared_sid; OSID=fife_osid; __Secure-OSID=fife_sec_osid".to_string()),
+        };
+        let jar = build_jar_from_session(&session);
+
+        let fife_hdr = jar
+            .cookies(&reqwest::Url::parse("https://photos.fife.usercontent.google.com/pw/abc").unwrap())
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .to_string();
+        assert!(fife_hdr.contains("OSID=fife_osid"), "fife_hdr={fife_hdr}");
+        assert!(fife_hdr.contains("__Secure-OSID=fife_sec_osid"), "fife_hdr={fife_hdr}");
+        assert!(!fife_hdr.contains("photos_osid"), "leaked photos OSID into fife: {fife_hdr}");
+        assert!(!fife_hdr.contains("photos_sec_osid"), "leaked photos __Secure-OSID into fife: {fife_hdr}");
+        assert!(fife_hdr.contains("SID=shared_sid"), "missing shared SID: {fife_hdr}");
+
+        let photos_hdr = jar
+            .cookies(&reqwest::Url::parse("https://photos.google.com/").unwrap())
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .to_string();
+        assert!(photos_hdr.contains("OSID=photos_osid"), "photos_hdr={photos_hdr}");
+        assert!(photos_hdr.contains("__Secure-OSID=photos_sec_osid"), "photos_hdr={photos_hdr}");
+        assert!(!photos_hdr.contains("fife_osid"), "leaked fife OSID into photos: {photos_hdr}");
+
+        let acc_hdr = jar
+            .cookies(&reqwest::Url::parse("https://accounts.google.com/ServiceLogin").unwrap())
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .to_string();
+        assert!(acc_hdr.contains("LSID=acc_lsid"), "acc_hdr={acc_hdr}");
+        assert!(acc_hdr.contains("__Host-1PLSID=acc_h1"), "acc_hdr={acc_hdr}");
+    }
 }

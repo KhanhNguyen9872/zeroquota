@@ -351,11 +351,11 @@ export function AccountsPage({ accounts, onChanged }: AccountsPageProps) {
       {/* Add Account Modal (3 options: OAuth / JSON File / Paste JSON) */}
       {addOpen && (
         <div
-          className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 p-4 backdrop-blur-sm"
+          className="zq-animate-fade fixed inset-0 z-50 flex items-center justify-center bg-black/75 p-4 backdrop-blur-sm"
           onClick={() => setAddOpen(false)}
         >
           <div
-            className="w-full max-w-lg rounded-2xl border border-zinc-800 bg-zinc-950 p-5 shadow-2xl space-y-4"
+            className="zq-animate-scale w-full max-w-lg rounded-2xl border border-zinc-800 bg-zinc-950 p-5 shadow-2xl space-y-4"
             onClick={(e) => e.stopPropagation()}
           >
             <div className="flex items-center justify-between">
@@ -480,11 +480,11 @@ export function AccountsPage({ accounts, onChanged }: AccountsPageProps) {
       {/* Export Account Modal (2 options: Copy Clipboard / Save JSON File) */}
       {exportOpen && (
         <div
-          className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 p-4 backdrop-blur-sm"
+          className="zq-animate-fade fixed inset-0 z-50 flex items-center justify-center bg-black/75 p-4 backdrop-blur-sm"
           onClick={() => setExportOpen(false)}
         >
           <div
-            className="w-full max-w-lg rounded-2xl border border-zinc-800 bg-zinc-950 p-5 shadow-2xl space-y-4"
+            className="zq-animate-scale w-full max-w-lg rounded-2xl border border-zinc-800 bg-zinc-950 p-5 shadow-2xl space-y-4"
             onClick={(e) => e.stopPropagation()}
           >
             <div className="flex items-center justify-between">

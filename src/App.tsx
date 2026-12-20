@@ -6,6 +6,7 @@ import type {
   AccountRecord,
   AppSettings,
   PageId,
+  QuotaDetails,
   StorageQuota,
   ToolsStatus,
 } from "./lib/types";
@@ -27,6 +28,7 @@ export function App() {
     totalAvailable: 0,
     usedByGphotos: 0,
   });
+  const [quotaDetails, setQuotaDetails] = useState<QuotaDetails | null>(null);
   const [settings, setSettings] = useState<AppSettings | null>(null);
   const [tools, setTools] = useState<ToolsStatus | null>(null);
   const [spaceCount, setSpaceCount] = useState(0);
@@ -61,6 +63,11 @@ export function App() {
       setSettings(s);
       setSpaceCount(pq.totalSpaceConsuming);
       setSpaceBytes(pq.bytesSpaceConsuming);
+      if (accs.some((a) => a.isActive)) {
+        bridge.getQuotaDetails(false).then(setQuotaDetails).catch(() => {});
+      } else {
+        setQuotaDetails(null);
+      }
     } catch {
       // Backend not ready yet
     }
@@ -224,6 +231,7 @@ export function App() {
         <TopBar
           activeAccount={activeAccount}
           quota={quota}
+          quotaDetails={quotaDetails}
           settings={settings}
           syncing={syncing}
           online={online}
@@ -234,7 +242,7 @@ export function App() {
         />
 
         {!online && (
-          <div className="flex items-center gap-2 border-b border-rose-500/30 bg-rose-500/10 px-4 sm:px-5 py-2 text-xs text-rose-200">
+          <div className="zq-animate-fade flex items-center gap-2 border-b border-rose-500/30 bg-rose-500/10 px-4 sm:px-5 py-2 text-xs text-rose-200">
             <WifiOff className="h-4 w-4 shrink-0 text-rose-400" />
             <span>
               <strong>Offline mode</strong> — browsing local cached library. Uploads &amp; sync resume automatically when reconnected.
@@ -243,7 +251,7 @@ export function App() {
         )}
 
         {spaceCount > 0 && !bannerDismissed && (
-          <div className="flex items-center justify-between gap-3 border-b border-amber-500/30 bg-amber-500/10 px-5 py-2 text-xs text-amber-200">
+          <div className="zq-animate-fade flex items-center justify-between gap-3 border-b border-amber-500/30 bg-amber-500/10 px-5 py-2 text-xs text-amber-200">
             <div className="flex items-center gap-2 min-w-0">
               <AlertTriangle className="h-4 w-4 shrink-0 text-amber-400" />
               <span className="truncate">
@@ -320,7 +328,7 @@ export function App() {
       )}
 
       {toast && (
-        <div className="fixed bottom-5 right-5 z-50 rounded-xl border border-emerald-500/40 bg-zinc-900 px-4 py-2.5 text-xs font-medium text-emerald-200 shadow-2xl">
+        <div className="zq-animate-toast fixed bottom-5 right-5 z-50 rounded-xl border border-emerald-500/40 bg-zinc-900 px-4 py-2.5 text-xs font-medium text-emerald-200 shadow-2xl">
           {toast}
         </div>
       )}
@@ -330,6 +338,7 @@ export function App() {
         spaceConsumingCount={spaceCount}
         spaceConsumingBytes={spaceBytes}
         onClose={() => setQuotaModalOpen(false)}
+        onLoaded={setQuotaDetails}
         onOpenReclaimer={() => setPage("reclaimer")}
       />
     </div>

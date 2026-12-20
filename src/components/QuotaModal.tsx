@@ -19,6 +19,7 @@ interface QuotaModalProps {
   spaceConsumingCount: number;
   spaceConsumingBytes: number;
   onClose: () => void;
+  onLoaded?: (d: QuotaDetails) => void;
   onOpenReclaimer: () => void;
 }
 
@@ -35,6 +36,7 @@ export function QuotaModal({
   spaceConsumingCount,
   spaceConsumingBytes,
   onClose,
+  onLoaded,
   onOpenReclaimer,
 }: QuotaModalProps) {
   const [details, setDetails] = useState<QuotaDetails | null>(null);
@@ -47,6 +49,7 @@ export function QuotaModal({
     try {
       const res = await bridge.getQuotaDetails(refresh);
       setDetails(res);
+      if (onLoaded) onLoaded(res);
     } catch (e) {
       setError(String(e));
     } finally {
@@ -64,11 +67,11 @@ export function QuotaModal({
 
   return (
     <div
-      className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 p-3 sm:p-6 backdrop-blur-sm"
+      className="zq-animate-fade fixed inset-0 z-50 flex items-center justify-center bg-black/75 p-3 sm:p-6 backdrop-blur-sm"
       onClick={onClose}
     >
       <div
-        className="flex max-h-[90vh] w-full max-w-2xl flex-col overflow-hidden rounded-2xl border border-zinc-800 bg-zinc-950 shadow-2xl"
+        className="zq-animate-scale flex max-h-[90vh] w-full max-w-2xl flex-col overflow-hidden rounded-2xl border border-zinc-800 bg-zinc-950 shadow-2xl"
         onClick={(e) => e.stopPropagation()}
       >
         <div className="flex items-center justify-between border-b border-zinc-800 px-5 py-4">
@@ -112,8 +115,20 @@ export function QuotaModal({
           )}
 
           {loading && !details ? (
-            <div className="py-12 text-center text-xs text-zinc-500">
-              Loading Google One storage breakdown...
+            <div className="space-y-4">
+              <div className="rounded-2xl border border-zinc-800 bg-zinc-900/40 p-4 space-y-3">
+                <div className="flex justify-between">
+                  <div className="h-7 w-40 rounded-lg zq-skeleton" />
+                  <div className="h-5 w-24 rounded-lg zq-skeleton" />
+                </div>
+                <div className="h-3 w-full rounded-full zq-skeleton" />
+              </div>
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                {[0, 1, 2, 3].map((i) => (
+                  <div key={i} className="h-16 rounded-xl border border-zinc-800 zq-skeleton" />
+                ))}
+              </div>
+              <div className="h-28 rounded-2xl border border-zinc-800 zq-skeleton" />
             </div>
           ) : details ? (
             <>

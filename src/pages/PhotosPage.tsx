@@ -5,6 +5,7 @@ import {
   Film,
   HardDrive,
   Heart,
+  Image as ImageIcon,
   Loader2,
   Search,
   Sparkles,
@@ -27,26 +28,44 @@ const PhotoTile = memo(function PhotoTile({
   onOpen: (p: PhotoRecord) => void;
   onToggleSelect: (mk: string) => void;
 }) {
+  const [loaded, setLoaded] = useState(false);
+  const [errored, setErrored] = useState(false);
+
+  useEffect(() => {
+    setLoaded(false);
+    setErrored(false);
+  }, [photo.mediaKey]);
+
   return (
     <div
       onClick={() => onOpen(photo)}
-      className={`group relative overflow-hidden rounded-xl border bg-zinc-900 cursor-pointer transition ${
+      className={`group relative overflow-hidden rounded-xl border bg-zinc-900 cursor-pointer transition-all duration-150 ${
         isSelected
           ? "border-emerald-400 ring-2 ring-emerald-500/40"
           : "border-zinc-800 hover:border-zinc-600"
       }`}
     >
-      {photo.thumbUrl ? (
-        <img
-          src={bridge.thumbProxyUrl(photo.mediaKey, 280, 280, true, false)}
-          alt={photo.filename}
-          loading="lazy"
-          decoding="async"
-          className="h-full w-full object-cover transition duration-200 group-hover:scale-[1.03]"
-        />
+      {photo.thumbUrl && !errored ? (
+        <>
+          {!loaded && <div className="absolute inset-0 zq-skeleton" />}
+          <img
+            src={bridge.thumbProxyUrl(photo.mediaKey, 280, 280, true, false)}
+            alt={photo.filename}
+            loading="lazy"
+            decoding="async"
+            onLoad={() => setLoaded(true)}
+            onError={() => setErrored(true)}
+            className={`h-full w-full object-cover transition-all duration-200 group-hover:scale-[1.03] ${
+              loaded ? "opacity-100" : "opacity-0"
+            }`}
+          />
+        </>
       ) : (
-        <div className="flex h-full items-center justify-center text-[11px] text-zinc-600 p-2 text-center truncate">
-          {photo.filename || "No preview"}
+        <div className="flex h-full flex-col items-center justify-center gap-1.5 text-zinc-600 p-2 text-center">
+          <ImageIcon className="h-5 w-5 opacity-60" />
+          <span className="max-w-full truncate text-[10px]">
+            {photo.filename || "No preview"}
+          </span>
         </div>
       )}
 
@@ -361,8 +380,20 @@ export function PhotosPage({ refreshSignal, onChanged }: PhotosPageProps) {
         className="flex-1 overflow-auto px-3 sm:px-5 py-3"
       >
         {loading && items.length === 0 ? (
-          <div className="flex h-64 items-center justify-center text-sm text-zinc-500">
-            Loading library cache...
+          <div className="space-y-3">
+            <div className="h-4 w-32 rounded zq-skeleton" />
+            <div
+              className="grid gap-2.5"
+              style={{ gridTemplateColumns: `repeat(${cols}, minmax(0, 1fr))` }}
+            >
+              {Array.from({ length: cols * 4 }).map((_, i) => (
+                <div
+                  key={i}
+                  className="rounded-xl border border-zinc-800/70 zq-skeleton"
+                  style={{ height: `${tileSize}px` }}
+                />
+              ))}
+            </div>
           </div>
         ) : items.length === 0 ? (
           <div className="flex h-64 flex-col items-center justify-center gap-2 text-center">

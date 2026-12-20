@@ -74,7 +74,7 @@ export function Lightbox({ photo, onClose, onTrash, onReclaim }: LightboxProps) 
 
   return (
     <div
-      className="fixed inset-0 z-50 flex flex-col lg:flex-row bg-black/92 backdrop-blur-sm"
+      className="zq-animate-fade fixed inset-0 z-50 flex flex-col lg:flex-row bg-black/92 backdrop-blur-sm"
       onClick={onClose}
     >
       {/* Media Viewport */}
