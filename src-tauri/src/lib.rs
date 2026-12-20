@@ -743,8 +743,10 @@ async fn start_reclaim(
     let total_items = job.total_items;
     tokio::spawn(async move {
         let cloud = LiveReclaimCloudClient::new(st.clone(), email);
+        let settings = st.settings();
         let et = st.exiftool_path();
-        let tz = st.settings().default_timezone_offset_hours;
+        let tz = settings.default_timezone_offset_hours;
+        let concurrency = settings.reclaim_threads.clamp(1, 16) as usize;
         let st_cb = st.clone();
         let cb: ReclaimProgressCallback = Arc::new(move |ev| {
             st_cb.emit("reclaim:progress", serde_json::to_value(&ev).unwrap_or(json!({})));
@@ -758,6 +760,7 @@ async fn start_reclaim(
             st.reclaim_pause.clone(),
             st.reclaim_stop.clone(),
             tz,
+            concurrency,
             Some(cb),
         )
         .await
@@ -825,6 +828,7 @@ async fn resume_reclaim(state: State<'_, Arc<AppState>>, job_id: String) -> CmdR
         let et = st.exiftool_path();
         let settings = st.settings();
         let tz = settings.default_timezone_offset_hours;
+        let concurrency = settings.reclaim_threads.clamp(1, 16) as usize;
         let items = st.db.list_reclaim_items(&job_id).unwrap_or_default();
         let total_items = items.len() as i64;
         let st_cb = st.clone();
@@ -846,6 +850,7 @@ async fn resume_reclaim(state: State<'_, Arc<AppState>>, job_id: String) -> CmdR
                 &opts,
                 st.reclaim_pause.clone(),
                 st.reclaim_stop.clone(),
+                concurrency,
                 Some(cb),
             )
             .await
@@ -859,6 +864,7 @@ async fn resume_reclaim(state: State<'_, Arc<AppState>>, job_id: String) -> CmdR
                 st.reclaim_pause.clone(),
                 st.reclaim_stop.clone(),
                 tz,
+                concurrency,
                 Some(cb),
             )
             .await
@@ -916,6 +922,7 @@ async fn finalize_reclaim(
     state.reclaim_stop.store(false, Ordering::Relaxed);
     let cloud = LiveReclaimCloudClient::new(state.inner().clone(), email.clone());
     let settings = state.settings();
+    let concurrency = settings.reclaim_threads.clamp(1, 16) as usize;
     let mut opts = settings.to_upload_options(Some(email), None);
     opts.use_quota = false;
     opts.saver = false;
@@ -934,6 +941,7 @@ async fn finalize_reclaim(
         &opts,
         state.reclaim_pause.clone(),
         state.reclaim_stop.clone(),
+        concurrency,
         Some(cb),
     )
     .await

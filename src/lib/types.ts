@@ -304,6 +304,7 @@ export interface UploadQueueSnapshot {
 
 export interface AppSettings {
   uploadThreads: number;
+  reclaimThreads?: number;
   proxyUrl: string;
   exiftoolPath: string;
   useQuota: boolean;

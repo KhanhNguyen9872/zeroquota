@@ -4,8 +4,8 @@ use futures_util::StreamExt;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
+use std::sync::{Arc, Mutex};
 use tokio::io::AsyncWriteExt;
 
 use crate::db::{Database, PhotoRecord, ReclaimItemRecord, ReclaimJobRecord};
@@ -437,6 +437,9 @@ pub fn create_job_from_space_consuming(
 
 /// Runs Phase 1 of the Reclaimer pipeline:
 /// `pending -> downloading -> verified -> exif_fixed -> trashing -> await_trash_purge`
+/// Downloads and verifies items concurrently (`concurrency` workers clamped `1..=16`),
+/// embeds timestamps in 50-item ExifTool batches (with per-item fallback on error),
+/// and moves verified items to Trash in parallel 250-item batches.
 /// Enforces the hard safety invariant: NEVER moves an item to Trash unless its local file
 /// exists, is non-empty, passes magic-header validation, and has a recorded SHA-1 hash.
 #[allow(clippy::too_many_arguments)]
@@ -449,8 +452,13 @@ pub async fn run_reclaim_stage_to_trash(
     pause_flag: Arc<AtomicBool>,
     stop_flag: Arc<AtomicBool>,
     default_tz_hours: i32,
+    concurrency: usize,
     on_progress: Option<ReclaimProgressCallback>,
 ) -> Result<ReclaimJobRecord, ReclaimError> {
+    const EXIF_BATCH_SIZE: usize = 50;
+    const TRASH_BATCH_SIZE: usize = 250;
+    let workers = concurrency.clamp(1, 16);
+
     let job = db
         .get_reclaim_job(job_id)?
         .ok_or_else(|| ReclaimError::JobNotFound(job_id.to_string()))?;
@@ -461,10 +469,372 @@ pub async fn run_reclaim_stage_to_trash(
     let items = db.list_reclaim_items(job_id)?;
     let total = items.len() as i64;
     let completed = items.iter().filter(|i| i.state == "done").count() as i64;
-    let mut failed = items.iter().filter(|i| i.state == "failed").count() as i64;
+    let initial_failed = items.iter().filter(|i| i.state == "failed").count() as i64;
+    let failed_cnt = Arc::new(AtomicI64::new(initial_failed));
+    let offline_flag = Arc::new(AtomicBool::new(false));
+
+    let mut download_queue: Vec<(ReclaimItemRecord, PathBuf, String)> = Vec::new();
+    let mut exif_queue: Vec<(ReclaimItemRecord, PathBuf, String)> = Vec::new();
     let mut verified_for_trash: Vec<ReclaimItemRecord> = Vec::new();
 
     for item in items {
+        if matches!(
+            item.state.as_str(),
+            "done" | "trashed" | "await_trash_purge" | "reuploading" | "restoring" | "restoring_albums"
+        ) {
+            continue;
+        }
+        let display_name = if item.filename.is_empty() {
+            item.media_key.clone()
+        } else {
+            item.filename.clone()
+        };
+        let local_path = if let Some(existing) = &item.local_path {
+            PathBuf::from(existing)
+        } else {
+            let safe_name = sanitize_filename(&item.filename, &item.media_key);
+            job_dir.join(format!("{}_{}", item.id, safe_name))
+        };
+        match item.state.as_str() {
+            "exif_fixed" => {
+                let mut updated = item.clone();
+                updated.local_path = Some(local_path.to_string_lossy().to_string());
+                if updated.local_sha1.is_none() {
+                    updated.local_sha1 = sha1_file_hex(&local_path).ok();
+                }
+                verified_for_trash.push(updated);
+            }
+            "verified" => {
+                exif_queue.push((item, local_path, display_name));
+            }
+            _ => {
+                download_queue.push((item, local_path, display_name));
+            }
+        }
+    }
+
+    // Stage 1A: Concurrent metadata snapshot + URL resolution + download + magic/SHA-1 verify
+    if !download_queue.is_empty() {
+        let mut dl_stream = futures_util::stream::iter(download_queue)
+            .map(|(item, local_path, display_name)| {
+                let db_w = db.clone();
+                let pause_w = pause_flag.clone();
+                let stop_w = stop_flag.clone();
+                let offline_w = offline_flag.clone();
+                let failed_w = failed_cnt.clone();
+                let cb_w = on_progress.clone();
+                let jid = job_id.to_string();
+                async move {
+                    if stop_w.load(Ordering::Relaxed)
+                        || pause_w.load(Ordering::Relaxed)
+                        || offline_w.load(Ordering::Relaxed)
+                    {
+                        return Ok::<Option<(ReclaimItemRecord, PathBuf, String)>, ReclaimError>(None);
+                    }
+
+                    db_w.update_reclaim_item(item.id, "downloading", None, None, None, None)?;
+                    emit_progress(
+                        &cb_w,
+                        ReclaimProgressEvent {
+                            job_id: jid.clone(),
+                            status: "running".to_string(),
+                            item_id: Some(item.id),
+                            filename: Some(display_name.clone()),
+                            is_video: item.is_video,
+                            step: "downloading".to_string(),
+                            item_percent: 0,
+                            downloaded_bytes: 0,
+                            total_bytes: (item.size_bytes > 0).then_some(item.size_bytes as u64),
+                            completed,
+                            failed: failed_w.load(Ordering::Relaxed),
+                            total,
+                            message: format!("Downloading {display_name}"),
+                        },
+                    );
+
+                    // Fetch metadata snapshot and download URL concurrently
+                    let (meta_res, url_res) = tokio::join!(
+                        cloud.fetch_item_metadata(&item.media_key),
+                        cloud.resolve_download_url(&item.media_key),
+                    );
+                    if let Ok((fetched_albums, fetched_desc)) = meta_res {
+                        let mut merged: BTreeSet<String> = item.album_keys.iter().cloned().collect();
+                        for a in fetched_albums {
+                            merged.insert(a);
+                        }
+                        let merged_vec: Vec<String> = merged.into_iter().collect();
+                        let desc_opt = fetched_desc.as_deref().filter(|s| !s.trim().is_empty());
+                        let _ = db_w.update_reclaim_item_metadata(item.id, &merged_vec, desc_opt);
+                    }
+
+                    let url = match url_res {
+                        Ok(u) => u,
+                        Err(e) => {
+                            if is_network_error(&e) {
+                                offline_w.store(true, Ordering::Relaxed);
+                                let _ = db_w.update_reclaim_item(
+                                    item.id,
+                                    "pending",
+                                    None,
+                                    None,
+                                    None,
+                                    Some("paused: network offline"),
+                                );
+                                return Ok(None);
+                            }
+                            let f = failed_w.fetch_add(1, Ordering::Relaxed) + 1;
+                            let _ = db_w.update_reclaim_item(
+                                item.id,
+                                "failed",
+                                None,
+                                None,
+                                None,
+                                Some(&e.to_string()),
+                            );
+                            emit_progress(
+                                &cb_w,
+                                ReclaimProgressEvent {
+                                    job_id: jid,
+                                    status: "running".to_string(),
+                                    item_id: Some(item.id),
+                                    filename: Some(display_name),
+                                    is_video: item.is_video,
+                                    step: "failed".to_string(),
+                                    item_percent: 0,
+                                    downloaded_bytes: 0,
+                                    total_bytes: None,
+                                    completed,
+                                    failed: f,
+                                    total,
+                                    message: e.to_string(),
+                                },
+                            );
+                            return Ok(None);
+                        }
+                    };
+
+                    let cb_dl = cb_w.clone();
+                    let jid_dl = jid.clone();
+                    let fn_dl = display_name.clone();
+                    let item_id = item.id;
+                    let is_vid = item.is_video;
+                    let fallback_total = (item.size_bytes > 0).then_some(item.size_bytes as u64);
+                    let failed_dl = failed_w.clone();
+                    let dl_res = cloud
+                        .download_to_with_progress(
+                            &url,
+                            &local_path,
+                            Box::new(move |done, total_b| {
+                                let denom = total_b.or(fallback_total).unwrap_or(0);
+                                let pct = if denom > 0 {
+                                    ((done as f64 / denom as f64) * 100.0).clamp(0.0, 100.0) as u8
+                                } else {
+                                    0
+                                };
+                                emit_progress(
+                                    &cb_dl,
+                                    ReclaimProgressEvent {
+                                        job_id: jid_dl.clone(),
+                                        status: "running".to_string(),
+                                        item_id: Some(item_id),
+                                        filename: Some(fn_dl.clone()),
+                                        is_video: is_vid,
+                                        step: "downloading".to_string(),
+                                        item_percent: pct,
+                                        downloaded_bytes: done,
+                                        total_bytes: total_b.or(fallback_total),
+                                        completed,
+                                        failed: failed_dl.load(Ordering::Relaxed),
+                                        total,
+                                        message: format!("Downloading {fn_dl} ({pct}%)"),
+                                    },
+                                );
+                            }),
+                        )
+                        .await;
+
+                    if let Err(e) = dl_res {
+                        if is_network_error(&e) {
+                            offline_w.store(true, Ordering::Relaxed);
+                            let _ = db_w.update_reclaim_item(
+                                item.id,
+                                "pending",
+                                None,
+                                None,
+                                None,
+                                Some("paused: network offline"),
+                            );
+                            return Ok(None);
+                        }
+                        let f = failed_w.fetch_add(1, Ordering::Relaxed) + 1;
+                        let _ = db_w.update_reclaim_item(
+                            item.id,
+                            "failed",
+                            None,
+                            None,
+                            None,
+                            Some(&e.to_string()),
+                        );
+                        emit_progress(
+                            &cb_w,
+                            ReclaimProgressEvent {
+                                job_id: jid,
+                                status: "running".to_string(),
+                                item_id: Some(item.id),
+                                filename: Some(display_name),
+                                is_video: item.is_video,
+                                step: "failed".to_string(),
+                                item_percent: 0,
+                                downloaded_bytes: 0,
+                                total_bytes: None,
+                                completed,
+                                failed: f,
+                                total,
+                                message: e.to_string(),
+                            },
+                        );
+                        return Ok(None);
+                    }
+
+                    let verify_path = local_path.clone();
+                    let verify_res = tokio::task::spawn_blocking(move || {
+                        let valid = exif::has_valid_media_magic(&verify_path).unwrap_or(false);
+                        let meta_len = std::fs::metadata(&verify_path).map(|m| m.len()).unwrap_or(0);
+                        if !valid || meta_len == 0 {
+                            return Ok::<Option<String>, std::io::Error>(None);
+                        }
+                        sha1_file_hex(&verify_path).map(Some)
+                    })
+                    .await
+                    .map_err(|e| ReclaimError::Io(std::io::Error::other(e.to_string())))??;
+
+                    let Some(sha1) = verify_res else {
+                        let f = failed_w.fetch_add(1, Ordering::Relaxed) + 1;
+                        let _ = db_w.update_reclaim_item(
+                            item.id,
+                            "failed",
+                            Some(&local_path.to_string_lossy()),
+                            None,
+                            None,
+                            Some("downloaded file failed integrity/magic header check"),
+                        );
+                        emit_progress(
+                            &cb_w,
+                            ReclaimProgressEvent {
+                                job_id: jid,
+                                status: "running".to_string(),
+                                item_id: Some(item.id),
+                                filename: Some(display_name),
+                                is_video: item.is_video,
+                                step: "failed".to_string(),
+                                item_percent: 0,
+                                downloaded_bytes: 0,
+                                total_bytes: None,
+                                completed,
+                                failed: f,
+                                total,
+                                message: "downloaded file failed integrity/magic header check".to_string(),
+                            },
+                        );
+                        return Ok(None);
+                    };
+
+                    db_w.update_reclaim_item(
+                        item.id,
+                        "verified",
+                        Some(&local_path.to_string_lossy()),
+                        Some(&sha1),
+                        None,
+                        None,
+                    )?;
+                    let mut updated = item;
+                    updated.local_path = Some(local_path.to_string_lossy().to_string());
+                    updated.local_sha1 = Some(sha1);
+                    Ok(Some((updated, local_path, display_name)))
+                }
+            })
+            .buffer_unordered(workers);
+
+        while let Some(res) = dl_stream.next().await {
+            if let Some(entry) = res? {
+                exif_queue.push(entry);
+            }
+        }
+    }
+
+    let failed_so_far = failed_cnt.load(Ordering::Relaxed);
+    if stop_flag.load(Ordering::Relaxed) {
+        db.update_reclaim_job_status(job_id, "stopped")?;
+        emit_progress(
+            &on_progress,
+            ReclaimProgressEvent {
+                job_id: job_id.to_string(),
+                status: "stopped".to_string(),
+                item_id: None,
+                filename: None,
+                is_video: false,
+                step: "stopped".to_string(),
+                item_percent: 0,
+                downloaded_bytes: 0,
+                total_bytes: None,
+                completed,
+                failed: failed_so_far,
+                total,
+                message: "Stopped by user".to_string(),
+            },
+        );
+        return Ok(db.get_reclaim_job(job_id)?.unwrap_or(job));
+    }
+    if offline_flag.load(Ordering::Relaxed) {
+        db.update_reclaim_job_status(job_id, "paused_offline")?;
+        emit_progress(
+            &on_progress,
+            ReclaimProgressEvent {
+                job_id: job_id.to_string(),
+                status: "paused_offline".to_string(),
+                item_id: None,
+                filename: None,
+                is_video: false,
+                step: "paused_offline".to_string(),
+                item_percent: 0,
+                downloaded_bytes: 0,
+                total_bytes: None,
+                completed,
+                failed: failed_so_far,
+                total,
+                message: "Network offline — job paused, safe to resume later".to_string(),
+            },
+        );
+        return Ok(db.get_reclaim_job(job_id)?.unwrap_or(job));
+    }
+    if pause_flag.load(Ordering::Relaxed) {
+        db.update_reclaim_job_status(job_id, "paused")?;
+        emit_progress(
+            &on_progress,
+            ReclaimProgressEvent {
+                job_id: job_id.to_string(),
+                status: "paused".to_string(),
+                item_id: None,
+                filename: None,
+                is_video: false,
+                step: "paused".to_string(),
+                item_percent: 0,
+                downloaded_bytes: 0,
+                total_bytes: None,
+                completed,
+                failed: failed_so_far,
+                total,
+                message: "Paused".to_string(),
+            },
+        );
+        return Ok(db.get_reclaim_job(job_id)?.unwrap_or(job));
+    }
+
+    // Stage 1B: Batched ExifTool embedding (50 files per -stay_open process, per-item fallback on error)
+    let use_exiftool = exiftool_path
+        .filter(|et| et.is_file() || et.to_string_lossy().to_lowercase().contains("exiftool"));
+
+    for chunk in exif_queue.chunks(EXIF_BATCH_SIZE) {
         if stop_flag.load(Ordering::Relaxed) {
             db.update_reclaim_job_status(job_id, "stopped")?;
             emit_progress(
@@ -480,7 +850,7 @@ pub async fn run_reclaim_stage_to_trash(
                     downloaded_bytes: 0,
                     total_bytes: None,
                     completed,
-                    failed,
+                    failed: failed_cnt.load(Ordering::Relaxed),
                     total,
                     message: "Stopped by user".to_string(),
                 },
@@ -502,7 +872,7 @@ pub async fn run_reclaim_stage_to_trash(
                     downloaded_bytes: 0,
                     total_bytes: None,
                     completed,
-                    failed,
+                    failed: failed_cnt.load(Ordering::Relaxed),
                     total,
                     message: "Paused".to_string(),
                 },
@@ -510,223 +880,12 @@ pub async fn run_reclaim_stage_to_trash(
             return Ok(db.get_reclaim_job(job_id)?.unwrap_or(job));
         }
 
-        if matches!(
-            item.state.as_str(),
-            "done" | "trashed" | "await_trash_purge" | "reuploading" | "restoring" | "restoring_albums"
-        ) {
-            continue;
-        }
-
-        let display_name = if item.filename.is_empty() {
-            item.media_key.clone()
-        } else {
-            item.filename.clone()
-        };
-
-        let local_path = if let Some(existing) = &item.local_path {
-            PathBuf::from(existing)
-        } else {
-            let safe_name = sanitize_filename(&item.filename, &item.media_key);
-            job_dir.join(format!("{}_{}", item.id, safe_name))
-        };
-
-        // 1. Snapshot metadata (albums + description) & Download with live progress
-        if matches!(item.state.as_str(), "pending" | "failed" | "downloading") {
-            db.update_reclaim_item(item.id, "downloading", None, None, None, None)?;
-            emit_progress(
-                &on_progress,
-                ReclaimProgressEvent {
-                    job_id: job_id.to_string(),
-                    status: "running".to_string(),
-                    item_id: Some(item.id),
-                    filename: Some(display_name.clone()),
-                    is_video: item.is_video,
-                    step: "downloading".to_string(),
-                    item_percent: 0,
-                    downloaded_bytes: 0,
-                    total_bytes: (item.size_bytes > 0).then_some(item.size_bytes as u64),
-                    completed,
-                    failed,
-                    total,
-                    message: format!("Downloading {display_name}"),
-                },
-            );
-
-            if let Ok((fetched_albums, fetched_desc)) = cloud.fetch_item_metadata(&item.media_key).await {
-                let mut merged: BTreeSet<String> = item.album_keys.iter().cloned().collect();
-                for a in fetched_albums {
-                    merged.insert(a);
-                }
-                let merged_vec: Vec<String> = merged.into_iter().collect();
-                let desc_opt = fetched_desc.as_deref().filter(|s| !s.trim().is_empty());
-                let _ = db.update_reclaim_item_metadata(item.id, &merged_vec, desc_opt);
-            }
-
-            let url = match cloud.resolve_download_url(&item.media_key).await {
-                Ok(u) => u,
-                Err(e) => {
-                    if is_network_error(&e) {
-                        db.update_reclaim_item(item.id, "pending", None, None, None, Some("paused: network offline"))?;
-                        db.update_reclaim_job_status(job_id, "paused_offline")?;
-                        emit_progress(
-                            &on_progress,
-                            ReclaimProgressEvent {
-                                job_id: job_id.to_string(),
-                                status: "paused_offline".to_string(),
-                                item_id: Some(item.id),
-                                filename: Some(display_name),
-                                is_video: item.is_video,
-                                step: "paused_offline".to_string(),
-                                item_percent: 0,
-                                downloaded_bytes: 0,
-                                total_bytes: None,
-                                completed,
-                                failed,
-                                total,
-                                message: "Network offline — job paused, safe to resume later".to_string(),
-                            },
-                        );
-                        return Ok(db.get_reclaim_job(job_id)?.unwrap_or(job));
-                    }
-                    failed += 1;
-                    db.update_reclaim_item(item.id, "failed", None, None, None, Some(&e.to_string()))?;
-                    emit_progress(
-                        &on_progress,
-                        ReclaimProgressEvent {
-                            job_id: job_id.to_string(),
-                            status: "running".to_string(),
-                            item_id: Some(item.id),
-                            filename: Some(display_name.clone()),
-                            is_video: item.is_video,
-                            step: "failed".to_string(),
-                            item_percent: 0,
-                            downloaded_bytes: 0,
-                            total_bytes: None,
-                            completed,
-                            failed,
-                            total,
-                            message: e.to_string(),
-                        },
-                    );
-                    continue;
-                }
-            };
-
-            let cb_dl = on_progress.clone();
-            let jid_dl = job_id.to_string();
-            let fn_dl = display_name.clone();
-            let item_id = item.id;
-            let is_vid = item.is_video;
-            let fallback_total = (item.size_bytes > 0).then_some(item.size_bytes as u64);
-            let dl_res = cloud
-                .download_to_with_progress(
-                    &url,
-                    &local_path,
-                    Box::new(move |done, total_b| {
-                        let denom = total_b.or(fallback_total).unwrap_or(0);
-                        let pct = if denom > 0 {
-                            ((done as f64 / denom as f64) * 100.0).clamp(0.0, 100.0) as u8
-                        } else {
-                            0
-                        };
-                        emit_progress(
-                            &cb_dl,
-                            ReclaimProgressEvent {
-                                job_id: jid_dl.clone(),
-                                status: "running".to_string(),
-                                item_id: Some(item_id),
-                                filename: Some(fn_dl.clone()),
-                                is_video: is_vid,
-                                step: "downloading".to_string(),
-                                item_percent: pct,
-                                downloaded_bytes: done,
-                                total_bytes: total_b.or(fallback_total),
-                                completed,
-                                failed,
-                                total,
-                                message: format!("Downloading {fn_dl} ({pct}%)"),
-                            },
-                        );
-                    }),
-                )
-                .await;
-
-            if let Err(e) = dl_res {
-                if is_network_error(&e) {
-                    db.update_reclaim_item(item.id, "pending", None, None, None, Some("paused: network offline"))?;
-                    db.update_reclaim_job_status(job_id, "paused_offline")?;
-                    emit_progress(
-                        &on_progress,
-                        ReclaimProgressEvent {
-                            job_id: job_id.to_string(),
-                            status: "paused_offline".to_string(),
-                            item_id: Some(item.id),
-                            filename: Some(display_name),
-                            is_video: item.is_video,
-                            step: "paused_offline".to_string(),
-                            item_percent: 0,
-                            downloaded_bytes: 0,
-                            total_bytes: None,
-                            completed,
-                            failed,
-                            total,
-                            message: "Network offline — download paused, safe to resume later".to_string(),
-                        },
-                    );
-                    return Ok(db.get_reclaim_job(job_id)?.unwrap_or(job));
-                }
-                failed += 1;
-                db.update_reclaim_item(item.id, "failed", None, None, None, Some(&e.to_string()))?;
-                continue;
-            }
-
-            let valid = exif::has_valid_media_magic(&local_path).unwrap_or(false);
-            let meta_len = std::fs::metadata(&local_path).map(|m| m.len()).unwrap_or(0);
-            if !valid || meta_len == 0 {
-                failed += 1;
-                db.update_reclaim_item(
-                    item.id,
-                    "failed",
-                    Some(&local_path.to_string_lossy()),
-                    None,
-                    None,
-                    Some("downloaded file failed integrity/magic header check"),
-                )?;
-                continue;
-            }
-            let sha1 = sha1_file_hex(&local_path)?;
-            db.update_reclaim_item(
-                item.id,
-                "verified",
-                Some(&local_path.to_string_lossy()),
-                Some(&sha1),
-                None,
-                None,
-            )?;
-        }
-
-        // 2. Embed verified timestamp into local copy before trashing original
-        emit_progress(
-            &on_progress,
-            ReclaimProgressEvent {
-                job_id: job_id.to_string(),
-                status: "running".to_string(),
-                item_id: Some(item.id),
-                filename: Some(display_name.clone()),
-                is_video: item.is_video,
-                step: "exif".to_string(),
-                item_percent: 100,
-                downloaded_bytes: 0,
-                total_bytes: None,
-                completed,
-                failed,
-                total,
-                message: format!("Embedding date for {display_name}"),
-            },
-        );
-        if let Some(dt_utc) = DateTime::from_timestamp_millis(item.timestamp_ms) {
-            if let Some(et) = exiftool_path {
-                if et.is_file() || et.to_string_lossy().to_lowercase().contains("exiftool") {
+        if let Some(et) = use_exiftool {
+            let mut with_exif: Vec<(&(ReclaimItemRecord, PathBuf, String), ExifWriteItem)> = Vec::new();
+            let mut no_exif: Vec<&(ReclaimItemRecord, PathBuf, String)> = Vec::new();
+            for entry in chunk {
+                let (item, local_path, _) = entry;
+                if let Some(dt_utc) = DateTime::from_timestamp_millis(item.timestamp_ms) {
                     let off_sec = if item.timezone_offset_ms != 0 {
                         (item.timezone_offset_ms / 1000) as i32
                     } else {
@@ -739,108 +898,204 @@ pub async fn run_reclaim_stage_to_trash(
                         .and_then(|e| e.to_str())
                         .unwrap_or("jpg")
                         .to_uppercase();
-                    let batch = [ExifWriteItem {
-                        path: local_path.clone(),
-                        file_type: if ext == "JPG" { "JPEG".to_string() } else { ext },
-                        dt: dt_utc.with_timezone(&tz),
-                    }];
-                    match exif::write_dates_batch(et, &batch) {
-                        Ok(rep) if rep.errors.is_empty() => {}
-                        Ok(rep) => {
-                            let detail = rep
-                                .errors
-                                .first()
-                                .cloned()
-                                .unwrap_or_else(|| format!("{} file(s) failed", rep.errors.len()));
-                            failed += 1;
-                            let msg = format!(
-                                "EXIF date write failed (refusing to trash original): {detail}"
-                            );
-                            db.update_reclaim_item(
-                                item.id,
-                                "failed",
-                                Some(&local_path.to_string_lossy()),
-                                None,
-                                None,
-                                Some(&msg),
-                            )?;
-                            emit_progress(
-                                &on_progress,
-                                ReclaimProgressEvent {
-                                    job_id: job_id.to_string(),
-                                    status: "running".to_string(),
-                                    item_id: Some(item.id),
-                                    filename: Some(display_name.clone()),
-                                    is_video: item.is_video,
-                                    step: "failed".to_string(),
-                                    item_percent: 0,
-                                    downloaded_bytes: 0,
-                                    total_bytes: None,
-                                    completed,
-                                    failed,
-                                    total,
-                                    message: msg,
-                                },
-                            );
-                            continue;
+                    with_exif.push((
+                        entry,
+                        ExifWriteItem {
+                            path: local_path.clone(),
+                            file_type: if ext == "JPG" { "JPEG".to_string() } else { ext },
+                            dt: dt_utc.with_timezone(&tz),
+                        },
+                    ));
+                } else {
+                    no_exif.push(entry);
+                }
+            }
+
+            if !with_exif.is_empty() {
+                emit_progress(
+                    &on_progress,
+                    ReclaimProgressEvent {
+                        job_id: job_id.to_string(),
+                        status: "running".to_string(),
+                        item_id: None,
+                        filename: None,
+                        is_video: false,
+                        step: "exif".to_string(),
+                        item_percent: 100,
+                        downloaded_bytes: 0,
+                        total_bytes: None,
+                        completed,
+                        failed: failed_cnt.load(Ordering::Relaxed),
+                        total,
+                        message: format!("Embedding dates for {} file(s)", with_exif.len()),
+                    },
+                );
+                let et_buf = et.to_path_buf();
+                let batch_items: Vec<ExifWriteItem> =
+                    with_exif.iter().map(|(_, w)| w.clone()).collect();
+                let batch_res = tokio::task::spawn_blocking(move || {
+                    exif::write_dates_batch(&et_buf, &batch_items)
+                })
+                .await
+                .map_err(|e| ReclaimError::Io(std::io::Error::other(e.to_string())))?;
+
+                let batch_ok = matches!(batch_res, Ok(ref rep) if rep.errors.is_empty());
+                if batch_ok {
+                    for ((item, local_path, _), _) in with_exif {
+                        db.update_reclaim_item(
+                            item.id,
+                            "exif_fixed",
+                            Some(&local_path.to_string_lossy()),
+                            None,
+                            None,
+                            None,
+                        )?;
+                        let mut updated = item.clone();
+                        updated.local_path = Some(local_path.to_string_lossy().to_string());
+                        if updated.local_sha1.is_none() {
+                            updated.local_sha1 = sha1_file_hex(local_path).ok();
                         }
-                        Err(e) => {
-                            failed += 1;
-                            let msg = format!(
-                                "EXIF date write failed (refusing to trash original): {e}"
-                            );
-                            db.update_reclaim_item(
-                                item.id,
-                                "failed",
-                                Some(&local_path.to_string_lossy()),
-                                None,
-                                None,
-                                Some(&msg),
-                            )?;
-                            emit_progress(
-                                &on_progress,
-                                ReclaimProgressEvent {
-                                    job_id: job_id.to_string(),
-                                    status: "running".to_string(),
-                                    item_id: Some(item.id),
-                                    filename: Some(display_name.clone()),
-                                    is_video: item.is_video,
-                                    step: "failed".to_string(),
-                                    item_percent: 0,
-                                    downloaded_bytes: 0,
-                                    total_bytes: None,
-                                    completed,
-                                    failed,
-                                    total,
-                                    message: msg,
-                                },
-                            );
-                            continue;
+                        verified_for_trash.push(updated);
+                    }
+                } else {
+                    // Fallback per-item ONLY for this chunk so valid files proceed safely while bad files fail.
+                    for ((item, local_path, display_name), write_item) in with_exif {
+                        let et_one = et.to_path_buf();
+                        let one_res = tokio::task::spawn_blocking(move || {
+                            exif::write_dates_batch(&et_one, &[write_item])
+                        })
+                        .await
+                        .map_err(|e| ReclaimError::Io(std::io::Error::other(e.to_string())))?;
+
+                        match one_res {
+                            Ok(rep) if rep.errors.is_empty() => {
+                                db.update_reclaim_item(
+                                    item.id,
+                                    "exif_fixed",
+                                    Some(&local_path.to_string_lossy()),
+                                    None,
+                                    None,
+                                    None,
+                                )?;
+                                let mut updated = item.clone();
+                                updated.local_path = Some(local_path.to_string_lossy().to_string());
+                                if updated.local_sha1.is_none() {
+                                    updated.local_sha1 = sha1_file_hex(local_path).ok();
+                                }
+                                verified_for_trash.push(updated);
+                            }
+                            Ok(rep) => {
+                                let detail = rep
+                                    .errors
+                                    .first()
+                                    .cloned()
+                                    .unwrap_or_else(|| format!("{} file(s) failed", rep.errors.len()));
+                                let f = failed_cnt.fetch_add(1, Ordering::Relaxed) + 1;
+                                let msg = format!(
+                                    "EXIF date write failed (refusing to trash original): {detail}"
+                                );
+                                db.update_reclaim_item(
+                                    item.id,
+                                    "failed",
+                                    Some(&local_path.to_string_lossy()),
+                                    None,
+                                    None,
+                                    Some(&msg),
+                                )?;
+                                emit_progress(
+                                    &on_progress,
+                                    ReclaimProgressEvent {
+                                        job_id: job_id.to_string(),
+                                        status: "running".to_string(),
+                                        item_id: Some(item.id),
+                                        filename: Some(display_name.clone()),
+                                        is_video: item.is_video,
+                                        step: "failed".to_string(),
+                                        item_percent: 0,
+                                        downloaded_bytes: 0,
+                                        total_bytes: None,
+                                        completed,
+                                        failed: f,
+                                        total,
+                                        message: msg,
+                                    },
+                                );
+                            }
+                            Err(e) => {
+                                let f = failed_cnt.fetch_add(1, Ordering::Relaxed) + 1;
+                                let msg = format!(
+                                    "EXIF date write failed (refusing to trash original): {e}"
+                                );
+                                db.update_reclaim_item(
+                                    item.id,
+                                    "failed",
+                                    Some(&local_path.to_string_lossy()),
+                                    None,
+                                    None,
+                                    Some(&msg),
+                                )?;
+                                emit_progress(
+                                    &on_progress,
+                                    ReclaimProgressEvent {
+                                        job_id: job_id.to_string(),
+                                        status: "running".to_string(),
+                                        item_id: Some(item.id),
+                                        filename: Some(display_name.clone()),
+                                        is_video: item.is_video,
+                                        step: "failed".to_string(),
+                                        item_percent: 0,
+                                        downloaded_bytes: 0,
+                                        total_bytes: None,
+                                        completed,
+                                        failed: f,
+                                        total,
+                                        message: msg,
+                                    },
+                                );
+                            }
                         }
                     }
                 }
             }
-        }
-        db.update_reclaim_item(
-            item.id,
-            "exif_fixed",
-            Some(&local_path.to_string_lossy()),
-            None,
-            None,
-            None,
-        )?;
 
-        let mut updated = item.clone();
-        updated.local_path = Some(local_path.to_string_lossy().to_string());
-        if updated.local_sha1.is_none() {
-            updated.local_sha1 = sha1_file_hex(&local_path).ok();
+            for (item, local_path, _) in no_exif {
+                db.update_reclaim_item(
+                    item.id,
+                    "exif_fixed",
+                    Some(&local_path.to_string_lossy()),
+                    None,
+                    None,
+                    None,
+                )?;
+                let mut updated = item.clone();
+                updated.local_path = Some(local_path.to_string_lossy().to_string());
+                if updated.local_sha1.is_none() {
+                    updated.local_sha1 = sha1_file_hex(local_path).ok();
+                }
+                verified_for_trash.push(updated);
+            }
+        } else {
+            for (item, local_path, _) in chunk {
+                db.update_reclaim_item(
+                    item.id,
+                    "exif_fixed",
+                    Some(&local_path.to_string_lossy()),
+                    None,
+                    None,
+                    None,
+                )?;
+                let mut updated = item.clone();
+                updated.local_path = Some(local_path.to_string_lossy().to_string());
+                if updated.local_sha1.is_none() {
+                    updated.local_sha1 = sha1_file_hex(local_path).ok();
+                }
+                verified_for_trash.push(updated);
+            }
         }
-        verified_for_trash.push(updated);
     }
 
-    // 3. Hard Safety Gate: Trash ONLY items whose local copy exists, is non-empty, and has SHA-1
-    let mut dedup_keys_to_trash = Vec::new();
-    let mut trashed_ids = Vec::new();
+    // Stage 1C: Hard Safety Gate + Parallel Trash (250 items per batch, 3 concurrent)
+    let mut trash_pairs: Vec<(String, i64)> = Vec::new();
     for item in &verified_for_trash {
         let lp = item
             .local_path
@@ -854,12 +1109,12 @@ pub async fn run_reclaim_stage_to_trash(
             return Err(ReclaimError::SafetyViolation(item.media_key.clone()));
         }
         if !item.dedup_key.is_empty() {
-            dedup_keys_to_trash.push(item.dedup_key.clone());
-            trashed_ids.push(item.id);
+            trash_pairs.push((item.dedup_key.clone(), item.id));
         }
     }
 
-    if !dedup_keys_to_trash.is_empty() {
+    let failed = failed_cnt.load(Ordering::Relaxed);
+    if !trash_pairs.is_empty() {
         emit_progress(
             &on_progress,
             ReclaimProgressEvent {
@@ -875,14 +1130,28 @@ pub async fn run_reclaim_stage_to_trash(
                 completed,
                 failed,
                 total,
-                message: format!("Moving {} verified items to Trash", dedup_keys_to_trash.len()),
+                message: format!("Moving {} verified items to Trash", trash_pairs.len()),
             },
         );
-        for chunk in dedup_keys_to_trash.chunks(100) {
-            cloud.move_to_trash(chunk).await?;
-        }
-        for id in trashed_ids {
-            db.update_reclaim_item(id, "await_trash_purge", None, None, None, None)?;
+        let chunks: Vec<(Vec<String>, Vec<i64>)> = trash_pairs
+            .chunks(TRASH_BATCH_SIZE)
+            .map(|c| {
+                let keys = c.iter().map(|(k, _)| k.clone()).collect();
+                let ids = c.iter().map(|(_, id)| *id).collect();
+                (keys, ids)
+            })
+            .collect();
+        let mut trash_stream = futures_util::stream::iter(chunks)
+            .map(|(keys, ids)| async move {
+                cloud.move_to_trash(&keys).await?;
+                Ok::<Vec<i64>, ReclaimError>(ids)
+            })
+            .buffer_unordered(3);
+        while let Some(res) = trash_stream.next().await {
+            let ids = res?;
+            for id in ids {
+                db.update_reclaim_item(id, "await_trash_purge", None, None, None, None)?;
+            }
         }
     }
 
@@ -919,8 +1188,9 @@ pub async fn run_reclaim_stage_to_trash(
 
 /// Runs Phase 2 of the Reclaimer pipeline after Trash is emptied:
 /// Verifies Trash is empty (unless `skip_trash_check` is explicitly set), re-uploads all local
-/// verified copies via `UploadEngine` (`--use-quota=false --saver=false`), restores albums,
-/// favorite, archive, description, and timestamp metadata, and cleans up staged local files.
+/// verified copies concurrently via `UploadEngine` (`--use-quota=false --saver=false`), restores
+/// albums, favorite, archive, description, and timestamp metadata concurrently, and cleans up
+/// staged local files.
 #[allow(clippy::too_many_arguments)]
 pub async fn run_reclaim_finalize(
     db: &Database,
@@ -931,8 +1201,10 @@ pub async fn run_reclaim_finalize(
     upload_opts: &UploadOptions,
     pause_flag: Arc<AtomicBool>,
     stop_flag: Arc<AtomicBool>,
+    concurrency: usize,
     on_progress: Option<ReclaimProgressCallback>,
 ) -> Result<ReclaimJobRecord, ReclaimError> {
+    let workers = concurrency.clamp(1, 16);
     let job = db
         .get_reclaim_job(job_id)?
         .ok_or_else(|| ReclaimError::JobNotFound(job_id.to_string()))?;
@@ -948,244 +1220,383 @@ pub async fn run_reclaim_finalize(
     db.update_reclaim_job_status(job_id, "reuploading")?;
     let items = db.list_reclaim_items(job_id)?;
     let total = items.len() as i64;
-    let mut completed = items.iter().filter(|i| i.state == "done").count() as i64;
-    let mut failed = items.iter().filter(|i| i.state == "failed").count() as i64;
-    let mut old_keys_to_drop = Vec::new();
-    let mut staging_dirs_seen: BTreeSet<PathBuf> = BTreeSet::new();
+    let initial_completed = items.iter().filter(|i| i.state == "done").count() as i64;
+    let initial_failed = items.iter().filter(|i| i.state == "failed").count() as i64;
+    let completed_cnt = Arc::new(AtomicI64::new(initial_completed));
+    let failed_cnt = Arc::new(AtomicI64::new(initial_failed));
+    let offline_flag = Arc::new(AtomicBool::new(false));
+    let old_keys_to_drop = Arc::new(Mutex::new(Vec::<String>::new()));
+    let staging_dirs_seen = Arc::new(Mutex::new(BTreeSet::<PathBuf>::new()));
 
-    for item in items {
-        if stop_flag.load(Ordering::Relaxed) {
-            db.update_reclaim_job_status(job_id, "stopped")?;
-            emit_progress(
-                &on_progress,
-                ReclaimProgressEvent {
-                    job_id: job_id.to_string(),
-                    status: "stopped".to_string(),
-                    item_id: None,
-                    filename: None,
-                    is_video: false,
-                    step: "stopped".to_string(),
-                    item_percent: 0,
-                    downloaded_bytes: 0,
-                    total_bytes: None,
-                    completed,
-                    failed,
-                    total,
-                    message: "Stopped by user".to_string(),
-                },
-            );
-            return Ok(db.get_reclaim_job(job_id)?.unwrap_or(job));
-        }
-        if pause_flag.load(Ordering::Relaxed) {
-            db.update_reclaim_job_status(job_id, "paused")?;
-            emit_progress(
-                &on_progress,
-                ReclaimProgressEvent {
-                    job_id: job_id.to_string(),
-                    status: "paused".to_string(),
-                    item_id: None,
-                    filename: None,
-                    is_video: false,
-                    step: "paused".to_string(),
-                    item_percent: 0,
-                    downloaded_bytes: 0,
-                    total_bytes: None,
-                    completed,
-                    failed,
-                    total,
-                    message: "Paused".to_string(),
-                },
-            );
-            return Ok(db.get_reclaim_job(job_id)?.unwrap_or(job));
-        }
+    let work_items: Vec<ReclaimItemRecord> =
+        items.into_iter().filter(|i| i.state != "done").collect();
 
-        if item.state == "done" {
-            continue;
-        }
-        let display_name = if item.filename.is_empty() {
-            item.media_key.clone()
-        } else {
-            item.filename.clone()
-        };
-        let Some(lp) = item.local_path.as_deref() else {
-            failed += 1;
-            db.update_reclaim_item(item.id, "failed", None, None, None, Some("missing local copy"))?;
-            continue;
-        };
-        let path = PathBuf::from(lp);
-        if !path.is_file() {
-            failed += 1;
-            db.update_reclaim_item(
-                item.id,
-                "failed",
-                None,
-                None,
-                None,
-                Some("local copy missing on disk"),
-            )?;
-            continue;
-        }
+    if !work_items.is_empty() {
+        let account_email = job.account_email.clone();
+        let mut up_stream = futures_util::stream::iter(work_items)
+            .map(|item| {
+                let db_w = db.clone();
+                let pause_w = pause_flag.clone();
+                let stop_w = stop_flag.clone();
+                let offline_w = offline_flag.clone();
+                let completed_w = completed_cnt.clone();
+                let failed_w = failed_cnt.clone();
+                let old_keys_w = old_keys_to_drop.clone();
+                let staging_w = staging_dirs_seen.clone();
+                let cb_w = on_progress.clone();
+                let jid = job_id.to_string();
+                let mut opts = upload_opts.clone();
+                opts.use_quota = false;
+                opts.saver = false;
+                opts.recursive = false;
+                opts.delete_from_host = false;
+                opts.date_from_filename = true;
+                opts.force = skip_trash_check;
+                opts.threads = 1;
+                opts.account = Some(account_email.clone());
+                let acc_email = account_email.clone();
 
-        db.update_reclaim_item(item.id, "reuploading", None, None, None, None)?;
+                async move {
+                    if stop_w.load(Ordering::Relaxed)
+                        || pause_w.load(Ordering::Relaxed)
+                        || offline_w.load(Ordering::Relaxed)
+                    {
+                        return Ok::<(), ReclaimError>(());
+                    }
+
+                    let display_name = if item.filename.is_empty() {
+                        item.media_key.clone()
+                    } else {
+                        item.filename.clone()
+                    };
+                    let Some(lp) = item.local_path.as_deref() else {
+                        failed_w.fetch_add(1, Ordering::Relaxed);
+                        db_w.update_reclaim_item(
+                            item.id,
+                            "failed",
+                            None,
+                            None,
+                            None,
+                            Some("missing local copy"),
+                        )?;
+                        return Ok(());
+                    };
+                    let path = PathBuf::from(lp);
+                    if !path.is_file() {
+                        failed_w.fetch_add(1, Ordering::Relaxed);
+                        db_w.update_reclaim_item(
+                            item.id,
+                            "failed",
+                            None,
+                            None,
+                            None,
+                            Some("local copy missing on disk"),
+                        )?;
+                        return Ok(());
+                    }
+
+                    db_w.update_reclaim_item(item.id, "reuploading", None, None, None, None)?;
+                    emit_progress(
+                        &cb_w,
+                        ReclaimProgressEvent {
+                            job_id: jid.clone(),
+                            status: "reuploading".to_string(),
+                            item_id: Some(item.id),
+                            filename: Some(display_name.clone()),
+                            is_video: item.is_video,
+                            step: "reuploading".to_string(),
+                            item_percent: 30,
+                            downloaded_bytes: 0,
+                            total_bytes: None,
+                            completed: completed_w.load(Ordering::Relaxed),
+                            failed: failed_w.load(Ordering::Relaxed),
+                            total,
+                            message: format!("Re-uploading {display_name}"),
+                        },
+                    );
+
+                    let summary = match uploader.upload_paths(std::slice::from_ref(&path), &opts).await {
+                        Ok(s) => s,
+                        Err(e) => {
+                            if is_network_error_msg(&e.to_string()) {
+                                offline_w.store(true, Ordering::Relaxed);
+                                let _ = db_w.update_reclaim_item(
+                                    item.id,
+                                    "await_trash_purge",
+                                    None,
+                                    None,
+                                    None,
+                                    Some("paused: network offline"),
+                                );
+                                return Ok(());
+                            }
+                            let f = failed_w.fetch_add(1, Ordering::Relaxed) + 1;
+                            let msg = e.to_string();
+                            let _ = db_w.update_reclaim_item(
+                                item.id,
+                                "failed",
+                                None,
+                                None,
+                                None,
+                                Some(&msg),
+                            );
+                            emit_progress(
+                                &cb_w,
+                                ReclaimProgressEvent {
+                                    job_id: jid,
+                                    status: "reuploading".to_string(),
+                                    item_id: Some(item.id),
+                                    filename: Some(display_name),
+                                    is_video: item.is_video,
+                                    step: "failed".to_string(),
+                                    item_percent: 0,
+                                    downloaded_bytes: 0,
+                                    total_bytes: None,
+                                    completed: completed_w.load(Ordering::Relaxed),
+                                    failed: f,
+                                    total,
+                                    message: msg,
+                                },
+                            );
+                            return Ok(());
+                        }
+                    };
+
+                    let new_key = summary.results.first().and_then(|r| r.media_key.clone());
+                    if summary.succeeded > 0 || summary.skipped > 0 {
+                        db_w.update_reclaim_item(
+                            item.id,
+                            "restoring",
+                            None,
+                            None,
+                            new_key.as_deref(),
+                            None,
+                        )?;
+                        emit_progress(
+                            &cb_w,
+                            ReclaimProgressEvent {
+                                job_id: jid.clone(),
+                                status: "reuploading".to_string(),
+                                item_id: Some(item.id),
+                                filename: Some(display_name.clone()),
+                                is_video: item.is_video,
+                                step: "restoring".to_string(),
+                                item_percent: 80,
+                                downloaded_bytes: 0,
+                                total_bytes: None,
+                                completed: completed_w.load(Ordering::Relaxed),
+                                failed: failed_w.load(Ordering::Relaxed),
+                                total,
+                                message: format!("Restoring albums & metadata for {display_name}"),
+                            },
+                        );
+
+                        if let Some(ref nk) = new_key {
+                            // Restore album memberships concurrently (up to 4)
+                            if !item.album_keys.is_empty() {
+                                let mut alb_stream =
+                                    futures_util::stream::iter(item.album_keys.clone())
+                                        .map(|album_key| async move {
+                                            cloud
+                                                .add_to_album(std::slice::from_ref(nk), &album_key)
+                                                .await
+                                        })
+                                        .buffer_unordered(4);
+                                while alb_stream.next().await.is_some() {}
+                            }
+                            // Restore Favorite / Archive / Description / Timestamp concurrently via resolved new dedupKey
+                            if let Ok(Some(new_dk)) = cloud.resolve_dedup_key(nk).await {
+                                let fav_fut = async {
+                                    if item.is_favorite {
+                                        let _ = cloud.set_favorite(&new_dk, true).await;
+                                    }
+                                };
+                                let arch_fut = async {
+                                    if item.is_archived {
+                                        let _ = cloud.set_archive(&new_dk, true).await;
+                                    }
+                                };
+                                let desc_fut = async {
+                                    if !item.description.trim().is_empty() {
+                                        let _ = cloud
+                                            .set_description(&new_dk, &item.description)
+                                            .await;
+                                    }
+                                };
+                                let ts_fut = async {
+                                    if item.timestamp_ms > 0 {
+                                        let tz_sec = if item.timezone_offset_ms != 0 {
+                                            item.timezone_offset_ms / 1000
+                                        } else {
+                                            7 * 3600
+                                        };
+                                        let _ = cloud
+                                            .set_timestamp(&new_dk, item.timestamp_ms / 1000, tz_sec)
+                                            .await;
+                                    }
+                                };
+                                tokio::join!(fav_fut, arch_fut, desc_fut, ts_fut);
+                            }
+                        }
+
+                        if let Some(ref sha1) = item.local_sha1 {
+                            let _ = db_w.insert_sha1(
+                                sha1,
+                                &acc_email,
+                                new_key.as_deref(),
+                                &item.filename,
+                                "reclaimer",
+                            );
+                        }
+                        if let Some(parent) = path.parent() {
+                            if let Ok(mut g) = staging_w.lock() {
+                                g.insert(parent.to_path_buf());
+                            }
+                        }
+                        let _ = std::fs::remove_file(&path);
+                        let c = completed_w.fetch_add(1, Ordering::Relaxed) + 1;
+                        db_w.update_reclaim_item(
+                            item.id,
+                            "done",
+                            None,
+                            None,
+                            new_key.as_deref(),
+                            None,
+                        )?;
+                        if let Ok(mut g) = old_keys_w.lock() {
+                            g.push(item.media_key.clone());
+                        }
+                        emit_progress(
+                            &cb_w,
+                            ReclaimProgressEvent {
+                                job_id: jid,
+                                status: "reuploading".to_string(),
+                                item_id: Some(item.id),
+                                filename: Some(display_name.clone()),
+                                is_video: item.is_video,
+                                step: "done".to_string(),
+                                item_percent: 100,
+                                downloaded_bytes: 0,
+                                total_bytes: None,
+                                completed: c,
+                                failed: failed_w.load(Ordering::Relaxed),
+                                total,
+                                message: format!("Completed {display_name}"),
+                            },
+                        );
+                    } else {
+                        let f = failed_w.fetch_add(1, Ordering::Relaxed) + 1;
+                        let err = summary
+                            .results
+                            .first()
+                            .and_then(|r| r.error.clone())
+                            .unwrap_or_else(|| "reupload failed".into());
+                        db_w.update_reclaim_item(item.id, "failed", None, None, None, Some(&err))?;
+                        emit_progress(
+                            &cb_w,
+                            ReclaimProgressEvent {
+                                job_id: jid,
+                                status: "reuploading".to_string(),
+                                item_id: Some(item.id),
+                                filename: Some(display_name),
+                                is_video: item.is_video,
+                                step: "failed".to_string(),
+                                item_percent: 0,
+                                downloaded_bytes: 0,
+                                total_bytes: None,
+                                completed: completed_w.load(Ordering::Relaxed),
+                                failed: f,
+                                total,
+                                message: err,
+                            },
+                        );
+                    }
+                    Ok(())
+                }
+            })
+            .buffer_unordered(workers);
+
+        while let Some(res) = up_stream.next().await {
+            res?;
+        }
+    }
+
+    let dropped_keys = old_keys_to_drop
+        .lock()
+        .map(|g| g.clone())
+        .unwrap_or_default();
+    if !dropped_keys.is_empty() {
+        let _ = db.delete_media_by_keys(&dropped_keys);
+    }
+
+    let completed = completed_cnt.load(Ordering::Relaxed);
+    let failed = failed_cnt.load(Ordering::Relaxed);
+
+    if stop_flag.load(Ordering::Relaxed) {
+        db.update_reclaim_job_status(job_id, "stopped")?;
         emit_progress(
             &on_progress,
             ReclaimProgressEvent {
                 job_id: job_id.to_string(),
-                status: "reuploading".to_string(),
-                item_id: Some(item.id),
-                filename: Some(display_name.clone()),
-                is_video: item.is_video,
-                step: "reuploading".to_string(),
-                item_percent: 30,
+                status: "stopped".to_string(),
+                item_id: None,
+                filename: None,
+                is_video: false,
+                step: "stopped".to_string(),
+                item_percent: 0,
                 downloaded_bytes: 0,
                 total_bytes: None,
                 completed,
                 failed,
                 total,
-                message: format!("Re-uploading {display_name}"),
+                message: "Stopped by user".to_string(),
             },
         );
-
-        let mut opts = upload_opts.clone();
-        opts.use_quota = false;
-        opts.saver = false;
-        opts.recursive = false;
-        opts.delete_from_host = false;
-        opts.date_from_filename = true;
-        opts.force = skip_trash_check;
-        opts.account = Some(job.account_email.clone());
-
-        let summary = match uploader.upload_paths(std::slice::from_ref(&path), &opts).await {
-            Ok(s) => s,
-            Err(e) => {
-                if is_network_error_msg(&e.to_string()) {
-                    db.update_reclaim_item(item.id, "await_trash_purge", None, None, None, Some("paused: network offline"))?;
-                    db.update_reclaim_job_status(job_id, "paused_offline")?;
-                    emit_progress(
-                        &on_progress,
-                        ReclaimProgressEvent {
-                            job_id: job_id.to_string(),
-                            status: "paused_offline".to_string(),
-                            item_id: Some(item.id),
-                            filename: Some(display_name),
-                            is_video: item.is_video,
-                            step: "paused_offline".to_string(),
-                            item_percent: 0,
-                            downloaded_bytes: 0,
-                            total_bytes: None,
-                            completed,
-                            failed,
-                            total,
-                            message: "Network offline — re-upload paused, safe to resume later".to_string(),
-                        },
-                    );
-                    return Ok(db.get_reclaim_job(job_id)?.unwrap_or(job));
-                }
-                return Err(ReclaimError::Upload(e));
-            }
-        };
-        let new_key = summary.results.first().and_then(|r| r.media_key.clone());
-
-        if summary.succeeded > 0 || summary.skipped > 0 {
-            db.update_reclaim_item(item.id, "restoring", None, None, new_key.as_deref(), None)?;
-            emit_progress(
-                &on_progress,
-                ReclaimProgressEvent {
-                    job_id: job_id.to_string(),
-                    status: "reuploading".to_string(),
-                    item_id: Some(item.id),
-                    filename: Some(display_name.clone()),
-                    is_video: item.is_video,
-                    step: "restoring".to_string(),
-                    item_percent: 80,
-                    downloaded_bytes: 0,
-                    total_bytes: None,
-                    completed,
-                    failed,
-                    total,
-                    message: format!("Restoring albums & metadata for {display_name}"),
-                },
-            );
-
-            if let Some(ref nk) = new_key {
-                // Restore original album memberships
-                for album_key in &item.album_keys {
-                    let _ = cloud
-                        .add_to_album(std::slice::from_ref(nk), album_key)
-                        .await;
-                }
-                // Restore Favorite / Archive / Description / Timestamp via resolved new dedupKey
-                if let Ok(Some(new_dk)) = cloud.resolve_dedup_key(nk).await {
-                    if item.is_favorite {
-                        let _ = cloud.set_favorite(&new_dk, true).await;
-                    }
-                    if item.is_archived {
-                        let _ = cloud.set_archive(&new_dk, true).await;
-                    }
-                    if !item.description.trim().is_empty() {
-                        let _ = cloud.set_description(&new_dk, &item.description).await;
-                    }
-                    if item.timestamp_ms > 0 {
-                        let tz_sec = if item.timezone_offset_ms != 0 {
-                            item.timezone_offset_ms / 1000
-                        } else {
-                            7 * 3600
-                        };
-                        let _ = cloud
-                            .set_timestamp(&new_dk, item.timestamp_ms / 1000, tz_sec)
-                            .await;
-                    }
-                }
-            }
-
-            if let Some(ref sha1) = item.local_sha1 {
-                let _ = db.insert_sha1(
-                    sha1,
-                    &job.account_email,
-                    new_key.as_deref(),
-                    &item.filename,
-                    "reclaimer",
-                );
-            }
-            // Remove temporary staged file only after successful upload & restore
-            if let Some(parent) = path.parent() {
-                staging_dirs_seen.insert(parent.to_path_buf());
-            }
-            let _ = std::fs::remove_file(&path);
-            completed += 1;
-            db.update_reclaim_item(item.id, "done", None, None, new_key.as_deref(), None)?;
-            old_keys_to_drop.push(item.media_key.clone());
-            emit_progress(
-                &on_progress,
-                ReclaimProgressEvent {
-                    job_id: job_id.to_string(),
-                    status: "reuploading".to_string(),
-                    item_id: Some(item.id),
-                    filename: Some(display_name.clone()),
-                    is_video: item.is_video,
-                    step: "done".to_string(),
-                    item_percent: 100,
-                    downloaded_bytes: 0,
-                    total_bytes: None,
-                    completed,
-                    failed,
-                    total,
-                    message: format!("Completed {display_name}"),
-                },
-            );
-        } else {
-            failed += 1;
-            let err = summary
-                .results
-                .first()
-                .and_then(|r| r.error.clone())
-                .unwrap_or_else(|| "reupload failed".into());
-            db.update_reclaim_item(item.id, "failed", None, None, None, Some(&err))?;
-        }
+        return Ok(db.get_reclaim_job(job_id)?.unwrap_or(job));
     }
-
-    if !old_keys_to_drop.is_empty() {
-        let _ = db.delete_media_by_keys(&old_keys_to_drop);
+    if offline_flag.load(Ordering::Relaxed) {
+        db.update_reclaim_job_status(job_id, "paused_offline")?;
+        emit_progress(
+            &on_progress,
+            ReclaimProgressEvent {
+                job_id: job_id.to_string(),
+                status: "paused_offline".to_string(),
+                item_id: None,
+                filename: None,
+                is_video: false,
+                step: "paused_offline".to_string(),
+                item_percent: 0,
+                downloaded_bytes: 0,
+                total_bytes: None,
+                completed,
+                failed,
+                total,
+                message: "Network offline — re-upload paused, safe to resume later".to_string(),
+            },
+        );
+        return Ok(db.get_reclaim_job(job_id)?.unwrap_or(job));
+    }
+    if pause_flag.load(Ordering::Relaxed) {
+        db.update_reclaim_job_status(job_id, "paused")?;
+        emit_progress(
+            &on_progress,
+            ReclaimProgressEvent {
+                job_id: job_id.to_string(),
+                status: "paused".to_string(),
+                item_id: None,
+                filename: None,
+                is_video: false,
+                step: "paused".to_string(),
+                item_percent: 0,
+                downloaded_bytes: 0,
+                total_bytes: None,
+                completed,
+                failed,
+                total,
+                message: "Paused".to_string(),
+            },
+        );
+        return Ok(db.get_reclaim_job(job_id)?.unwrap_or(job));
     }
 
     let final_items = db.list_reclaim_items(job_id)?;
@@ -1193,8 +1604,10 @@ pub async fn run_reclaim_finalize(
     let final_status = if any_failed {
         "completed_with_errors"
     } else {
-        for dir in staging_dirs_seen {
-            let _ = std::fs::remove_dir(dir);
+        if let Ok(dirs) = staging_dirs_seen.lock() {
+            for dir in dirs.iter() {
+                let _ = std::fs::remove_dir(dir);
+            }
         }
         "done"
     };
@@ -1389,6 +1802,7 @@ mod tests {
             pause.clone(),
             stop.clone(),
             7,
+            4,
             None,
         )
         .await
@@ -1407,6 +1821,7 @@ mod tests {
             &UploadOptions::default(),
             pause.clone(),
             stop.clone(),
+            4,
             None,
         )
         .await
@@ -1424,6 +1839,7 @@ mod tests {
             &UploadOptions::default(),
             pause,
             stop,
+            4,
             None,
         )
         .await
@@ -1471,7 +1887,7 @@ mod tests {
         };
         let pause = Arc::new(AtomicBool::new(false));
         let stop = Arc::new(AtomicBool::new(true));
-        let res = run_reclaim_stage_to_trash(&db, &cloud, None, tmp.path(), &job.id, pause, stop, 7, None)
+        let res = run_reclaim_stage_to_trash(&db, &cloud, None, tmp.path(), &job.id, pause, stop, 7, 4, None)
             .await
             .unwrap();
         assert_eq!(res.status, "stopped");
@@ -1525,6 +1941,7 @@ mod tests {
             pause.clone(),
             stop.clone(),
             7,
+            4,
             None,
         )
         .await
@@ -1543,6 +1960,7 @@ mod tests {
             pause.clone(),
             stop.clone(),
             7,
+            4,
             None,
         )
         .await
@@ -1559,6 +1977,7 @@ mod tests {
             &UploadOptions::default(),
             pause,
             stop,
+            4,
             None,
         )
         .await
@@ -1577,5 +1996,132 @@ mod tests {
         assert!(matches!(err, ReclaimError::SafetyViolation(_)));
         assert!(err.to_string().contains("No space-consuming items found"));
         assert!(db.list_reclaim_jobs(Some("op@gmail.com")).unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn test_reclaim_parallel_stage_and_finalize() {
+        use std::sync::atomic::AtomicUsize;
+
+        struct ParallelMockCloud {
+            in_flight: AtomicUsize,
+            max_in_flight: AtomicUsize,
+            trashed: Mutex<Vec<String>>,
+            restored_albums: AtomicUsize,
+            restored_ts: AtomicUsize,
+        }
+
+        #[async_trait]
+        impl ReclaimCloudClient for ParallelMockCloud {
+            async fn resolve_download_url(&self, media_key: &str) -> Result<String, ReclaimError> {
+                Ok(format!("https://mock.local/{media_key}"))
+            }
+            async fn fetch_item_metadata(
+                &self,
+                _media_key: &str,
+            ) -> Result<(Vec<String>, Option<String>), ReclaimError> {
+                Ok((vec!["alb1".into()], Some("Parallel test".into())))
+            }
+            async fn download_to_with_progress(
+                &self,
+                _url: &str,
+                dest: &Path,
+                mut on_progress: Box<dyn FnMut(u64, Option<u64>) + Send>,
+            ) -> Result<u64, ReclaimError> {
+                let cur = self.in_flight.fetch_add(1, Ordering::SeqCst) + 1;
+                self.max_in_flight.fetch_max(cur, Ordering::SeqCst);
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+                let bytes = [
+                    0xFFu8, 0xD8, 0xFF, 0xE0, 0x00, 0x10, b'J', b'F', b'I', b'F', 0x00, 0x01, 0x02,
+                ];
+                std::fs::write(dest, &bytes)?;
+                self.in_flight.fetch_sub(1, Ordering::SeqCst);
+                on_progress(bytes.len() as u64, Some(bytes.len() as u64));
+                Ok(bytes.len() as u64)
+            }
+            async fn move_to_trash(&self, dedup_keys: &[String]) -> Result<(), ReclaimError> {
+                self.trashed.lock().unwrap().extend_from_slice(dedup_keys);
+                Ok(())
+            }
+            async fn is_trash_empty(&self) -> Result<bool, ReclaimError> {
+                Ok(true)
+            }
+            async fn add_to_album(&self, _media_keys: &[String], _album_key: &str) -> Result<(), ReclaimError> {
+                self.restored_albums.fetch_add(1, Ordering::Relaxed);
+                Ok(())
+            }
+            async fn resolve_dedup_key(&self, media_key: &str) -> Result<Option<String>, ReclaimError> {
+                Ok(Some(format!("dk_{media_key}")))
+            }
+            async fn set_favorite(&self, _dedup_key: &str, _favorite: bool) -> Result<(), ReclaimError> {
+                Ok(())
+            }
+            async fn set_archive(&self, _dedup_key: &str, _archived: bool) -> Result<(), ReclaimError> {
+                Ok(())
+            }
+            async fn set_description(&self, _dedup_key: &str, _description: &str) -> Result<(), ReclaimError> {
+                Ok(())
+            }
+            async fn set_timestamp(&self, _dedup_key: &str, _ts_sec: i64, _tz_sec: i64) -> Result<(), ReclaimError> {
+                self.restored_ts.fetch_add(1, Ordering::Relaxed);
+                Ok(())
+            }
+        }
+
+        let db = Database::open_in_memory().unwrap();
+        db.upsert_account("op@gmail.com", Some(true), Some(true), true)
+            .unwrap();
+        let items: Vec<MediaItem> = (0..12)
+            .map(|i| MediaItem {
+                media_key: format!("mk_{i}"),
+                dedup_key: Some(format!("dk_{i}")),
+                timestamp: Some(1_700_000_000_000 + i * 1000),
+                ..Default::default()
+            })
+            .collect();
+        db.upsert_media_items("op@gmail.com", &items).unwrap();
+        for i in 0..12 {
+            db.update_media_enrichment(
+                &format!("mk_{i}"),
+                Some(&format!("img_{i}.jpg")),
+                Some(13),
+                Some(true),
+                Some(13),
+                Some(true),
+            )
+            .unwrap();
+        }
+
+        let job = create_job_from_space_consuming(&db, "op@gmail.com", None).unwrap();
+        assert_eq!(job.total_items, 12);
+        let tmp = tempfile::tempdir().unwrap();
+        let cloud = ParallelMockCloud {
+            in_flight: AtomicUsize::new(0),
+            max_in_flight: AtomicUsize::new(0),
+            trashed: Mutex::new(Vec::new()),
+            restored_albums: AtomicUsize::new(0),
+            restored_ts: AtomicUsize::new(0),
+        };
+        let pause = Arc::new(AtomicBool::new(false));
+        let stop = Arc::new(AtomicBool::new(false));
+
+        let s1 = run_reclaim_stage_to_trash(&db, &cloud, None, tmp.path(), &job.id, pause.clone(), stop.clone(), 7, 4, None)
+            .await
+            .unwrap();
+        assert_eq!(s1.status, "await_trash_purge");
+        assert!(
+            cloud.max_in_flight.load(Ordering::SeqCst) > 1,
+            "expected concurrent downloads (>1 in flight), got {}",
+            cloud.max_in_flight.load(Ordering::SeqCst)
+        );
+        assert_eq!(cloud.trashed.lock().unwrap().len(), 12);
+
+        let s2 = run_reclaim_finalize(&db, &cloud, &MockUploadEngine, &job.id, false, &UploadOptions::default(), pause, stop, 4, None)
+            .await
+            .unwrap();
+        assert_eq!(s2.status, "done");
+        assert_eq!(s2.completed_items, 12);
+        assert_eq!(cloud.restored_albums.load(Ordering::Relaxed), 12);
+        assert_eq!(cloud.restored_ts.load(Ordering::Relaxed), 12);
+        assert!(!tmp.path().join(&job.id).exists());
     }
 }

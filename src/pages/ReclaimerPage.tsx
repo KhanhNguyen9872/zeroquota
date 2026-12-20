@@ -30,6 +30,8 @@ interface ReclaimerPageProps {
   spaceConsumingBytes: number;
   usedByGphotos: number;
   syncing: boolean;
+  reclaimThreads: number;
+  onChangeReclaimThreads: (threads: number) => void;
   onSyncLibrary: () => void;
   refreshSignal: number;
   onChanged: () => void;
@@ -67,6 +69,8 @@ export function ReclaimerPage({
   spaceConsumingBytes,
   usedByGphotos,
   syncing,
+  reclaimThreads,
+  onChangeReclaimThreads,
   onSyncLibrary,
   refreshSignal,
   onChanged,
@@ -310,6 +314,20 @@ export function ReclaimerPage({
               {t("reclaim.itemsCount", { count: spaceConsumingCount })}
             </div>
           </div>
+          <label className="flex items-center gap-2 rounded-xl border border-zinc-700 bg-zinc-900 px-3 py-2 text-xs text-zinc-300">
+            <span className="text-zinc-400">{t("reclaim.threads")}</span>
+            <select
+              value={reclaimThreads}
+              onChange={(e) => onChangeReclaimThreads(Number(e.target.value))}
+              className="bg-transparent font-semibold text-zinc-100 focus:outline-none cursor-pointer"
+            >
+              {[1, 2, 4, 6, 8, 12, 16].map((n) => (
+                <option key={n} value={n} className="bg-zinc-900 text-zinc-100">
+                  {n}
+                </option>
+              ))}
+            </select>
+          </label>
           <button
             onClick={onSyncLibrary}
             disabled={busy || syncing}

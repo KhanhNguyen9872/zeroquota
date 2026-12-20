@@ -564,6 +564,15 @@ export function App() {
                   spaceConsumingBytes={spaceBytes}
                   usedByGphotos={quota.usedByGphotos}
                   syncing={syncing}
+                  reclaimThreads={settings?.reclaimThreads ?? 6}
+                  onChangeReclaimThreads={(threads) => {
+                    setSettings((prev) => {
+                      if (!prev) return prev;
+                      const updated: AppSettings = { ...prev, reclaimThreads: threads };
+                      void bridge.saveSettings(updated).catch(() => {});
+                      return updated;
+                    });
+                  }}
                   onSyncLibrary={handleSyncLibrary}
                   refreshSignal={refreshSignal}
                   onChanged={refreshAll}

@@ -71,6 +71,7 @@ impl AppPaths {
 #[serde(rename_all = "camelCase", default)]
 pub struct AppSettings {
     pub upload_threads: u32,
+    pub reclaim_threads: u32,
     pub proxy_url: String,
     pub exiftool_path: String,
     pub use_quota: bool,
@@ -127,6 +128,7 @@ impl Default for AppSettings {
     fn default() -> Self {
         Self {
             upload_threads: 3,
+            reclaim_threads: 6,
             proxy_url: String::new(),
             exiftool_path: crate::exif::detect_exiftool_path()
                 .map(|p| p.to_string_lossy().to_string())
