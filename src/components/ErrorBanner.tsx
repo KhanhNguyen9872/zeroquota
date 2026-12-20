@@ -6,8 +6,10 @@ import {
   subscribeCapturedErrors,
   type CapturedError,
 } from "../lib/errorReporter";
+import { useI18n } from "../lib/i18n";
 
 export function ErrorBanner() {
+  const { t } = useI18n();
   const [error, setError] = useState<CapturedError | null>(null);
   const [copied, setCopied] = useState(false);
 
@@ -27,12 +29,12 @@ export function ErrorBanner() {
         <div className="min-w-0 flex-1">
           <div className="flex items-center justify-between gap-2">
             <span className="text-xs font-semibold text-rose-200">
-              Error captured ({error.source})
+              {t("error.capturedSource", { source: error.source })}
             </span>
             <button
               onClick={() => setError(null)}
               className="rounded p-0.5 text-zinc-500 hover:bg-zinc-800 hover:text-zinc-200 cursor-pointer"
-              aria-label="Dismiss error"
+              aria-label={t("error.dismiss")}
             >
               <X className="h-3.5 w-3.5" />
             </button>
@@ -45,7 +47,7 @@ export function ErrorBanner() {
               onClick={() => void openGitHubIssue(error)}
               className="flex items-center gap-1 rounded-lg bg-emerald-500 px-2.5 py-1 text-[11px] font-semibold text-zinc-950 hover:bg-emerald-400 cursor-pointer"
             >
-              <Bug className="h-3 w-3" /> Report on GitHub
+              <Bug className="h-3 w-3" /> {t("error.reportShort")}
             </button>
             <button
               onClick={async () => {
@@ -55,14 +57,14 @@ export function ErrorBanner() {
               }}
               className="flex items-center gap-1 rounded-lg border border-zinc-700 bg-zinc-800 px-2 py-1 text-[11px] font-medium text-zinc-200 hover:bg-zinc-700 cursor-pointer"
             >
-              <Copy className="h-3 w-3" /> {copied ? "Copied" : "Copy"}
+              <Copy className="h-3 w-3" /> {copied ? t("common.copied") : t("common.copy")}
             </button>
             {isTauri() && (
               <button
                 onClick={() => void bridge.revealLogFile(error.logPath)}
                 className="flex items-center gap-1 rounded-lg border border-zinc-700 bg-zinc-800 px-2 py-1 text-[11px] font-medium text-zinc-200 hover:bg-zinc-700 cursor-pointer"
               >
-                <FolderOpen className="h-3 w-3" /> Log File
+                <FolderOpen className="h-3 w-3" /> {t("error.logShort")}
               </button>
             )}
           </div>

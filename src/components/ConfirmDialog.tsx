@@ -1,4 +1,5 @@
 import { AlertTriangle, X } from "lucide-react";
+import { useI18n } from "../lib/i18n";
 
 interface ConfirmDialogProps {
   open: boolean;
@@ -15,12 +16,13 @@ export function ConfirmDialog({
   open,
   title,
   description,
-  confirmLabel = "Confirm",
-  cancelLabel = "Cancel",
+  confirmLabel,
+  cancelLabel,
   danger = true,
   onConfirm,
   onCancel,
 }: ConfirmDialogProps) {
+  const { t } = useI18n();
   if (!open) return null;
 
   return (
@@ -63,7 +65,7 @@ export function ConfirmDialog({
             onClick={onCancel}
             className="rounded-xl border border-zinc-700 bg-zinc-900 px-4 py-2 text-xs font-medium text-zinc-200 hover:bg-zinc-800 cursor-pointer"
           >
-            {cancelLabel}
+            {cancelLabel || t("common.cancel")}
           </button>
           <button
             onClick={onConfirm}
@@ -73,7 +75,7 @@ export function ConfirmDialog({
                 : "bg-emerald-500 text-zinc-950 hover:bg-emerald-400"
             }`}
           >
-            {confirmLabel}
+            {confirmLabel || t("common.confirm")}
           </button>
         </div>
       </div>

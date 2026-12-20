@@ -16,6 +16,7 @@ import {
 } from "lucide-react";
 import { bridge } from "../lib/bridge";
 import { formatBytes, formatDate } from "../lib/format";
+import { useI18n } from "../lib/i18n";
 import type { SyncFolderRecord, SyncHistoryRecord, UploadQueueSnapshot } from "../lib/types";
 import { ConfirmDialog } from "../components/ConfirmDialog";
 import { ContextMenu, type ContextMenuState } from "../components/ContextMenu";
@@ -36,6 +37,7 @@ const EMPTY_QUEUE: UploadQueueSnapshot = {
 };
 
 export function SyncPage({ refreshSignal, activeAccountEmail }: SyncPageProps) {
+  const { lang, t } = useI18n();
   const [folders, setFolders] = useState<SyncFolderRecord[]>([]);
   const [history, setHistory] = useState<SyncHistoryRecord[]>([]);
   const [queue, setQueue] = useState<UploadQueueSnapshot>(EMPTY_QUEUE);
@@ -125,7 +127,7 @@ export function SyncPage({ refreshSignal, activeAccountEmail }: SyncPageProps) {
             </div>
             <div>
               <div className="flex flex-wrap items-center gap-2">
-                <h2 className="text-sm font-semibold text-zinc-100">Drag &amp; Drop Upload</h2>
+                <h2 className="text-sm font-semibold text-zinc-100">{t("sync.dropTitle")}</h2>
                 {activeAccountEmail && (
                   <span className="rounded-full border border-emerald-500/30 bg-emerald-500/10 px-2 py-0.5 text-[10px] font-medium text-emerald-300">
                     {activeAccountEmail}
@@ -133,7 +135,7 @@ export function SyncPage({ refreshSignal, activeAccountEmail }: SyncPageProps) {
                 )}
               </div>
               <p className="text-xs text-zinc-400">
-                Drop photos, videos, or folders anywhere to queue zero-quota backup for this account.
+                {t("sync.dropDesc")}
               </p>
             </div>
           </div>
@@ -141,7 +143,7 @@ export function SyncPage({ refreshSignal, activeAccountEmail }: SyncPageProps) {
             <input
               value={albumName}
               onChange={(e) => setAlbumName(e.target.value)}
-              placeholder="Album (optional)"
+              placeholder={t("sync.albumOptional")}
               className="w-40 rounded-lg border border-zinc-700 bg-zinc-900 px-3 py-2 text-xs text-zinc-200 placeholder-zinc-500 outline-none"
             />
             <button
@@ -149,7 +151,7 @@ export function SyncPage({ refreshSignal, activeAccountEmail }: SyncPageProps) {
               disabled={busy}
               className="rounded-xl bg-emerald-500 px-4 py-2 text-xs font-semibold text-zinc-950 hover:bg-emerald-400 disabled:opacity-50 cursor-pointer"
             >
-              {busy ? "Adding..." : "Choose Files"}
+              {busy ? t("sync.adding") : t("sync.chooseFiles")}
             </button>
           </div>
         </div>
@@ -159,7 +161,7 @@ export function SyncPage({ refreshSignal, activeAccountEmail }: SyncPageProps) {
       <div className="rounded-2xl border border-zinc-800 bg-zinc-950 p-5 space-y-4">
         <div className="flex flex-wrap items-center justify-between gap-3">
           <div className="flex items-center gap-3">
-            <h3 className="text-sm font-semibold text-zinc-100">Transfer Queue</h3>
+            <h3 className="text-sm font-semibold text-zinc-100">{t("sync.queueTitle")}</h3>
             <span
               className={`rounded-full px-2.5 py-0.5 text-[10px] font-semibold uppercase ${
                 queue.status === "running"
@@ -171,11 +173,18 @@ export function SyncPage({ refreshSignal, activeAccountEmail }: SyncPageProps) {
                   : "bg-zinc-800 text-zinc-400"
               }`}
             >
-              {queue.status === "waiting_network" ? "Waiting for network" : queue.status}
+              {queue.status === "waiting_network" ? t("sync.waitingNetwork") : queue.status}
             </span>
             {queue.total > 0 && (
               <span className="text-xs text-zinc-400">
-                {doneCount}/{queue.total} ({overallPct}%) · {queue.completed} done · {queue.skipped} skipped · {queue.failed} failed
+                {t("sync.queueSummary", {
+                  done: doneCount,
+                  total: queue.total,
+                  pct: overallPct,
+                  completed: queue.completed,
+                  skipped: queue.skipped,
+                  failed: queue.failed,
+                })}
               </span>
             )}
           </div>
@@ -186,7 +195,7 @@ export function SyncPage({ refreshSignal, activeAccountEmail }: SyncPageProps) {
                 onClick={() => bridge.pauseUploadQueue().then(setQueue)}
                 className="flex items-center gap-1 rounded-lg border border-zinc-700 bg-zinc-900 px-2.5 py-1.5 text-xs text-zinc-200 hover:bg-zinc-800 cursor-pointer"
               >
-                <Pause className="h-3.5 w-3.5" /> Pause
+                <Pause className="h-3.5 w-3.5" /> {t("reclaim.pause")}
               </button>
             )}
             {queue.status === "paused" && (
@@ -194,7 +203,7 @@ export function SyncPage({ refreshSignal, activeAccountEmail }: SyncPageProps) {
                 onClick={() => bridge.resumeUploadQueue().then(setQueue)}
                 className="flex items-center gap-1 rounded-lg bg-emerald-500 px-2.5 py-1.5 text-xs font-semibold text-zinc-950 hover:bg-emerald-400 cursor-pointer"
               >
-                <Play className="h-3.5 w-3.5" /> Resume
+                <Play className="h-3.5 w-3.5" /> {t("reclaim.resume")}
               </button>
             )}
             {(queue.status === "running" || queue.status === "paused" || queue.status === "waiting_network") && (
@@ -202,7 +211,7 @@ export function SyncPage({ refreshSignal, activeAccountEmail }: SyncPageProps) {
                 onClick={() => setConfirmStopQueue(true)}
                 className="flex items-center gap-1 rounded-lg border border-rose-500/40 bg-rose-500/10 px-2.5 py-1.5 text-xs text-rose-200 hover:bg-rose-500/20 cursor-pointer"
               >
-                <Square className="h-3.5 w-3.5" /> Stop
+                <Square className="h-3.5 w-3.5" /> {t("reclaim.stop")}
               </button>
             )}
             {queue.items.length > 0 && (
@@ -210,7 +219,7 @@ export function SyncPage({ refreshSignal, activeAccountEmail }: SyncPageProps) {
                 onClick={() => bridge.clearUploadQueue().then(setQueue)}
                 className="rounded-lg border border-zinc-800 bg-zinc-900 px-2.5 py-1.5 text-xs text-zinc-400 hover:text-zinc-100 cursor-pointer"
               >
-                Clear Done
+                {t("sync.clearDone")}
               </button>
             )}
           </div>
@@ -235,7 +244,7 @@ export function SyncPage({ refreshSignal, activeAccountEmail }: SyncPageProps) {
                 <ImageIcon className="h-3.5 w-3.5 text-emerald-300 shrink-0" />
               )}
               <span className="truncate font-medium text-zinc-100">
-                Syncing {activeItem.filename}
+                {t("sync.syncingFile", { filename: activeItem.filename })}
               </span>
             </div>
             <span className="text-[11px] text-zinc-400 shrink-0 ml-2">
@@ -245,7 +254,7 @@ export function SyncPage({ refreshSignal, activeAccountEmail }: SyncPageProps) {
         )}
 
         {queue.items.length === 0 ? (
-          <p className="text-xs text-zinc-500">Queue is empty. Drop files or click Sync on a watched folder.</p>
+          <p className="text-xs text-zinc-500">{t("sync.queueEmpty")}</p>
         ) : (
           <div className="max-h-64 overflow-auto rounded-xl border border-zinc-800 divide-y divide-zinc-800/80">
             {queue.items.map((it) => (
@@ -258,7 +267,7 @@ export function SyncPage({ refreshSignal, activeAccountEmail }: SyncPageProps) {
                   if (it.status === "failed" || it.status === "cancelled") {
                     items.push({
                       id: "retry",
-                      label: "Retry Upload",
+                      label: t("sync.retryUpload"),
                       icon: <RotateCw className="h-3.5 w-3.5 text-emerald-400" />,
                       onSelect: () => {
                         void bridge
@@ -270,14 +279,14 @@ export function SyncPage({ refreshSignal, activeAccountEmail }: SyncPageProps) {
                   items.push(
                     {
                       id: "copy-path",
-                      label: "Copy File Path",
+                      label: t("sync.copyPath"),
                       icon: <Copy className="h-3.5 w-3.5" />,
                       onSelect: () => void navigator.clipboard.writeText(it.path).catch(() => {}),
                     },
                     { id: "sep-q", separator: true },
                     {
                       id: "clear-finished",
-                      label: "Clear Finished",
+                      label: t("sync.clearFinished"),
                       icon: <Trash2 className="h-3.5 w-3.5" />,
                       onSelect: () => void bridge.clearUploadQueue().then(setQueue),
                     }
@@ -331,27 +340,27 @@ export function SyncPage({ refreshSignal, activeAccountEmail }: SyncPageProps) {
       <div className="rounded-2xl border border-zinc-800 bg-zinc-950 p-5 space-y-4">
         <div className="flex flex-wrap items-center justify-between gap-3">
           <div>
-            <h3 className="text-sm font-semibold text-zinc-100">Watched Folders</h3>
-            <p className="text-xs text-zinc-500">New media in these folders backs up automatically.</p>
+            <h3 className="text-sm font-semibold text-zinc-100">{t("sync.watchedTitle")}</h3>
+            <p className="text-xs text-zinc-500">{t("sync.watchedDesc")}</p>
           </div>
           <div className="flex items-center gap-2">
             <input
               value={manualPath}
               onChange={(e) => setManualPath(e.target.value)}
-              placeholder="Folder path"
+              placeholder={t("sync.folderPlaceholder")}
               className="w-56 rounded-lg border border-zinc-800 bg-zinc-900 px-3 py-1.5 text-xs text-zinc-200 placeholder-zinc-500 outline-none"
             />
             <button
               onClick={handleAddFolder}
-              className="flex items-center gap-1.5 rounded-lg bg-zinc-100 px-3 py-1.5 text-xs font-semibold text-zinc-950 hover:bg-white cursor-pointer"
+              className="flex items-center gap-1.5 rounded-lg bg-zinc-100 px-3 py-1.5 text-xs font-semibold text-zinc-950 hover:opacity-90 cursor-pointer"
             >
-              <FolderPlus className="h-3.5 w-3.5" /> Add Folder
+              <FolderPlus className="h-3.5 w-3.5" /> {t("sync.addFolder")}
             </button>
           </div>
         </div>
 
         {folders.length === 0 ? (
-          <p className="text-xs text-zinc-500">No folders added yet.</p>
+          <p className="text-xs text-zinc-500">{t("sync.noFolders")}</p>
         ) : (
           <div className="space-y-2">
             {folders.map((f) => (
@@ -368,7 +377,7 @@ export function SyncPage({ refreshSignal, activeAccountEmail }: SyncPageProps) {
                     items: [
                       {
                         id: "scan",
-                        label: "Scan Now",
+                        label: t("sync.scanNow"),
                         icon: <Play className="h-3.5 w-3.5 text-emerald-400" />,
                         onSelect: () => {
                           void bridge.scanSyncFolder(f.id).then(setQueue);
@@ -376,7 +385,7 @@ export function SyncPage({ refreshSignal, activeAccountEmail }: SyncPageProps) {
                       },
                       {
                         id: "toggle",
-                        label: f.enabled ? "Pause Watching" : "Resume Watching",
+                        label: f.enabled ? t("sync.pauseWatching") : t("sync.resumeWatching"),
                         icon: f.enabled ? <Pause className="h-3.5 w-3.5" /> : <Play className="h-3.5 w-3.5" />,
                         onSelect: () => {
                           void bridge.toggleSyncFolder(f.id, !f.enabled).then(() => load());
@@ -384,14 +393,14 @@ export function SyncPage({ refreshSignal, activeAccountEmail }: SyncPageProps) {
                       },
                       {
                         id: "copy-folder",
-                        label: "Copy Folder Path",
+                        label: t("sync.copyFolderPath"),
                         icon: <Copy className="h-3.5 w-3.5" />,
                         onSelect: () => void navigator.clipboard.writeText(f.folderPath).catch(() => {}),
                       },
                       { id: "sep-f", separator: true },
                       {
                         id: "remove",
-                        label: "Remove Folder",
+                        label: t("sync.removeFolder"),
                         icon: <Trash2 className="h-3.5 w-3.5" />,
                         danger: true,
                         onSelect: () => setPendingRemoveFolder(f),
@@ -404,7 +413,7 @@ export function SyncPage({ refreshSignal, activeAccountEmail }: SyncPageProps) {
                 <div>
                   <div className="font-medium text-zinc-100">{f.folderPath}</div>
                   <div className="text-[11px] text-zinc-500">
-                    {f.accountEmail} · {f.lastScanAt ? formatDate(f.lastScanAt) : "Not scanned"}
+                    {f.accountEmail} · {f.lastScanAt ? formatDate(f.lastScanAt, lang) : t("sync.notScanned")}
                   </div>
                 </div>
                 <div className="flex items-center gap-2">
@@ -415,7 +424,7 @@ export function SyncPage({ refreshSignal, activeAccountEmail }: SyncPageProps) {
                     }}
                     className="flex items-center gap-1 rounded-lg border border-zinc-700 bg-zinc-900 px-2.5 py-1 text-zinc-200 hover:bg-zinc-800 cursor-pointer"
                   >
-                    <Play className="h-3 w-3" /> Sync
+                    <Play className="h-3 w-3" /> {t("sync.syncBtn")}
                   </button>
                   <button
                     onClick={async () => {
@@ -426,7 +435,7 @@ export function SyncPage({ refreshSignal, activeAccountEmail }: SyncPageProps) {
                       f.enabled ? "bg-emerald-500/20 text-emerald-300" : "bg-zinc-800 text-zinc-400"
                     }`}
                   >
-                    {f.enabled ? "On" : "Off"}
+                    {f.enabled ? t("common.on") : t("common.off")}
                   </button>
                   <button
                     onClick={() => setPendingRemoveFolder(f)}
@@ -442,17 +451,17 @@ export function SyncPage({ refreshSignal, activeAccountEmail }: SyncPageProps) {
       </div>
 
       <div className="rounded-2xl border border-zinc-800 bg-zinc-950 p-5">
-        <h3 className="mb-3 text-sm font-semibold text-zinc-100">Recent Activity</h3>
+        <h3 className="mb-3 text-sm font-semibold text-zinc-100">{t("sync.activityTitle")}</h3>
         {history.length === 0 ? (
-          <p className="text-xs text-zinc-500">Nothing uploaded yet.</p>
+          <p className="text-xs text-zinc-500">{t("sync.noActivity")}</p>
         ) : (
           <div className="max-h-72 overflow-auto rounded-xl border border-zinc-800">
             <table className="w-full text-left text-xs">
               <thead className="sticky top-0 bg-zinc-900 text-[11px] uppercase text-zinc-500">
                 <tr>
-                  <th className="px-3 py-2">File</th>
-                  <th className="px-3 py-2">Status</th>
-                  <th className="px-3 py-2">Time</th>
+                  <th className="px-3 py-2">{t("sync.colFile")}</th>
+                  <th className="px-3 py-2">{t("sync.colStatus")}</th>
+                  <th className="px-3 py-2">{t("sync.colTime")}</th>
                 </tr>
               </thead>
               <tbody className="divide-y divide-zinc-800/80">
@@ -472,7 +481,7 @@ export function SyncPage({ refreshSignal, activeAccountEmail }: SyncPageProps) {
                         {h.status}
                       </span>
                     </td>
-                    <td className="px-3 py-2 text-zinc-500">{formatDate(h.uploadedAt)}</td>
+                    <td className="px-3 py-2 text-zinc-500">{formatDate(h.uploadedAt, lang)}</td>
                   </tr>
                 ))}
               </tbody>
@@ -485,10 +494,10 @@ export function SyncPage({ refreshSignal, activeAccountEmail }: SyncPageProps) {
 
       <ConfirmDialog
         open={confirmStopQueue}
-        title="Stop Transfer Queue?"
-        description="Remaining queued items will be cancelled. Already uploaded files remain safely in Google Photos."
-        confirmLabel="Yes, Stop Queue"
-        cancelLabel="No"
+        title={t("sync.confirmStopTitle")}
+        description={t("sync.confirmStopDesc")}
+        confirmLabel={t("sync.confirmStopBtn")}
+        cancelLabel={t("common.no")}
         danger
         onCancel={() => setConfirmStopQueue(false)}
         onConfirm={() => {
@@ -499,10 +508,10 @@ export function SyncPage({ refreshSignal, activeAccountEmail }: SyncPageProps) {
 
       <ConfirmDialog
         open={pendingRemoveFolder !== null}
-        title="Remove Watched Folder?"
-        description={`Stop auto-syncing "${pendingRemoveFolder?.folderPath || ""}"? Local files will NOT be deleted.`}
-        confirmLabel="Yes, Remove"
-        cancelLabel="No"
+        title={t("sync.confirmRemoveTitle")}
+        description={t("sync.confirmRemoveDesc", { path: pendingRemoveFolder?.folderPath || "" })}
+        confirmLabel={t("sync.confirmRemoveBtn")}
+        cancelLabel={t("common.no")}
         danger
         onCancel={() => setPendingRemoveFolder(null)}
         onConfirm={async () => {

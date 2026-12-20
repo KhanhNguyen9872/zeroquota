@@ -1,9 +1,17 @@
 <!doctype html>
-<html lang="en" class="dark">
+<html lang="en" data-theme="light">
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
     <title>ZeroQuota</title>
+    <script>
+      try {
+        var t = localStorage.getItem("zq_theme");
+        document.documentElement.dataset.theme = t === "dark" ? "dark" : "light";
+        var l = localStorage.getItem("zq_lang");
+        document.documentElement.lang = l === "vi" ? "vi" : "en";
+      } catch (e) {}
+    </script>
   </head>
   <body class="bg-zinc-950 text-zinc-100 antialiased selection:bg-emerald-500/30 selection:text-emerald-200">
     <div id="root"></div>

@@ -1,6 +1,7 @@
 import { useEffect, useState } from "react";
 import { FolderPlus, Plus, X } from "lucide-react";
 import { bridge } from "../lib/bridge";
+import { useI18n } from "../lib/i18n";
 import type { AlbumRecord } from "../lib/types";
 
 interface AddToAlbumModalProps {
@@ -16,6 +17,7 @@ export function AddToAlbumModal({
   onClose,
   onAdded,
 }: AddToAlbumModalProps) {
+  const { t } = useI18n();
   const [albums, setAlbums] = useState<AlbumRecord[]>([]);
   const [newName, setNewName] = useState("");
   const [busy, setBusy] = useState(false);
@@ -73,7 +75,7 @@ export function AddToAlbumModal({
           <div className="flex items-center gap-2">
             <FolderPlus className="h-4 w-4 text-emerald-400" />
             <h3 className="text-sm font-semibold text-zinc-100">
-              Add {mediaKeys.length} item(s) to Album
+              {t("addAlbum.title", { count: mediaKeys.length })}
             </h3>
           </div>
           <button
@@ -95,7 +97,7 @@ export function AddToAlbumModal({
             value={newName}
             onChange={(e) => setNewName(e.target.value)}
             onKeyDown={(e) => e.key === "Enter" && createAndAdd()}
-            placeholder="New album name..."
+            placeholder={t("addAlbum.placeholder")}
             className="flex-1 rounded-xl border border-zinc-800 bg-zinc-900 px-3 py-2 text-xs text-zinc-100 placeholder-zinc-500 outline-none focus:border-emerald-500/50"
           />
           <button
@@ -103,14 +105,14 @@ export function AddToAlbumModal({
             disabled={busy || !newName.trim()}
             className="flex items-center gap-1 rounded-xl bg-emerald-500 px-3.5 py-2 text-xs font-semibold text-zinc-950 hover:bg-emerald-400 disabled:opacity-50 cursor-pointer"
           >
-            <Plus className="h-3.5 w-3.5" /> Create
+            <Plus className="h-3.5 w-3.5" /> {t("common.create")}
           </button>
         </div>
 
         <div className="max-h-60 overflow-y-auto divide-y divide-zinc-800/70 rounded-xl border border-zinc-800">
           {albums.length === 0 ? (
             <div className="p-4 text-center text-xs text-zinc-500">
-              No albums yet. Create one above.
+              {t("addAlbum.empty")}
             </div>
           ) : (
             albums.map((alb) => (
@@ -122,7 +124,7 @@ export function AddToAlbumModal({
               >
                 <span className="truncate font-medium text-zinc-200">{alb.title}</span>
                 <span className="text-[11px] text-zinc-500 shrink-0 ml-2">
-                  {alb.itemCount} items
+                  {t("addAlbum.itemsCount", { count: alb.itemCount })}
                 </span>
               </button>
             ))

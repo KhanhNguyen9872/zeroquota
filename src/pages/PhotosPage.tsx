@@ -20,6 +20,7 @@ import {
 } from "lucide-react";
 import { bridge, isTauri } from "../lib/bridge";
 import { formatBytes, formatDayHeading, formatDuration } from "../lib/format";
+import { useI18n, type Language, type TranslationKey } from "../lib/i18n";
 import type { AlbumRecord, PhotoFilter, PhotoRecord } from "../lib/types";
 import { Lightbox } from "../components/Lightbox";
 import { ConfirmDialog } from "../components/ConfirmDialog";
@@ -28,17 +29,22 @@ import { ContextMenu, type ContextMenuState } from "../components/ContextMenu";
 
 const PhotoTile = memo(function PhotoTile({
   photo,
+  tileWidth,
+  tileHeight,
   isSelected,
   onOpen,
   onToggleSelect,
   onContextMenu,
 }: {
   photo: PhotoRecord;
+  tileWidth: number;
+  tileHeight: number;
   isSelected: boolean;
   onOpen: (p: PhotoRecord) => void;
   onToggleSelect: (mk: string, shiftKey: boolean) => void;
   onContextMenu: (e: MouseEvent, p: PhotoRecord) => void;
 }) {
+  const { t } = useI18n();
   const [loaded, setLoaded] = useState(false);
   const [errored, setErrored] = useState(false);
 
@@ -47,8 +53,12 @@ const PhotoTile = memo(function PhotoTile({
     setErrored(false);
   }, [photo.mediaKey]);
 
+  const reqW = Math.min(896, Math.max(192, Math.ceil((tileWidth * 1.5) / 64) * 64));
+  const reqH = Math.min(640, Math.max(192, Math.ceil((tileHeight * 1.5) / 64) * 64));
+
   return (
     <div
+      style={{ width: `${tileWidth}px`, height: `${tileHeight}px` }}
       onClick={(e) => {
         if (e.shiftKey) {
           onToggleSelect(photo.mediaKey, true);
@@ -57,23 +67,23 @@ const PhotoTile = memo(function PhotoTile({
         onOpen(photo);
       }}
       onContextMenu={(e) => onContextMenu(e, photo)}
-      className={`group relative overflow-hidden rounded-xl border bg-zinc-900 cursor-pointer transition-all duration-150 ${
+      className={`group relative shrink-0 overflow-hidden bg-zinc-900 cursor-pointer transition-all duration-150 ${
         isSelected
-          ? "border-emerald-400 ring-2 ring-emerald-500/40"
-          : "border-zinc-800 hover:border-zinc-600"
+          ? "rounded-lg ring-2 ring-emerald-400 scale-[0.94]"
+          : "rounded-[4px] hover:brightness-105"
       }`}
     >
       {photo.thumbUrl && !errored ? (
         <>
           {!loaded && <div className="absolute inset-0 zq-skeleton" />}
           <img
-            src={bridge.thumbProxyUrl(photo.mediaKey, 280, 280, true, false)}
+            src={bridge.thumbProxyUrl(photo.mediaKey, reqW, reqH, false, false)}
             alt={photo.filename}
             loading="lazy"
             decoding="async"
             onLoad={() => setLoaded(true)}
             onError={() => setErrored(true)}
-            className={`h-full w-full object-cover transition-all duration-200 group-hover:scale-[1.03] ${
+            className={`h-full w-full object-cover transition-opacity duration-200 ${
               loaded ? "opacity-100" : "opacity-0"
             }`}
           />
@@ -82,7 +92,7 @@ const PhotoTile = memo(function PhotoTile({
         <div className="flex h-full flex-col items-center justify-center gap-1.5 text-zinc-600 p-2 text-center">
           <ImageIcon className="h-5 w-5 opacity-60" />
           <span className="max-w-full truncate text-[10px]">
-            {photo.filename || "No preview"}
+            {photo.filename || t("photos.noPreview")}
           </span>
         </div>
       )}
@@ -92,11 +102,11 @@ const PhotoTile = memo(function PhotoTile({
           e.stopPropagation();
           onToggleSelect(photo.mediaKey, e.shiftKey);
         }}
-        title="Select (Shift+Click for range)"
+        title={t("photos.selectTooltip")}
         className={`absolute left-2 top-2 flex h-5 w-5 items-center justify-center rounded-full border transition cursor-pointer ${
           isSelected
             ? "border-emerald-400 bg-emerald-400 text-zinc-950"
-            : "border-white/60 bg-black/40 text-transparent opacity-0 group-hover:opacity-100"
+            : "border-white/70 bg-black/45 text-transparent opacity-0 group-hover:opacity-100"
         }`}
       >
         <Check className="h-3 w-3" />
@@ -105,8 +115,8 @@ const PhotoTile = memo(function PhotoTile({
       <div className="absolute right-2 top-2 flex items-center gap-1">
         {photo.takesUpSpace && (
           <span
-            title={`Consumes ${formatBytes(photo.spaceTaken || photo.sizeBytes)}`}
-            className="flex items-center gap-1 rounded-md bg-amber-500/90 px-1.5 py-0.5 text-[10px] font-semibold text-zinc-950"
+            title={t("photos.consumesTooltip", { size: formatBytes(photo.spaceTaken || photo.sizeBytes) })}
+            className="flex items-center gap-1 rounded-md bg-amber-500/90 px-1.5 py-0.5 text-[10px] font-semibold text-white"
           >
             <HardDrive className="h-2.5 w-2.5" />
             {formatBytes(photo.spaceTaken || photo.sizeBytes)}
@@ -138,23 +148,118 @@ interface PhotosPageProps {
 
 const PAGE_SIZE = 300;
 
-const MODES: Array<{ id: NonNullable<PhotoFilter["mode"]>; label: string }> = [
-  { id: "all", label: "All" },
-  { id: "space_consuming", label: "Space-Consuming" },
-  { id: "free", label: "Zero Quota" },
-  { id: "videos", label: "Videos" },
-  { id: "favorites", label: "Favorites" },
-  { id: "archived", label: "Archived" },
-  { id: "missing_exif", label: "Missing EXIF" },
+const MODES: Array<{ id: NonNullable<PhotoFilter["mode"]>; labelKey: TranslationKey }> = [
+  { id: "all", labelKey: "photos.mode.all" },
+  { id: "space_consuming", labelKey: "photos.mode.space_consuming" },
+  { id: "free", labelKey: "photos.mode.free" },
+  { id: "videos", labelKey: "photos.mode.videos" },
+  { id: "favorites", labelKey: "photos.mode.favorites" },
+  { id: "archived", labelKey: "photos.mode.archived" },
+  { id: "missing_exif", labelKey: "photos.mode.missing_exif" },
 ];
 
-function computeCols(width: number): number {
-  if (width >= 1500) return 7;
-  if (width >= 1220) return 6;
-  if (width >= 940) return 5;
-  if (width >= 680) return 4;
-  if (width >= 440) return 3;
-  return 2;
+const ROW_GAP = 4;
+const HEADER_HEIGHT = 44;
+
+function photoAspect(p: PhotoRecord): number {
+  if (p.resWidth > 0 && p.resHeight > 0) {
+    return Math.min(3.2, Math.max(0.35, p.resWidth / p.resHeight));
+  }
+  return 1.0;
+}
+
+function targetRowHeightFor(width: number): number {
+  if (width >= 1200) return 205;
+  if (width >= 760) return 175;
+  return 135;
+}
+
+type JustifiedTile = {
+  photo: PhotoRecord;
+  width: number;
+  height: number;
+};
+
+type GridRow =
+  | { type: "header"; label: string; dayKeys: string[] }
+  | { type: "row"; height: number; tiles: JustifiedTile[] };
+
+function packJustifiedRows(items: PhotoRecord[], containerWidth: number, lang: Language): GridRow[] {
+  const grouped: GridRow[] = [];
+  if (items.length === 0 || containerWidth <= 0) return grouped;
+
+  const targetH = targetRowHeightFor(containerWidth);
+  const days: Array<{ label: string; photos: PhotoRecord[] }> = [];
+  let currentLabel = "";
+  let currentPhotos: PhotoRecord[] = [];
+  for (const p of items) {
+    const label = formatDayHeading(p.timestampMs, lang);
+    if (label !== currentLabel) {
+      if (currentPhotos.length > 0) {
+        days.push({ label: currentLabel, photos: currentPhotos });
+      }
+      currentLabel = label;
+      currentPhotos = [p];
+    } else {
+      currentPhotos.push(p);
+    }
+  }
+  if (currentPhotos.length > 0) {
+    days.push({ label: currentLabel, photos: currentPhotos });
+  }
+
+  for (const day of days) {
+    grouped.push({
+      type: "header",
+      label: day.label,
+      dayKeys: day.photos.map((p) => p.mediaKey),
+    });
+
+    let buf: Array<{ photo: PhotoRecord; aspect: number }> = [];
+    let sumAspect = 0;
+
+    const flush = (justify: boolean) => {
+      if (buf.length === 0) return;
+      const gapsTotal = ROW_GAP * (buf.length - 1);
+      const avail = Math.max(120, containerWidth - gapsTotal);
+      let rowH = targetH;
+      if (justify) {
+        rowH = Math.round(
+          Math.min(targetH * 1.38, Math.max(targetH * 0.68, avail / Math.max(0.1, sumAspect)))
+        );
+      }
+      const tiles: JustifiedTile[] = buf.map(({ photo, aspect }) => ({
+        photo,
+        width: Math.max(56, Math.round(aspect * rowH)),
+        height: rowH,
+      }));
+      if (justify && tiles.length > 0) {
+        const used = tiles.reduce((acc, t) => acc + t.width, 0) + gapsTotal;
+        const diff = containerWidth - used;
+        if (Math.abs(diff) <= tiles.length * 4 + 8) {
+          tiles[tiles.length - 1].width = Math.max(56, tiles[tiles.length - 1].width + diff);
+        }
+      }
+      grouped.push({ type: "row", height: rowH, tiles });
+      buf = [];
+      sumAspect = 0;
+    };
+
+    for (const p of day.photos) {
+      const aspect = photoAspect(p);
+      buf.push({ photo: p, aspect });
+      sumAspect += aspect;
+      const estWidth = sumAspect * targetH + ROW_GAP * (buf.length - 1);
+      if (estWidth >= containerWidth || buf.length >= 10) {
+        flush(true);
+      }
+    }
+    if (buf.length > 0) {
+      const estWidth = sumAspect * targetH + ROW_GAP * (buf.length - 1);
+      flush(estWidth >= containerWidth * 0.82);
+    }
+  }
+  return grouped;
 }
 
 export function PhotosPage({
@@ -163,6 +268,7 @@ export function PhotosPage({
   onChanged,
   onToast,
 }: PhotosPageProps) {
+  const { lang, t } = useI18n();
   const [mode, setMode] = useState<NonNullable<PhotoFilter["mode"]>>("all");
   const [search, setSearch] = useState("");
   const [debouncedSearch, setDebouncedSearch] = useState("");
@@ -178,8 +284,7 @@ export function PhotosPage({
   const [batchBusy, setBatchBusy] = useState(false);
   const [loading, setLoading] = useState(false);
   const [loadingMore, setLoadingMore] = useState(false);
-  const [cols, setCols] = useState(5);
-  const [tileSize, setTileSize] = useState(192);
+  const [containerWidth, setContainerWidth] = useState(960);
   const [menu, setMenu] = useState<ContextMenuState | null>(null);
   const [confirmAction, setConfirmAction] = useState<{
     kind: "trash" | "reclaim" | "remove_from_album";
@@ -219,11 +324,8 @@ export function PhotosPage({
     const el = parentRef.current;
     if (!el) return;
     const update = () => {
-      const w = Math.max(240, el.clientWidth - 40);
-      const c = computeCols(w);
-      setCols(c);
-      const gap = 10;
-      setTileSize(Math.max(120, Math.floor((w - gap * (c - 1)) / c)));
+      const pad = window.innerWidth >= 640 ? 40 : 24;
+      setContainerWidth(Math.max(260, el.clientWidth - pad));
     };
     update();
     const ro = new ResizeObserver(update);
@@ -277,40 +379,38 @@ export function PhotosPage({
     loadInitial();
   }, [mode, albumKey, debouncedSearch, refreshSignal]);
 
-  const rows = useMemo(() => {
-    const grouped: Array<{ type: "header"; label: string } | { type: "row"; items: PhotoRecord[] }> = [];
-    let currentDay = "";
-    let buf: PhotoRecord[] = [];
-    const flush = () => {
-      if (buf.length > 0) {
-        grouped.push({ type: "row", items: buf });
-        buf = [];
-      }
-    };
-    for (const p of items) {
-      const day = formatDayHeading(p.timestampMs);
-      if (day !== currentDay) {
-        flush();
-        currentDay = day;
-        grouped.push({ type: "header", label: day });
-      }
-      buf.push(p);
-      if (buf.length === cols) flush();
-    }
-    flush();
-    return grouped;
-  }, [items, cols]);
+  const rows = useMemo(
+    () => packJustifiedRows(items, containerWidth, lang),
+    [items, containerWidth, lang]
+  );
 
   const virtualizer = useVirtualizer({
     count: rows.length,
     getScrollElement: () => parentRef.current,
-    estimateSize: (idx) => (rows[idx]?.type === "header" ? 36 : tileSize + 10),
-    overscan: 2,
+    estimateSize: (idx) => {
+      const r = rows[idx];
+      if (!r) return 180;
+      return r.type === "header" ? HEADER_HEIGHT : r.height + ROW_GAP;
+    },
+    overscan: 3,
   });
 
   useEffect(() => {
     virtualizer.measure();
-  }, [tileSize, cols]);
+  }, [rows, containerWidth]);
+
+  const toggleDaySelect = useCallback((dayKeys: string[]) => {
+    setSelected((prev) => {
+      const next = new Set(prev);
+      const allSelected = dayKeys.length > 0 && dayKeys.every((k) => next.has(k));
+      if (allSelected) {
+        for (const k of dayKeys) next.delete(k);
+      } else {
+        for (const k of dayKeys) next.add(k);
+      }
+      return next;
+    });
+  }, []);
 
   // Infinite scroll trigger when reaching near bottom
   const handleScroll = () => {
@@ -368,12 +468,16 @@ export function PhotosPage({
     setBatchBusy(true);
     try {
       await bridge.setPhotoFavorite(dks, mks, targetFav);
-      onToast?.(targetFav ? `Favorited ${mks.length} item(s)` : `Unfavorited ${mks.length} item(s)`);
+      onToast?.(
+        t(targetFav ? "photos.favoritedToast" : "photos.unfavoritedToast", {
+          count: mks.length,
+        })
+      );
       setSelected(new Set());
       loadPage(0, false);
       onChanged();
     } catch (e) {
-      onToast?.(`Favorite failed: ${String(e)}`);
+      onToast?.(t("photos.favoriteFailed", { error: String(e) }));
     } finally {
       setBatchBusy(false);
     }
@@ -386,12 +490,16 @@ export function PhotosPage({
     setBatchBusy(true);
     try {
       await bridge.setPhotoArchive(dks, mks, targetArchived);
-      onToast?.(targetArchived ? `Archived ${mks.length} item(s)` : `Unarchived ${mks.length} item(s)`);
+      onToast?.(
+        t(targetArchived ? "photos.archivedToast" : "photos.unarchivedToast", {
+          count: mks.length,
+        })
+      );
       setSelected(new Set());
       loadPage(0, false);
       onChanged();
     } catch (e) {
-      onToast?.(`Archive failed: ${String(e)}`);
+      onToast?.(t("photos.archiveFailed", { error: String(e) }));
     } finally {
       setBatchBusy(false);
     }
@@ -405,7 +513,7 @@ export function PhotosPage({
     const mks = targets.map((t) => t.mediaKey);
     if (dks.length === 0) return;
     await bridge.trashPhotos(dks, mks);
-    onToast?.(`Moved ${mks.length} item(s) to Trash`);
+    onToast?.(t("photos.trashedToast", { count: mks.length }));
     setSelected(new Set());
     loadPage(0, false);
     onChanged();
@@ -414,7 +522,7 @@ export function PhotosPage({
   const handleReclaimTargets = async (targets: PhotoRecord[]) => {
     const mks = targets.map((t) => t.mediaKey);
     await bridge.startReclaim(mks.length > 0 ? mks : undefined);
-    onToast?.(`Queued ${mks.length} item(s) for reclaim`);
+    onToast?.(t("photos.reclaimQueuedToast", { count: mks.length }));
     setSelected(new Set());
     onChanged();
   };
@@ -424,12 +532,12 @@ export function PhotosPage({
     const mks = targets.map((t) => t.mediaKey);
     try {
       await bridge.removeFromAlbum(albumKey, mks);
-      onToast?.(`Removed ${mks.length} item(s) from album`);
+      onToast?.(t("photos.removedFromAlbumToast", { count: mks.length }));
       setSelected(new Set());
       loadInitial();
       onChanged();
     } catch (e) {
-      onToast?.(`Remove from album failed: ${String(e)}`);
+      onToast?.(t("photos.removeFromAlbumFailed", { error: String(e) }));
     }
   };
 
@@ -442,9 +550,9 @@ export function PhotosPage({
     if (!dest) return;
     try {
       const bytes = await bridge.downloadPhotoOriginal(photo.mediaKey, dest);
-      onToast?.(`Downloaded ${formatBytes(bytes)}`);
+      onToast?.(t("photos.downloadedToast", { size: formatBytes(bytes) }));
     } catch (e) {
-      onToast?.(`Download failed: ${String(e)}`);
+      onToast?.(t("photos.downloadFailed", { error: String(e) }));
     }
   };
 
@@ -462,13 +570,13 @@ export function PhotosPage({
         itemsList.push(
           {
             id: "open",
-            label: "Open",
+            label: t("common.open"),
             icon: <Maximize2 className="h-3.5 w-3.5" />,
             onSelect: () => handleOpenPhoto(photo),
           },
           {
             id: "select",
-            label: selected.has(photo.mediaKey) ? "Deselect" : "Select",
+            label: selected.has(photo.mediaKey) ? t("common.deselect") : t("common.select"),
             icon: <CheckSquare className="h-3.5 w-3.5" />,
             onSelect: () => toggleSelect(photo.mediaKey, false),
           },
@@ -479,28 +587,28 @@ export function PhotosPage({
       itemsList.push(
         {
           id: "favorite",
-          label: allFav ? "Unfavorite" : "Favorite",
+          label: allFav ? t("photos.unfavorite") : t("photos.favorite"),
           icon: <Heart className={`h-3.5 w-3.5 ${allFav ? "fill-rose-400 text-rose-400" : ""}`} />,
           onSelect: () => void applyFavorite(targets, !allFav),
         },
         {
           id: "archive",
-          label: allArch ? "Unarchive" : "Archive",
+          label: allArch ? t("photos.unarchive") : t("photos.archive"),
           icon: <Archive className="h-3.5 w-3.5" />,
           onSelect: () => void applyArchive(targets, !allArch),
         },
         {
           id: "add-album",
-          label: "Add to Album...",
+          label: t("photos.addToAlbum"),
           icon: <FolderPlus className="h-3.5 w-3.5" />,
-          onSelect: () => setAlbumModalKeys(targets.map((t) => t.mediaKey)),
+          onSelect: () => setAlbumModalKeys(targets.map((x) => x.mediaKey)),
         }
       );
 
       if (albumKey) {
         itemsList.push({
           id: "remove-album",
-          label: "Remove from this Album",
+          label: t("photos.removeFromAlbum"),
           icon: <FolderMinus className="h-3.5 w-3.5" />,
           onSelect: () => setConfirmAction({ kind: "remove_from_album", targets }),
         });
@@ -510,17 +618,17 @@ export function PhotosPage({
         itemsList.push(
           {
             id: "download",
-            label: "Download Original",
+            label: t("photos.downloadOriginal"),
             icon: <Download className="h-3.5 w-3.5" />,
             onSelect: () => void handleDownloadSingle(photo),
           },
           {
             id: "copy-name",
-            label: "Copy Filename",
+            label: t("photos.copyFilename"),
             icon: <Copy className="h-3.5 w-3.5" />,
             onSelect: () => {
               void navigator.clipboard.writeText(photo.filename || photo.mediaKey).catch(() => {});
-              onToast?.("Copied filename");
+              onToast?.(t("photos.copiedFilename"));
             },
           }
         );
@@ -529,14 +637,14 @@ export function PhotosPage({
       itemsList.push(
         {
           id: "reclaim",
-          label: "Reclaim Storage",
+          label: t("photos.reclaimStorage"),
           icon: <Sparkles className="h-3.5 w-3.5 text-emerald-400" />,
           onSelect: () => setConfirmAction({ kind: "reclaim", targets }),
         },
         { id: "sep-danger", separator: true },
         {
           id: "trash",
-          label: "Move to Trash",
+          label: t("photos.moveToTrash"),
           icon: <Trash2 className="h-3.5 w-3.5" />,
           danger: true,
           onSelect: () => setConfirmAction({ kind: "trash", targets }),
@@ -546,11 +654,13 @@ export function PhotosPage({
       setMenu({
         x: e.clientX,
         y: e.clientY,
-        header: useSelection ? `${targets.length} items selected` : photo.filename || "Photo",
+        header: useSelection
+          ? t("photos.selectedCount", { count: targets.length })
+          : photo.filename || t("photos.photoFallback"),
         items: itemsList,
       });
     },
-    [selected, selectedItems, albumKey, handleOpenPhoto, toggleSelect, onToast]
+    [selected, selectedItems, albumKey, handleOpenPhoto, toggleSelect, onToast, t]
   );
 
   return (
@@ -567,7 +677,7 @@ export function PhotosPage({
                   : "bg-zinc-900 text-zinc-400 border border-zinc-800 hover:text-zinc-200"
               }`}
             >
-              {m.label}
+              {t(m.labelKey)}
             </button>
           ))}
         </div>
@@ -578,7 +688,7 @@ export function PhotosPage({
             onChange={(e) => setAlbumKey(e.target.value)}
             className="rounded-lg border border-zinc-800 bg-zinc-900 px-2 py-1.5 text-xs text-zinc-200 outline-none max-w-[160px]"
           >
-            <option value="">All Albums</option>
+            <option value="">{t("photos.allAlbums")}</option>
             {albums.map((a) => (
               <option key={a.albumKey} value={a.albumKey}>
                 {a.title} ({a.itemCount})
@@ -590,7 +700,7 @@ export function PhotosPage({
             value={minMb}
             onChange={(e) => setMinMb(e.target.value)}
             onKeyDown={(e) => e.key === "Enter" && loadPage(0, false)}
-            placeholder="Min MB"
+            placeholder={t("photos.minMb")}
             className="w-20 rounded-lg border border-zinc-800 bg-zinc-900 px-2.5 py-1.5 text-xs text-zinc-200 placeholder-zinc-500 outline-none focus:border-emerald-500/50"
           />
 
@@ -600,7 +710,7 @@ export function PhotosPage({
               value={search}
               onChange={(e) => setSearch(e.target.value)}
               onKeyDown={(e) => e.key === "Enter" && loadPage(0, false)}
-              placeholder="Search filename..."
+              placeholder={t("photos.searchPlaceholder")}
               className="w-36 sm:w-44 rounded-lg border border-zinc-800 bg-zinc-900 py-1.5 pl-8 pr-2.5 text-xs text-zinc-200 placeholder-zinc-500 outline-none focus:border-emerald-500/50"
             />
           </div>
@@ -609,7 +719,9 @@ export function PhotosPage({
 
       {selected.size > 0 && (
         <div className="flex flex-wrap items-center justify-between gap-2 border-b border-emerald-500/30 bg-emerald-500/10 px-4 sm:px-5 py-2 text-xs">
-          <span className="font-medium text-emerald-200">{selected.size} items selected</span>
+          <span className="font-medium text-emerald-200">
+            {t("photos.selectedCount", { count: selected.size })}
+          </span>
           <div className="flex flex-wrap items-center gap-1.5 sm:gap-2">
             <button
               disabled={batchBusy}
@@ -617,7 +729,7 @@ export function PhotosPage({
               className="flex items-center gap-1.5 rounded-lg border border-zinc-700 bg-zinc-900 px-2.5 py-1 font-medium text-zinc-200 hover:bg-zinc-800 disabled:opacity-50 cursor-pointer"
             >
               <Heart className={`h-3.5 w-3.5 ${allSelectedFav ? "fill-rose-400 text-rose-400" : ""}`} />
-              {allSelectedFav ? "Unfavorite" : "Favorite"}
+              {allSelectedFav ? t("photos.unfavorite") : t("photos.favorite")}
             </button>
             <button
               disabled={batchBusy}
@@ -625,14 +737,14 @@ export function PhotosPage({
               className="flex items-center gap-1.5 rounded-lg border border-zinc-700 bg-zinc-900 px-2.5 py-1 font-medium text-zinc-200 hover:bg-zinc-800 disabled:opacity-50 cursor-pointer"
             >
               <Archive className="h-3.5 w-3.5" />
-              {allSelectedArchived ? "Unarchive" : "Archive"}
+              {allSelectedArchived ? t("photos.unarchive") : t("photos.archive")}
             </button>
             <button
               disabled={batchBusy}
               onClick={() => setAlbumModalKeys(Array.from(selected))}
               className="flex items-center gap-1.5 rounded-lg border border-zinc-700 bg-zinc-900 px-2.5 py-1 font-medium text-zinc-200 hover:bg-zinc-800 disabled:opacity-50 cursor-pointer"
             >
-              <FolderPlus className="h-3.5 w-3.5" /> Album
+              <FolderPlus className="h-3.5 w-3.5" /> {t("photos.album")}
             </button>
             {albumKey && (
               <button
@@ -640,7 +752,7 @@ export function PhotosPage({
                 onClick={() => setConfirmAction({ kind: "remove_from_album", targets: selectedItems })}
                 className="flex items-center gap-1.5 rounded-lg border border-zinc-700 bg-zinc-900 px-2.5 py-1 font-medium text-zinc-200 hover:bg-zinc-800 disabled:opacity-50 cursor-pointer"
               >
-                <FolderMinus className="h-3.5 w-3.5" /> Remove
+                <FolderMinus className="h-3.5 w-3.5" /> {t("photos.remove")}
               </button>
             )}
             <button
@@ -648,20 +760,20 @@ export function PhotosPage({
               onClick={() => setConfirmAction({ kind: "reclaim", targets: selectedItems })}
               className="flex items-center gap-1.5 rounded-lg bg-emerald-500 px-2.5 py-1 font-semibold text-zinc-950 hover:bg-emerald-400 disabled:opacity-50 cursor-pointer"
             >
-              <Sparkles className="h-3.5 w-3.5" /> Reclaim Storage
+              <Sparkles className="h-3.5 w-3.5" /> {t("photos.reclaimStorage")}
             </button>
             <button
               disabled={batchBusy}
               onClick={() => setConfirmAction({ kind: "trash", targets: selectedItems })}
               className="flex items-center gap-1.5 rounded-lg border border-rose-500/40 bg-rose-500/15 px-2.5 py-1 font-medium text-rose-200 hover:bg-rose-500/25 disabled:opacity-50 cursor-pointer"
             >
-              <Trash2 className="h-3.5 w-3.5" /> Move to Trash
+              <Trash2 className="h-3.5 w-3.5" /> {t("photos.moveToTrash")}
             </button>
             <button
               onClick={() => setSelected(new Set())}
               className="px-2 py-1 text-zinc-400 hover:text-zinc-100 cursor-pointer"
             >
-              Clear
+              {t("common.clear")}
             </button>
           </div>
         </div>
@@ -674,25 +786,32 @@ export function PhotosPage({
       >
         {loading && items.length === 0 ? (
           <div className="space-y-3">
-            <div className="h-4 w-32 rounded zq-skeleton" />
-            <div
-              className="grid gap-2.5"
-              style={{ gridTemplateColumns: `repeat(${cols}, minmax(0, 1fr))` }}
-            >
-              {Array.from({ length: cols * 4 }).map((_, i) => (
-                <div
-                  key={i}
-                  className="rounded-xl border border-zinc-800/70 zq-skeleton"
-                  style={{ height: `${tileSize}px` }}
-                />
-              ))}
-            </div>
+            <div className="h-4 w-28 rounded zq-skeleton" />
+            {[
+              [1.8, 0.52, 1.75, 1.45],
+              [0.52, 0.52, 0.52, 2.05],
+              [1.33, 1.77, 0.65, 1.5],
+            ].map((ratios, rIdx) => {
+              const sum = ratios.reduce((a, b) => a + b, 0);
+              return (
+                <div key={rIdx} className="flex gap-1" style={{ height: `${targetRowHeightFor(containerWidth)}px` }}>
+                  {ratios.map((ratio, cIdx) => (
+                    <div
+                      key={cIdx}
+                      className="h-full rounded-[4px] zq-skeleton"
+                      style={{ flexGrow: ratio / sum }}
+                    />
+                  ))}
+                </div>
+              );
+            })}
           </div>
         ) : items.length === 0 ? (
           <div className="flex h-64 flex-col items-center justify-center gap-2 text-center">
-            <p className="text-sm font-medium text-zinc-300">No photos cached for this filter</p>
+            <p className="text-sm font-medium text-zinc-300">{t("photos.emptyTitle")}</p>
             <p className="text-xs text-zinc-500">
-              Connect a Google account and click <strong>Sync Library</strong> in the top bar.
+              {t("photos.emptyDescBefore")} <strong>{t("topbar.syncLibrary")}</strong>{" "}
+              {t("photos.emptyDescAfter")}
             </p>
           </div>
         ) : (
@@ -715,22 +834,42 @@ export function PhotosPage({
                   }}
                 >
                   {row.type === "header" ? (
-                    <div className="flex h-full items-end pb-1.5 text-xs font-semibold tracking-wide text-zinc-400">
-                      {row.label}
-                    </div>
+                    (() => {
+                      const allDaySelected =
+                        row.dayKeys.length > 0 && row.dayKeys.every((k) => selected.has(k));
+                      return (
+                        <div className="group/day flex h-full items-center gap-2 pt-3 pb-1 text-sm font-medium text-zinc-200">
+                          <button
+                            type="button"
+                            onClick={() => toggleDaySelect(row.dayKeys)}
+                            title={allDaySelected ? t("photos.deselectDay") : t("photos.selectDay")}
+                            className={`flex h-5 w-5 items-center justify-center rounded-full border transition cursor-pointer ${
+                              allDaySelected
+                                ? "border-emerald-400 bg-emerald-400 text-zinc-950"
+                                : "border-zinc-600 bg-transparent text-zinc-500 hover:border-zinc-300 hover:text-zinc-200"
+                            }`}
+                          >
+                            <Check className="h-3 w-3" />
+                          </button>
+                          <span>{row.label}</span>
+                          <span className="text-[11px] font-normal text-zinc-500">
+                            ({row.dayKeys.length})
+                          </span>
+                        </div>
+                      );
+                    })()
                   ) : (
                     <div
-                      className="grid gap-2.5"
-                      style={{
-                        gridTemplateColumns: `repeat(${cols}, minmax(0, 1fr))`,
-                        height: `${tileSize}px`,
-                      }}
+                      className="flex"
+                      style={{ gap: `${ROW_GAP}px`, height: `${row.height}px` }}
                     >
-                      {row.items.map((p) => (
+                      {row.tiles.map((t) => (
                         <PhotoTile
-                          key={p.mediaKey}
-                          photo={p}
-                          isSelected={selected.has(p.mediaKey)}
+                          key={t.photo.mediaKey}
+                          photo={t.photo}
+                          tileWidth={t.width}
+                          tileHeight={t.height}
+                          isSelected={selected.has(t.photo.mediaKey)}
                           onOpen={handleOpenPhoto}
                           onToggleSelect={toggleSelect}
                           onContextMenu={openPhotoContextMenu}
@@ -747,18 +886,18 @@ export function PhotosPage({
 
       <div className="flex items-center justify-between border-t border-zinc-800/80 px-4 sm:px-5 py-1.5 text-[11px] text-zinc-500">
         <span>
-          Loaded {items.length} of {total} cached items
+          {t("photos.loadedOf", { loaded: items.length, total })}
         </span>
         {loadingMore ? (
           <span className="flex items-center gap-1.5 text-zinc-400">
-            <Loader2 className="h-3 w-3 animate-spin" /> Loading more...
+            <Loader2 className="h-3 w-3 animate-spin" /> {t("photos.loadingMore")}
           </span>
         ) : items.length < total ? (
           <button
             onClick={() => loadPage(items.length, true)}
             className="text-emerald-400 hover:text-emerald-300 cursor-pointer"
           >
-            Load next {Math.min(PAGE_SIZE, total - items.length)}
+            {t("photos.loadNext", { count: Math.min(PAGE_SIZE, total - items.length) })}
           </button>
         ) : null}
       </div>
@@ -772,14 +911,14 @@ export function PhotosPage({
           onTrash={async (p) => {
             if (!p.dedupKey) return;
             await bridge.trashPhotos([p.dedupKey], [p.mediaKey]);
-            onToast?.("Moved item to Trash");
+            onToast?.(t("photos.trashedOneToast"));
             setLightboxIndex(null);
             loadPage(0, false);
             onChanged();
           }}
           onReclaim={async (p) => {
             await bridge.startReclaim([p.mediaKey]);
-            onToast?.("Queued item for reclaim");
+            onToast?.(t("photos.reclaimQueuedOneToast"));
             setLightboxIndex(null);
             onChanged();
           }}
@@ -796,7 +935,12 @@ export function PhotosPage({
         mediaKeys={albumModalKeys || []}
         onClose={() => setAlbumModalKeys(null)}
         onAdded={(albumName) => {
-          onToast?.(`Added ${(albumModalKeys || []).length} item(s) to "${albumName}"`);
+          onToast?.(
+            t("photos.addedToAlbumToast", {
+              count: (albumModalKeys || []).length,
+              album: albumName,
+            })
+          );
           setAlbumModalKeys(null);
           setSelected(new Set());
           loadInitial();
@@ -808,10 +952,10 @@ export function PhotosPage({
 
       <ConfirmDialog
         open={confirmAction?.kind === "trash"}
-        title={`Move ${confirmAction?.targets.length || 0} item(s) to Trash?`}
-        description="Selected photos/videos will be moved to Google Photos Trash. You can still restore them from Trash within 60 days unless emptied."
-        confirmLabel="Yes, Move to Trash"
-        cancelLabel="No"
+        title={t("photos.confirmTrashTitle", { count: confirmAction?.targets.length || 0 })}
+        description={t("photos.confirmTrashDesc")}
+        confirmLabel={t("photos.confirmTrashBtn")}
+        cancelLabel={t("common.no")}
         danger
         onCancel={() => setConfirmAction(null)}
         onConfirm={async () => {
@@ -823,10 +967,10 @@ export function PhotosPage({
 
       <ConfirmDialog
         open={confirmAction?.kind === "remove_from_album"}
-        title={`Remove ${confirmAction?.targets.length || 0} item(s) from this album?`}
-        description="Items will only be removed from the album; they stay safely in your Google Photos library."
-        confirmLabel="Yes, Remove"
-        cancelLabel="No"
+        title={t("photos.confirmRemoveAlbumTitle", { count: confirmAction?.targets.length || 0 })}
+        description={t("photos.confirmRemoveAlbumDesc")}
+        confirmLabel={t("photos.confirmRemoveAlbumBtn")}
+        cancelLabel={t("common.no")}
         danger={false}
         onCancel={() => setConfirmAction(null)}
         onConfirm={async () => {
@@ -838,10 +982,10 @@ export function PhotosPage({
 
       <ConfirmDialog
         open={confirmAction?.kind === "reclaim"}
-        title={`Reclaim ${confirmAction?.targets.length || 0} item(s)?`}
-        description="ZeroQuota will download originals locally, fix dates, move cloud originals to Trash, and re-upload them as zero-quota while restoring metadata."
-        confirmLabel="Yes, Start Reclaim"
-        cancelLabel="No"
+        title={t("photos.confirmReclaimTitle", { count: confirmAction?.targets.length || 0 })}
+        description={t("photos.confirmReclaimDesc")}
+        confirmLabel={t("photos.confirmReclaimBtn")}
+        cancelLabel={t("common.no")}
         danger={false}
         onCancel={() => setConfirmAction(null)}
         onConfirm={async () => {

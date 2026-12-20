@@ -85,6 +85,10 @@ pub struct ItemInfo {
     pub live_photo_video_download_url: Option<String>,
     pub description_full: Option<String>,
     pub thumb: Option<String>,
+    #[serde(default)]
+    pub video_stream_base_url: Option<String>,
+    #[serde(default)]
+    pub video_formats: Vec<i64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]

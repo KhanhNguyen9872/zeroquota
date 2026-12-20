@@ -12,6 +12,7 @@ import {
 } from "lucide-react";
 import { bridge } from "../lib/bridge";
 import { formatBytes, formatDate } from "../lib/format";
+import { useI18n, type TranslationKey } from "../lib/i18n";
 import type {
   ReclaimItemRecord,
   ReclaimJobRecord,
@@ -26,12 +27,12 @@ interface ReclaimerPageProps {
   onChanged: () => void;
 }
 
-const STEPS = [
-  { id: "downloading", label: "Download Local" },
-  { id: "exif", label: "Fix Date/EXIF" },
-  { id: "trashing", label: "Move to Trash" },
-  { id: "await_trash_purge", label: "Empty Trash" },
-  { id: "reuploading", label: "Re-upload & Restore" },
+const STEPS: Array<{ id: string; labelKey: TranslationKey }> = [
+  { id: "downloading", labelKey: "reclaim.step.downloading" },
+  { id: "exif", labelKey: "reclaim.step.exif" },
+  { id: "trashing", labelKey: "reclaim.step.trashing" },
+  { id: "await_trash_purge", labelKey: "reclaim.step.await_trash_purge" },
+  { id: "reuploading", labelKey: "reclaim.step.reuploading" },
 ];
 
 function stepIndex(status: string, progressStep?: string): number {
@@ -59,6 +60,7 @@ export function ReclaimerPage({
   refreshSignal,
   onChanged,
 }: ReclaimerPageProps) {
+  const { lang, t } = useI18n();
   const [jobs, setJobs] = useState<ReclaimJobRecord[]>([]);
   const [activeJobId, setActiveJobId] = useState<string | null>(null);
   const [items, setItems] = useState<ReclaimItemRecord[]>([]);
@@ -173,16 +175,18 @@ export function ReclaimerPage({
     <div className="h-full overflow-auto p-4 sm:p-6 space-y-5">
       <div className="flex flex-wrap items-center justify-between gap-4 rounded-2xl border border-zinc-800 bg-zinc-900/60 p-5">
         <div>
-          <h2 className="text-lg font-semibold text-zinc-100">Quota Reclaimer</h2>
+          <h2 className="text-lg font-semibold text-zinc-100">{t("reclaim.title")}</h2>
           <p className="mt-0.5 text-xs text-zinc-400">
-            Re-upload storage-counting items as zero-quota while keeping dates, albums, favorites, and descriptions.
+            {t("reclaim.subtitle")}
           </p>
         </div>
 
         <div className="flex items-center gap-4">
           <div className="text-right">
             <div className="text-xl font-bold text-amber-300">{formatBytes(spaceConsumingBytes)}</div>
-            <div className="text-[11px] text-zinc-400">{spaceConsumingCount} items</div>
+            <div className="text-[11px] text-zinc-400">
+              {t("reclaim.itemsCount", { count: spaceConsumingCount })}
+            </div>
           </div>
           <button
             onClick={() => setConfirmKind("start")}
@@ -190,7 +194,7 @@ export function ReclaimerPage({
             className="flex items-center gap-2 rounded-xl bg-emerald-500 px-4 py-2.5 text-sm font-semibold text-zinc-950 hover:bg-emerald-400 disabled:opacity-50 cursor-pointer"
           >
             <Sparkles className="h-4 w-4" />
-            Start
+            {t("reclaim.start")}
           </button>
         </div>
       </div>
@@ -204,10 +208,10 @@ export function ReclaimerPage({
       <div className="grid gap-5 lg:grid-cols-3">
         <div className="rounded-2xl border border-zinc-800 bg-zinc-950 p-4 space-y-2">
           <h3 className="mb-2 text-xs font-semibold uppercase tracking-wider text-zinc-500">
-            Jobs
+            {t("reclaim.jobs")}
           </h3>
           {jobs.length === 0 ? (
-            <p className="text-xs text-zinc-500">No jobs yet.</p>
+            <p className="text-xs text-zinc-500">{t("reclaim.noJobs")}</p>
           ) : (
             jobs.map((j) => (
               <button
@@ -226,8 +230,8 @@ export function ReclaimerPage({
                   </span>
                 </div>
                 <div className="mt-1 flex items-center justify-between text-[11px] text-zinc-400">
-                  <span>{formatBytes(j.bytesReclaimed)} freed</span>
-                  <span>{formatDate(j.createdAt)}</span>
+                  <span>{t("reclaim.freed", { size: formatBytes(j.bytesReclaimed) })}</span>
+                  <span>{formatDate(j.createdAt, lang)}</span>
                 </div>
               </button>
             ))
@@ -236,14 +240,19 @@ export function ReclaimerPage({
 
         <div className="lg:col-span-2 rounded-2xl border border-zinc-800 bg-zinc-950 p-4 space-y-4">
           {!activeJob ? (
-            <p className="text-xs text-zinc-500">Select a job to view progress.</p>
+            <p className="text-xs text-zinc-500">{t("reclaim.selectJob")}</p>
           ) : (
             <>
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <div>
                   <div className="text-sm font-semibold text-zinc-100">{activeJob.status}</div>
                   <div className="text-xs text-zinc-400">
-                    {activeJob.completedItems} done · {activeJob.failedItems} failed · {activeJob.totalItems} total ({overallPct}%)
+                    {t("reclaim.summary", {
+                      done: activeJob.completedItems,
+                      failed: activeJob.failedItems,
+                      total: activeJob.totalItems,
+                      pct: overallPct,
+                    })}
                   </div>
                 </div>
                 <div className="flex flex-wrap items-center gap-2">
@@ -253,13 +262,13 @@ export function ReclaimerPage({
                         onClick={() => bridge.pauseReclaim()}
                         className="flex items-center gap-1.5 rounded-lg border border-zinc-700 bg-zinc-900 px-3 py-1.5 text-xs text-zinc-200 hover:bg-zinc-800 cursor-pointer"
                       >
-                        <Pause className="h-3.5 w-3.5" /> Pause
+                        <Pause className="h-3.5 w-3.5" /> {t("reclaim.pause")}
                       </button>
                       <button
                         onClick={() => setConfirmKind("stop")}
                         className="flex items-center gap-1.5 rounded-lg border border-rose-500/40 bg-rose-500/10 px-3 py-1.5 text-xs text-rose-200 hover:bg-rose-500/20 cursor-pointer"
                       >
-                        <Square className="h-3.5 w-3.5" /> Stop
+                        <Square className="h-3.5 w-3.5" /> {t("reclaim.stop")}
                       </button>
                     </>
                   )}
@@ -268,36 +277,30 @@ export function ReclaimerPage({
                       onClick={() => bridge.resumeReclaim(activeJob.id)}
                       className="flex items-center gap-1.5 rounded-lg bg-emerald-500 px-3 py-1.5 text-xs font-semibold text-zinc-950 hover:bg-emerald-400 cursor-pointer"
                     >
-                      <Play className="h-3.5 w-3.5" /> Resume
+                      <Play className="h-3.5 w-3.5" /> {t("reclaim.resume")}
                     </button>
                   )}
-                  {activeJob.status === "paused_offline" && (
-                <div className="rounded-xl border border-rose-500/30 bg-rose-500/10 p-3 text-xs text-rose-200">
-                  Paused because the network went offline. Progress is saved — click <strong>Resume</strong> once back online to continue from where it stopped.
-                </div>
-              )}
-
-              {activeJob.status === "await_trash_purge" && (
+                  {activeJob.status === "await_trash_purge" && (
                     <>
                       <button
                         onClick={() => bridge.openTrashWindow()}
                         className="flex items-center gap-1.5 rounded-lg border border-amber-500/40 bg-amber-500/15 px-3 py-1.5 text-xs font-medium text-amber-200 hover:bg-amber-500/25 cursor-pointer"
                       >
-                        <ExternalLink className="h-3.5 w-3.5" /> Empty Trash
+                        <ExternalLink className="h-3.5 w-3.5" /> {t("reclaim.emptyTrash")}
                       </button>
                       <button
                         onClick={() => finalize(activeJob.id, false)}
                         disabled={busy}
                         className="flex items-center gap-1.5 rounded-lg bg-emerald-500 px-3 py-1.5 text-xs font-semibold text-zinc-950 hover:bg-emerald-400 cursor-pointer"
                       >
-                        <CheckCircle2 className="h-3.5 w-3.5" /> Continue
+                        <CheckCircle2 className="h-3.5 w-3.5" /> {t("reclaim.continue")}
                       </button>
                       <button
                         onClick={() => setConfirmKind("force")}
                         disabled={busy}
                         className="flex items-center gap-1.5 rounded-lg border border-zinc-700 bg-zinc-900 px-3 py-1.5 text-xs text-zinc-300 hover:bg-zinc-800 cursor-pointer"
                       >
-                        Force Re-upload
+                        {t("reclaim.forceReupload")}
                       </button>
                     </>
                   )}
@@ -328,7 +331,7 @@ export function ReclaimerPage({
                         ) : (
                           <span className="h-2 w-2 rounded-full bg-zinc-600 shrink-0" />
                         )}
-                        <span className="truncate">{st.label}</span>
+                        <span className="truncate">{t(st.labelKey)}</span>
                       </div>
                     </div>
                   );
@@ -363,13 +366,15 @@ export function ReclaimerPage({
 
               {activeJob.status === "paused_offline" && (
                 <div className="rounded-xl border border-rose-500/30 bg-rose-500/10 p-3 text-xs text-rose-200">
-                  Paused because the network went offline. Progress is saved — click <strong>Resume</strong> once back online to continue from where it stopped.
+                  {t("reclaim.offlineBannerBefore")} <strong>{t("reclaim.resume")}</strong>{" "}
+                  {t("reclaim.offlineBannerAfter")}
                 </div>
               )}
 
               {activeJob.status === "await_trash_purge" && (
                 <div className="rounded-xl border border-amber-500/30 bg-amber-500/10 p-3 text-xs text-amber-200">
-                  Cloud originals are in Trash. Click <strong>Empty Trash</strong> to finish deleting them — ZeroQuota auto-checks every 5s and resumes re-upload automatically.
+                  {t("reclaim.trashBannerBefore")} <strong>{t("reclaim.emptyTrash")}</strong>{" "}
+                  {t("reclaim.trashBannerAfter")}
                 </div>
               )}
 
@@ -377,10 +382,10 @@ export function ReclaimerPage({
                 <table className="w-full text-left text-xs">
                   <thead className="sticky top-0 bg-zinc-900 text-[11px] uppercase text-zinc-500">
                     <tr>
-                      <th className="px-3 py-2">File</th>
-                      <th className="px-3 py-2">Size</th>
-                      <th className="px-3 py-2">Steps</th>
-                      <th className="px-3 py-2">Status</th>
+                      <th className="px-3 py-2">{t("reclaim.colFile")}</th>
+                      <th className="px-3 py-2">{t("reclaim.colSize")}</th>
+                      <th className="px-3 py-2">{t("reclaim.colSteps")}</th>
+                      <th className="px-3 py-2">{t("reclaim.colStatus")}</th>
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-zinc-800/80">
@@ -432,10 +437,13 @@ export function ReclaimerPage({
 
       <ConfirmDialog
         open={confirmKind === "start"}
-        title="Start Quota Reclaimer?"
-        description={`Download ${spaceConsumingCount} items (${formatBytes(spaceConsumingBytes)}), fix dates/EXIF, and move cloud originals to Trash before re-uploading zero-quota?`}
-        confirmLabel="Yes, Start"
-        cancelLabel="No"
+        title={t("reclaim.confirmStartTitle")}
+        description={t("reclaim.confirmStartDesc", {
+          count: spaceConsumingCount,
+          size: formatBytes(spaceConsumingBytes),
+        })}
+        confirmLabel={t("reclaim.confirmStartBtn")}
+        cancelLabel={t("common.no")}
         danger={false}
         onCancel={() => setConfirmKind(null)}
         onConfirm={async () => {
@@ -446,10 +454,10 @@ export function ReclaimerPage({
 
       <ConfirmDialog
         open={confirmKind === "stop"}
-        title="Stop Reclaim Job?"
-        description="Current progress is saved locally in SQLite. You can resume later from the exact item where it stopped."
-        confirmLabel="Yes, Stop"
-        cancelLabel="No"
+        title={t("reclaim.confirmStopTitle")}
+        description={t("reclaim.confirmStopDesc")}
+        confirmLabel={t("reclaim.confirmStopBtn")}
+        cancelLabel={t("common.no")}
         danger
         onCancel={() => setConfirmKind(null)}
         onConfirm={() => {
@@ -460,10 +468,10 @@ export function ReclaimerPage({
 
       <ConfirmDialog
         open={confirmKind === "force"}
-        title="Force Re-upload Without Trash Check?"
-        description="If Trash has not been emptied yet, duplicates may appear. Only continue if you are sure Trash is already cleared."
-        confirmLabel="Yes, Force Re-upload"
-        cancelLabel="No"
+        title={t("reclaim.confirmForceTitle")}
+        description={t("reclaim.confirmForceDesc")}
+        confirmLabel={t("reclaim.confirmForceBtn")}
+        cancelLabel={t("common.no")}
         danger
         onCancel={() => setConfirmKind(null)}
         onConfirm={async () => {

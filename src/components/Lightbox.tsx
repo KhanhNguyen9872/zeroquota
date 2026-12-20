@@ -30,6 +30,7 @@ import {
 } from "lucide-react";
 import { bridge, isTauri } from "../lib/bridge";
 import { formatBytes, formatDate, formatDuration } from "../lib/format";
+import { useI18n } from "../lib/i18n";
 import type { PhotoRecord, RichMediaDetails } from "../lib/types";
 import { ConfirmDialog } from "./ConfirmDialog";
 import { AddToAlbumModal } from "./AddToAlbumModal";
@@ -63,11 +64,15 @@ export function Lightbox({
   onChanged,
   onToast,
 }: LightboxProps) {
+  const { lang, t } = useI18n();
   const photo = photos[currentIndex];
   const [details, setDetails] = useState<RichMediaDetails | null>(null);
   const [loadingDetails, setLoadingDetails] = useState(true);
   const [fullLoaded, setFullLoaded] = useState(false);
   const [playingVideo, setPlayingVideo] = useState(false);
+  const [videoLoading, setVideoLoading] = useState(false);
+  const [videoError, setVideoError] = useState("");
+  const [videoRetryNonce, setVideoRetryNonce] = useState(0);
   const [showInfo, setShowInfo] = useState(true);
   const [confirmKind, setConfirmKind] = useState<null | "trash" | "reclaim">(null);
   const [menu, setMenu] = useState<ContextMenuState | null>(null);
@@ -115,6 +120,9 @@ export function Lightbox({
     setDetails(null);
     setFullLoaded(false);
     setPlayingVideo(false);
+    setVideoLoading(false);
+    setVideoError("");
+    setVideoRetryNonce(0);
     setLoadingDetails(true);
     setEditingDesc(false);
     setEditingDate(false);
@@ -153,9 +161,9 @@ export function Lightbox({
       onChanged();
     } catch (e) {
       setIsFav(!next);
-      onToast?.(`Favorite failed: ${String(e)}`);
+      onToast?.(t("photos.favoriteFailed", { error: String(e) }));
     }
-  }, [photo, details?.dedupKey, isFav, onChanged, onToast]);
+  }, [photo, details?.dedupKey, isFav, onChanged, onToast, t]);
 
   const toggleArchive = useCallback(async () => {
     if (!photo) return;
@@ -165,13 +173,13 @@ export function Lightbox({
     setIsArch(next);
     try {
       await bridge.setPhotoArchive([dk], [photo.mediaKey], next);
-      onToast?.(next ? "Moved to Archive" : "Removed from Archive");
+      onToast?.(t(next ? "photos.archivedToast" : "photos.unarchivedToast", { count: 1 }));
       onChanged();
     } catch (e) {
       setIsArch(!next);
-      onToast?.(`Archive failed: ${String(e)}`);
+      onToast?.(t("photos.archiveFailed", { error: String(e) }));
     }
-  }, [photo, details?.dedupKey, isArch, onChanged, onToast]);
+  }, [photo, details?.dedupKey, isArch, onChanged, onToast, t]);
 
   // Keyboard shortcuts (ignored when typing in inputs)
   useEffect(() => {
@@ -234,9 +242,9 @@ export function Lightbox({
     setDownloading(true);
     try {
       const bytes = await bridge.downloadPhotoOriginal(photo.mediaKey, dest);
-      onToast?.(`Downloaded ${formatBytes(bytes)} to ${dest}`);
+      onToast?.(t("lightbox.downloadedTo", { size: formatBytes(bytes), dest }));
     } catch (e) {
-      onToast?.(`Download failed: ${String(e)}`);
+      onToast?.(t("photos.downloadFailed", { error: String(e) }));
     } finally {
       setDownloading(false);
     }
@@ -249,9 +257,9 @@ export function Lightbox({
       await bridge.setPhotoDescription(effectiveDedupKey, descDraft);
       setDetails((prev) => (prev ? { ...prev, description: descDraft } : prev));
       setEditingDesc(false);
-      onToast?.("Description saved");
+      onToast?.(t("lightbox.descSaved"));
     } catch (e) {
-      onToast?.(`Failed saving description: ${String(e)}`);
+      onToast?.(t("lightbox.descFailed", { error: String(e) }));
     } finally {
       setSavingMeta(false);
     }
@@ -272,10 +280,10 @@ export function Lightbox({
       );
       setDetails((prev) => (prev ? { ...prev, timestampMs: ms } : prev));
       setEditingDate(false);
-      onToast?.("Date updated");
+      onToast?.(t("lightbox.dateUpdated"));
       onChanged();
     } catch (e) {
-      onToast?.(`Failed updating date: ${String(e)}`);
+      onToast?.(t("lightbox.dateFailed", { error: String(e) }));
     } finally {
       setSavingMeta(false);
     }
@@ -314,6 +322,7 @@ export function Lightbox({
 
   return (
     <div
+      data-lightbox="true"
       className="zq-animate-fade fixed inset-0 z-50 flex flex-col lg:flex-row bg-black/94 backdrop-blur-sm"
       onClick={onClose}
     >
@@ -329,7 +338,7 @@ export function Lightbox({
             itemsList.push(
               {
                 id: "zoom-in",
-                label: "Zoom In",
+                label: t("lightbox.zoomIn"),
                 shortcut: "+",
                 icon: <ZoomIn className="h-3.5 w-3.5" />,
                 disabled: zoom >= 5,
@@ -337,7 +346,7 @@ export function Lightbox({
               },
               {
                 id: "zoom-out",
-                label: "Zoom Out",
+                label: t("lightbox.zoomOut"),
                 shortcut: "-",
                 icon: <ZoomOut className="h-3.5 w-3.5" />,
                 disabled: zoom <= 1,
@@ -345,7 +354,7 @@ export function Lightbox({
               },
               {
                 id: "zoom-fit",
-                label: "Reset Zoom (100%)",
+                label: t("lightbox.resetZoom"),
                 shortcut: "0",
                 icon: <Maximize2 className="h-3.5 w-3.5" />,
                 disabled: zoom <= 1,
@@ -357,49 +366,49 @@ export function Lightbox({
           itemsList.push(
             {
               id: "fav",
-              label: isFav ? "Unfavorite" : "Favorite",
+              label: isFav ? t("photos.unfavorite") : t("photos.favorite"),
               shortcut: "F",
               icon: <Heart className={`h-3.5 w-3.5 ${isFav ? "fill-rose-400 text-rose-400" : ""}`} />,
               onSelect: () => void toggleFavorite(),
             },
             {
               id: "arch",
-              label: isArch ? "Unarchive" : "Archive",
+              label: isArch ? t("photos.unarchive") : t("photos.archive"),
               icon: <Archive className="h-3.5 w-3.5" />,
               onSelect: () => void toggleArchive(),
             },
             {
               id: "album",
-              label: "Add to Album...",
+              label: t("photos.addToAlbum"),
               icon: <FolderPlus className="h-3.5 w-3.5" />,
               onSelect: () => setAlbumModalOpen(true),
             },
             {
               id: "dl",
-              label: "Download Original",
+              label: t("photos.downloadOriginal"),
               icon: <Download className="h-3.5 w-3.5" />,
               onSelect: () => void handleDownload(),
             },
             {
               id: "info",
-              label: showInfo ? "Hide Info Panel" : "Show Info Panel",
+              label: showInfo ? t("lightbox.hideInfo") : t("lightbox.showInfo"),
               shortcut: "I",
               icon: <Info className="h-3.5 w-3.5" />,
               onSelect: () => setShowInfo((s) => !s),
             },
             {
               id: "copy-name",
-              label: "Copy Filename",
+              label: t("photos.copyFilename"),
               icon: <Copy className="h-3.5 w-3.5" />,
               onSelect: () => {
                 void navigator.clipboard.writeText(filename).catch(() => {});
-                onToast?.("Copied filename");
+                onToast?.(t("photos.copiedFilename"));
               },
             },
             { id: "sep-trash", separator: true },
             {
               id: "trash",
-              label: "Move to Trash",
+              label: t("photos.moveToTrash"),
               icon: <Trash2 className="h-3.5 w-3.5" />,
               danger: true,
               onSelect: () => setConfirmKind("trash"),
@@ -421,7 +430,7 @@ export function Lightbox({
                 ? "border-rose-500/40 bg-rose-500/20 text-rose-400"
                 : "border-zinc-700 bg-zinc-900/80 text-zinc-200 hover:bg-zinc-800"
             }`}
-            title="Favorite (F)"
+            title={t("lightbox.favoriteKey")}
           >
             <Heart className={`h-4 w-4 ${isFav ? "fill-current" : ""}`} />
           </button>
@@ -432,14 +441,14 @@ export function Lightbox({
                 ? "border-amber-500/40 bg-amber-500/20 text-amber-300"
                 : "border-zinc-700 bg-zinc-900/80 text-zinc-200 hover:bg-zinc-800"
             }`}
-            title={isArch ? "Unarchive" : "Archive"}
+            title={isArch ? t("photos.unarchive") : t("photos.archive")}
           >
             <Archive className="h-4 w-4" />
           </button>
           <button
             onClick={() => setAlbumModalOpen(true)}
             className="rounded-lg border border-zinc-700 bg-zinc-900/80 p-2 text-zinc-200 hover:bg-zinc-800 cursor-pointer"
-            title="Add to album"
+            title={t("photos.addToAlbum")}
           >
             <FolderPlus className="h-4 w-4" />
           </button>
@@ -447,7 +456,7 @@ export function Lightbox({
             onClick={handleDownload}
             disabled={downloading}
             className="rounded-lg border border-zinc-700 bg-zinc-900/80 p-2 text-zinc-200 hover:bg-zinc-800 disabled:opacity-50 cursor-pointer"
-            title="Download original"
+            title={t("photos.downloadOriginal")}
           >
             {downloading ? (
               <Loader2 className="h-4 w-4 animate-spin text-emerald-400" />
@@ -462,14 +471,14 @@ export function Lightbox({
                 ? "bg-emerald-500/20 text-emerald-300 border-emerald-500/40"
                 : "bg-zinc-900/80 text-zinc-300 border-zinc-700 hover:bg-zinc-800"
             }`}
-            title="Toggle info (I)"
+            title={t("lightbox.toggleInfo")}
           >
             <Info className="h-4 w-4" />
           </button>
           <button
             onClick={onClose}
             className="rounded-lg border border-zinc-700 bg-zinc-900/80 p-2 text-zinc-200 hover:bg-zinc-800 cursor-pointer"
-            title="Close (Esc)"
+            title={t("lightbox.close")}
           >
             <X className="h-4 w-4" />
           </button>
@@ -485,7 +494,7 @@ export function Lightbox({
           <button
             onClick={() => onNavigate(currentIndex - 1)}
             className="absolute left-3 top-1/2 z-20 -translate-y-1/2 rounded-full border border-zinc-700/80 bg-zinc-900/75 p-2.5 text-zinc-100 backdrop-blur hover:bg-zinc-800 cursor-pointer"
-            title="Previous (←)"
+            title={t("lightbox.prev")}
           >
             <ChevronLeft className="h-5 w-5" />
           </button>
@@ -494,7 +503,7 @@ export function Lightbox({
           <button
             onClick={() => onNavigate(currentIndex + 1)}
             className="absolute right-3 top-1/2 z-20 -translate-y-1/2 rounded-full border border-zinc-700/80 bg-zinc-900/75 p-2.5 text-zinc-100 backdrop-blur hover:bg-zinc-800 cursor-pointer"
-            title="Next (→)"
+            title={t("lightbox.next")}
           >
             <ChevronRight className="h-5 w-5" />
           </button>
@@ -502,13 +511,54 @@ export function Lightbox({
 
         {isVideo ? (
           playingVideo ? (
-            <video
-              src={videoUrl}
-              controls
-              autoPlay
-              playsInline
-              className="max-h-full max-w-full rounded-lg shadow-2xl bg-black"
-            />
+            <div className="relative flex items-center justify-center max-h-full max-w-full">
+              <video
+                key={`${photo.mediaKey}-${videoRetryNonce}`}
+                src={videoRetryNonce > 0 ? `${videoUrl}${videoUrl.includes("?") ? "&" : "?"}retry=${videoRetryNonce}` : videoUrl}
+                controls
+                autoPlay
+                playsInline
+                preload="metadata"
+                onLoadedData={() => setVideoLoading(false)}
+                onCanPlay={() => setVideoLoading(false)}
+                onPlaying={() => setVideoLoading(false)}
+                onError={() => {
+                  setVideoLoading(false);
+                  setVideoError(t("lightbox.videoError"));
+                }}
+                className="max-h-[85vh] max-w-full rounded-lg shadow-2xl bg-black"
+              />
+              {videoLoading && !videoError && (
+                <div className="pointer-events-none absolute bottom-14 left-1/2 -translate-x-1/2 flex items-center gap-1.5 rounded-full border border-zinc-700/80 bg-black/80 px-3 py-1.5 text-[11px] text-zinc-200 backdrop-blur">
+                  <Loader2 className="h-3.5 w-3.5 animate-spin text-emerald-400" />
+                  {t("lightbox.buffering")}
+                </div>
+              )}
+              {videoError && (
+                <div className="absolute inset-0 flex flex-col items-center justify-center gap-3 rounded-lg bg-zinc-950/90 p-6 text-center backdrop-blur-sm">
+                  <Film className="h-8 w-8 text-rose-400" />
+                  <p className="text-sm font-medium text-zinc-100">{videoError}</p>
+                  <div className="flex flex-wrap items-center justify-center gap-2">
+                    <button
+                      onClick={() => {
+                        setVideoError("");
+                        setVideoLoading(true);
+                        setVideoRetryNonce((n) => n + 1);
+                      }}
+                      className="rounded-lg bg-emerald-500 px-3 py-1.5 text-xs font-semibold text-zinc-950 hover:bg-emerald-400 cursor-pointer"
+                    >
+                      {t("common.retry")}
+                    </button>
+                    <button
+                      onClick={() => void handleDownload()}
+                      className="flex items-center gap-1.5 rounded-lg border border-zinc-700 bg-zinc-800 px-3 py-1.5 text-xs font-medium text-zinc-200 hover:bg-zinc-700 cursor-pointer"
+                    >
+                      <Download className="h-3.5 w-3.5" /> {t("photos.downloadOriginal")}
+                    </button>
+                  </div>
+                </div>
+              )}
+            </div>
           ) : (
             <div className="relative flex items-center justify-center max-h-full max-w-full">
               <img
@@ -517,9 +567,13 @@ export function Lightbox({
                 className="max-h-[75vh] max-w-full rounded-lg object-contain shadow-2xl"
               />
               <button
-                onClick={() => setPlayingVideo(true)}
+                onClick={() => {
+                  setVideoError("");
+                  setVideoLoading(true);
+                  setPlayingVideo(true);
+                }}
                 className="absolute flex h-16 w-16 items-center justify-center rounded-full bg-black/70 text-white border border-white/30 backdrop-blur transition hover:scale-105 hover:bg-emerald-500 hover:text-zinc-950 cursor-pointer"
-                title="Play video (streams on demand)"
+                title={t("lightbox.playVideo")}
               >
                 <Play className="h-7 w-7 fill-current ml-0.5" />
               </button>
@@ -557,7 +611,7 @@ export function Lightbox({
             {!fullLoaded && (
               <div className="absolute bottom-3 left-1/2 -translate-x-1/2 flex items-center gap-1.5 rounded-full bg-black/75 px-3 py-1 text-[11px] text-zinc-200 border border-zinc-700/80">
                 <Loader2 className="h-3 w-3 animate-spin text-emerald-400" />
-                Loading full resolution...
+                {t("lightbox.loadingFull")}
               </div>
             )}
           </div>
@@ -570,7 +624,7 @@ export function Lightbox({
               onClick={() => changeZoom(zoom - 0.5)}
               disabled={zoom <= 1}
               className="rounded-full p-1.5 hover:bg-zinc-800 disabled:opacity-40 cursor-pointer"
-              title="Zoom out (-)"
+              title={`${t("lightbox.zoomOut")} (-)`}
             >
               <ZoomOut className="h-3.5 w-3.5" />
             </button>
@@ -581,7 +635,7 @@ export function Lightbox({
               onClick={() => changeZoom(zoom + 0.5)}
               disabled={zoom >= 5}
               className="rounded-full p-1.5 hover:bg-zinc-800 disabled:opacity-40 cursor-pointer"
-              title="Zoom in (+)"
+              title={`${t("lightbox.zoomIn")} (+)`}
             >
               <ZoomIn className="h-3.5 w-3.5" />
             </button>
@@ -589,9 +643,9 @@ export function Lightbox({
               onClick={resetZoom}
               disabled={zoom <= 1}
               className="rounded-full px-2 py-1 text-[11px] text-zinc-400 hover:bg-zinc-800 hover:text-zinc-100 disabled:opacity-40 cursor-pointer flex items-center gap-1"
-              title="Reset zoom (0)"
+              title={t("lightbox.resetZoom")}
             >
-              <Maximize2 className="h-3 w-3" /> Fit
+              <Maximize2 className="h-3 w-3" /> {t("lightbox.fit")}
             </button>
           </div>
         )}
@@ -624,13 +678,13 @@ export function Lightbox({
                 <>
                   <HardDrive className="h-4 w-4 shrink-0" />
                   <span>
-                    Uses storage: <strong>{formatBytes(spaceTaken)}</strong>
+                    {t("lightbox.usesStorage")} <strong>{formatBytes(spaceTaken)}</strong>
                   </span>
                 </>
               ) : (
                 <>
                   <CheckCircle2 className="h-4 w-4 shrink-0" />
-                  <span>Zero quota (doesn&apos;t use storage)</span>
+                  <span>{t("lightbox.zeroQuota")}</span>
                 </>
               )}
             </div>
@@ -638,7 +692,7 @@ export function Lightbox({
             {/* Editable Description */}
             <div className="rounded-xl border border-zinc-800 bg-zinc-900/40 p-3 space-y-2">
               <div className="flex items-center justify-between text-[11px] text-zinc-500">
-                <span>Description</span>
+                <span>{t("lightbox.description")}</span>
                 {effectiveDedupKey && !editingDesc && (
                   <button
                     onClick={() => {
@@ -647,7 +701,7 @@ export function Lightbox({
                     }}
                     className="flex items-center gap-1 text-zinc-400 hover:text-emerald-400 cursor-pointer"
                   >
-                    <Pencil className="h-3 w-3" /> Edit
+                    <Pencil className="h-3 w-3" /> {t("common.edit")}
                   </button>
                 )}
               </div>
@@ -657,7 +711,7 @@ export function Lightbox({
                     value={descDraft}
                     onChange={(e) => setDescDraft(e.target.value)}
                     rows={3}
-                    placeholder="Add a description..."
+                    placeholder={t("lightbox.descPlaceholder")}
                     className="w-full rounded-lg border border-zinc-700 bg-zinc-950 p-2 text-xs text-zinc-100 outline-none focus:border-emerald-500/50"
                   />
                   <div className="flex justify-end gap-1.5">
@@ -665,21 +719,21 @@ export function Lightbox({
                       onClick={() => setEditingDesc(false)}
                       className="rounded-lg px-2.5 py-1 text-[11px] text-zinc-400 hover:bg-zinc-800 cursor-pointer"
                     >
-                      Cancel
+                      {t("common.cancel")}
                     </button>
                     <button
                       onClick={handleSaveDescription}
                       disabled={savingMeta}
                       className="flex items-center gap-1 rounded-lg bg-emerald-500 px-2.5 py-1 text-[11px] font-semibold text-zinc-950 hover:bg-emerald-400 disabled:opacity-50 cursor-pointer"
                     >
-                      <Check className="h-3 w-3" /> Save
+                      <Check className="h-3 w-3" /> {t("common.save")}
                     </button>
                   </div>
                 </div>
               ) : (
                 <div className="text-zinc-300 whitespace-pre-wrap">
                   {details?.description || (
-                    <span className="text-zinc-600 italic">No description</span>
+                    <span className="text-zinc-600 italic">{t("lightbox.noDescription")}</span>
                   )}
                 </div>
               )}
@@ -690,7 +744,7 @@ export function Lightbox({
               <div className="space-y-1.5">
                 <div className="flex items-center justify-between gap-2">
                   <span className="flex items-center gap-1.5 text-zinc-500">
-                    <Calendar className="h-3.5 w-3.5" /> Captured
+                    <Calendar className="h-3.5 w-3.5" /> {t("lightbox.captured")}
                   </span>
                   {!editingDate ? (
                     <button
@@ -699,9 +753,9 @@ export function Lightbox({
                         setEditingDate(true);
                       }}
                       className="flex items-center gap-1 text-zinc-200 hover:text-emerald-400 text-right cursor-pointer"
-                      title="Click to edit date"
+                      title={t("lightbox.editDate")}
                     >
-                      <span>{formatDate(capturedMs)}</span>
+                      <span>{formatDate(capturedMs, lang)}</span>
                       <Pencil className="h-3 w-3 text-zinc-500" />
                     </button>
                   ) : null}
@@ -734,36 +788,36 @@ export function Lightbox({
               {uploadMs > 0 && (
                 <div className="flex items-center justify-between gap-2">
                   <span className="flex items-center gap-1.5 text-zinc-500">
-                    <Upload className="h-3.5 w-3.5" /> Uploaded
+                    <Upload className="h-3.5 w-3.5" /> {t("lightbox.uploaded")}
                   </span>
-                  <span className="text-zinc-200 text-right">{formatDate(uploadMs)}</span>
+                  <span className="text-zinc-200 text-right">{formatDate(uploadMs, lang)}</span>
                 </div>
               )}
               <div className="flex items-center justify-between gap-2">
-                <span className="text-zinc-500">Quality</span>
+                <span className="text-zinc-500">{t("lightbox.quality")}</span>
                 <span className="text-zinc-200 font-medium">
                   {isOriginal === true
-                    ? "Original Quality"
+                    ? t("lightbox.originalQuality")
                     : isOriginal === false
-                    ? "Storage Saver"
-                    : "Unknown"}
+                    ? t("lightbox.storageSaver")
+                    : t("common.unknown")}
                 </span>
               </div>
               <div className="flex items-center justify-between gap-2">
-                <span className="text-zinc-500">Resolution</span>
+                <span className="text-zinc-500">{t("lightbox.resolution")}</span>
                 <span className="text-zinc-200">
                   {width} × {height}
                   {mp ? ` (${mp} MP)` : ""}
                 </span>
               </div>
               <div className="flex items-center justify-between gap-2">
-                <span className="text-zinc-500">File size</span>
+                <span className="text-zinc-500">{t("lightbox.fileSize")}</span>
                 <span className="text-zinc-200">{formatBytes(sizeBytes)}</span>
               </div>
               {isVideo && (
                 <div className="flex items-center justify-between gap-2">
                   <span className="flex items-center gap-1.5 text-zinc-500">
-                    <Film className="h-3.5 w-3.5" /> Duration
+                    <Film className="h-3.5 w-3.5" /> {t("lightbox.duration")}
                   </span>
                   <span className="text-zinc-200">
                     {formatDuration(details?.durationMs || photo.durationMs)}
@@ -773,7 +827,7 @@ export function Lightbox({
               {details?.uploadSource && (
                 <div className="flex items-center justify-between gap-2">
                   <span className="flex items-center gap-1.5 text-zinc-500">
-                    <Smartphone className="h-3.5 w-3.5" /> Source
+                    <Smartphone className="h-3.5 w-3.5" /> {t("lightbox.source")}
                   </span>
                   <span className="text-zinc-200 text-right">{details.uploadSource}</span>
                 </div>
@@ -781,7 +835,7 @@ export function Lightbox({
               {(details?.cameraMake || details?.cameraModel) && (
                 <div className="flex items-center justify-between gap-2">
                   <span className="flex items-center gap-1.5 text-zinc-500">
-                    <Camera className="h-3.5 w-3.5" /> Camera
+                    <Camera className="h-3.5 w-3.5" /> {t("lightbox.camera")}
                   </span>
                   <span className="text-zinc-200 text-right">
                     {[details.cameraMake, details.cameraModel].filter(Boolean).join(" ")}
@@ -806,7 +860,7 @@ export function Lightbox({
               {details?.locationName && (
                 <div className="flex items-center justify-between gap-2">
                   <span className="flex items-center gap-1.5 text-zinc-500">
-                    <MapPin className="h-3.5 w-3.5" /> Location
+                    <MapPin className="h-3.5 w-3.5" /> {t("lightbox.location")}
                   </span>
                   <span className="text-zinc-200 text-right">{details.locationName}</span>
                 </div>
@@ -814,7 +868,7 @@ export function Lightbox({
               {details && details.albums.length > 0 && (
                 <div className="border-t border-zinc-800/80 pt-2 space-y-1">
                   <span className="flex items-center gap-1.5 text-zinc-500">
-                    <Folder className="h-3.5 w-3.5" /> Albums
+                    <Folder className="h-3.5 w-3.5" /> {t("lightbox.albums")}
                   </span>
                   <div className="flex flex-wrap gap-1.5 pt-0.5">
                     {details.albums.map((a) => (
@@ -843,7 +897,7 @@ export function Lightbox({
                 className="flex w-full items-center justify-center gap-2 rounded-xl bg-emerald-500 px-3 py-2 text-xs font-semibold text-zinc-950 hover:bg-emerald-400 cursor-pointer"
               >
                 <Sparkles className="h-3.5 w-3.5" />
-                Reclaim Storage
+                {t("photos.reclaimStorage")}
               </button>
             )}
             <button
@@ -851,7 +905,7 @@ export function Lightbox({
               className="flex w-full items-center justify-center gap-2 rounded-xl border border-rose-500/30 bg-rose-500/10 px-3 py-2 text-xs font-medium text-rose-300 hover:bg-rose-500/20 cursor-pointer"
             >
               <Trash2 className="h-3.5 w-3.5" />
-              Move to Trash
+              {t("photos.moveToTrash")}
             </button>
           </div>
         </div>
@@ -864,17 +918,17 @@ export function Lightbox({
         mediaKeys={[photo.mediaKey]}
         onClose={() => setAlbumModalOpen(false)}
         onAdded={(albName) => {
-          onToast?.(`Added to "${albName}"`);
+          onToast?.(t("lightbox.addedToAlbum", { album: albName }));
           onChanged();
         }}
       />
 
       <ConfirmDialog
         open={confirmKind === "trash"}
-        title="Move this item to Trash?"
-        description={`"${filename}" will be moved to Google Photos Trash.`}
-        confirmLabel="Yes, Move to Trash"
-        cancelLabel="No"
+        title={t("lightbox.confirmTrashTitle")}
+        description={t("lightbox.confirmTrashDesc", { filename })}
+        confirmLabel={t("photos.confirmTrashBtn")}
+        cancelLabel={t("common.no")}
         danger
         onCancel={() => setConfirmKind(null)}
         onConfirm={() => {
@@ -885,10 +939,10 @@ export function Lightbox({
 
       <ConfirmDialog
         open={confirmKind === "reclaim"}
-        title="Reclaim this item?"
-        description={`"${filename}" will be downloaded locally, verified, moved to Trash, and re-uploaded as zero-quota with its metadata restored.`}
-        confirmLabel="Yes, Reclaim"
-        cancelLabel="No"
+        title={t("lightbox.confirmReclaimTitle")}
+        description={t("lightbox.confirmReclaimDesc", { filename })}
+        confirmLabel={t("lightbox.confirmReclaimBtn")}
+        cancelLabel={t("common.no")}
         danger={false}
         onCancel={() => setConfirmKind(null)}
         onConfirm={() => {

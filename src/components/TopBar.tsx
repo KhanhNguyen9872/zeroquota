@@ -1,5 +1,6 @@
-import { ChevronRight, Globe, Menu, RefreshCw, Upload } from "lucide-react";
+import { ChevronRight, Globe, Menu, Moon, RefreshCw, Sun, Upload } from "lucide-react";
 import { formatBytes } from "../lib/format";
+import { useI18n, type Language, type ThemeMode } from "../lib/i18n";
 import type { AccountRecord, AppSettings, QuotaDetails, StorageQuota } from "../lib/types";
 
 interface TopBarProps {
@@ -14,6 +15,8 @@ interface TopBarProps {
   onQuickUpload: () => void;
   onOpenQuotaDetails: () => void;
   onOpenMenu: () => void;
+  onChangeTheme?: (next: ThemeMode) => void;
+  onChangeLang?: (next: Language) => void;
 }
 
 export function TopBar({
@@ -28,7 +31,10 @@ export function TopBar({
   onQuickUpload,
   onOpenQuotaDetails,
   onOpenMenu,
+  onChangeTheme,
+  onChangeLang,
 }: TopBarProps) {
+  const { lang, theme, toggleLang, toggleTheme, t } = useI18n();
   const hasBreakdown =
     quotaDetails &&
     quotaDetails.totalBytes > 0 &&
@@ -39,7 +45,19 @@ export function TopBar({
       : 0;
   const breakdownTooltip = hasBreakdown
     ? quotaDetails.services.map((s) => `${s.name}: ${s.label}`).join(" · ")
-    : "Click to view storage breakdown & Google One plan";
+    : t("topbar.quotaTooltip");
+
+  const handleToggleTheme = () => {
+    const next: ThemeMode = theme === "light" ? "dark" : "light";
+    if (onChangeTheme) onChangeTheme(next);
+    else toggleTheme();
+  };
+
+  const handleToggleLang = () => {
+    const next: Language = lang === "en" ? "vi" : "en";
+    if (onChangeLang) onChangeLang(next);
+    else toggleLang();
+  };
 
   return (
     <header className="flex min-h-14 sm:h-16 shrink-0 flex-wrap items-center justify-between gap-2 border-b border-zinc-800/80 bg-zinc-950/90 px-3 sm:px-5 py-2 backdrop-blur">
@@ -47,7 +65,7 @@ export function TopBar({
         <button
           onClick={onOpenMenu}
           className="md:hidden rounded-lg border border-zinc-800 bg-zinc-900 p-2 text-zinc-300 hover:bg-zinc-800 cursor-pointer"
-          aria-label="Open menu"
+          aria-label={t("topbar.openMenu")}
         >
           <Menu className="h-4 w-4" />
         </button>
@@ -60,7 +78,7 @@ export function TopBar({
         >
           <span className="flex items-center gap-1 text-xs font-medium text-zinc-200 truncate max-w-[200px] sm:max-w-[300px]">
             <span className="truncate">
-              {activeAccount ? activeAccount.email : "No account connected"}
+              {activeAccount ? activeAccount.email : t("topbar.noAccount")}
             </span>
             {activeAccount && (
               <ChevronRight className="h-3 w-3 text-zinc-500 transition-transform group-hover:translate-x-0.5 group-hover:text-emerald-400 shrink-0" />
@@ -103,7 +121,7 @@ export function TopBar({
         </button>
       </div>
 
-      <div className="flex items-center gap-2 shrink-0">
+      <div className="flex items-center gap-1.5 sm:gap-2 shrink-0">
         {settings?.webEnabled && (
           <div className="hidden lg:flex items-center gap-1.5 rounded-lg border border-sky-500/30 bg-sky-500/10 px-2.5 py-1.5 text-xs text-sky-300">
             <Globe className="h-3.5 w-3.5" />
@@ -113,20 +131,38 @@ export function TopBar({
           </div>
         )}
         <button
+          type="button"
+          onClick={handleToggleLang}
+          title={t("topbar.switchLang")}
+          aria-label={t("topbar.switchLang")}
+          className="flex h-8 items-center justify-center rounded-lg border border-zinc-700 bg-zinc-900 px-2 text-[11px] font-semibold uppercase tracking-wide text-zinc-200 hover:bg-zinc-800 cursor-pointer"
+        >
+          {lang === "en" ? "EN" : "VI"}
+        </button>
+        <button
+          type="button"
+          onClick={handleToggleTheme}
+          title={theme === "light" ? t("topbar.toDark") : t("topbar.toLight")}
+          aria-label={theme === "light" ? t("topbar.toDark") : t("topbar.toLight")}
+          className="flex h-8 w-8 items-center justify-center rounded-lg border border-zinc-700 bg-zinc-900 text-zinc-200 hover:bg-zinc-800 cursor-pointer"
+        >
+          {theme === "light" ? <Moon className="h-3.5 w-3.5" /> : <Sun className="h-3.5 w-3.5" />}
+        </button>
+        <button
           onClick={onSyncLibrary}
           disabled={syncing || !activeAccount || !online}
-          title={!online ? "Unavailable while offline" : "Sync library metadata"}
-          className="flex items-center gap-1.5 rounded-lg border border-zinc-700 bg-zinc-900 px-2.5 sm:px-3 py-1.5 text-xs font-medium text-zinc-200 hover:bg-zinc-800 disabled:opacity-50 cursor-pointer"
+          title={!online ? t("topbar.offlineTooltip") : t("topbar.syncTooltip")}
+          className="flex h-8 items-center gap-1.5 rounded-lg border border-zinc-700 bg-zinc-900 px-2.5 sm:px-3 text-xs font-medium text-zinc-200 hover:bg-zinc-800 disabled:opacity-50 cursor-pointer"
         >
           <RefreshCw className={`h-3.5 w-3.5 ${syncing ? "animate-spin" : ""}`} />
-          <span className="hidden sm:inline">{syncing ? syncLabel || "Syncing..." : "Sync Library"}</span>
+          <span className="hidden sm:inline">{syncing ? syncLabel || t("topbar.syncing") : t("topbar.syncLibrary")}</span>
         </button>
         <button
           onClick={onQuickUpload}
-          className="flex items-center gap-1.5 rounded-lg bg-emerald-500 px-2.5 sm:px-3 py-1.5 text-xs font-semibold text-zinc-950 hover:bg-emerald-400 cursor-pointer"
+          className="flex h-8 items-center gap-1.5 rounded-lg bg-emerald-500 px-2.5 sm:px-3 text-xs font-semibold text-zinc-950 hover:bg-emerald-400 cursor-pointer"
         >
           <Upload className="h-3.5 w-3.5" />
-          <span className="hidden sm:inline">Upload</span>
+          <span className="hidden sm:inline">{t("topbar.upload")}</span>
         </button>
       </div>
     </header>

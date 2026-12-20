@@ -6,6 +6,7 @@ import {
   openGitHubIssue,
   type CapturedError,
 } from "../lib/errorReporter";
+import { getCurrentLang, translateKey } from "../lib/i18n";
 
 interface ErrorBoundaryState {
   hasError: boolean;
@@ -54,6 +55,9 @@ export class ErrorBoundary extends React.Component<
     }
 
     const { report, message, stack, copied } = this.state;
+    const lang = getCurrentLang();
+    const tr = (k: Parameters<typeof translateKey>[1], vars?: Record<string, string | number>) =>
+      translateKey(lang, k, vars);
 
     return (
       <div className="flex h-screen w-screen items-center justify-center bg-zinc-950 p-6 text-zinc-100">
@@ -64,14 +68,16 @@ export class ErrorBoundary extends React.Component<
             </div>
             <div className="min-w-0 flex-1">
               <h1 className="text-base font-semibold text-zinc-100">
-                ZeroQuota hit an unexpected error
+                {tr("error.boundaryTitle")}
               </h1>
               <p className="mt-1 text-xs text-zinc-400 break-words">
-                {message || "Unknown rendering error"}
+                {message || tr("error.unknownRender")}
               </p>
               {report?.timestamp && (
                 <p className="mt-1 text-[11px] text-zinc-500">
-                  Captured at {new Date(report.timestamp).toLocaleString()}
+                  {tr("error.capturedAt", {
+                    time: new Date(report.timestamp).toLocaleString(lang === "vi" ? "vi-VN" : "en-GB"),
+                  })}
                 </p>
               )}
             </div>
@@ -80,11 +86,11 @@ export class ErrorBoundary extends React.Component<
           {(stack || report?.logPath) && (
             <details className="rounded-xl border border-zinc-800 bg-zinc-950/70 p-3 text-[11px] text-zinc-400">
               <summary className="cursor-pointer font-medium text-zinc-300">
-                Technical details &amp; stack trace
+                {tr("error.techDetails")}
               </summary>
               {report?.logPath && (
                 <div className="mt-2 text-zinc-500 break-all">
-                  Log file: <span className="text-zinc-300">{report.logPath}</span>
+                  {tr("error.logFile")} <span className="text-zinc-300">{report.logPath}</span>
                 </div>
               )}
               {stack && (
@@ -103,7 +109,7 @@ export class ErrorBoundary extends React.Component<
               disabled={!report}
               className="flex items-center gap-1.5 rounded-xl bg-emerald-500 px-3.5 py-2 text-xs font-semibold text-zinc-950 hover:bg-emerald-400 disabled:opacity-50 cursor-pointer"
             >
-              <Bug className="h-3.5 w-3.5" /> Report Issue on GitHub
+              <Bug className="h-3.5 w-3.5" /> {tr("error.reportIssue")}
             </button>
             <button
               onClick={async () => {
@@ -115,21 +121,21 @@ export class ErrorBoundary extends React.Component<
               disabled={!report}
               className="flex items-center gap-1.5 rounded-xl border border-zinc-700 bg-zinc-800 px-3 py-2 text-xs font-medium text-zinc-200 hover:bg-zinc-700 disabled:opacity-50 cursor-pointer"
             >
-              <Copy className="h-3.5 w-3.5" /> {copied ? "Copied!" : "Copy Report"}
+              <Copy className="h-3.5 w-3.5" /> {copied ? tr("common.copied") : tr("error.copyReport")}
             </button>
             {isTauri() && (
               <button
                 onClick={() => void bridge.revealLogFile(report?.logPath)}
                 className="flex items-center gap-1.5 rounded-xl border border-zinc-700 bg-zinc-800 px-3 py-2 text-xs font-medium text-zinc-200 hover:bg-zinc-700 cursor-pointer"
               >
-                <FolderOpen className="h-3.5 w-3.5" /> Open Log File
+                <FolderOpen className="h-3.5 w-3.5" /> {tr("error.openLogFile")}
               </button>
             )}
             <button
               onClick={() => window.location.reload()}
               className="ml-auto flex items-center gap-1.5 rounded-xl border border-zinc-700 bg-zinc-950 px-3 py-2 text-xs font-medium text-zinc-200 hover:bg-zinc-800 cursor-pointer"
             >
-              <RotateCw className="h-3.5 w-3.5" /> Reload App
+              <RotateCw className="h-3.5 w-3.5" /> {tr("error.reloadApp")}
             </button>
           </div>
         </div>

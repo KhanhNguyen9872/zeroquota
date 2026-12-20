@@ -308,6 +308,8 @@ export interface AppSettings {
   webToken: string;
   autoSyncEnabled: boolean;
   autoStartEnabled: boolean;
+  theme: "light" | "dark";
+  language: "en" | "vi";
   frontendDistDir: string;
 }
 

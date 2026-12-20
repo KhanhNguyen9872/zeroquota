@@ -554,7 +554,8 @@ async fn api_media_stream(
         Ok((status, ct, cr, ar, bytes)) => {
             let mut resp = Response::builder()
                 .status(StatusCode::from_u16(status).unwrap_or(StatusCode::OK))
-                .header(header::CONTENT_TYPE, ct);
+                .header(header::CONTENT_TYPE, ct)
+                .header(header::CONTENT_LENGTH, bytes.len().to_string());
             if let Some(v) = cr {
                 resp = resp.header(header::CONTENT_RANGE, v);
             }

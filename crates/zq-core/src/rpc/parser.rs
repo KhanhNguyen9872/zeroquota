@@ -28,6 +28,30 @@ fn idx(v: &Value, i: usize) -> Option<&Value> {
     v.as_array().and_then(|a| a.get(i))
 }
 
+/// Reads `arr[i]` supporting Google's sparse-tail encoding where trailing empty slots are
+/// folded into a final object keyed by 1-based field index (e.g. `{"13": "https://..."}` = idx 12).
+fn sparse_idx(v: &Value, i: usize) -> Option<&Value> {
+    let arr = v.as_array()?;
+    let tail = arr.last().and_then(|x| x.as_object());
+    let tail_pos = tail.map(|_| arr.len().saturating_sub(1));
+    if tail_pos.is_none_or(|tp| i < tp) {
+        if let Some(val) = arr.get(i) {
+            if !val.is_null() {
+                return Some(val);
+            }
+        }
+    }
+    if let Some(obj) = tail {
+        let key = (i + 1).to_string();
+        if let Some(val) = obj.get(&key) {
+            if !val.is_null() {
+                return Some(val);
+            }
+        }
+    }
+    None
+}
+
 fn last_obj(v: &Value) -> Option<&serde_json::Map<String, Value>> {
     v.as_array().and_then(|a| a.last()).and_then(|x| x.as_object())
 }
@@ -200,6 +224,20 @@ pub fn parse_item_info(data: &Value) -> ItemInfo {
         .map(|c| c == 2);
 
     let media_info = item.and_then(|i| idx(i, 1));
+    let video_ext = ext_obj.and_then(|o| o.get("76647426"));
+    let video_stream_base_url = video_ext
+        .and_then(|v| idx(v, 13))
+        .and_then(|v| get_str(idx(v, 0)));
+    let video_formats: Vec<i64> = video_ext
+        .and_then(|v| idx(v, 7))
+        .and_then(|v| v.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|entry| get_i64(idx(entry, 0)))
+                .collect()
+        })
+        .unwrap_or_default();
+
     ItemInfo {
         media_key: item.and_then(|i| get_str(idx(i, 0))).unwrap_or_default(),
         dedup_key: item.and_then(|i| get_str(idx(i, 3))),
@@ -208,8 +246,8 @@ pub fn parse_item_info(data: &Value) -> ItemInfo {
         timestamp: item.and_then(|i| get_i64(idx(i, 2))),
         timezone_offset: item.and_then(|i| get_i64(idx(i, 4))),
         creation_timestamp: item.and_then(|i| get_i64(idx(i, 5))),
-        download_url: get_str(idx(data, 1)),
-        download_original_url: get_str(idx(data, 7)),
+        download_url: get_str(sparse_idx(data, 1)),
+        download_original_url: get_str(sparse_idx(data, 7)),
         takes_up_space: takes_up,
         space_taken,
         is_original_quality: is_orig,
@@ -218,16 +256,15 @@ pub fn parse_item_info(data: &Value) -> ItemInfo {
             .and_then(|o| o.get("163238866"))
             .and_then(|v| idx(v, 0))
             .and_then(|v| get_bool(Some(v))),
-        duration: ext_obj
-            .and_then(|o| o.get("76647426"))
-            .and_then(|v| idx(v, 0))
-            .and_then(|v| get_i64(Some(v))),
+        duration: video_ext.and_then(|v| get_i64(idx(v, 0))),
         is_live_photo: Some(ext_obj.is_some_and(|o| o.contains_key("146008172"))),
         live_photo_video_download_url: ext_obj
             .and_then(|o| o.get("146008172"))
             .and_then(|v| get_str(idx(v, 3))),
-        description_full: get_str(idx(data, 10)),
-        thumb: get_str(idx(data, 12)),
+        description_full: get_str(sparse_idx(data, 10)),
+        thumb: get_str(sparse_idx(data, 12)),
+        video_stream_base_url,
+        video_formats,
     }
 }
 
@@ -377,5 +414,53 @@ mod tests {
         assert_eq!(b[0].takes_up_space, Some(true));
         assert_eq!(b[0].space_taken, Some(4200000));
         assert_eq!(b[0].is_original_quality, Some(true));
+    }
+
+    #[test]
+    fn test_parse_item_info_sparse_tail_video() {
+        let data = json!([
+            [
+                "AF1QipVID",
+                ["https://photos.fife.usercontent.google.com/pw/old", 1920, 864],
+                1700000000000_i64,
+                "DEDUP_VID",
+                25200000,
+                1700000001000_i64,
+                null, null, null, null, null, null, null,
+                false,
+                null,
+                {
+                    "76647426": [
+                        16149, null, 864, 1920, null, 4, null,
+                        [[37, 864, 1920], [22, 576, 1280], [18, 288, 640]],
+                        null, false, null, null, null,
+                        ["https://lh3.googleusercontent.com/pw/abc"]
+                    ],
+                    "163238866": [false]
+                }
+            ],
+            null,
+            [],
+            [],
+            {
+                "11": "cap",
+                "13": "https://photos.fife.usercontent.google.com/pw/xyz"
+            }
+        ]);
+        let info = parse_item_info(&data);
+        assert_eq!(info.media_key, "AF1QipVID");
+        assert_eq!(info.duration, Some(16149));
+        assert_eq!(info.description_full.as_deref(), Some("cap"));
+        assert_eq!(
+            info.thumb.as_deref(),
+            Some("https://photos.fife.usercontent.google.com/pw/xyz")
+        );
+        assert_eq!(
+            info.video_stream_base_url.as_deref(),
+            Some("https://lh3.googleusercontent.com/pw/abc")
+        );
+        assert_eq!(info.video_formats, vec![37, 22, 18]);
+        assert!(info.download_url.is_none());
+        assert!(info.download_original_url.is_none());
     }
 }

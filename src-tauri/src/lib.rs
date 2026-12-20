@@ -1060,6 +1060,21 @@ pub fn run() {
             });
         })
         .register_asynchronous_uri_scheme_protocol("zqmedia", move |_ctx, request, responder| {
+            if request.method() == http::Method::OPTIONS {
+                let resp = http::Response::builder()
+                    .status(204)
+                    .header("Access-Control-Allow-Origin", "*")
+                    .header("Access-Control-Allow-Methods", "GET, OPTIONS")
+                    .header("Access-Control-Allow-Headers", "Range, Content-Type")
+                    .header(
+                        "Access-Control-Expose-Headers",
+                        "Content-Range, Accept-Ranges, Content-Length",
+                    )
+                    .body(Vec::new())
+                    .unwrap();
+                responder.respond(resp);
+                return;
+            }
             let st = media_state.clone();
             let raw_key = request.uri().path().trim_start_matches('/').to_string();
             let range = request
@@ -1074,7 +1089,12 @@ pub fn run() {
                         let mut b = http::Response::builder()
                             .status(status)
                             .header("Content-Type", ct)
-                            .header("Access-Control-Allow-Origin", "*");
+                            .header("Content-Length", bytes.len().to_string())
+                            .header("Access-Control-Allow-Origin", "*")
+                            .header(
+                                "Access-Control-Expose-Headers",
+                                "Content-Range, Accept-Ranges, Content-Length",
+                            );
                         if let Some(v) = cr {
                             b = b.header("Content-Range", v);
                         }

@@ -19,9 +19,9 @@ export function formatDuration(ms: number): string {
   return `${m}:${String(s).padStart(2, "0")}`;
 }
 
-export function formatDate(ms: number): string {
-  if (!ms || ms <= 0) return "Unknown date";
-  return new Date(ms).toLocaleString("en-GB", {
+export function formatDate(ms: number, lang: "en" | "vi" = "en"): string {
+  if (!ms || ms <= 0) return lang === "vi" ? "Không rõ ngày" : "Unknown date";
+  return new Date(ms).toLocaleString(lang === "vi" ? "vi-VN" : "en-GB", {
     year: "numeric",
     month: "short",
     day: "2-digit",
@@ -30,9 +30,15 @@ export function formatDate(ms: number): string {
   });
 }
 
-export function formatDayHeading(ms: number): string {
-  if (!ms || ms <= 0) return "Unknown Date";
-  return new Date(ms).toLocaleDateString("en-GB", {
+export function formatDayHeading(ms: number, lang: "en" | "vi" = "en"): string {
+  if (!ms || ms <= 0) return lang === "vi" ? "Không rõ ngày" : "Unknown Date";
+  const d = new Date(ms);
+  const now = new Date();
+  const startOf = (dt: Date) => new Date(dt.getFullYear(), dt.getMonth(), dt.getDate()).getTime();
+  const diffDays = Math.round((startOf(now) - startOf(d)) / 86_400_000);
+  if (diffDays === 0) return lang === "vi" ? "Hôm nay" : "Today";
+  if (diffDays === 1) return lang === "vi" ? "Hôm qua" : "Yesterday";
+  return d.toLocaleDateString(lang === "vi" ? "vi-VN" : "en-GB", {
     weekday: "short",
     day: "2-digit",
     month: "short",

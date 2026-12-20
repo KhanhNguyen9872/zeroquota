@@ -140,7 +140,7 @@ fn format_bytes_simple(bytes: i64) -> String {
     }
 }
 
-pub const MAX_STREAM_CHUNK_BYTES: u64 = 4 * 1024 * 1024;
+pub const MAX_STREAM_CHUNK_BYTES: u64 = 2 * 1024 * 1024;
 
 /// Ensures video Range requests are always bounded to `max_chunk` bytes so WebViews/browsers
 /// sending `Range: bytes=0-` cannot buffer multi-GB videos into RAM.
@@ -193,6 +193,7 @@ pub struct AppState {
     session_refresh_lock: Mutex<()>,
     thumb_semaphore: Arc<Semaphore>,
     quota_details_cache: Mutex<Option<(String, i64, QuotaDetails)>>,
+    media_stream_cache: Mutex<HashMap<String, (i64, Vec<String>)>>,
     exiftool_ver_cache: std::sync::Mutex<Option<(String, Option<String>)>>,
 }
 
@@ -240,6 +241,7 @@ impl AppState {
             session_refresh_lock: Mutex::new(()),
             thumb_semaphore: Arc::new(Semaphore::new(8)),
             quota_details_cache: Mutex::new(None),
+            media_stream_cache: Mutex::new(HashMap::new()),
             exiftool_ver_cache: std::sync::Mutex::new(None),
         });
         Ok(state)
@@ -270,6 +272,7 @@ impl AppState {
             session_refresh_lock: Mutex::new(()),
             thumb_semaphore: Arc::new(Semaphore::new(8)),
             quota_details_cache: Mutex::new(None),
+            media_stream_cache: Mutex::new(HashMap::new()),
             exiftool_ver_cache: std::sync::Mutex::new(None),
         })
     }
@@ -570,8 +573,106 @@ impl AppState {
         Err("Upstream did not return a valid image (try signing in again)".into())
     }
 
+    async fn resolve_video_stream_candidates(
+        &self,
+        email: &str,
+        media_key: &str,
+        force_refresh: bool,
+    ) -> Result<Vec<String>, String> {
+        let cache_key = format!("{}:{}", email.trim().to_lowercase(), media_key);
+        let now = Database::now_ms();
+        if !force_refresh {
+            if let Some((cached_at, urls)) = self.media_stream_cache.lock().await.get(&cache_key) {
+                if !urls.is_empty() && now - *cached_at < 600_000 {
+                    return Ok(urls.clone());
+                }
+            }
+        }
+
+        let mk_for_rpc = media_key.to_string();
+        let info_res = self
+            .rpc_with_refresh(email, move |rpc| {
+                let mk = mk_for_rpc.clone();
+                async move { rpc.get_item_info(&mk, None, None).await }
+            })
+            .await;
+
+        let mut candidates: Vec<String> = Vec::new();
+        let mut push_unique = |u: String| {
+            let trimmed = u.trim().to_string();
+            if !trimmed.is_empty() && !candidates.iter().any(|x| x == &trimmed) {
+                candidates.push(trimmed);
+            }
+        };
+
+        if let Ok(info) = info_res {
+            let preferred_itags: Vec<i64> = {
+                let mut picked: Vec<i64> = Vec::new();
+                for itag in [37_i64, 22, 18] {
+                    if info.video_formats.contains(&itag) {
+                        picked.push(itag);
+                    }
+                }
+                if picked.is_empty() {
+                    vec![37, 22, 18]
+                } else {
+                    picked
+                }
+            };
+
+            if let Some(ref thumb) = info.thumb {
+                if !thumb.contains('=') {
+                    for itag in &preferred_itags {
+                        push_unique(format!("{thumb}=m{itag}"));
+                    }
+                }
+            }
+            if let Some(ref base) = info.video_stream_base_url {
+                if !base.contains('=') {
+                    for itag in [37_i64, 22] {
+                        push_unique(format!("{base}=m{itag}"));
+                    }
+                }
+            }
+            if let Some(dl) = info.download_url {
+                push_unique(dl);
+            }
+            if let Some(dl_orig) = info.download_original_url {
+                push_unique(dl_orig);
+            }
+            if let Some(ref thumb) = info.thumb {
+                if !thumb.contains('=') {
+                    push_unique(format!("{thumb}=dv"));
+                }
+            }
+        }
+
+        drop(push_unique);
+
+        if candidates.is_empty() {
+            if let Ok(Some((_, db_thumb))) = self.db.get_media_thumb(media_key) {
+                let db_thumb = db_thumb.trim();
+                if !db_thumb.is_empty() && !db_thumb.contains('=') {
+                    candidates.push(format!("{db_thumb}=m22"));
+                    candidates.push(format!("{db_thumb}=m37"));
+                    candidates.push(format!("{db_thumb}=dv"));
+                }
+            }
+        }
+
+        if candidates.is_empty() {
+            return Err("No stream URL available for this video".to_string());
+        }
+
+        self.media_stream_cache
+            .lock()
+            .await
+            .insert(cache_key, (now, candidates.clone()));
+        Ok(candidates)
+    }
+
     /// Streams a video/media chunk on-demand with bounded Range requests (`MAX_STREAM_CHUNK_BYTES`)
-    /// so opening large videos never reads the entire file into memory.
+    /// using cached FIFE MP4 candidate URLs so opening & seeking videos is fast and memory-safe.
     pub async fn fetch_media_stream(
         &self,
         raw_media_key: &str,
@@ -581,56 +682,88 @@ impl AppState {
             .map(|s| s.into_owned())
             .unwrap_or_else(|_| raw_media_key.to_string());
         let email = self.active_email()?;
-        let mk_for_rpc = decoded.clone();
-        let info = self
-            .rpc_with_refresh(&email, move |rpc| {
-                let mk = mk_for_rpc.clone();
-                async move { rpc.get_item_info(&mk, None, None).await }
-            })
-            .await?;
-        let url = info
-            .download_url
-            .or(info.download_original_url)
-            .ok_or_else(|| "No stream URL available for this item".to_string())?;
-
         let bounded_range = cap_range_header(range_header, MAX_STREAM_CHUNK_BYTES);
-        for attempt in 0..2 {
-            let client = self.ensure_media_client(&email, attempt == 1).await?;
-            let resp = client
-                .get(&url)
-                .header(USER_AGENT, THUMB_UA)
-                .header(RANGE, &bounded_range)
-                .send()
-                .await
-                .map_err(|e| e.to_string())?;
-            let status = resp.status().as_u16();
-            let content_type = resp
-                .headers()
-                .get(reqwest::header::CONTENT_TYPE)
-                .and_then(|v| v.to_str().ok())
-                .unwrap_or("video/mp4")
-                .to_string();
-            if attempt == 0
-                && (matches!(status, 401 | 403)
-                    || content_type.to_lowercase().contains("text/html"))
-            {
-                continue;
+        let cache_key = format!("{}:{}", email.trim().to_lowercase(), decoded);
+        let mut last_err = String::new();
+
+        for round in 0..2 {
+            let candidates = self
+                .resolve_video_stream_candidates(&email, &decoded, round == 1)
+                .await?;
+            let client = self.ensure_media_client(&email, round == 1).await?;
+
+            for (idx, url) in candidates.iter().enumerate() {
+                let resp = match client
+                    .get(url)
+                    .header(USER_AGENT, THUMB_UA)
+                    .header(RANGE, &bounded_range)
+                    .send()
+                    .await
+                {
+                    Ok(r) => r,
+                    Err(e) => {
+                        last_err = e.to_string();
+                        continue;
+                    }
+                };
+                let status = resp.status().as_u16();
+                let content_type = resp
+                    .headers()
+                    .get(reqwest::header::CONTENT_TYPE)
+                    .and_then(|v| v.to_str().ok())
+                    .unwrap_or("video/mp4")
+                    .to_string();
+                if !matches!(status, 200 | 206) || content_type.to_lowercase().contains("text/html") {
+                    last_err = format!("HTTP {status} ({content_type})");
+                    continue;
+                }
+                let content_range = resp
+                    .headers()
+                    .get(reqwest::header::CONTENT_RANGE)
+                    .and_then(|v| v.to_str().ok())
+                    .map(|s| s.to_string());
+                let accept_ranges = resp
+                    .headers()
+                    .get(reqwest::header::ACCEPT_RANGES)
+                    .and_then(|v| v.to_str().ok())
+                    .map(|s| s.to_string())
+                    .or_else(|| Some("bytes".to_string()));
+                let bytes = match resp.bytes().await {
+                    Ok(b) => b.to_vec(),
+                    Err(e) => {
+                        last_err = e.to_string();
+                        continue;
+                    }
+                };
+                if bytes.is_empty() {
+                    last_err = "empty video chunk".to_string();
+                    continue;
+                }
+
+                // Promote working URL to index 0 so subsequent Range requests hit it directly
+                if idx > 0 {
+                    let mut cache = self.media_stream_cache.lock().await;
+                    if let Some((ts, list)) = cache.get_mut(&cache_key) {
+                        if let Some(pos) = list.iter().position(|u| u == url) {
+                            let winner = list.remove(pos);
+                            list.insert(0, winner);
+                            *ts = Database::now_ms();
+                        }
+                    }
+                }
+                return Ok((status, content_type, content_range, accept_ranges, bytes));
             }
-            let content_range = resp
-                .headers()
-                .get(reqwest::header::CONTENT_RANGE)
-                .and_then(|v| v.to_str().ok())
-                .map(|s| s.to_string());
-            let accept_ranges = resp
-                .headers()
-                .get(reqwest::header::ACCEPT_RANGES)
-                .and_then(|v| v.to_str().ok())
-                .map(|s| s.to_string())
-                .or_else(|| Some("bytes".to_string()));
-            let bytes = resp.bytes().await.map_err(|e| e.to_string())?.to_vec();
-            return Ok((status, content_type, content_range, accept_ranges, bytes));
         }
-        Err("Failed to stream media after refreshing session".into())
+
+        let err_msg = format!("Failed to stream video {decoded}: {last_err}");
+        let _ = crate::diagnostics::append_error_log(
+            &self.paths.logs_dir,
+            "media:stream",
+            &err_msg,
+            None,
+            Some(&format!("range={bounded_range}")),
+        );
+        Err(err_msg)
     }
 
     /// Resolves and opens an authenticated streaming response for downloading an original item
@@ -650,10 +783,36 @@ impl AppState {
                 async move { rpc.get_item_info(&mk, None, None).await }
             })
             .await?;
-        let url = info
-            .download_original_url
-            .or(info.download_url)
-            .ok_or_else(|| "No download URL available for this item".to_string())?;
+        let mut url = info.download_original_url.or(info.download_url);
+        if url.is_none() {
+            let mk_dl = decoded.clone();
+            if let Ok(Some(signed)) = self
+                .rpc_with_refresh(&email, move |rpc| {
+                    let mk = mk_dl.clone();
+                    async move { rpc.get_download_url(&[mk], None).await }
+                })
+                .await
+            {
+                url = Some(signed);
+            }
+        }
+        if url.is_none() {
+            if let Some(ref thumb) = info.thumb {
+                if !thumb.contains('=') {
+                    let suf = if info.duration.unwrap_or(0) > 0 { "=dv" } else { "=d" };
+                    url = Some(format!("{thumb}{suf}"));
+                }
+            }
+        }
+        if url.is_none() {
+            if let Ok(Some((_, db_thumb))) = self.db.get_media_thumb(&decoded) {
+                if !db_thumb.trim().is_empty() && !db_thumb.contains('=') {
+                    let suf = if info.duration.unwrap_or(0) > 0 { "=dv" } else { "=d" };
+                    url = Some(format!("{db_thumb}{suf}"));
+                }
+            }
+        }
+        let url = url.ok_or_else(|| "No download URL available for this item".to_string())?;
         let fallback_name = format!("{}.bin", sanitize_thumb_key(&decoded));
         let filename = self
             .db

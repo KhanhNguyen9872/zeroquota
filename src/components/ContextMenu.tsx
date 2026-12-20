@@ -80,7 +80,7 @@ export function ContextMenu({
         top: `${pos ? pos.top : menu.y}px`,
         visibility: pos ? "visible" : "hidden",
       }}
-      className="zq-animate-scale fixed z-[70] min-w-[210px] max-w-[280px] rounded-xl border border-zinc-700/80 bg-zinc-900/95 py-1.5 shadow-2xl backdrop-blur"
+      className="zq-animate-scale fixed z-[70] min-w-[210px] max-w-[280px] rounded-xl border border-zinc-700/80 bg-zinc-950/95 py-1.5 shadow-2xl backdrop-blur"
     >
       {menu.header && (
         <div className="truncate border-b border-zinc-800 px-3 pb-1.5 pt-0.5 text-[11px] font-medium text-zinc-400">

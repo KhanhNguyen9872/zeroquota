@@ -92,9 +92,29 @@ impl LiveReclaimCloudClient {
 impl ReclaimCloudClient for LiveReclaimCloudClient {
     async fn resolve_download_url(&self, media_key: &str) -> Result<String, ReclaimError> {
         let info = self.rpc.get_item_info(media_key, None, None).await?;
-        info.download_original_url
-            .or(info.download_url)
-            .ok_or_else(|| ReclaimError::SafetyViolation(format!("no download URL for {media_key}")))
+        if let Some(u) = info.download_original_url.or(info.download_url) {
+            return Ok(u);
+        }
+        if let Ok(Some(signed)) = self
+            .rpc
+            .get_download_url(&[media_key.to_string()], None)
+            .await
+        {
+            return Ok(signed);
+        }
+        if let Some(ref thumb) = info.thumb {
+            if !thumb.contains('=') {
+                let suf = if info.duration.unwrap_or(0) > 0 {
+                    "=dv"
+                } else {
+                    "=d"
+                };
+                return Ok(format!("{thumb}{suf}"));
+            }
+        }
+        Err(ReclaimError::SafetyViolation(format!(
+            "no download URL for {media_key}"
+        )))
     }
 
     async fn fetch_item_metadata(

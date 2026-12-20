@@ -12,6 +12,7 @@ import {
 } from "lucide-react";
 import { bridge } from "../lib/bridge";
 import { formatBytes } from "../lib/format";
+import { useI18n } from "../lib/i18n";
 import type { QuotaDetails } from "../lib/types";
 
 interface QuotaModalProps {
@@ -23,8 +24,8 @@ interface QuotaModalProps {
   onOpenReclaimer: () => void;
 }
 
-function formatExpiry(sec: number): string {
-  return new Date(sec * 1000).toLocaleDateString("vi-VN", {
+function formatExpiry(sec: number, lang: "en" | "vi"): string {
+  return new Date(sec * 1000).toLocaleDateString(lang === "vi" ? "vi-VN" : "en-GB", {
     year: "numeric",
     month: "long",
     day: "numeric",
@@ -39,6 +40,7 @@ export function QuotaModal({
   onLoaded,
   onOpenReclaimer,
 }: QuotaModalProps) {
+  const { lang, t } = useI18n();
   const [details, setDetails] = useState<QuotaDetails | null>(null);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState("");
@@ -79,7 +81,7 @@ export function QuotaModal({
             <HardDrive className="h-5 w-5 text-emerald-400 shrink-0" />
             <div className="min-w-0">
               <h2 className="text-sm sm:text-base font-semibold text-zinc-100 truncate">
-                Storage & Google One Details
+                {t("quota.title")}
               </h2>
               {details && (
                 <p className="text-[11px] text-zinc-400 truncate">
@@ -94,7 +96,7 @@ export function QuotaModal({
               onClick={() => load(true)}
               disabled={loading}
               className="rounded-lg border border-zinc-800 bg-zinc-900 p-2 text-zinc-300 hover:bg-zinc-800 disabled:opacity-50 cursor-pointer"
-              title="Refresh"
+              title={t("common.refresh")}
             >
               <RefreshCw className={`h-3.5 w-3.5 ${loading ? "animate-spin" : ""}`} />
             </button>
@@ -140,11 +142,11 @@ export function QuotaModal({
                       {details.usedLabel}
                     </span>
                     <span className="ml-2 text-xs text-zinc-400">
-                      used of {details.totalLabel}
+                      {t("quota.usedOf", { total: details.totalLabel })}
                     </span>
                   </div>
                   <span className="text-xs font-medium text-emerald-400">
-                    {details.remainingLabel} free
+                    {t("quota.free", { size: details.remainingLabel })}
                   </span>
                 </div>
 
@@ -165,7 +167,7 @@ export function QuotaModal({
 
                 {details.source === "gphotos_fallback" && (
                   <p className="text-[11px] text-amber-300/90">
-                    Showing Google Photos summary (Google One page unavailable for this session).
+                    {t("quota.fallbackNote")}
                   </p>
                 )}
               </div>
@@ -199,7 +201,7 @@ export function QuotaModal({
                           target="_blank"
                           rel="noreferrer"
                           className="text-zinc-500 hover:text-zinc-200"
-                          title={`Open ${s.name}`}
+                          title={t("quota.openService", { name: s.name })}
                         >
                           <ExternalLink className="h-3 w-3" />
                         </a>
@@ -232,7 +234,7 @@ export function QuotaModal({
                     {details.plan.expiresAtSec && (
                       <div className="flex items-center gap-1.5 rounded-lg border border-emerald-500/30 bg-zinc-950/60 px-2.5 py-1.5 text-[11px] text-emerald-300">
                         <Calendar className="h-3.5 w-3.5" />
-                        <span>Expires: {formatExpiry(details.plan.expiresAtSec)}</span>
+                        <span>{t("quota.expires", { date: formatExpiry(details.plan.expiresAtSec, lang) })}</span>
                       </div>
                     )}
                   </div>
@@ -255,7 +257,7 @@ export function QuotaModal({
                 <div className="rounded-2xl border border-zinc-800 bg-zinc-950 p-4 space-y-2.5">
                   <div className="flex items-center gap-2 text-xs font-semibold text-zinc-200">
                     <Users className="h-4 w-4 text-sky-400" />
-                    Family Group ({details.familyMembers.length})
+                    {t("quota.familyGroup", { count: details.familyMembers.length })}
                   </div>
                   <div className="divide-y divide-zinc-800/70">
                     {details.familyMembers.map((m) => (
@@ -280,7 +282,8 @@ export function QuotaModal({
               {spaceConsumingCount > 0 && (
                 <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-amber-500/30 bg-amber-500/10 p-3.5 text-xs">
                   <span className="text-amber-200">
-                    <strong>{spaceConsumingCount}</strong> Photos items ({formatBytes(spaceConsumingBytes)}) are counting toward quota.
+                    <strong>{spaceConsumingCount}</strong>{" "}
+                    {t("quota.reclaimBannerBefore", { size: formatBytes(spaceConsumingBytes) })}
                   </span>
                   <button
                     onClick={() => {
@@ -289,7 +292,7 @@ export function QuotaModal({
                     }}
                     className="flex items-center gap-1.5 rounded-lg bg-amber-400 px-3 py-1.5 font-semibold text-zinc-950 hover:bg-amber-300 cursor-pointer"
                   >
-                    <Sparkles className="h-3.5 w-3.5" /> Open Reclaimer
+                    <Sparkles className="h-3.5 w-3.5" /> {t("quota.openReclaimer")}
                   </button>
                 </div>
               )}

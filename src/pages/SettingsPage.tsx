@@ -1,7 +1,8 @@
 import { useEffect, useState } from "react";
-import { Bug, FolderOpen, Minus, Plus, Save, Wrench } from "lucide-react";
+import { Bug, FolderOpen, Languages, Minus, Moon, Palette, Plus, Save, Sun, Wrench } from "lucide-react";
 import { bridge, isTauri } from "../lib/bridge";
 import { buildBlankBugReportUrl } from "../lib/errorReporter";
+import { useI18n, type Language, type ThemeMode } from "../lib/i18n";
 import type { AppSettings, ToolsStatus } from "../lib/types";
 import { ConfirmDialog } from "../components/ConfirmDialog";
 
@@ -55,6 +56,7 @@ function ToggleRow({
 }
 
 export function SettingsPage({ settings, onSaved }: SettingsPageProps) {
+  const { lang, setLang, theme, setTheme, t } = useI18n();
   const [form, setForm] = useState<AppSettings | null>(settings);
   const [tools, setTools] = useState<ToolsStatus | null>(null);
   const [savedMsg, setSavedMsg] = useState("");
@@ -70,29 +72,116 @@ export function SettingsPage({ settings, onSaved }: SettingsPageProps) {
 
   if (!form) return null;
 
-  const save = async () => {
-    const res = await bridge.saveSettings(form);
+  const save = async (override?: AppSettings) => {
+    const next = override ?? form;
+    const res = await bridge.saveSettings(next);
     onSaved(res);
-    setSavedMsg("Saved.");
+    setSavedMsg(t("common.saved"));
     setTimeout(() => setSavedMsg(""), 2000);
     bridge.toolsStatus().then(setTools).catch(() => {});
   };
 
+  const applyTheme = (nextTheme: ThemeMode) => {
+    setTheme(nextTheme);
+    const updated: AppSettings = { ...form, theme: nextTheme };
+    setForm(updated);
+    void save(updated);
+  };
+
+  const applyLanguage = (nextLang: Language) => {
+    setLang(nextLang);
+    const updated: AppSettings = { ...form, language: nextLang };
+    setForm(updated);
+    void save(updated);
+  };
+
   return (
     <div className="h-full overflow-auto p-4 sm:p-6 space-y-6">
+      {/* Appearance & Language */}
+      <div className="rounded-2xl border border-zinc-800 bg-zinc-950 p-5 space-y-4">
+        <div className="flex items-center gap-2 pb-2 border-b border-zinc-800/80">
+          <Palette className="h-4 w-4 text-emerald-400" />
+          <div>
+            <h2 className="text-base font-semibold text-zinc-100">{t("settings.appearanceTitle")}</h2>
+            <p className="text-xs text-zinc-500">{t("settings.appearanceDesc")}</p>
+          </div>
+        </div>
+
+        <div className="grid gap-4 sm:grid-cols-2">
+          <div className="flex items-center justify-between gap-3 rounded-xl border border-zinc-800 bg-zinc-900/50 px-4 py-3">
+            <span className="text-sm font-medium text-zinc-100">{t("settings.themeLabel")}</span>
+            <div className="inline-flex rounded-lg border border-zinc-700 bg-zinc-950 p-0.5 text-xs">
+              <button
+                type="button"
+                onClick={() => applyTheme("light")}
+                className={`flex items-center gap-1.5 rounded-md px-3 py-1.5 font-medium cursor-pointer ${
+                  theme === "light"
+                    ? "bg-emerald-500 text-zinc-950"
+                    : "text-zinc-400 hover:text-zinc-100"
+                }`}
+              >
+                <Sun className="h-3.5 w-3.5" /> {t("settings.themeLight")}
+              </button>
+              <button
+                type="button"
+                onClick={() => applyTheme("dark")}
+                className={`flex items-center gap-1.5 rounded-md px-3 py-1.5 font-medium cursor-pointer ${
+                  theme === "dark"
+                    ? "bg-emerald-500 text-zinc-950"
+                    : "text-zinc-400 hover:text-zinc-100"
+                }`}
+              >
+                <Moon className="h-3.5 w-3.5" /> {t("settings.themeDark")}
+              </button>
+            </div>
+          </div>
+
+          <div className="flex items-center justify-between gap-3 rounded-xl border border-zinc-800 bg-zinc-900/50 px-4 py-3">
+            <span className="flex items-center gap-1.5 text-sm font-medium text-zinc-100">
+              <Languages className="h-4 w-4 text-zinc-400" />
+              {t("settings.languageLabel")}
+            </span>
+            <div className="inline-flex rounded-lg border border-zinc-700 bg-zinc-950 p-0.5 text-xs">
+              <button
+                type="button"
+                onClick={() => applyLanguage("en")}
+                className={`rounded-md px-3 py-1.5 font-medium cursor-pointer ${
+                  lang === "en"
+                    ? "bg-emerald-500 text-zinc-950"
+                    : "text-zinc-400 hover:text-zinc-100"
+                }`}
+              >
+                {t("settings.langEn")}
+              </button>
+              <button
+                type="button"
+                onClick={() => applyLanguage("vi")}
+                className={`rounded-md px-3 py-1.5 font-medium cursor-pointer ${
+                  lang === "vi"
+                    ? "bg-emerald-500 text-zinc-950"
+                    : "text-zinc-400 hover:text-zinc-100"
+                }`}
+              >
+                {t("settings.langVi")}
+              </button>
+            </div>
+          </div>
+        </div>
+      </div>
+
       {/* gotohp-style Upload Options */}
       <div className="rounded-2xl border border-zinc-800 bg-zinc-950 p-5 space-y-3">
         <div className="flex items-center justify-between pb-2 border-b border-zinc-800/80">
-          <h2 className="text-base font-semibold text-zinc-100">Upload Options</h2>
+          <h2 className="text-base font-semibold text-zinc-100">{t("settings.uploadOptions")}</h2>
           <div className="flex items-center gap-3">
-            <span className="text-xs text-zinc-400">Upload Threads</span>
+            <span className="text-xs text-zinc-400">{t("settings.uploadThreads")}</span>
             <div className="flex items-center rounded-xl border border-emerald-500/40 bg-zinc-900">
               <button
                 type="button"
                 onClick={() =>
                   setForm({ ...form, uploadThreads: Math.max(1, form.uploadThreads - 1) })
                 }
-                className="px-2.5 py-1.5 text-zinc-300 hover:text-white cursor-pointer"
+                className="px-2.5 py-1.5 text-zinc-300 hover:text-zinc-100 cursor-pointer"
               >
                 <Minus className="h-3.5 w-3.5" />
               </button>
@@ -104,7 +193,7 @@ export function SettingsPage({ settings, onSaved }: SettingsPageProps) {
                 onClick={() =>
                   setForm({ ...form, uploadThreads: Math.min(16, form.uploadThreads + 1) })
                 }
-                className="px-2.5 py-1.5 text-zinc-300 hover:text-white cursor-pointer"
+                className="px-2.5 py-1.5 text-zinc-300 hover:text-zinc-100 cursor-pointer"
               >
                 <Plus className="h-3.5 w-3.5" />
               </button>
@@ -114,42 +203,42 @@ export function SettingsPage({ settings, onSaved }: SettingsPageProps) {
 
         <div className="divide-y divide-zinc-800/60">
           <ToggleRow
-            label="Use Quota"
-            hint="Off = zero-quota backup mode"
+            label={t("settings.useQuota")}
+            hint={t("settings.useQuotaHint")}
             checked={form.useQuota}
             onChange={(v) => setForm({ ...form, useQuota: v })}
           />
           <ToggleRow
-            label="Storage Saver Quality"
+            label={t("settings.storageSaver")}
             checked={form.storageSaver}
             onChange={(v) => setForm({ ...form, storageSaver: v })}
           />
           <ToggleRow
-            label="Recursive Directory Upload"
+            label={t("settings.recursiveUpload")}
             checked={form.recursiveUpload}
             onChange={(v) => setForm({ ...form, recursiveUpload: v })}
           />
           <ToggleRow
-            label="Force Upload"
-            hint="Upload even if file already exists in library"
+            label={t("settings.forceUpload")}
+            hint={t("settings.forceUploadHint")}
             checked={form.forceUpload}
             onChange={(v) => setForm({ ...form, forceUpload: v })}
           />
           <div className="py-1">
             <ToggleRow
-              label="Pair Apple Live Photos"
+              label={t("settings.pairLivePhotos")}
               checked={form.pairLivePhotos}
               onChange={(v) => setForm({ ...form, pairLivePhotos: v })}
             />
             <ToggleRow
-              label="Skip Incomplete Live Photos"
+              label={t("settings.skipIncompleteLive")}
               indent
               disabled={!form.pairLivePhotos}
               checked={form.skipIncompleteLivePhotos}
               onChange={(v) => setForm({ ...form, skipIncompleteLivePhotos: v })}
             />
             <ToggleRow
-              label="Update Existing Photos to Live Photos"
+              label={t("settings.updateExistingLive")}
               indent
               disabled={!form.pairLivePhotos}
               checked={form.updateExistingToLivePhotos}
@@ -157,18 +246,18 @@ export function SettingsPage({ settings, onSaved }: SettingsPageProps) {
             />
           </div>
           <ToggleRow
-            label="Disable Unsupported Files Filter"
+            label={t("settings.disableFilter")}
             checked={form.disableUnsupportedFilter}
             onChange={(v) => setForm({ ...form, disableUnsupportedFilter: v })}
           />
           <ToggleRow
-            label="Set Upload Date from Filename"
+            label={t("settings.dateFromFilename")}
             checked={form.dateFromFilename}
             onChange={(v) => setForm({ ...form, dateFromFilename: v })}
           />
           <ToggleRow
-            label="Delete From Host After Upload"
-            hint="Permanently deletes local files after successful upload"
+            label={t("settings.deleteFromHost")}
+            hint={t("settings.deleteFromHostHint")}
             checked={form.deleteFromHost}
             onChange={(v) => {
               if (v) setConfirmDeleteHost(true);
@@ -176,13 +265,13 @@ export function SettingsPage({ settings, onSaved }: SettingsPageProps) {
             }}
           />
           <ToggleRow
-            label="Auto-Sync Watched Folders"
+            label={t("settings.autoSyncFolders")}
             checked={form.autoSyncEnabled}
             onChange={(v) => setForm({ ...form, autoSyncEnabled: v })}
           />
           <ToggleRow
-            label="Launch at Startup (Minimized to Tray)"
-            hint="Supports Windows, macOS, and Linux (off by default)"
+            label={t("settings.autoStart")}
+            hint={t("settings.autoStartHint")}
             checked={form.autoStartEnabled}
             onChange={(v) => setForm({ ...form, autoStartEnabled: v })}
           />
@@ -190,7 +279,7 @@ export function SettingsPage({ settings, onSaved }: SettingsPageProps) {
 
         <div className="grid gap-4 pt-3 sm:grid-cols-3 text-xs border-t border-zinc-800/80">
           <label className="space-y-1.5 sm:col-span-2">
-            <span className="text-zinc-400">Proxy URL (optional)</span>
+            <span className="text-zinc-400">{t("settings.proxyUrl")}</span>
             <input
               value={form.proxyUrl}
               onChange={(e) => setForm({ ...form, proxyUrl: e.target.value })}
@@ -199,7 +288,7 @@ export function SettingsPage({ settings, onSaved }: SettingsPageProps) {
             />
           </label>
           <label className="space-y-1.5">
-            <span className="text-zinc-400">Timezone (UTC offset)</span>
+            <span className="text-zinc-400">{t("settings.timezone")}</span>
             <input
               type="number"
               value={form.defaultTimezoneOffsetHours}
@@ -215,8 +304,8 @@ export function SettingsPage({ settings, onSaved }: SettingsPageProps) {
       <div className="rounded-2xl border border-zinc-800 bg-zinc-950 p-5 space-y-4">
         <div className="flex items-center justify-between">
           <div>
-            <h2 className="text-base font-semibold text-zinc-100">Web Access</h2>
-            <p className="text-xs text-zinc-400">Open ZeroQuota from a browser on your network.</p>
+            <h2 className="text-base font-semibold text-zinc-100">{t("settings.webAccess")}</h2>
+            <p className="text-xs text-zinc-400">{t("settings.webAccessDesc")}</p>
           </div>
           <label className="flex items-center gap-2 text-xs font-medium text-zinc-200 cursor-pointer">
             <input
@@ -224,13 +313,13 @@ export function SettingsPage({ settings, onSaved }: SettingsPageProps) {
               checked={form.webEnabled}
               onChange={(e) => setForm({ ...form, webEnabled: e.target.checked })}
             />
-            On
+            {t("common.on")}
           </label>
         </div>
 
         <div className="grid gap-4 sm:grid-cols-3 text-xs">
           <label className="space-y-1.5">
-            <span className="text-zinc-400">Host</span>
+            <span className="text-zinc-400">{t("settings.host")}</span>
             <input
               value={form.webHost}
               onChange={(e) => setForm({ ...form, webHost: e.target.value })}
@@ -238,7 +327,7 @@ export function SettingsPage({ settings, onSaved }: SettingsPageProps) {
             />
           </label>
           <label className="space-y-1.5">
-            <span className="text-zinc-400">Port</span>
+            <span className="text-zinc-400">{t("settings.port")}</span>
             <input
               type="number"
               value={form.webPort}
@@ -247,12 +336,12 @@ export function SettingsPage({ settings, onSaved }: SettingsPageProps) {
             />
           </label>
           <label className="space-y-1.5">
-            <span className="text-zinc-400">Access Token</span>
+            <span className="text-zinc-400">{t("settings.accessToken")}</span>
             <div className="flex gap-1.5">
               <input
                 value={form.webToken}
                 onChange={(e) => setForm({ ...form, webToken: e.target.value })}
-                placeholder="Required for LAN (0.0.0.0)"
+                placeholder={t("settings.tokenPlaceholder")}
                 className="min-w-0 flex-1 rounded-lg border border-zinc-800 bg-zinc-900 px-3 py-2 text-zinc-100 outline-none focus:border-emerald-500/50"
               />
               <button
@@ -265,7 +354,7 @@ export function SettingsPage({ settings, onSaved }: SettingsPageProps) {
                 }}
                 className="shrink-0 rounded-lg border border-zinc-700 bg-zinc-900 px-2.5 py-2 text-[11px] font-medium text-zinc-200 hover:bg-zinc-800 cursor-pointer"
               >
-                Generate
+                {t("settings.generate")}
               </button>
             </div>
           </label>
@@ -273,10 +362,10 @@ export function SettingsPage({ settings, onSaved }: SettingsPageProps) {
 
         <div className="flex items-center gap-3 pt-2">
           <button
-            onClick={save}
+            onClick={() => void save()}
             className="flex items-center gap-2 rounded-xl bg-emerald-500 px-4 py-2 text-xs font-semibold text-zinc-950 hover:bg-emerald-400 cursor-pointer"
           >
-            <Save className="h-3.5 w-3.5" /> Save
+            <Save className="h-3.5 w-3.5" /> {t("common.save")}
           </button>
           {savedMsg && <span className="text-xs text-emerald-400">{savedMsg}</span>}
         </div>
@@ -285,17 +374,27 @@ export function SettingsPage({ settings, onSaved }: SettingsPageProps) {
       {tools && (
         <div className="rounded-2xl border border-zinc-800 bg-zinc-950 p-5 text-xs space-y-2 text-zinc-400">
           <div className="flex items-center gap-2 font-semibold text-zinc-200 mb-2">
-            <Wrench className="h-4 w-4 text-emerald-400" /> Status
+            <Wrench className="h-4 w-4 text-emerald-400" /> {t("settings.statusTitle")}
           </div>
-          <div>Upload Engine: <span className="text-zinc-200">{tools.gotohpPath ? "Ready" : "Missing"}</span></div>
-          <div>Metadata Tool: <span className="text-zinc-200">{tools.exiftoolVersion ? `ExifTool ${tools.exiftoolVersion}` : "Not installed"}</span></div>
+          <div>
+            {t("settings.uploadEngine")}{" "}
+            <span className="text-zinc-200">
+              {tools.gotohpPath ? t("settings.ready") : t("settings.missing")}
+            </span>
+          </div>
+          <div>
+            {t("settings.metadataTool")}{" "}
+            <span className="text-zinc-200">
+              {tools.exiftoolVersion ? `ExifTool ${tools.exiftoolVersion}` : t("settings.notInstalled")}
+            </span>
+          </div>
           <div className="flex flex-wrap items-center gap-2 pt-2">
             <button
               type="button"
               onClick={() => void bridge.openExternalUrl(buildBlankBugReportUrl())}
               className="flex items-center gap-1.5 rounded-lg border border-zinc-700 bg-zinc-900 px-3 py-1.5 text-[11px] font-medium text-zinc-200 hover:bg-zinc-800 cursor-pointer"
             >
-              <Bug className="h-3.5 w-3.5 text-emerald-400" /> Report Bug on GitHub
+              <Bug className="h-3.5 w-3.5 text-emerald-400" /> {t("settings.reportBug")}
             </button>
             {isTauri() && (
               <button
@@ -303,7 +402,7 @@ export function SettingsPage({ settings, onSaved }: SettingsPageProps) {
                 onClick={() => void bridge.revealLogFile()}
                 className="flex items-center gap-1.5 rounded-lg border border-zinc-700 bg-zinc-900 px-3 py-1.5 text-[11px] font-medium text-zinc-200 hover:bg-zinc-800 cursor-pointer"
               >
-                <FolderOpen className="h-3.5 w-3.5 text-zinc-400" /> Open Logs Folder
+                <FolderOpen className="h-3.5 w-3.5 text-zinc-400" /> {t("settings.openLogs")}
               </button>
             )}
           </div>
@@ -312,10 +411,10 @@ export function SettingsPage({ settings, onSaved }: SettingsPageProps) {
 
       <ConfirmDialog
         open={confirmDeleteHost}
-        title="Enable Delete From Host After Upload?"
-        description="When enabled, local photos and videos will be permanently deleted from your computer immediately after uploading. Are you sure?"
-        confirmLabel="Yes, Enable"
-        cancelLabel="No"
+        title={t("settings.confirmDeleteHostTitle")}
+        description={t("settings.confirmDeleteHostDesc")}
+        confirmLabel={t("settings.confirmDeleteHostBtn")}
+        cancelLabel={t("common.no")}
         danger
         onCancel={() => setConfirmDeleteHost(false)}
         onConfirm={() => {

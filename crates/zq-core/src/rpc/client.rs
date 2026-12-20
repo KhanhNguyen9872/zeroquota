@@ -430,6 +430,21 @@ impl GooglePhotosRpcClient {
         Ok(parser::parse_item_info(&val))
     }
 
+    pub async fn get_download_url(
+        &self,
+        media_keys: &[String],
+        auth_key: Option<&str>,
+    ) -> Result<Option<String>, RpcError> {
+        let val = self
+            .call_rpc("pLFTfd", json!([media_keys, null, auth_key]))
+            .await?;
+        Ok(val
+            .get(0)
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty())
+            .map(|s| s.to_string()))
+    }
+
     pub async fn get_item_info_ext(&self, media_key: &str, auth_key: Option<&str>) -> Result<ItemInfoExt, RpcError> {
         let val = self
             .call_rpc("fDcn4b", json!([media_key, 1, auth_key, null, 1]))

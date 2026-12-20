@@ -3,6 +3,7 @@ import { AlertTriangle, UploadCloud, WifiOff, X } from "lucide-react";
 import { bridge, isTauri } from "./lib/bridge";
 import { captureAppError } from "./lib/errorReporter";
 import { formatBytes } from "./lib/format";
+import { useI18n, type Language, type ThemeMode } from "./lib/i18n";
 import type {
   AccountRecord,
   AppSettings,
@@ -24,6 +25,10 @@ import { AccountsPage } from "./pages/AccountsPage";
 import { SettingsPage } from "./pages/SettingsPage";
 
 export function App() {
+  const { setTheme, setLang, t } = useI18n();
+  const prefsHydratedRef = useRef(false);
+  const tRef = useRef(t);
+  tRef.current = t;
   const [page, setPage] = useState<PageId>("photos");
   const [activeAlbumFilter, setActiveAlbumFilter] = useState("");
   const [accounts, setAccounts] = useState<AccountRecord[]>([]);
@@ -70,6 +75,19 @@ export function App() {
       setAccounts(accs);
       setQuota(q);
       setSettings(s);
+      if (!prefsHydratedRef.current) {
+        prefsHydratedRef.current = true;
+        try {
+          if (!localStorage.getItem("zq_theme") && (s.theme === "dark" || s.theme === "light")) {
+            setTheme(s.theme);
+          }
+          if (!localStorage.getItem("zq_lang") && (s.language === "vi" || s.language === "en")) {
+            setLang(s.language);
+          }
+        } catch {
+          // ignore
+        }
+      }
       setSpaceCount(pq.totalSpaceConsuming);
       setSpaceBytes(pq.bytesSpaceConsuming);
       setCachedTotal(allQ.total);
@@ -107,11 +125,11 @@ export function App() {
             albums?: number;
           };
           if (p?.phase === "timeline") {
-            setSyncLabel(`Syncing ${(p.items || 0).toLocaleString()}...`);
+            setSyncLabel(tRef.current("app.syncingItems", { count: (p.items || 0).toLocaleString() }));
           } else if (p?.phase === "enriching") {
-            setSyncLabel(`Enriching ${(p.enriched || 0).toLocaleString()}...`);
+            setSyncLabel(tRef.current("app.enrichingItems", { count: (p.enriched || 0).toLocaleString() }));
           } else if (p?.phase === "albums") {
-            setSyncLabel(`Albums ${p.albums || 0}...`);
+            setSyncLabel(tRef.current("app.syncingAlbums", { count: p.albums || 0 }));
           }
         } else if (kind === "library:synced") {
           const data = payload as {
@@ -162,10 +180,10 @@ export function App() {
               }
               try {
                 const snap = await bridge.enqueueUploads(paths);
-                showToast(`Queued ${snap.total} item(s) for upload`);
+                showToast(tRef.current("app.queuedItems", { count: snap.total }));
                 setPage("sync");
               } catch (e) {
-                showToast(`Queue failed: ${String(e)}`);
+                showToast(tRef.current("app.queueFailed", { error: String(e) }));
               }
             }
           })
@@ -189,7 +207,7 @@ export function App() {
     if (syncingRef.current) return;
     syncingRef.current = true;
     setSyncing(true);
-    setSyncLabel("Syncing...");
+    setSyncLabel(tRef.current("topbar.syncing"));
     try {
       const res = await bridge.syncLibrary();
       setSpaceCount(res.spaceConsumingCount || 0);
@@ -197,16 +215,23 @@ export function App() {
       if ((res.spaceConsumingCount || 0) > 0) {
         setBannerDismissed(false);
         showToast(
-          `Synced ${res.items} items — ${res.spaceConsumingCount} use Drive storage`
+          tRef.current("app.syncedWithSpace", {
+            items: res.items,
+            space: res.spaceConsumingCount || 0,
+          })
         );
       } else {
-        showToast(`Synced ${res.items} items`);
+        showToast(tRef.current("app.synced", { items: res.items }));
       }
       setRefreshSignal((n) => n + 1);
       await refreshAll();
     } catch (err) {
       void captureAppError(err, "sync_library", "ui:action");
-      showToast(`Sync failed: ${err instanceof Error ? err.message : String(err)}`);
+      showToast(
+        tRef.current("app.syncFailed", {
+          error: err instanceof Error ? err.message : String(err),
+        })
+      );
     } finally {
       syncingRef.current = false;
       setSyncing(false);
@@ -222,7 +247,7 @@ export function App() {
     const key = activeAccount.email.toLowerCase();
     if (autoSyncedEmailsRef.current.has(key)) return;
     autoSyncedEmailsRef.current.add(key);
-    showToast(`Syncing library metadata for ${activeAccount.email}...`);
+    showToast(tRef.current("app.autoSyncingFor", { email: activeAccount.email }));
     void handleSyncLibrary();
   }, [activeAccount, online, cachedTotal, handleSyncLibrary, showToast]);
 
@@ -234,12 +259,38 @@ export function App() {
     }
     try {
       const snap = await bridge.enqueueUploads(files);
-      showToast(`Queued ${snap.total} item(s)`);
+      showToast(t("app.queuedItems", { count: snap.total }));
       setPage("sync");
     } catch (e) {
-      showToast(`Queue failed: ${String(e)}`);
+      showToast(t("app.queueFailed", { error: String(e) }));
     }
   };
+
+  const handleChangeTheme = useCallback(
+    (next: ThemeMode) => {
+      setTheme(next);
+      setSettings((prev) => {
+        if (!prev) return prev;
+        const updated: AppSettings = { ...prev, theme: next };
+        void bridge.saveSettings(updated).catch(() => {});
+        return updated;
+      });
+    },
+    [setTheme]
+  );
+
+  const handleChangeLang = useCallback(
+    (next: Language) => {
+      setLang(next);
+      setSettings((prev) => {
+        if (!prev) return prev;
+        const updated: AppSettings = { ...prev, language: next };
+        void bridge.saveSettings(updated).catch(() => {});
+        return updated;
+      });
+    },
+    [setLang]
+  );
 
   return (
     <div
@@ -297,13 +348,15 @@ export function App() {
           onQuickUpload={handleQuickUpload}
           onOpenQuotaDetails={() => setQuotaModalOpen(true)}
           onOpenMenu={() => setMobileMenuOpen(true)}
+          onChangeTheme={handleChangeTheme}
+          onChangeLang={handleChangeLang}
         />
 
         {!online && (
           <div className="zq-animate-fade flex items-center gap-2 border-b border-rose-500/30 bg-rose-500/10 px-4 sm:px-5 py-2 text-xs text-rose-200">
             <WifiOff className="h-4 w-4 shrink-0 text-rose-400" />
             <span>
-              <strong>Offline mode</strong> — browsing local cached library. Uploads &amp; sync resume automatically when reconnected.
+              <strong>{t("app.offlineMode")}</strong> — {t("app.offlineDesc")}
             </span>
           </div>
         )}
@@ -313,7 +366,8 @@ export function App() {
             <div className="flex items-center gap-2 min-w-0">
               <AlertTriangle className="h-4 w-4 shrink-0 text-amber-400" />
               <span className="truncate">
-                Detected <strong>{spaceCount}</strong> items ({formatBytes(spaceBytes)}) using Google Drive storage.
+                {t("app.quotaDetectedPrefix")} <strong>{spaceCount}</strong>{" "}
+                {t("app.quotaDetectedSuffix", { size: formatBytes(spaceBytes) })}
               </span>
             </div>
             <div className="flex items-center gap-2 shrink-0">
@@ -321,12 +375,12 @@ export function App() {
                 onClick={() => setPage("reclaimer")}
                 className="rounded-lg bg-amber-400 px-3 py-1 text-[11px] font-semibold text-zinc-950 hover:bg-amber-300 cursor-pointer"
               >
-                Open Quota Reclaimer
+                {t("app.openReclaimer")}
               </button>
               <button
                 onClick={() => setBannerDismissed(true)}
                 className="rounded-lg p-1 text-amber-300 hover:bg-amber-500/20 cursor-pointer"
-                aria-label="Dismiss alert"
+                aria-label={t("app.dismissAlert")}
               >
                 <X className="h-3.5 w-3.5" />
               </button>
@@ -401,7 +455,7 @@ export function App() {
           <div className="flex flex-col items-center gap-3 rounded-3xl border-2 border-dashed border-emerald-400 bg-emerald-500/10 px-16 py-12">
             <UploadCloud className="h-12 w-12 text-emerald-400" />
             <div className="text-lg font-semibold text-emerald-200">
-              Drop files, folders, or ZIP to upload
+              {t("app.dropOverlay")}
             </div>
           </div>
         </div>
