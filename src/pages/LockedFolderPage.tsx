@@ -2,13 +2,14 @@ import { useCallback, useEffect, useState } from "react";
 import {
   Check,
   Film,
+  KeyRound,
   Loader2,
   Lock,
   RefreshCw,
   Trash2,
   Unlock,
 } from "lucide-react";
-import { bridge } from "../lib/bridge";
+import { bridge, isTauri } from "../lib/bridge";
 import { formatDate, formatDuration } from "../lib/format";
 import { useI18n } from "../lib/i18n";
 import type { CloudMediaItem } from "../lib/types";
@@ -66,6 +67,34 @@ export function LockedFolderPage({
       void loadPage(null, false);
     }
   }, [isActive, activeAccountEmail, refreshSignal, loadPage]);
+
+  useEffect(() => {
+    let cleanup: (() => void) | undefined;
+    bridge
+      .subscribeEvents((kind) => {
+        if (kind === "auth:reverified") {
+          onToast?.(t("locked.reauthSuccess"));
+          setError("");
+          void loadPage(null, false);
+          onChanged();
+        }
+      })
+      .then((fn) => {
+        cleanup = fn;
+      });
+    return () => {
+      if (cleanup) cleanup();
+    };
+  }, [loadPage, onChanged, onToast, t]);
+
+  const handleOpenReauth = async () => {
+    try {
+      onToast?.(t("locked.reauthOpening"));
+      await bridge.openReauthWindow("https://photos.google.com/lockedfolder");
+    } catch (e) {
+      setError(e instanceof Error ? e.message : String(e));
+    }
+  };
 
   const toggleSelect = (dedupKey: string | null) => {
     if (!dedupKey) return;
@@ -143,6 +172,17 @@ export function LockedFolderPage({
           <span className="rounded-lg bg-zinc-900 px-2.5 py-1.5 text-xs font-medium text-zinc-300 border border-zinc-800">
             {t("locked.itemsCount", { count: items.length })}
           </span>
+          {isTauri() && (
+            <button
+              onClick={() => void handleOpenReauth()}
+              disabled={busy}
+              title={t("locked.verifyDesc")}
+              className="flex items-center gap-1.5 rounded-xl border border-amber-500/40 bg-amber-500/15 px-3 py-2 text-xs font-medium text-amber-200 hover:bg-amber-500/25 disabled:opacity-50 cursor-pointer"
+            >
+              <KeyRound className="h-3.5 w-3.5" />
+              {t("locked.verifyAccount")}
+            </button>
+          )}
           <button
             onClick={() => void loadPage(null, false)}
             disabled={loading || busy}
@@ -160,6 +200,15 @@ export function LockedFolderPage({
             <div>{error}</div>
             {isAuthHint && <div className="mt-1 text-rose-200/80">{t("locked.reauthHint")}</div>}
           </div>
+          {isTauri() && isAuthHint && (
+            <button
+              onClick={() => void handleOpenReauth()}
+              className="flex items-center gap-1.5 rounded-lg bg-amber-400 px-3 py-1.5 text-xs font-semibold text-zinc-950 hover:bg-amber-300 cursor-pointer shrink-0"
+            >
+              <KeyRound className="h-3.5 w-3.5" />
+              {t("locked.verifyAccount")}
+            </button>
+          )}
         </div>
       )}
 

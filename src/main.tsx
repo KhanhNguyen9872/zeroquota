@@ -17,3 +17,13 @@ ReactDOM.createRoot(document.getElementById("root")!).render(
     </I18nProvider>
   </React.StrictMode>
 );
+
+if (typeof window !== "undefined" && "__TAURI_INTERNALS__" in window) {
+  requestAnimationFrame(() => {
+    requestAnimationFrame(() => {
+      import("@tauri-apps/api/core")
+        .then(({ invoke }) => invoke("show_main_window"))
+        .catch(() => {});
+    });
+  });
+}

@@ -120,8 +120,13 @@ impl GooglePhotosRpcClient {
         &self.cookie_header
     }
 
-    /// Fetches `https://photos.google.com/` using session cookies and extracts `WIZ_global_data`.
-    pub async fn bootstrap_from_cookies(cookie_header: &str, proxy_url: Option<&str>) -> Result<Self, RpcError> {
+    /// Fetches `target_url` (e.g. `https://photos.google.com/lockedfolder`) using session cookies
+    /// and extracts `WIZ_global_data` (including `Dbw5Ud` / `rapt` when present).
+    pub async fn bootstrap_from_cookies_at(
+        cookie_header: &str,
+        target_url: &str,
+        proxy_url: Option<&str>,
+    ) -> Result<Self, RpcError> {
         let mut builder = reqwest::Client::builder()
             .timeout(Duration::from_secs(30))
             .redirect(reqwest::redirect::Policy::limited(5))
@@ -133,7 +138,7 @@ impl GooglePhotosRpcClient {
         }
         let http = builder.build()?;
         let html = http
-            .get("https://photos.google.com/")
+            .get(target_url)
             .header(COOKIE, cookie_header)
             .send()
             .await?
@@ -147,6 +152,11 @@ impl GooglePhotosRpcClient {
             cookie_header: cookie_header.to_string(),
             wiz,
         })
+    }
+
+    /// Fetches `https://photos.google.com/` using session cookies and extracts `WIZ_global_data`.
+    pub async fn bootstrap_from_cookies(cookie_header: &str, proxy_url: Option<&str>) -> Result<Self, RpcError> {
+        Self::bootstrap_from_cookies_at(cookie_header, "https://photos.google.com/", proxy_url).await
     }
 
     pub async fn call_rpc(&self, rpcid: &str, request_data: Value) -> Result<Value, RpcError> {

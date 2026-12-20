@@ -2,6 +2,7 @@ import {
   Folder,
   FolderSync,
   Images,
+  Loader2,
   Lock,
   PackageOpen,
   Settings,
@@ -10,13 +11,15 @@ import {
   Users,
   X,
 } from "lucide-react";
+import logoImg from "../assets/logo.png";
 import { useI18n, type TranslationKey } from "../lib/i18n";
-import type { PageId, UpdateInfo } from "../lib/types";
+import type { LiveActivity, PageId, UpdateInfo } from "../lib/types";
 
 interface SidebarProps {
   active: PageId;
   onSelect: (p: PageId) => void;
   spaceConsumingCount: number;
+  liveActivity?: LiveActivity;
   webEnabled: boolean;
   autoSyncEnabled: boolean;
   syncRunning: boolean;
@@ -43,6 +46,7 @@ export function Sidebar({
   active,
   onSelect,
   spaceConsumingCount,
+  liveActivity,
   webEnabled,
   autoSyncEnabled,
   syncRunning,
@@ -74,9 +78,11 @@ export function Sidebar({
       >
         <div className="mb-6 flex items-center justify-between gap-3 px-2">
           <div className="flex items-center gap-3">
-            <div className="flex h-9 w-9 items-center justify-center rounded-xl border border-emerald-500/40 bg-emerald-500/10 text-emerald-400 font-bold text-lg">
-              0
-            </div>
+            <img
+              src={logoImg}
+              alt="ZeroQuota"
+              className="h-9 w-9 shrink-0 rounded-xl shadow-sm object-cover"
+            />
             <div>
               <div className="text-sm font-semibold tracking-tight text-zinc-100">ZeroQuota</div>
               <div className="text-[11px] text-zinc-500">{t("sidebar.subtitle")}</div>
@@ -107,11 +113,52 @@ export function Sidebar({
                   <Icon className="h-4 w-4 shrink-0" />
                   <span className="truncate">{t(labelKey)}</span>
                 </span>
-                {id === "reclaimer" && spaceConsumingCount > 0 && (
-                  <span className="rounded-full bg-amber-500/20 px-2 py-0.5 text-[10px] font-semibold text-amber-300 shrink-0">
-                    {spaceConsumingCount}
-                  </span>
+                {id === "photos" && liveActivity?.librarySyncing && (
+                  <Loader2 className="h-3.5 w-3.5 animate-spin text-emerald-400 shrink-0" />
                 )}
+                {id === "sync" &&
+                  liveActivity &&
+                  ["running", "paused", "waiting_network"].includes(
+                    liveActivity.uploadQueue.status
+                  ) && (
+                    <span
+                      className={`flex items-center gap-1 rounded-full px-1.5 py-0.5 text-[10px] font-semibold tabular-nums shrink-0 ${
+                        liveActivity.uploadQueue.status === "running"
+                          ? "bg-emerald-500/20 text-emerald-400"
+                          : "bg-amber-500/20 text-amber-300"
+                      }`}
+                    >
+                      {liveActivity.uploadQueue.status === "running" && (
+                        <Loader2 className="h-2.5 w-2.5 animate-spin" />
+                      )}
+                      {liveActivity.uploadQueue.completed +
+                        liveActivity.uploadQueue.skipped +
+                        liveActivity.uploadQueue.failed}
+                      /{liveActivity.uploadQueue.total}
+                    </span>
+                  )}
+                {id === "reclaimer" &&
+                  (liveActivity?.activeReclaim ? (
+                    liveActivity.activeReclaim.status === "await_trash_purge" ? (
+                      <span className="h-2.5 w-2.5 rounded-full bg-amber-400 animate-pulse shrink-0" />
+                    ) : ["running", "reuploading"].includes(
+                        liveActivity.activeReclaim.status
+                      ) ? (
+                      <span className="flex items-center gap-1 rounded-full bg-sky-500/20 px-1.5 py-0.5 text-[10px] font-semibold text-sky-300 tabular-nums shrink-0">
+                        <Loader2 className="h-2.5 w-2.5 animate-spin" />
+                        {liveActivity.activeReclaim.completed}/
+                        {liveActivity.activeReclaim.total}
+                      </span>
+                    ) : spaceConsumingCount > 0 ? (
+                      <span className="rounded-full bg-amber-500/20 px-2 py-0.5 text-[10px] font-semibold text-amber-300 shrink-0">
+                        {spaceConsumingCount}
+                      </span>
+                    ) : null
+                  ) : spaceConsumingCount > 0 ? (
+                    <span className="rounded-full bg-amber-500/20 px-2 py-0.5 text-[10px] font-semibold text-amber-300 shrink-0">
+                      {spaceConsumingCount}
+                    </span>
+                  ) : null)}
               </button>
             );
           })}

@@ -1,7 +1,14 @@
-import { ChevronRight, Globe, Menu, Moon, RefreshCw, Sun, Upload } from "lucide-react";
+import { ChevronRight, Globe, Loader2, Menu, Moon, RefreshCw, Sun, Trash2, Upload } from "lucide-react";
 import { formatBytes } from "../lib/format";
 import { useI18n, type Language, type ThemeMode } from "../lib/i18n";
-import type { AccountRecord, AppSettings, QuotaDetails, StorageQuota } from "../lib/types";
+import type {
+  AccountRecord,
+  AppSettings,
+  LiveActivity,
+  PageId,
+  QuotaDetails,
+  StorageQuota,
+} from "../lib/types";
 
 interface TopBarProps {
   activeAccount: AccountRecord | null;
@@ -11,6 +18,9 @@ interface TopBarProps {
   syncing: boolean;
   syncLabel?: string;
   online: boolean;
+  activePage?: PageId;
+  liveActivity?: LiveActivity;
+  onNavigate?: (p: PageId) => void;
   onSyncLibrary: () => void;
   onQuickUpload: () => void;
   onOpenQuotaDetails: () => void;
@@ -27,6 +37,9 @@ export function TopBar({
   syncing,
   syncLabel,
   online,
+  activePage,
+  liveActivity,
+  onNavigate,
   onSyncLibrary,
   onQuickUpload,
   onOpenQuotaDetails,
@@ -122,6 +135,63 @@ export function TopBar({
       </div>
 
       <div className="flex items-center gap-1.5 sm:gap-2 shrink-0">
+        {liveActivity &&
+          activePage !== "sync" &&
+          ["running", "paused", "waiting_network"].includes(
+            liveActivity.uploadQueue.status
+          ) && (
+            <button
+              type="button"
+              onClick={() => onNavigate?.("sync")}
+              className={`hidden sm:flex h-8 items-center gap-1.5 rounded-lg border px-2.5 text-[11px] font-medium cursor-pointer transition ${
+                liveActivity.uploadQueue.status === "running"
+                  ? "border-emerald-500/40 bg-emerald-500/10 text-emerald-300 hover:bg-emerald-500/20"
+                  : "border-amber-500/40 bg-amber-500/10 text-amber-300 hover:bg-amber-500/20"
+              }`}
+            >
+              {liveActivity.uploadQueue.status === "running" && (
+                <Loader2 className="h-3 w-3 animate-spin" />
+              )}
+              <span>
+                {t("topbar.uploadingPill", {
+                  done:
+                    liveActivity.uploadQueue.completed +
+                    liveActivity.uploadQueue.skipped +
+                    liveActivity.uploadQueue.failed,
+                  total: liveActivity.uploadQueue.total,
+                })}
+              </span>
+            </button>
+          )}
+        {liveActivity?.activeReclaim &&
+          activePage !== "reclaimer" &&
+          ["running", "reuploading", "await_trash_purge"].includes(
+            liveActivity.activeReclaim.status
+          ) && (
+            <button
+              type="button"
+              onClick={() => onNavigate?.("reclaimer")}
+              className={`hidden sm:flex h-8 items-center gap-1.5 rounded-lg border px-2.5 text-[11px] font-medium cursor-pointer transition ${
+                liveActivity.activeReclaim.status === "await_trash_purge"
+                  ? "border-amber-500/40 bg-amber-500/10 text-amber-300 hover:bg-amber-500/20"
+                  : "border-sky-500/40 bg-sky-500/10 text-sky-300 hover:bg-sky-500/20"
+              }`}
+            >
+              {liveActivity.activeReclaim.status === "await_trash_purge" ? (
+                <Trash2 className="h-3 w-3" />
+              ) : (
+                <Loader2 className="h-3 w-3 animate-spin" />
+              )}
+              <span>
+                {liveActivity.activeReclaim.status === "await_trash_purge"
+                  ? t("topbar.trashNeededPill")
+                  : t("topbar.reclaimingPill", {
+                      done: liveActivity.activeReclaim.completed,
+                      total: liveActivity.activeReclaim.total,
+                    })}
+              </span>
+            </button>
+          )}
         {settings?.webEnabled && (
           <div className="hidden lg:flex items-center gap-1.5 rounded-lg border border-sky-500/30 bg-sky-500/10 px-2.5 py-1.5 text-xs text-sky-300">
             <Globe className="h-3.5 w-3.5" />

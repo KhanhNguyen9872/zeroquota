@@ -10,6 +10,8 @@ import {
   KeyRound,
   Plus,
   RefreshCw,
+  ShieldAlert,
+  ShieldCheck,
   Trash2,
   Upload,
   X,
@@ -17,13 +19,14 @@ import {
 import { bridge, isTauri } from "../lib/bridge";
 import { formatBytes } from "../lib/format";
 import { useI18n } from "../lib/i18n";
-import type { AccountRecord } from "../lib/types";
+import type { AccountHealthStatus, AccountRecord, LiveActivity } from "../lib/types";
 import { ConfirmDialog } from "../components/ConfirmDialog";
 import { ContextMenu, type ContextMenuState } from "../components/ContextMenu";
 
 interface AccountsPageProps {
   accounts: AccountRecord[];
   syncing?: boolean;
+  liveActivity?: LiveActivity;
   onChanged: () => void;
   onSyncAccount?: (email: string) => void;
 }
@@ -33,6 +36,7 @@ type AddMode = "oauth" | "file" | "paste";
 export function AccountsPage({
   accounts,
   syncing = false,
+  liveActivity,
   onChanged,
   onSyncAccount,
 }: AccountsPageProps) {
@@ -40,6 +44,8 @@ export function AccountsPage({
   const [msg, setMsg] = useState("");
   const [error, setError] = useState("");
   const [pendingRemoveEmail, setPendingRemoveEmail] = useState<string | null>(null);
+  const [healthMap, setHealthMap] = useState<Record<string, AccountHealthStatus>>({});
+  const [checkingEmail, setCheckingEmail] = useState<string | null>(null);
   const [pendingSwitch, setPendingSwitch] = useState<{
     targetEmail: string;
     activeEmail: string;
@@ -65,28 +71,46 @@ export function AccountsPage({
       return;
     }
     const tasks: string[] = [];
-    if (syncing) {
+    if (syncing || liveActivity?.librarySyncing) {
       tasks.push(t("accounts.taskSync"));
     }
-    try {
-      const q = await bridge.getUploadQueue();
-      if (
-        q.status === "running" ||
+    const q = liveActivity?.uploadQueue;
+    if (
+      q &&
+      (q.status === "running" ||
         q.status === "waiting_network" ||
-        q.items.some((i) => i.status === "uploading")
-      ) {
-        tasks.push(t("accounts.taskUpload"));
+        q.items.some((i) => i.status === "uploading"))
+    ) {
+      tasks.push(t("accounts.taskUpload"));
+    } else if (!liveActivity) {
+      try {
+        const fetchedQ = await bridge.getUploadQueue();
+        if (
+          fetchedQ.status === "running" ||
+          fetchedQ.status === "waiting_network" ||
+          fetchedQ.items.some((i) => i.status === "uploading")
+        ) {
+          tasks.push(t("accounts.taskUpload"));
+        }
+      } catch {
+        // ignore transient check failure
       }
-    } catch {
-      // ignore transient check failure
     }
-    try {
-      const jobs = await bridge.listReclaimJobs();
-      if (jobs.some((j) => j.status === "running" || j.status === "reuploading")) {
-        tasks.push(t("accounts.taskReclaim"));
+    if (
+      liveActivity?.activeReclaim &&
+      (liveActivity.activeReclaim.status === "running" ||
+        liveActivity.activeReclaim.status === "reuploading")
+    ) {
+      tasks.push(t("accounts.taskReclaim"));
+    } else if (!liveActivity) {
+      try {
+        const jobs = await bridge.listReclaimJobs();
+        if (jobs.some((j) => j.status === "running" || j.status === "reuploading")) {
+          tasks.push(t("accounts.taskReclaim"));
+        }
+      } catch {
+        // ignore transient check failure
       }
-    } catch {
-      // ignore transient check failure
     }
     if (tasks.length > 0) {
       setPendingSwitch({
@@ -161,14 +185,50 @@ export function AccountsPage({
     };
   }, [onChanged, t]);
 
-  const openSignIn = async (webOnly = false) => {
+  const openSignIn = async (webOnly = false, emailHint?: string) => {
     setError("");
     setMsg(webOnly ? t("accounts.msgLinkWeb") : t("accounts.msgPopup"));
     try {
-      await bridge.openMobileLogin(webOnly);
+      await bridge.openMobileLogin(webOnly, emailHint);
       if (!webOnly) setAddOpen(false);
     } catch (e) {
       setError(String(e));
+    }
+  };
+
+  const checkHealth = async (email: string) => {
+    setCheckingEmail(email);
+    setError("");
+    try {
+      const status = await bridge.checkAccountHealth(email);
+      setHealthMap((prev) => ({ ...prev, [email]: status }));
+    } catch (e) {
+      setError(String(e));
+    } finally {
+      setCheckingEmail(null);
+    }
+  };
+
+  const healthLabelKey = (status: string) => {
+    switch (status) {
+      case "ok":
+        return "accounts.health.ok" as const;
+      case "rapt_required":
+        return "accounts.health.rapt_required" as const;
+      case "account_locked":
+        return "accounts.health.account_locked" as const;
+      case "account_disabled":
+        return "accounts.health.account_disabled" as const;
+      case "account_blocked":
+        return "accounts.health.account_blocked" as const;
+      case "service_unavailable":
+        return "accounts.health.service_unavailable" as const;
+      case "missing_auth":
+        return "accounts.health.missing_auth" as const;
+      case "offline":
+        return "accounts.health.offline" as const;
+      default:
+        return "accounts.health.session_expired" as const;
     }
   };
 
@@ -402,8 +462,22 @@ export function AccountsPage({
                       label: t("accounts.relinkWeb"),
                       icon: <Globe className="h-3.5 w-3.5" />,
                       onSelect: () => {
-                        void requestSwitchAccount(a.email, () => openSignIn(true));
+                        void requestSwitchAccount(a.email, () => openSignIn(true, a.email));
                       },
+                    },
+                    {
+                      id: "re-oauth",
+                      label: t("accounts.reOauth"),
+                      icon: <KeyRound className="h-3.5 w-3.5 text-amber-400" />,
+                      onSelect: () => {
+                        void requestSwitchAccount(a.email, () => openSignIn(false, a.email));
+                      },
+                    },
+                    {
+                      id: "check-health",
+                      label: t("accounts.checkHealth"),
+                      icon: <ShieldCheck className="h-3.5 w-3.5 text-sky-400" />,
+                      onSelect: () => void checkHealth(a.email),
                     },
                     {
                       id: "export",
@@ -445,6 +519,27 @@ export function AccountsPage({
                         <CheckCircle2 className="h-3 w-3" /> {t("accounts.activeBadge")}
                       </span>
                     )}
+                    {healthMap[a.email] && (
+                      <span
+                        title={healthMap[a.email].message}
+                        className={`inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[10px] ${
+                          healthMap[a.email].status === "ok"
+                            ? "bg-emerald-500/15 text-emerald-300"
+                            : ["account_locked", "account_disabled", "account_blocked"].includes(
+                                healthMap[a.email].status
+                              )
+                            ? "bg-rose-500/20 text-rose-300"
+                            : "bg-amber-500/20 text-amber-300"
+                        }`}
+                      >
+                        {healthMap[a.email].status === "ok" ? (
+                          <ShieldCheck className="h-3 w-3" />
+                        ) : (
+                          <ShieldAlert className="h-3 w-3" />
+                        )}
+                        {t(healthLabelKey(healthMap[a.email].status))}
+                      </span>
+                    )}
                   </div>
                   <div className="mt-1 flex flex-wrap items-center gap-3 text-[11px] text-zinc-400">
                     <span>{t("accounts.uploadsLabel")} {a.hasMobileAuth ? t("accounts.ready") : t("accounts.notLinked")}</span>
@@ -456,6 +551,22 @@ export function AccountsPage({
                 </div>
                 <div className="flex flex-wrap items-center gap-2">
                   <button
+                    onClick={() => void checkHealth(a.email)}
+                    disabled={checkingEmail === a.email}
+                    className="flex items-center gap-1.5 rounded-lg border border-zinc-700 bg-zinc-900 px-3 py-1.5 font-medium text-zinc-200 hover:bg-zinc-800 disabled:opacity-50 cursor-pointer"
+                  >
+                    <ShieldCheck className={`h-3.5 w-3.5 ${checkingEmail === a.email ? "animate-pulse" : ""}`} />
+                    {checkingEmail === a.email ? t("accounts.checkingHealth") : t("accounts.checkHealth")}
+                  </button>
+                  {isTauri() && (
+                    <button
+                      onClick={() => void requestSwitchAccount(a.email, () => openSignIn(false, a.email))}
+                      className="flex items-center gap-1.5 rounded-lg border border-amber-500/40 bg-amber-500/15 px-3 py-1.5 font-medium text-amber-200 hover:bg-amber-500/25 cursor-pointer"
+                    >
+                      <KeyRound className="h-3.5 w-3.5" /> {t("accounts.reOauth")}
+                    </button>
+                  )}
+                  <button
                     onClick={() => openExportModal(a.email)}
                     className="flex items-center gap-1.5 rounded-lg border border-zinc-700 bg-zinc-900 px-3 py-1.5 font-medium text-zinc-200 hover:bg-zinc-800 cursor-pointer"
                   >
@@ -463,7 +574,7 @@ export function AccountsPage({
                   </button>
                   {!a.hasWebSession && isTauri() && (
                     <button
-                      onClick={() => openSignIn(true)}
+                      onClick={() => void requestSwitchAccount(a.email, () => openSignIn(true, a.email))}
                       className="flex items-center gap-1.5 rounded-lg border border-sky-500/40 bg-sky-500/15 px-3 py-1.5 font-medium text-sky-200 hover:bg-sky-500/25 cursor-pointer"
                     >
                       <Globe className="h-3.5 w-3.5" /> {t("accounts.linkLibrary")}

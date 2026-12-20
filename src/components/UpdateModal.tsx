@@ -1,5 +1,6 @@
 import { useEffect, useState } from "react";
-import { ArrowRight, Download, ExternalLink, Loader2, Sparkles, X } from "lucide-react";
+import { ArrowRight, Download, ExternalLink, Loader2, X } from "lucide-react";
+import logoImg from "../assets/logo.png";
 import { bridge, isTauri } from "../lib/bridge";
 import { formatBytes } from "../lib/format";
 import { useI18n } from "../lib/i18n";
@@ -11,6 +12,7 @@ interface UpdateModalProps {
   progress: UpdateProgress | null;
   onClose: () => void;
   onSkipVersion: (tag: string) => void;
+  onResetProgress?: () => void;
 }
 
 function renderInline(text: string) {
@@ -88,6 +90,7 @@ export function UpdateModal({
   progress,
   onClose,
   onSkipVersion,
+  onResetProgress,
 }: UpdateModalProps) {
   const { t } = useI18n();
   const [busy, setBusy] = useState(false);
@@ -103,6 +106,15 @@ export function UpdateModal({
   }, [open]);
 
   useEffect(() => {
+    if (progress?.stage === "error") {
+      setBusy(false);
+      if (progress.message) {
+        setError(progress.message);
+      }
+    }
+  }, [progress]);
+
+  useEffect(() => {
     if (!open || busy) return;
     const onKey = (e: KeyboardEvent) => {
       if (e.key === "Escape") onClose();
@@ -114,7 +126,9 @@ export function UpdateModal({
   if (!open || !update) return null;
 
   const isDownloading =
-    busy || progress?.stage === "downloading" || progress?.stage === "installing";
+    !error &&
+    progress?.stage !== "error" &&
+    (busy || progress?.stage === "downloading" || progress?.stage === "installing");
   const pct = Math.max(0, Math.min(100, progress?.percent ?? 0));
   const publishedDate = update.publishedAt
     ? new Date(update.publishedAt).toLocaleDateString()
@@ -127,6 +141,7 @@ export function UpdateModal({
     }
     setError("");
     setDoneMsg("");
+    onResetProgress?.();
     setBusy(true);
     try {
       const res = await bridge.downloadAndInstallUpdate(update.assetUrl, update.assetName);
@@ -137,6 +152,7 @@ export function UpdateModal({
     } catch (e) {
       setError(e instanceof Error ? e.message : String(e));
       setBusy(false);
+      onResetProgress?.();
     }
   };
 
@@ -153,9 +169,11 @@ export function UpdateModal({
       >
         <div className="flex items-start justify-between gap-3">
           <div className="flex items-center gap-3">
-            <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl border border-emerald-500/40 bg-emerald-500/10 text-emerald-400">
-              <Sparkles className="h-5 w-5" />
-            </div>
+            <img
+              src={logoImg}
+              alt="ZeroQuota"
+              className="h-10 w-10 shrink-0 rounded-xl shadow-sm object-cover"
+            />
             <div>
               <h2 className="text-base font-semibold text-zinc-100">{t("update.title")}</h2>
               <p className="text-xs text-zinc-400">{t("update.subtitle")}</p>

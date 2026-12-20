@@ -235,6 +235,79 @@ pub async fn mint_web_session_from_gotohp_config(
         .map_err(|e| e.to_string())
 }
 
+/// Mints a short-lived Google `MergeSession` URL pre-authenticated for `email`
+/// that redirects straight to `continue_url` (used by the mini-webview for re-auth/RAPT).
+pub async fn mint_weblogin_merge_url(
+    config_path: &Path,
+    email: &str,
+    continue_url: &str,
+    proxy_url: Option<&str>,
+) -> Result<String, String> {
+    let (em, tok, aid) = parse_gotohp_credential_for_email(config_path, email)?;
+    let mut builder = reqwest::Client::builder()
+        .timeout(Duration::from_secs(30))
+        .redirect(reqwest::redirect::Policy::limited(5));
+    if let Some(p) = proxy_url {
+        if !p.trim().is_empty() {
+            builder = builder.proxy(reqwest::Proxy::all(p.trim()).map_err(|e| e.to_string())?);
+        }
+    }
+    let http = builder.build().map_err(|e| e.to_string())?;
+    let service = format!("weblogin:continue={}", urlencoding::encode(continue_url));
+    let form = url::form_urlencoded::Serializer::new(String::new())
+        .append_pair("accountType", "HOSTED_OR_GOOGLE")
+        .append_pair("Email", &em)
+        .append_pair("has_permission", "1")
+        .append_pair("Token", &tok)
+        .append_pair("service", &service)
+        .append_pair("source", "android")
+        .append_pair("androidId", &aid)
+        .append_pair("app", "com.google.android.gms")
+        .append_pair("client_sig", GMS_SIG)
+        .append_pair("callerPkg", "com.google.android.gms")
+        .append_pair("callerSig", GMS_SIG)
+        .append_pair("device_country", "us")
+        .append_pair("operatorCountry", "us")
+        .append_pair("lang", "en")
+        .append_pair("sdk_version", "28")
+        .append_pair("google_play_services_version", "240913000")
+        .finish();
+
+    let auth_body = http
+        .post(ANDROID_AUTH_ENDPOINT)
+        .header(CONTENT_TYPE, "application/x-www-form-urlencoded")
+        .header(USER_AGENT, "GoogleAuth/1.4")
+        .body(form)
+        .send()
+        .await
+        .map_err(|e| e.to_string())?
+        .error_for_status()
+        .map_err(|e| e.to_string())?
+        .text()
+        .await
+        .map_err(|e| e.to_string())?;
+
+    let mut merge_url = String::new();
+    let mut auth_err = String::new();
+    for line in auth_body.lines() {
+        if let Some((k, v)) = line.split_once('=') {
+            match k.trim() {
+                "Auth" => merge_url = v.trim().to_string(),
+                "Error" => auth_err = v.trim().to_string(),
+                _ => {}
+            }
+        }
+    }
+    if merge_url.is_empty() || !merge_url.starts_with("https://") {
+        return Err(if auth_err.is_empty() {
+            "weblogin did not return a MergeSession URL".into()
+        } else {
+            format!("weblogin failed: {auth_err}")
+        });
+    }
+    Ok(merge_url)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -17,7 +17,12 @@ import {
 import { bridge } from "../lib/bridge";
 import { formatBytes, formatDate } from "../lib/format";
 import { useI18n } from "../lib/i18n";
-import type { SyncFolderRecord, SyncHistoryRecord, UploadQueueSnapshot } from "../lib/types";
+import type {
+  ActiveReclaimSummary,
+  SyncFolderRecord,
+  SyncHistoryRecord,
+  UploadQueueSnapshot,
+} from "../lib/types";
 import { ConfirmDialog } from "../components/ConfirmDialog";
 import { ContextMenu, type ContextMenuState } from "../components/ContextMenu";
 
@@ -28,6 +33,11 @@ interface SyncPageProps {
   onToggleAutoSync?: (enabled: boolean) => void;
   onSyncLibrary?: () => void;
   syncing?: boolean;
+  sharedQueue?: UploadQueueSnapshot;
+  onQueueChange?: (snap: UploadQueueSnapshot) => void;
+  activeReclaim?: ActiveReclaimSummary | null;
+  onOpenReclaimer?: () => void;
+  onToast?: (msg: string) => void;
 }
 
 const EMPTY_QUEUE: UploadQueueSnapshot = {
@@ -47,27 +57,48 @@ export function SyncPage({
   onToggleAutoSync,
   onSyncLibrary,
   syncing = false,
+  sharedQueue,
+  onQueueChange,
+  activeReclaim,
+  onOpenReclaimer,
+  onToast,
 }: SyncPageProps) {
   const { lang, t, tStatus } = useI18n();
   const [folders, setFolders] = useState<SyncFolderRecord[]>([]);
   const [history, setHistory] = useState<SyncHistoryRecord[]>([]);
-  const [queue, setQueue] = useState<UploadQueueSnapshot>(EMPTY_QUEUE);
+  const [queue, setQueue] = useState<UploadQueueSnapshot>(sharedQueue || EMPTY_QUEUE);
   const [manualPath, setManualPath] = useState("");
   const [albumName, setAlbumName] = useState("");
   const [busy, setBusy] = useState(false);
+  const [error, setError] = useState("");
   const [confirmStopQueue, setConfirmStopQueue] = useState(false);
   const [pendingRemoveFolder, setPendingRemoveFolder] = useState<SyncFolderRecord | null>(null);
   const [menu, setMenu] = useState<ContextMenuState | null>(null);
 
+  const applyQueue = (snap: UploadQueueSnapshot) => {
+    setQueue(snap);
+    onQueueChange?.(snap);
+  };
+
+  useEffect(() => {
+    if (sharedQueue) {
+      setQueue(sharedQueue);
+    }
+  }, [sharedQueue]);
+
   const load = async () => {
-    const [f, h, q] = await Promise.all([
-      bridge.listSyncFolders(),
-      bridge.listSyncHistory(),
-      bridge.getUploadQueue(),
-    ]);
-    setFolders(f);
-    setHistory(h);
-    setQueue(q);
+    try {
+      const [f, h, q] = await Promise.all([
+        bridge.listSyncFolders(),
+        bridge.listSyncHistory(),
+        bridge.getUploadQueue(),
+      ]);
+      setFolders(f);
+      setHistory(h);
+      applyQueue(q);
+    } catch (e) {
+      setError(e instanceof Error ? e.message : String(e));
+    }
   };
 
   useEffect(() => {
@@ -80,7 +111,7 @@ export function SyncPage({
       .subscribeEvents((kind, payload) => {
         if (kind === "queue:updated") {
           void payload;
-          bridge.getUploadQueue().then(setQueue).catch(() => {});
+          bridge.getUploadQueue().then(applyQueue).catch(() => {});
         } else if (kind === "upload:done" || kind === "account:switched") {
           load();
         }
@@ -94,31 +125,48 @@ export function SyncPage({
   }, []);
 
   const handleAddFolder = async () => {
-    const picked = (await bridge.pickFolder()) || manualPath.trim();
-    if (!picked) return;
-    await bridge.addSyncFolder({
-      id: "",
-      accountEmail: "",
-      folderPath: picked,
-      enabled: true,
-      recursive: true,
-      createAlbum: false,
-      deleteAfterUpload: false,
-      excludeGlobs: ".part,.mdm.part,.crdownload,.tmp,~$",
-      lastScanAt: null,
-    });
-    setManualPath("");
-    load();
+    try {
+      const picked = (await bridge.pickFolder()) || manualPath.trim();
+      if (!picked) return;
+      await bridge.addSyncFolder({
+        id: "",
+        accountEmail: "",
+        folderPath: picked,
+        enabled: true,
+        recursive: true,
+        createAlbum: false,
+        deleteAfterUpload: false,
+        excludeGlobs: ".part,.mdm.part,.crdownload,.tmp,~$",
+        lastScanAt: null,
+      });
+      setManualPath("");
+      setError("");
+      load();
+    } catch (e) {
+      const msg = e instanceof Error ? e.message : String(e);
+      setError(msg);
+      onToast?.(msg);
+    }
   };
 
   const handleManualUpload = async () => {
-    const files = await bridge.pickFiles(true);
-    const paths = files.length > 0 ? files : manualPath.trim() ? [manualPath.trim()] : [];
-    if (paths.length === 0) return;
-    setBusy(true);
     try {
+      const files = await bridge.pickFiles(true);
+      const paths = files.length > 0 ? files : manualPath.trim() ? [manualPath.trim()] : [];
+      if (paths.length === 0) return;
+      setBusy(true);
+      setError("");
       const snap = await bridge.enqueueUploads(paths, albumName || undefined);
-      setQueue(snap);
+      applyQueue(snap);
+      if (snap.total === 0) {
+        onToast?.(t("sync.noSupportedFiles"));
+      } else {
+        onToast?.(t("sync.queuedAdded", { count: paths.length }));
+      }
+    } catch (e) {
+      const msg = e instanceof Error ? e.message : String(e);
+      setError(msg);
+      onToast?.(msg);
     } finally {
       setBusy(false);
     }
@@ -130,6 +178,33 @@ export function SyncPage({
 
   return (
     <div className="h-full overflow-auto p-4 sm:p-6 space-y-6">
+      {activeReclaim && ["running", "reuploading", "await_trash_purge"].includes(activeReclaim.status) && (
+        <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-sky-500/30 bg-sky-500/10 px-4 py-2.5 text-xs text-sky-200">
+          <span className="flex items-center gap-2">
+            <Loader2 className="h-3.5 w-3.5 animate-spin text-sky-400" />
+            {t("sync.reclaimActiveBanner", {
+              done: activeReclaim.completed,
+              total: activeReclaim.total,
+            })}
+          </span>
+          {onOpenReclaimer && (
+            <button
+              type="button"
+              onClick={onOpenReclaimer}
+              className="rounded-lg border border-sky-400/40 bg-sky-500/20 px-2.5 py-1 text-[11px] font-medium text-sky-100 hover:bg-sky-500/30 cursor-pointer"
+            >
+              {t("sync.openReclaimer")}
+            </button>
+          )}
+        </div>
+      )}
+
+      {error && (
+        <div className="rounded-xl border border-rose-500/30 bg-rose-500/10 px-4 py-2.5 text-xs text-rose-300">
+          {error}
+        </div>
+      )}
+
       {/* Sync Controls Bar (mirrored in Taskbar Tray menu) */}
       <div className="rounded-2xl border border-zinc-800 bg-zinc-950 p-4 sm:p-5">
         <div className="flex flex-wrap items-center justify-between gap-4">
@@ -174,8 +249,14 @@ export function SyncPage({
               type="button"
               onClick={() =>
                 queue.status === "paused"
-                  ? void bridge.resumeUploadQueue().then(setQueue)
-                  : void bridge.pauseUploadQueue().then(setQueue)
+                  ? void bridge
+                      .resumeUploadQueue()
+                      .then(applyQueue)
+                      .catch((e) => setError(String(e)))
+                  : void bridge
+                      .pauseUploadQueue()
+                      .then(applyQueue)
+                      .catch((e) => setError(String(e)))
               }
               className="flex items-center gap-1.5 rounded-xl border border-zinc-700 bg-zinc-900 px-3 py-2 text-xs font-medium text-zinc-100 hover:bg-zinc-800 cursor-pointer"
             >
@@ -191,7 +272,12 @@ export function SyncPage({
             </button>
             <button
               type="button"
-              onClick={() => void bridge.scanAllSyncFolders().then(setQueue)}
+              onClick={() =>
+                void bridge
+                  .scanAllSyncFolders()
+                  .then(applyQueue)
+                  .catch((e) => setError(String(e)))
+              }
               className="flex items-center gap-1.5 rounded-xl border border-zinc-700 bg-zinc-900 px-3 py-2 text-xs font-medium text-zinc-100 hover:bg-zinc-800 cursor-pointer"
             >
               <RotateCw className="h-3.5 w-3.5 text-sky-400" /> {t("sync.scanAllNow")}
@@ -288,7 +374,12 @@ export function SyncPage({
           <div className="flex items-center gap-2">
             {queue.status === "running" && (
               <button
-                onClick={() => bridge.pauseUploadQueue().then(setQueue)}
+                onClick={() =>
+                  bridge
+                    .pauseUploadQueue()
+                    .then(applyQueue)
+                    .catch((e) => setError(String(e)))
+                }
                 className="flex items-center gap-1 rounded-lg border border-zinc-700 bg-zinc-900 px-2.5 py-1.5 text-xs text-zinc-200 hover:bg-zinc-800 cursor-pointer"
               >
                 <Pause className="h-3.5 w-3.5" /> {t("reclaim.pause")}
@@ -296,7 +387,12 @@ export function SyncPage({
             )}
             {queue.status === "paused" && (
               <button
-                onClick={() => bridge.resumeUploadQueue().then(setQueue)}
+                onClick={() =>
+                  bridge
+                    .resumeUploadQueue()
+                    .then(applyQueue)
+                    .catch((e) => setError(String(e)))
+                }
                 className="flex items-center gap-1 rounded-lg bg-emerald-500 px-2.5 py-1.5 text-xs font-semibold text-zinc-950 hover:bg-emerald-400 cursor-pointer"
               >
                 <Play className="h-3.5 w-3.5" /> {t("reclaim.resume")}
@@ -517,8 +613,12 @@ export function SyncPage({
                 <div className="flex items-center gap-2">
                   <button
                     onClick={async () => {
-                      const snap = await bridge.scanSyncFolder(f.id);
-                      setQueue(snap);
+                      try {
+                        const snap = await bridge.scanSyncFolder(f.id);
+                        applyQueue(snap);
+                      } catch (e) {
+                        setError(e instanceof Error ? e.message : String(e));
+                      }
                     }}
                     className="flex items-center gap-1 rounded-lg border border-zinc-700 bg-zinc-900 px-2.5 py-1 text-zinc-200 hover:bg-zinc-800 cursor-pointer"
                   >

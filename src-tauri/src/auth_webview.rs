@@ -7,25 +7,49 @@ use zq_core::rpc::GooglePhotosRpcClient;
 use zq_core::AppState;
 
 const EMBEDDED_SETUP_URL: &str = "https://accounts.google.com/EmbeddedSetup";
-const SERVICE_LOGIN_PHOTOS_URL: &str =
-    "https://accounts.google.com/ServiceLogin?service=lh2&continue=https%3A%2F%2Fphotos.google.com%2F";
 const PHOTOS_TRASH_URL: &str = "https://photos.google.com/trash";
 const PHOTOS_LOCKED_URL: &str = "https://photos.google.com/lockedfolder";
+
+fn build_service_login_url(continue_url: &str, email_hint: Option<&str>) -> Result<tauri::Url, String> {
+    let mut params: Vec<(&str, &str)> = vec![("service", "lh2"), ("continue", continue_url)];
+    if let Some(em) = email_hint.map(str::trim).filter(|s| !s.is_empty()) {
+        params.push(("Email", em));
+    }
+    tauri::Url::parse_with_params("https://accounts.google.com/ServiceLogin", &params)
+        .map_err(|e| format!("invalid ServiceLogin url: {e}"))
+}
+
+fn build_embedded_setup_url(email_hint: Option<&str>) -> Result<tauri::Url, String> {
+    if let Some(em) = email_hint.map(str::trim).filter(|s| !s.is_empty()) {
+        tauri::Url::parse_with_params(EMBEDDED_SETUP_URL, &[("Email", em)])
+            .map_err(|e| format!("invalid EmbeddedSetup url: {e}"))
+    } else {
+        EMBEDDED_SETUP_URL
+            .parse()
+            .map_err(|e| format!("invalid EmbeddedSetup url: {e}"))
+    }
+}
 
 /// Opens Google sign-in once in a compact mini-window.
 /// - When `web_only` is true ("Link Library"), tries silent `weblogin` → `MergeSession` minting
 ///   from the saved mobile master token first so zero popup window is needed.
-/// - When `web_only` is false ("Sign in with Google"), captures `oauth_token` from
+/// - When `web_only` is false ("Sign in with Google" / "Re-OAuth"), captures `oauth_token` from
 ///   `EmbeddedSetup`, **closes the popup immediately**, exchanges the mobile credential, and
 ///   mints the `photos.google.com` web session automatically via `MergeSession`.
 pub async fn open_mobile_login_window(
     app: AppHandle,
     state: Arc<AppState>,
     web_only: bool,
+    email_hint: Option<String>,
 ) -> Result<(), String> {
+    let effective_email = email_hint
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .or_else(|| state.active_email().ok());
+
     if web_only {
-        if let Ok(email) = state.active_email() {
-            if state.link_web_session_from_mobile(&email).await.is_ok() {
+        if let Some(ref email) = effective_email {
+            if state.link_web_session_from_mobile(email).await.is_ok() {
                 let payload = json!({
                     "email": email,
                     "hasMobileAuth": true,
@@ -42,12 +66,11 @@ pub async fn open_mobile_login_window(
         return Ok(());
     }
 
-    let start_url = if web_only {
-        SERVICE_LOGIN_PHOTOS_URL
+    let url = if web_only {
+        build_service_login_url("https://photos.google.com/", effective_email.as_deref())?
     } else {
-        EMBEDDED_SETUP_URL
+        build_embedded_setup_url(effective_email.as_deref())?
     };
-    let url: tauri::Url = start_url.parse().map_err(|e| format!("invalid url: {e}"))?;
     let is_vi = state.settings().language.eq_ignore_ascii_case("vi");
     let title = if is_vi {
         "Đăng nhập Google — ZeroQuota"
@@ -111,6 +134,214 @@ pub async fn open_locked_folder_window(app: AppHandle, state: Arc<AppState>) -> 
         .build()
         .map_err(|e| format!("failed opening locked folder window: {e}"))?;
     Ok(())
+}
+
+/// Opens a compact pre-authenticated mini-webview pointing at `target_url` (default Locked Folder)
+/// so the user only enters their password / RAPT verification when Google challenges them.
+/// Captures updated cookies + `WIZ_global_data` (`rapt` / `Dbw5Ud`), saves them, invalidates cached
+/// HTTP clients, closes the window automatically, and emits `"auth:reverified"`.
+pub async fn open_reauth_window(
+    app: AppHandle,
+    state: Arc<AppState>,
+    target_url: Option<String>,
+) -> Result<(), String> {
+    if let Some(existing) = app.get_webview_window("google-reauth") {
+        let _ = existing.set_focus();
+        return Ok(());
+    }
+
+    let target = target_url
+        .map(|s| s.trim().to_string())
+        .filter(|s| s.starts_with("https://"))
+        .unwrap_or_else(|| PHOTOS_LOCKED_URL.to_string());
+
+    let active_email = state.active_email().ok();
+    let url: tauri::Url = if let Some(ref email) = active_email {
+        match state.mint_weblogin_url(email, &target).await {
+            Ok(merge_url) => merge_url
+                .parse()
+                .map_err(|e| format!("invalid merge url: {e}"))?,
+            Err(_) => build_service_login_url(&target, Some(email))?,
+        }
+    } else {
+        build_service_login_url(&target, None)?
+    };
+    let is_vi = state.settings().language.eq_ignore_ascii_case("vi");
+    let title = if is_vi {
+        "Xác minh tài khoản — ZeroQuota"
+    } else {
+        "Verify Account — ZeroQuota"
+    };
+
+    let win = WebviewWindowBuilder::new(&app, "google-reauth", WebviewUrl::External(url))
+        .title(title)
+        .inner_size(480.0, 680.0)
+        .resizable(true)
+        .center()
+        .build()
+        .map_err(|e| format!("failed opening verification window: {e}"))?;
+
+    spawn_reauth_watcher(app, win, state, target, active_email);
+    Ok(())
+}
+
+fn spawn_reauth_watcher(
+    app: AppHandle,
+    win: tauri::WebviewWindow,
+    state: Arc<AppState>,
+    target_url: String,
+    expected_email: Option<String>,
+) {
+    tokio::spawn(async move {
+        let settings = state.settings();
+        let proxy = (!settings.proxy_url.trim().is_empty()).then_some(settings.proxy_url.as_str());
+        let mut saw_accounts_challenge = false;
+        let mut ticks_on_photos: u32 = 0;
+
+        for tick in 0..450u32 {
+            if app.get_webview_window("google-reauth").is_none() {
+                return;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(900)).await;
+
+            // Allow initial MergeSession redirect chain to land on any password/RAPT prompt first.
+            if tick < 3 {
+                continue;
+            }
+
+            let Ok(cur_url) = win.url() else {
+                continue;
+            };
+            let host = cur_url.host_str().unwrap_or("").to_lowercase();
+            let path = cur_url.path().to_lowercase();
+
+            if host == "accounts.google.com" {
+                saw_accounts_challenge = true;
+                ticks_on_photos = 0;
+                continue;
+            }
+            if host != "photos.google.com" {
+                continue;
+            }
+
+            ticks_on_photos = ticks_on_photos.saturating_add(1);
+            // If we never saw an accounts.google.com challenge, wait a moment so client-side
+            // redirect to ServiceLogin/RAPT has a chance to trigger before capturing.
+            if !saw_accounts_challenge && ticks_on_photos < 3 {
+                continue;
+            }
+
+            let mut merged: BTreeMap<String, String> = BTreeMap::new();
+            for origin in ["https://www.google.com", "https://photos.google.com"] {
+                if let Ok(list) = get_cookies_for_url(&win, origin).await {
+                    for (k, v) in list {
+                        merged.insert(k, v);
+                    }
+                }
+            }
+            let has_session = merged.contains_key("SAPISID")
+                || merged.contains_key("__Secure-1PSID")
+                || merged.contains_key("__Secure-3PSID");
+            if !has_session {
+                continue;
+            }
+
+            let cookie_header = merged
+                .iter()
+                .map(|(k, v)| format!("{k}={v}"))
+                .collect::<Vec<_>>()
+                .join("; ");
+
+            let accounts_cookie_header = get_cookies_for_url(&win, "https://accounts.google.com")
+                .await
+                .ok()
+                .filter(|v| !v.is_empty())
+                .map(|v| {
+                    v.into_iter()
+                        .map(|(k, val)| format!("{k}={val}"))
+                        .collect::<Vec<_>>()
+                        .join("; ")
+                });
+
+            let fife_cookie_header =
+                get_cookies_for_url(&win, "https://photos.fife.usercontent.google.com")
+                    .await
+                    .ok()
+                    .filter(|v| !v.is_empty())
+                    .map(|v| {
+                        v.into_iter()
+                            .map(|(k, val)| format!("{k}={val}"))
+                            .collect::<Vec<_>>()
+                            .join("; ")
+                    });
+
+            let bootstrap_target = if target_url.contains("lockedfolder") && path.contains("lockedfolder") {
+                target_url.as_str()
+            } else {
+                cur_url.as_str()
+            };
+
+            let client = match GooglePhotosRpcClient::bootstrap_from_cookies_at(
+                &cookie_header,
+                bootstrap_target,
+                proxy,
+            )
+            .await
+            {
+                Ok(c) => c,
+                Err(_) => match GooglePhotosRpcClient::bootstrap_from_cookies(
+                    &cookie_header,
+                    proxy,
+                )
+                .await
+                {
+                    Ok(c) => c,
+                    Err(_) => continue,
+                },
+            };
+
+            let has_rapt = client
+                .wiz
+                .rapt
+                .as_ref()
+                .is_some_and(|r| !r.trim().is_empty());
+            let settled_on_target = saw_accounts_challenge || has_rapt || ticks_on_photos >= 5;
+            if !settled_on_target {
+                continue;
+            }
+
+            let email = if !client.wiz.account.trim().is_empty() {
+                client.wiz.account.trim().to_string()
+            } else {
+                expected_email.clone().unwrap_or_default()
+            };
+            if email.is_empty() {
+                continue;
+            }
+
+            let _ = state.secrets.save_web_session(
+                &email,
+                &StoredWebSession {
+                    cookie_header,
+                    wiz: client.wiz.clone(),
+                    accounts_cookie_header,
+                    fife_cookie_header,
+                },
+            );
+            state.clear_cached_session_client(&email).await;
+            let _ = state.db.upsert_account(&email, None, Some(true), true);
+            state.emit(
+                "auth:reverified",
+                json!({
+                    "email": email,
+                    "targetUrl": target_url,
+                    "hasRapt": has_rapt
+                }),
+            );
+            let _ = win.close();
+            return;
+        }
+    });
 }
 
 fn spawn_cookie_watcher(

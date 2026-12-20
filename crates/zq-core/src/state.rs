@@ -366,6 +366,104 @@ pub fn cap_range_header(range_header: Option<&str>, max_chunk: u64) -> String {
     raw.to_string()
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AccountHealthStatus {
+    pub email: String,
+    pub status: String,
+    pub message: String,
+    pub http_status: Option<i64>,
+    pub needs_full_oauth: bool,
+    pub checked_at_ms: i64,
+}
+
+/// Classifies Google auth / RPC / weblogin errors so the UI can distinguish
+/// normal session expiry (401/403), temporary 503 outages, RAPT re-verification,
+/// and locked/disabled/blocked accounts.
+pub fn classify_auth_or_account_error(
+    raw: &str,
+    http_status: Option<i64>,
+) -> Option<(&'static str, bool)> {
+    let low = raw.to_lowercase();
+    if [
+        "accountdisabled",
+        "account_disabled",
+        "account has been disabled",
+        "accountdeleted",
+        "account suspended",
+        "accountsuspended",
+    ]
+    .iter()
+    .any(|k| low.contains(k))
+    {
+        return Some(("account_disabled", true));
+    }
+    if [
+        "account locked",
+        "account_locked",
+        "captcharequired",
+        "challenge",
+        "needsbrowser",
+        "webloginrequired",
+    ]
+    .iter()
+    .any(|k| low.contains(k))
+    {
+        return Some(("account_locked", true));
+    }
+    if [
+        "policy_violation",
+        "blocked",
+        "forbidden_account",
+        "termsnotagreed",
+    ]
+    .iter()
+    .any(|k| low.contains(k))
+    {
+        return Some(("account_blocked", true));
+    }
+    if [
+        "badauthentication",
+        "invalid_grant",
+        "token revoked",
+        "master token",
+    ]
+    .iter()
+    .any(|k| low.contains(k))
+    {
+        return Some(("session_expired", true));
+    }
+    if ["rapt", "reauth", "dbw5ud"].iter().any(|k| low.contains(k)) {
+        return Some(("rapt_required", false));
+    }
+    if http_status == Some(503)
+        || [
+            "http 503",
+            "503 service",
+            "service unavailable",
+            "temporarily unavailable",
+        ]
+        .iter()
+        .any(|k| low.contains(k))
+    {
+        return Some(("service_unavailable", false));
+    }
+    if matches!(http_status, Some(401 | 403))
+        || [
+            "http 401",
+            "http 403",
+            "no wrb.fr envelope",
+            "missing wiz_global_data",
+            "unauthenticated",
+        ]
+        .iter()
+        .any(|k| low.contains(k))
+    {
+        return Some(("session_expired", false));
+    }
+    None
+}
+
 pub struct AppState {
     pub paths: AppPaths,
     pub db: Database,
@@ -393,6 +491,7 @@ pub struct AppState {
     exiftool_ver_cache: std::sync::Mutex<Option<(String, Option<String>)>>,
     pub library_sync_lock: Arc<Mutex<()>>,
     sync_timestamps: std::sync::Mutex<HashMap<String, AccountSyncTimestamps>>,
+    runtime_handle: std::sync::RwLock<Option<tokio::runtime::Handle>>,
 }
 
 impl AppState {
@@ -446,6 +545,7 @@ impl AppState {
             exiftool_ver_cache: std::sync::Mutex::new(None),
             library_sync_lock: Arc::new(Mutex::new(())),
             sync_timestamps: std::sync::Mutex::new(HashMap::new()),
+            runtime_handle: std::sync::RwLock::new(None),
         });
         Ok(state)
     }
@@ -482,7 +582,30 @@ impl AppState {
             exiftool_ver_cache: std::sync::Mutex::new(None),
             library_sync_lock: Arc::new(Mutex::new(())),
             sync_timestamps: std::sync::Mutex::new(HashMap::new()),
+            runtime_handle: std::sync::RwLock::new(None),
         })
+    }
+
+    pub fn set_runtime_handle(&self, handle: tokio::runtime::Handle) {
+        if let Ok(mut guard) = self.runtime_handle.write() {
+            *guard = Some(handle);
+        }
+    }
+
+    pub fn spawn_bg<F>(&self, fut: F) -> bool
+    where
+        F: std::future::Future<Output = ()> + Send + 'static,
+    {
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            handle.spawn(fut);
+            return true;
+        }
+        if let Some(handle) = self.runtime_handle.read().ok().and_then(|g| g.clone()) {
+            handle.spawn(fut);
+            return true;
+        }
+        tracing::warn!("spawn_bg called with no active Tokio runtime handle; skipping background task");
+        false
     }
 
     pub fn emit(&self, kind: &str, payload: serde_json::Value) {
@@ -528,7 +651,7 @@ impl AppState {
         if enabled {
             let _ = self.start_auto_sync().await;
             let st = self.clone();
-            tokio::spawn(async move {
+            self.spawn_bg(async move {
                 let _ = st.scan_all_enabled_folders();
             });
         } else {
@@ -898,7 +1021,8 @@ impl AppState {
 
     /// Runs an RPC operation and, on an expired session / CSRF (`at`) error, silently re-mints
     /// fresh web cookies from the saved mobile credential (serialized by `session_refresh_lock`)
-    /// and retries the operation once.
+    /// and retries the operation once. On HTTP 503, waits briefly and retries once. Emits
+    /// `"auth:required"` with classified status when recovery fails or account appears restricted.
     pub async fn rpc_with_refresh<T, F, Fut>(&self, email: &str, mut op: F) -> Result<T, String>
     where
         F: FnMut(GooglePhotosRpcClient) -> Fut,
@@ -907,15 +1031,192 @@ impl AppState {
         let client = self.rpc_client_for(email)?;
         match op(client).await {
             Ok(val) => Ok(val),
-            Err(err) if err.is_auth_error() => {
-                let _guard = self.session_refresh_lock.lock().await;
-                if let Err(mint_err) = self.link_web_session_from_mobile(email).await {
-                    return Err(format!("{err} (auto-refresh failed: {mint_err})"));
+            Err(err) => {
+                let err_str = err.to_string();
+                let http_status = match &err {
+                    crate::rpc::RpcError::Api { code, .. } => *code,
+                    _ => None,
+                };
+                if matches!(
+                    classify_auth_or_account_error(&err_str, http_status),
+                    Some(("service_unavailable", _))
+                ) {
+                    tokio::time::sleep(Duration::from_millis(1200)).await;
+                    let retry_client = self.rpc_client_for(email)?;
+                    return match op(retry_client).await {
+                        Ok(val) => Ok(val),
+                        Err(e2) => {
+                            let msg = e2.to_string();
+                            let code2 = match &e2 {
+                                crate::rpc::RpcError::Api { code, .. } => *code,
+                                _ => Some(503),
+                            };
+                            let (status, needs_full_oauth) =
+                                classify_auth_or_account_error(&msg, code2)
+                                    .unwrap_or(("service_unavailable", false));
+                            self.emit(
+                                "auth:required",
+                                json!({
+                                    "email": email,
+                                    "status": status,
+                                    "httpStatus": code2,
+                                    "message": msg,
+                                    "needsFullOauth": needs_full_oauth,
+                                }),
+                            );
+                            Err(msg)
+                        }
+                    };
                 }
-                let fresh = self.rpc_client_for(email)?;
-                op(fresh).await.map_err(|e| e.to_string())
+                if err.is_auth_error() {
+                    let _guard = self.session_refresh_lock.lock().await;
+                    if let Err(mint_err) = self.link_web_session_from_mobile(email).await {
+                        let (status, needs_full_oauth) =
+                            classify_auth_or_account_error(&mint_err, http_status)
+                                .unwrap_or(("session_expired", true));
+                        let combined = format!("{err_str} (auto-refresh failed: {mint_err})");
+                        self.emit(
+                            "auth:required",
+                            json!({
+                                "email": email,
+                                "status": status,
+                                "httpStatus": http_status,
+                                "message": combined,
+                                "needsFullOauth": needs_full_oauth,
+                            }),
+                        );
+                        return Err(combined);
+                    }
+                    let fresh = self.rpc_client_for(email)?;
+                    return match op(fresh).await {
+                        Ok(val) => Ok(val),
+                        Err(e2) => {
+                            let msg = e2.to_string();
+                            let code2 = match &e2 {
+                                crate::rpc::RpcError::Api { code, .. } => *code,
+                                _ => http_status,
+                            };
+                            let (status, needs_full_oauth) =
+                                classify_auth_or_account_error(&msg, code2)
+                                    .unwrap_or(("session_expired", false));
+                            self.emit(
+                                "auth:required",
+                                json!({
+                                    "email": email,
+                                    "status": status,
+                                    "httpStatus": code2,
+                                    "message": msg,
+                                    "needsFullOauth": needs_full_oauth,
+                                }),
+                            );
+                            Err(msg)
+                        }
+                    };
+                }
+                if let Some((status, needs_full_oauth)) =
+                    classify_auth_or_account_error(&err_str, http_status)
+                {
+                    self.emit(
+                        "auth:required",
+                        json!({
+                            "email": email,
+                            "status": status,
+                            "httpStatus": http_status,
+                            "message": err_str,
+                            "needsFullOauth": needs_full_oauth,
+                        }),
+                    );
+                }
+                Err(err_str)
             }
-            Err(err) => Err(err.to_string()),
+        }
+    }
+
+    pub async fn check_account_health(
+        &self,
+        email_opt: Option<&str>,
+    ) -> Result<AccountHealthStatus, String> {
+        let email = match email_opt.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(e) => e.to_string(),
+            None => self.active_email()?,
+        };
+        let now = Database::now_ms();
+        if self.is_offline.load(Ordering::Relaxed) {
+            return Ok(AccountHealthStatus {
+                email,
+                status: "offline".to_string(),
+                message: "No internet connection".to_string(),
+                http_status: None,
+                needs_full_oauth: false,
+                checked_at_ms: now,
+            });
+        }
+        let acc = self
+            .db
+            .list_accounts()
+            .map_err(|e| e.to_string())?
+            .into_iter()
+            .find(|a| a.email.eq_ignore_ascii_case(&email));
+        let Some(acc) = acc else {
+            return Err(format!("Account not found: {email}"));
+        };
+        if !acc.has_mobile_auth && !acc.has_web_session {
+            return Ok(AccountHealthStatus {
+                email,
+                status: "missing_auth".to_string(),
+                message: "No saved credentials for this account".to_string(),
+                http_status: None,
+                needs_full_oauth: true,
+                checked_at_ms: now,
+            });
+        }
+        if !acc.has_web_session && acc.has_mobile_auth {
+            if let Err(err) = self.link_web_session_from_mobile(&email).await {
+                let (status, needs_full_oauth) =
+                    classify_auth_or_account_error(&err, None).unwrap_or(("session_expired", true));
+                return Ok(AccountHealthStatus {
+                    email,
+                    status: status.to_string(),
+                    message: err,
+                    http_status: None,
+                    needs_full_oauth,
+                    checked_at_ms: now,
+                });
+            }
+        }
+        match self
+            .rpc_with_refresh(&email, |rpc| async move { rpc.get_storage_quota().await })
+            .await
+        {
+            Ok(_) => Ok(AccountHealthStatus {
+                email,
+                status: "ok".to_string(),
+                message: "Account session is healthy".to_string(),
+                http_status: Some(200),
+                needs_full_oauth: false,
+                checked_at_ms: now,
+            }),
+            Err(msg) => {
+                let (status, needs_full_oauth) =
+                    classify_auth_or_account_error(&msg, None).unwrap_or(("session_expired", false));
+                let http_status = if msg.contains("503") {
+                    Some(503)
+                } else if msg.contains("403") {
+                    Some(403)
+                } else if msg.contains("401") {
+                    Some(401)
+                } else {
+                    None
+                };
+                Ok(AccountHealthStatus {
+                    email,
+                    status: status.to_string(),
+                    message: msg,
+                    http_status,
+                    needs_full_oauth,
+                    checked_at_ms: now,
+                })
+            }
         }
     }
 
@@ -1004,7 +1305,7 @@ impl AppState {
             self.emit("network:status", json!({ "online": online }));
             if online {
                 let st = self.clone();
-                tokio::spawn(async move {
+                self.spawn_bg(async move {
                     let _ = st.smart_resync_library(30_000, true).await;
                 });
             }
@@ -2133,9 +2434,11 @@ impl AppState {
                 .is_ok()
             {
                 let st = self.clone();
-                tokio::spawn(async move {
+                if !self.spawn_bg(async move {
                     run_queue_worker(st).await;
-                });
+                }) {
+                    self.queue_running.store(false, Ordering::SeqCst);
+                }
             }
         }
         self.queue_snapshot_for((!target_email.is_empty()).then_some(target_email.as_str()))
@@ -2167,9 +2470,11 @@ impl AppState {
                 .is_ok()
         {
             let st = self.clone();
-            tokio::spawn(async move {
+            if !self.spawn_bg(async move {
                 run_queue_worker(st).await;
-            });
+            }) {
+                self.queue_running.store(false, Ordering::SeqCst);
+            }
         }
         self.emit_queue();
         self.queue_snapshot()
@@ -2265,6 +2570,29 @@ impl AppState {
         );
         Ok(quota)
     }
+
+    pub async fn mint_weblogin_url(
+        &self,
+        email: &str,
+        continue_url: &str,
+    ) -> Result<String, String> {
+        let settings = self.settings();
+        let proxy = (!settings.proxy_url.trim().is_empty()).then_some(settings.proxy_url.as_str());
+        crate::weblogin::mint_weblogin_merge_url(
+            &self.paths.gotohp_config_path,
+            email,
+            continue_url,
+            proxy,
+        )
+        .await
+    }
+
+    pub async fn clear_cached_session_client(&self, email: &str) {
+        self.session_clients
+            .lock()
+            .await
+            .remove(&email.trim().to_lowercase());
+    }
 }
 
 async fn run_queue_worker(state: Arc<AppState>) {
@@ -2338,7 +2666,7 @@ async fn run_queue_worker(state: Arc<AppState>) {
             state.emit("upload:done", json!({ "queue": snap }));
             if completed > 0 {
                 let st = state.clone();
-                tokio::spawn(async move {
+                state.spawn_bg(async move {
                     let _ = st.smart_resync_library(15_000, false).await;
                 });
             }
@@ -2642,5 +2970,77 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&base);
         let _ = std::fs::remove_dir_all(&new_dir);
+    }
+
+    #[tokio::test]
+    async fn test_enqueue_upload_paths_from_non_tokio_thread_does_not_panic() {
+        let base = std::env::temp_dir().join(format!("zq_bg_spawn_{}", uuid::Uuid::new_v4()));
+        let paths = AppPaths::from_base_dir(&base);
+        let db = Database::open_in_memory().unwrap();
+        let state = AppState::for_tests(paths.clone(), db, Arc::new(crate::uploader::MockUploadEngine));
+        state.set_runtime_handle(tokio::runtime::Handle::current());
+
+        let img = base.join("sample.jpg");
+        std::fs::create_dir_all(&base).unwrap();
+        std::fs::write(&img, b"fake-jpeg").unwrap();
+
+        let state_bg = state.clone();
+        let img_bg = img.clone();
+        let snap = std::thread::spawn(move || {
+            state_bg.enqueue_upload_paths(
+                vec![img_bg],
+                None,
+                "manual",
+                None,
+                Some("op@example.com".to_string()),
+            )
+        })
+        .join()
+        .expect("enqueue_upload_paths panicked on non-tokio thread");
+
+        assert_eq!(snap.total, 1);
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn test_classify_auth_or_account_error() {
+        assert_eq!(
+            classify_auth_or_account_error("weblogin failed: AccountDisabled", None),
+            Some(("account_disabled", true))
+        );
+        assert_eq!(
+            classify_auth_or_account_error("Account suspended due to activity", None),
+            Some(("account_disabled", true))
+        );
+        assert_eq!(
+            classify_auth_or_account_error("NeedsBrowser challenge required", None),
+            Some(("account_locked", true))
+        );
+        assert_eq!(
+            classify_auth_or_account_error("policy_violation blocked", None),
+            Some(("account_blocked", true))
+        );
+        assert_eq!(
+            classify_auth_or_account_error("BadAuthentication invalid_grant", None),
+            Some(("session_expired", true))
+        );
+        assert_eq!(
+            classify_auth_or_account_error("missing rapt token Dbw5Ud", None),
+            Some(("rapt_required", false))
+        );
+        assert_eq!(
+            classify_auth_or_account_error("RPC failed: HTTP 503", Some(503)),
+            Some(("service_unavailable", false))
+        );
+        assert_eq!(
+            classify_auth_or_account_error("HTTP 401", Some(401)),
+            Some(("session_expired", false))
+        );
+        assert_eq!(
+            classify_auth_or_account_error("HTTP 403", Some(403)),
+            Some(("session_expired", false))
+        );
+        assert_eq!(classify_auth_or_account_error("disk full", None), None);
     }
 }

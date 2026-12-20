@@ -1,19 +1,25 @@
-import { lazy, Suspense, useCallback, useEffect, useRef, useState, type ReactNode } from "react";
-import { AlertTriangle, Loader2, UploadCloud, WifiOff, X } from "lucide-react";
+import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { AlertTriangle, KeyRound, Loader2, ShieldAlert, UploadCloud, WifiOff, X } from "lucide-react";
 import { bridge, isTauri } from "./lib/bridge";
 import { captureAppError } from "./lib/errorReporter";
 import { formatBytes } from "./lib/format";
 import { useI18n, type Language, type ThemeMode } from "./lib/i18n";
 import type {
   AccountRecord,
+  ActiveReclaimSummary,
   AppSettings,
+  AuthRequiredEvent,
+  LiveActivity,
   PageId,
   QuotaDetails,
+  ReclaimJobRecord,
+  ReclaimProgressEvent,
   StorageQuota,
   ToolsStatus,
   UpdateCheckState,
   UpdateInfo,
   UpdateProgress,
+  UploadQueueSnapshot,
 } from "./lib/types";
 import { Sidebar } from "./components/Sidebar";
 import { TopBar } from "./components/TopBar";
@@ -46,6 +52,31 @@ const AccountsPage = lazy(() =>
 const SettingsPage = lazy(() =>
   import("./pages/SettingsPage").then((m) => ({ default: m.SettingsPage }))
 );
+
+const EMPTY_QUEUE: UploadQueueSnapshot = {
+  status: "idle",
+  total: 0,
+  completed: 0,
+  skipped: 0,
+  failed: 0,
+  currentId: null,
+  items: [],
+};
+
+function pickActiveReclaim(jobs: ReclaimJobRecord[]): ActiveReclaimSummary | null {
+  const active = jobs.find((j) =>
+    ["running", "reuploading", "await_trash_purge", "paused", "paused_offline"].includes(j.status)
+  );
+  if (!active) return null;
+  return {
+    jobId: active.id,
+    status: active.status,
+    step: active.status,
+    completed: active.completedItems,
+    failed: active.failedItems,
+    total: active.totalItems,
+  };
+}
 
 function KeepAlivePane({ active, children }: { active: boolean; children: ReactNode }) {
   return (
@@ -88,15 +119,41 @@ export function App() {
   const [online, setOnline] = useState(
     typeof navigator !== "undefined" ? navigator.onLine : true
   );
+  const [authAlert, setAuthAlert] = useState<AuthRequiredEvent | null>(null);
   const [syncing, setSyncing] = useState(false);
   const [syncLabel, setSyncLabel] = useState("");
+  const [uploadQueue, setUploadQueue] = useState<UploadQueueSnapshot>(EMPTY_QUEUE);
+  const [activeReclaim, setActiveReclaim] = useState<ActiveReclaimSummary | null>(null);
   const [cachedTotal, setCachedTotal] = useState<number | null>(null);
   const syncingRef = useRef(false);
   const autoSyncedEmailsRef = useRef<Set<string>>(new Set());
+  const splashDismissedRef = useRef(false);
+  const bootStartedAtRef = useRef(Date.now());
   const [refreshSignal, setRefreshSignal] = useState(0);
   const [dragging, setDragging] = useState(false);
   const [takeoutPrefill, setTakeoutPrefill] = useState("");
   const [toast, setToast] = useState("");
+
+  const liveActivity = useMemo<LiveActivity>(
+    () => ({
+      librarySyncing: syncing,
+      librarySyncLabel: syncLabel,
+      uploadQueue,
+      activeReclaim,
+    }),
+    [syncing, syncLabel, uploadQueue, activeReclaim]
+  );
+
+  const dismissSplash = useCallback(() => {
+    if (splashDismissedRef.current) return;
+    splashDismissedRef.current = true;
+    const el = document.getElementById("zq-boot-splash");
+    if (!el) return;
+    el.classList.add("zq-splash-hide");
+    window.setTimeout(() => {
+      el.remove();
+    }, 320);
+  }, []);
 
   const showToast = useCallback((msg: string) => {
     setToast(msg);
@@ -105,16 +162,20 @@ export function App() {
 
   const refreshAll = useCallback(async () => {
     try {
-      const [accs, q, s, pq, allQ] = await Promise.all([
+      const [accs, q, s, pq, allQ, uq, rjobs] = await Promise.all([
         bridge.listAccounts(),
         bridge.getQuota(),
         bridge.getSettings(),
         bridge.queryPhotos({ mode: "space_consuming", limit: 1 }),
         bridge.queryPhotos({ mode: "all", limit: 1 }),
+        bridge.getUploadQueue().catch(() => EMPTY_QUEUE),
+        bridge.listReclaimJobs().catch(() => [] as ReclaimJobRecord[]),
       ]);
       setAccounts(accs);
       setQuota(q);
       setSettings(s);
+      setUploadQueue(uq);
+      setActiveReclaim(pickActiveReclaim(rjobs));
       if (!prefsHydratedRef.current) {
         prefsHydratedRef.current = true;
         try {
@@ -138,11 +199,16 @@ export function App() {
       }
     } catch {
       // Backend not ready yet
+    } finally {
+      const elapsed = Date.now() - bootStartedAtRef.current;
+      const wait = Math.max(0, 260 - elapsed);
+      window.setTimeout(() => dismissSplash(), wait);
     }
-  }, []);
+  }, [dismissSplash]);
 
   useEffect(() => {
     refreshAll();
+    const splashFailsafe = window.setTimeout(() => dismissSplash(), 3500);
     bridge.toolsStatus().then(setTools).catch(() => {});
     bridge.getNetworkStatus().then(setOnline).catch(() => {});
 
@@ -198,14 +264,46 @@ export function App() {
             }
           }
           setRefreshSignal((n) => n + 1);
+          setAuthAlert(null);
           refreshAll();
+        } else if (kind === "auth:required") {
+          const ev = payload as AuthRequiredEvent;
+          if (ev?.email) {
+            setAuthAlert(ev);
+          }
+        } else if (kind === "queue:updated") {
+          bridge.getUploadQueue().then(setUploadQueue).catch(() => {});
+        } else if (kind === "reclaim:progress") {
+          const ev = payload as ReclaimProgressEvent;
+          if (
+            ["done", "stopped", "failed", "completed_with_errors"].includes(ev.status)
+          ) {
+            setActiveReclaim(null);
+          } else {
+            setActiveReclaim({
+              jobId: ev.jobId,
+              status: ev.status,
+              step: ev.step,
+              completed: ev.completed,
+              failed: ev.failed,
+              total: ev.total,
+            });
+          }
         } else if (
           kind === "auth:complete" ||
+          kind === "auth:reverified" ||
           kind === "account:switched" ||
           kind === "reclaim:updated" ||
           kind === "takeout:done" ||
           kind === "upload:done"
         ) {
+          if (
+            kind === "auth:complete" ||
+            kind === "auth:reverified" ||
+            kind === "account:switched"
+          ) {
+            setAuthAlert(null);
+          }
           setRefreshSignal((n) => n + 1);
           refreshAll();
         }
@@ -234,6 +332,7 @@ export function App() {
               }
               try {
                 const snap = await bridge.enqueueUploads(paths);
+                setUploadQueue(snap);
                 showToast(tRef.current("app.queuedItems", { count: snap.total }));
                 setPage("sync");
               } catch (e) {
@@ -248,12 +347,13 @@ export function App() {
     }
 
     return () => {
+      window.clearTimeout(splashFailsafe);
       window.removeEventListener("online", onBrowserOnline);
       window.removeEventListener("offline", onBrowserOffline);
       if (cleanupEvents) cleanupEvents();
       if (cleanupDrop) cleanupDrop();
     };
-  }, [refreshAll, showToast]);
+  }, [refreshAll, showToast, dismissSplash]);
 
   const activeAccount = accounts.find((a) => a.isActive) || null;
 
@@ -322,6 +422,7 @@ export function App() {
     }
     try {
       const snap = await bridge.enqueueUploads(files);
+      setUploadQueue(snap);
       showToast(t("app.queuedItems", { count: snap.total }));
       setPage("sync");
     } catch (e) {
@@ -466,6 +567,7 @@ export function App() {
         active={page}
         onSelect={setPage}
         spaceConsumingCount={spaceCount}
+        liveActivity={liveActivity}
         webEnabled={Boolean(settings?.webEnabled)}
         autoSyncEnabled={Boolean(settings?.autoSyncEnabled)}
         syncRunning={Boolean(tools?.syncRunning)}
@@ -488,6 +590,9 @@ export function App() {
           syncing={syncing}
           syncLabel={syncLabel}
           online={online}
+          activePage={page}
+          liveActivity={liveActivity}
+          onNavigate={setPage}
           onSyncLibrary={handleSyncLibrary}
           onQuickUpload={handleQuickUpload}
           onOpenQuotaDetails={() => setQuotaModalOpen(true)}
@@ -502,6 +607,67 @@ export function App() {
             <span>
               <strong>{t("app.offlineMode")}</strong> — {t("app.offlineDesc")}
             </span>
+          </div>
+        )}
+
+        {authAlert && (
+          <div
+            className={`zq-animate-fade flex flex-wrap items-center justify-between gap-3 border-b px-4 sm:px-5 py-2 text-xs ${
+              ["account_locked", "account_disabled", "account_blocked"].includes(authAlert.status)
+                ? "border-rose-500/40 bg-rose-500/10 text-rose-200"
+                : "border-amber-500/40 bg-amber-500/10 text-amber-200"
+            }`}
+          >
+            <div className="flex items-center gap-2 min-w-0">
+              <ShieldAlert className="h-4 w-4 shrink-0" />
+              <span className="truncate">
+                <strong>{t("app.authAlertTitle")}:</strong>{" "}
+                {authAlert.status === "account_locked"
+                  ? t("app.authAlertLocked", { email: authAlert.email })
+                  : authAlert.status === "account_disabled"
+                  ? t("app.authAlertDisabled", { email: authAlert.email })
+                  : authAlert.status === "account_blocked"
+                  ? t("app.authAlertBlocked", { email: authAlert.email })
+                  : authAlert.status === "service_unavailable"
+                  ? t("app.authAlert503", { email: authAlert.email })
+                  : t("app.authAlertExpired", { email: authAlert.email })}
+              </span>
+            </div>
+            <div className="flex items-center gap-2 shrink-0">
+              {isTauri() && (
+                <>
+                  {!authAlert.needsFullOauth && authAlert.status !== "service_unavailable" && (
+                    <button
+                      onClick={() =>
+                        void bridge
+                          .openReauthWindow("https://photos.google.com/")
+                          .catch((e) => showToast(String(e)))
+                      }
+                      className="rounded-lg bg-amber-400 px-2.5 py-1 text-[11px] font-semibold text-zinc-950 hover:bg-amber-300 cursor-pointer"
+                    >
+                      {t("app.reVerifyBtn")}
+                    </button>
+                  )}
+                  <button
+                    onClick={() =>
+                      void bridge
+                        .openMobileLogin(false, authAlert.email)
+                        .catch((e) => showToast(String(e)))
+                    }
+                    className="flex items-center gap-1 rounded-lg bg-emerald-500 px-2.5 py-1 text-[11px] font-semibold text-zinc-950 hover:bg-emerald-400 cursor-pointer"
+                  >
+                    <KeyRound className="h-3 w-3" /> {t("app.reOauthBtn")}
+                  </button>
+                </>
+              )}
+              <button
+                onClick={() => setAuthAlert(null)}
+                className="rounded-lg p-1 hover:bg-white/10 cursor-pointer"
+                aria-label={t("app.dismissAlert")}
+              >
+                <X className="h-3.5 w-3.5" />
+              </button>
+            </div>
           </div>
         )}
 
@@ -593,6 +759,7 @@ export function App() {
                   usedByGphotos={quota.usedByGphotos}
                   syncing={syncing}
                   reclaimThreads={settings?.reclaimThreads ?? 6}
+                  liveActivity={liveActivity}
                   onChangeReclaimThreads={(threads) => {
                     setSettings((prev) => {
                       if (!prev) return prev;
@@ -603,6 +770,8 @@ export function App() {
                   }}
                   onSyncLibrary={handleSyncLibrary}
                   onOpenTrash={() => setPage("trash")}
+                  onOpenSync={() => setPage("sync")}
+                  onToast={showToast}
                   refreshSignal={refreshSignal}
                   onChanged={refreshAll}
                 />
@@ -617,6 +786,11 @@ export function App() {
                   onToggleAutoSync={handleToggleAutoSync}
                   onSyncLibrary={handleSyncLibrary}
                   syncing={syncing}
+                  sharedQueue={uploadQueue}
+                  onQueueChange={setUploadQueue}
+                  activeReclaim={activeReclaim}
+                  onOpenReclaimer={() => setPage("reclaimer")}
+                  onToast={showToast}
                 />
               </KeepAlivePane>
             )}
@@ -630,6 +804,7 @@ export function App() {
                 <AccountsPage
                   accounts={accounts}
                   syncing={syncing}
+                  liveActivity={liveActivity}
                   onChanged={() => {
                     setRefreshSignal((n) => n + 1);
                     refreshAll();
@@ -701,6 +876,7 @@ export function App() {
         update={updateInfo}
         progress={updateProgress}
         onClose={() => setUpdateModalOpen(false)}
+        onResetProgress={() => setUpdateProgress(null)}
         onSkipVersion={(tag) => {
           try {
             localStorage.setItem("zq_skipped_update_version", tag);

@@ -365,6 +365,57 @@ where
     Ok(final_path)
 }
 
+#[cfg(target_os = "windows")]
+fn shell_execute_elevated(file: &Path, args: Option<&str>) -> Result<(), String> {
+    use std::ffi::OsStr;
+    use std::os::windows::ffi::OsStrExt;
+
+    #[link(name = "shell32")]
+    extern "system" {
+        fn ShellExecuteW(
+            hwnd: isize,
+            lp_operation: *const u16,
+            lp_file: *const u16,
+            lp_parameters: *const u16,
+            lp_directory: *const u16,
+            n_show_cmd: i32,
+        ) -> isize;
+    }
+
+    fn to_wide(s: &OsStr) -> Vec<u16> {
+        s.encode_wide().chain(std::iter::once(0)).collect()
+    }
+
+    let verb = to_wide(OsStr::new("runas"));
+    let file_w = to_wide(file.as_os_str());
+    let params_w = args.map(|a| to_wide(OsStr::new(a)));
+    let params_ptr = params_w
+        .as_ref()
+        .map_or(std::ptr::null(), |v| v.as_ptr());
+
+    // SW_SHOWNORMAL = 1
+    let res = unsafe {
+        ShellExecuteW(
+            0,
+            verb.as_ptr(),
+            file_w.as_ptr(),
+            params_ptr,
+            std::ptr::null(),
+            1,
+        )
+    };
+
+    if res > 32 {
+        Ok(())
+    } else if res == 5 {
+        Err("Administrator permission was cancelled (UAC declined).".to_string())
+    } else {
+        Err(format!(
+            "Failed launching elevated installer (ShellExecuteW code {res})"
+        ))
+    }
+}
+
 /// Launches the downloaded platform installer.
 /// Returns `Ok(true)` if the running app should exit so the installer can replace binaries.
 pub fn launch_installer(file_path: &Path) -> Result<bool, String> {
@@ -379,16 +430,12 @@ pub fn launch_installer(file_path: &Path) -> Result<bool, String> {
         use std::os::windows::process::CommandExt;
         match ext.as_str() {
             "exe" => {
-                std::process::Command::new(file_path)
-                    .spawn()
-                    .map_err(|e| format!("Failed launching installer: {e}"))?;
+                shell_execute_elevated(file_path, None)?;
                 return Ok(true);
             }
             "msi" => {
-                std::process::Command::new("msiexec")
-                    .args(["/i", &file_path.to_string_lossy()])
-                    .spawn()
-                    .map_err(|e| format!("Failed launching MSI installer: {e}"))?;
+                let args = format!("/i \"{}\"", file_path.display());
+                shell_execute_elevated(Path::new("msiexec"), Some(&args))?;
                 return Ok(true);
             }
             _ => {

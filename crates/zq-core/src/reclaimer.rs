@@ -62,6 +62,78 @@ pub struct ReclaimProgressEvent {
     pub message: String,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ReclaimStagingStats {
+    pub job_id: String,
+    pub files: usize,
+    pub bytes: u64,
+    pub dir_path: String,
+}
+
+/// Counts local staged files still sitting on disk for a reclaim job.
+pub fn get_job_staging_stats(staging_root: &Path, job_id: &str) -> ReclaimStagingStats {
+    let dir = staging_root.join(job_id);
+    let mut files = 0usize;
+    let mut bytes = 0u64;
+    if dir.is_dir() {
+        for entry in walkdir::WalkDir::new(&dir).into_iter().flatten() {
+            if entry.file_type().is_file() {
+                files += 1;
+                bytes = bytes.saturating_add(entry.metadata().map(|m| m.len()).unwrap_or(0));
+            }
+        }
+    }
+    ReclaimStagingStats {
+        job_id: job_id.to_string(),
+        files,
+        bytes,
+        dir_path: dir.to_string_lossy().to_string(),
+    }
+}
+
+/// Deletes local staged copies ONLY for items whose reclaim state is `"done"`,
+/// preserving local files for any failed or incomplete items. Removes the job
+/// staging directory once it is empty.
+pub fn cleanup_job_staging(
+    db: &Database,
+    staging_root: &Path,
+    job_id: &str,
+) -> Result<(usize, u64), ReclaimError> {
+    let items = db.list_reclaim_items(job_id)?;
+    let job_dir = staging_root.join(job_id);
+    let mut deleted_files = 0usize;
+    let mut freed_bytes = 0u64;
+
+    for item in &items {
+        if item.state != "done" {
+            continue;
+        }
+        let Some(ref lp) = item.local_path else {
+            continue;
+        };
+        let path = PathBuf::from(lp);
+        if path.is_file() {
+            let size = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
+            if std::fs::remove_file(&path).is_ok() {
+                deleted_files += 1;
+                freed_bytes = freed_bytes.saturating_add(size);
+            }
+        }
+    }
+
+    if job_dir.is_dir() {
+        let is_empty = std::fs::read_dir(&job_dir)
+            .map(|mut rd| rd.next().is_none())
+            .unwrap_or(false);
+        if is_empty {
+            let _ = std::fs::remove_dir(&job_dir);
+        }
+    }
+
+    Ok((deleted_files, freed_bytes))
+}
+
 pub type ReclaimProgressCallback = Arc<dyn Fn(ReclaimProgressEvent) + Send + Sync>;
 
 #[async_trait]
@@ -1526,7 +1598,7 @@ pub async fn run_reclaim_finalize(
                                 g.insert(parent.to_path_buf());
                             }
                         }
-                        let _ = std::fs::remove_file(&path);
+                        // Keep verified local staged copies on disk until the user confirms cleanup.
                         let c = completed_w.fetch_add(1, Ordering::Relaxed) + 1;
                         db_w.update_reclaim_item(
                             item.id,
@@ -1680,11 +1752,8 @@ pub async fn run_reclaim_finalize(
     } else if any_failed {
         "completed_with_errors"
     } else {
-        if let Ok(dirs) = staging_dirs_seen.lock() {
-            for dir in dirs.iter() {
-                let _ = std::fs::remove_dir(dir);
-            }
-        }
+        // Leave staged copies intact so the UI can ask the user before deleting them.
+        let _ = &staging_dirs_seen;
         "done"
     };
     db.update_reclaim_job_status(job_id, final_status)?;
@@ -2070,7 +2139,12 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(s2.status, "done");
-        assert!(!job_dir.exists(), "empty staging dir should be cleaned up on done");
+        let stats_before = get_job_staging_stats(tmp.path(), &job2.id);
+        assert_eq!(stats_before.files, 1, "staged file must be preserved until user confirms cleanup");
+        let (deleted, freed) = cleanup_job_staging(&db, tmp.path(), &job2.id).unwrap();
+        assert_eq!(deleted, 1);
+        assert!(freed > 0);
+        assert!(!job_dir.exists(), "empty staging dir should be cleaned up after user cleanup");
     }
 
     #[test]
@@ -2212,6 +2286,10 @@ mod tests {
         assert_eq!(s2.completed_items, 12);
         assert_eq!(cloud.restored_albums.load(Ordering::Relaxed), 12);
         assert_eq!(cloud.restored_ts.load(Ordering::Relaxed), 12);
+        let stats_before = get_job_staging_stats(tmp.path(), &job.id);
+        assert_eq!(stats_before.files, 12);
+        let (deleted, _) = cleanup_job_staging(&db, tmp.path(), &job.id).unwrap();
+        assert_eq!(deleted, 12);
         assert!(!tmp.path().join(&job.id).exists());
     }
 
@@ -2374,5 +2452,60 @@ mod tests {
             .unwrap();
         assert_eq!(done_job.status, "done");
         assert_eq!(done_job.completed_items, 1);
+    }
+
+    #[tokio::test]
+    async fn test_cleanup_job_staging_preserves_failed_items() {
+        let db = Database::open_in_memory().unwrap();
+        db.upsert_account("op@gmail.com", Some(true), Some(true), true)
+            .unwrap();
+        db.upsert_media_items(
+            "op@gmail.com",
+            &[
+                MediaItem {
+                    media_key: "mk_ok".into(),
+                    dedup_key: Some("dk_ok".into()),
+                    timestamp: Some(1_700_000_000_000),
+                    ..Default::default()
+                },
+                MediaItem {
+                    media_key: "mk_bad".into(),
+                    dedup_key: Some("dk_bad".into()),
+                    timestamp: Some(1_700_000_001_000),
+                    ..Default::default()
+                },
+            ],
+        )
+        .unwrap();
+        db.update_media_enrichment("mk_ok", Some("ok.jpg"), Some(13), Some(true), Some(13), Some(true))
+            .unwrap();
+        db.update_media_enrichment("mk_bad", Some("bad.jpg"), Some(13), Some(true), Some(13), Some(true))
+            .unwrap();
+        let job = create_job_from_space_consuming(&db, "op@gmail.com", None).unwrap();
+        let tmp = tempfile::tempdir().unwrap();
+        let job_dir = tmp.path().join(&job.id);
+        std::fs::create_dir_all(&job_dir).unwrap();
+        let p_ok = job_dir.join("ok.jpg");
+        let p_bad = job_dir.join("bad.jpg");
+        std::fs::write(&p_ok, vec![1u8; 64]).unwrap();
+        std::fs::write(&p_bad, vec![2u8; 96]).unwrap();
+
+        let items = db.list_reclaim_items(&job.id).unwrap();
+        for it in items {
+            if it.media_key == "mk_ok" {
+                db.update_reclaim_item(it.id, "done", Some(&p_ok.to_string_lossy()), Some("s1"), Some("n1"), None)
+                    .unwrap();
+            } else {
+                db.update_reclaim_item(it.id, "failed", Some(&p_bad.to_string_lossy()), Some("s2"), None, Some("err"))
+                    .unwrap();
+            }
+        }
+
+        let (deleted, freed) = cleanup_job_staging(&db, tmp.path(), &job.id).unwrap();
+        assert_eq!(deleted, 1);
+        assert_eq!(freed, 64);
+        assert!(!p_ok.exists(), "done item local file should be deleted");
+        assert!(p_bad.exists(), "failed item local file must be preserved");
+        assert!(job_dir.exists(), "job dir should remain while failed file exists");
     }
 }

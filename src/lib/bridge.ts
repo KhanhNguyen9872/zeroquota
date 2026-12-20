@@ -1,4 +1,5 @@
 import type {
+  AccountHealthStatus,
   AccountImportReport,
   AccountRecord,
   AlbumRecord,
@@ -11,6 +12,7 @@ import type {
   QuotaDetails,
   ReclaimItemRecord,
   ReclaimJobRecord,
+  ReclaimStagingStats,
   RichMediaDetails,
   StorageQuota,
   SyncFolderRecord,
@@ -64,10 +66,17 @@ async function apiFetch<T>(path: string, init?: RequestInit): Promise<T> {
 }
 
 export const bridge = {
-  openMobileLogin: async (webOnly = false): Promise<void> => {
-    if (isTauri()) return tauriInvoke("open_mobile_login", { webOnly });
+  openMobileLogin: async (webOnly = false, emailHint?: string): Promise<void> => {
+    if (isTauri()) {
+      return tauriInvoke("open_mobile_login", { webOnly, emailHint: emailHint || null });
+    }
     throw new Error("Mini-window sign-in is only available in the Desktop app.");
   },
+
+  checkAccountHealth: (email?: string): Promise<AccountHealthStatus> =>
+    isTauri()
+      ? tauriInvoke("check_account_health", { email: email || null })
+      : apiFetch(`/api/accounts/health${email ? `?email=${encodeURIComponent(email)}` : ""}`),
 
   openTrashWindow: async (): Promise<void> => {
     if (isTauri()) return tauriInvoke("open_trash_window");
@@ -376,6 +385,20 @@ export const bridge = {
       ? tauriInvoke("list_reclaim_items", { jobId })
       : apiFetch(`/api/reclaimer/items?jobId=${encodeURIComponent(jobId)}`),
 
+  getReclaimStagingStats: (jobId: string): Promise<ReclaimStagingStats> =>
+    isTauri()
+      ? tauriInvoke("get_reclaim_staging_stats", { jobId })
+      : apiFetch(`/api/reclaimer/jobs/${encodeURIComponent(jobId)}/staging`),
+
+  cleanupReclaimStaging: (
+    jobId: string
+  ): Promise<{ deletedFiles: number; freedBytes: number }> =>
+    isTauri()
+      ? tauriInvoke("cleanup_reclaim_staging", { jobId })
+      : apiFetch(`/api/reclaimer/jobs/${encodeURIComponent(jobId)}/staging`, {
+          method: "DELETE",
+        }),
+
   startReclaim: (mediaKeys?: string[]): Promise<ReclaimJobRecord> =>
     isTauri()
       ? tauriInvoke("start_reclaim", { mediaKeys })
@@ -525,6 +548,13 @@ export const bridge = {
     window.open("https://photos.google.com/lockedfolder", "_blank", "noopener,noreferrer");
   },
 
+  openReauthWindow: async (targetUrl?: string): Promise<void> => {
+    if (isTauri()) {
+      return tauriInvoke("open_reauth_window", { targetUrl: targetUrl || null });
+    }
+    throw new Error("In-app verification window is only available in the Desktop app.");
+  },
+
   listTrashItems: (pageId?: string | null): Promise<TrashPageResult> =>
     isTauri()
       ? tauriInvoke("list_trash_items", { pageId: pageId || null })
@@ -578,6 +608,8 @@ export const bridge = {
       const unsubs = await Promise.all([
         listen("auth:complete", (e) => onEvent("auth:complete", e.payload)),
         listen("auth:progress", (e) => onEvent("auth:progress", e.payload)),
+        listen("auth:reverified", (e) => onEvent("auth:reverified", e.payload)),
+        listen("auth:required", (e) => onEvent("auth:required", e.payload)),
         listen("account:switched", (e) => onEvent("account:switched", e.payload)),
         listen("library:synced", (e) => onEvent("library:synced", e.payload)),
         listen("library:sync_progress", (e) => onEvent("library:sync_progress", e.payload)),

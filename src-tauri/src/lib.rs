@@ -45,9 +45,23 @@ async fn open_mobile_login(
     app: AppHandle,
     state: State<'_, Arc<AppState>>,
     web_only: Option<bool>,
+    email_hint: Option<String>,
 ) -> CmdResult<()> {
-    auth_webview::open_mobile_login_window(app, state.inner().clone(), web_only.unwrap_or(false))
-        .await
+    auth_webview::open_mobile_login_window(
+        app,
+        state.inner().clone(),
+        web_only.unwrap_or(false),
+        email_hint,
+    )
+    .await
+}
+
+#[tauri::command]
+async fn check_account_health(
+    state: State<'_, Arc<AppState>>,
+    email: Option<String>,
+) -> CmdResult<zq_core::state::AccountHealthStatus> {
+    state.check_account_health(email.as_deref()).await
 }
 
 #[tauri::command]
@@ -56,8 +70,28 @@ async fn open_trash_window(app: AppHandle, state: State<'_, Arc<AppState>>) -> C
 }
 
 #[tauri::command]
+fn show_main_window(app: AppHandle) {
+    if std::env::args().any(|a| a == "--minimized") {
+        return;
+    }
+    if let Some(w) = app.get_webview_window("main") {
+        let _ = w.show();
+        let _ = w.set_focus();
+    }
+}
+
+#[tauri::command]
 async fn open_locked_folder_window(app: AppHandle, state: State<'_, Arc<AppState>>) -> CmdResult<()> {
     auth_webview::open_locked_folder_window(app, state.inner().clone()).await
+}
+
+#[tauri::command]
+async fn open_reauth_window(
+    app: AppHandle,
+    state: State<'_, Arc<AppState>>,
+    target_url: Option<String>,
+) -> CmdResult<()> {
+    auth_webview::open_reauth_window(app, state.inner().clone(), target_url).await
 }
 
 #[tauri::command]
@@ -858,14 +892,19 @@ async fn upload_paths(
 }
 
 #[tauri::command]
-fn enqueue_uploads(
+async fn enqueue_uploads(
     state: State<'_, Arc<AppState>>,
     paths: Vec<String>,
     album: Option<String>,
 ) -> CmdResult<UploadQueueSnapshot> {
     let pb: Vec<PathBuf> = paths.into_iter().map(PathBuf::from).collect();
     let email = state.active_email().ok();
-    Ok(state.inner().enqueue_upload_paths(pb, album, "manual", None, email))
+    let st = state.inner().clone();
+    tokio::task::spawn_blocking(move || {
+        st.enqueue_upload_paths(pb, album, "manual", None, email)
+    })
+    .await
+    .map_err(|e| e.to_string())
 }
 
 #[tauri::command]
@@ -883,7 +922,10 @@ fn pause_upload_queue(app: AppHandle, state: State<'_, Arc<AppState>>) -> CmdRes
 }
 
 #[tauri::command]
-fn resume_upload_queue(app: AppHandle, state: State<'_, Arc<AppState>>) -> CmdResult<UploadQueueSnapshot> {
+async fn resume_upload_queue(
+    app: AppHandle,
+    state: State<'_, Arc<AppState>>,
+) -> CmdResult<UploadQueueSnapshot> {
     let snap = state.inner().resume_queue();
     let s = state.settings();
     refresh_tray(&app, &s.language, s.auto_sync_enabled, false);
@@ -910,6 +952,35 @@ fn list_reclaim_jobs(state: State<'_, Arc<AppState>>) -> CmdResult<Vec<ReclaimJo
 #[tauri::command]
 fn list_reclaim_items(state: State<'_, Arc<AppState>>, job_id: String) -> CmdResult<Vec<ReclaimItemRecord>> {
     state.db.list_reclaim_items(&job_id).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn get_reclaim_staging_stats(
+    state: State<'_, Arc<AppState>>,
+    job_id: String,
+) -> CmdResult<reclaimer::ReclaimStagingStats> {
+    Ok(reclaimer::get_job_staging_stats(
+        &state.paths.reclaim_staging_dir,
+        &job_id,
+    ))
+}
+
+#[tauri::command]
+async fn cleanup_reclaim_staging(
+    state: State<'_, Arc<AppState>>,
+    job_id: String,
+) -> CmdResult<serde_json::Value> {
+    let st = state.inner().clone();
+    let (deleted_files, freed_bytes) = tokio::task::spawn_blocking(move || {
+        reclaimer::cleanup_job_staging(&st.db, &st.paths.reclaim_staging_dir, &job_id)
+    })
+    .await
+    .map_err(|e| e.to_string())?
+    .map_err(|e| e.to_string())?;
+    Ok(json!({
+        "deletedFiles": deleted_files,
+        "freedBytes": freed_bytes,
+    }))
 }
 
 #[tauri::command]
@@ -1300,13 +1371,21 @@ async fn scan_sync_folder(state: State<'_, Arc<AppState>>, id: String) -> CmdRes
     } else {
         None
     };
-    Ok(state.inner().enqueue_upload_paths(
-        vec![PathBuf::from(folder.folder_path)],
-        album,
-        "autosync",
-        Some(folder.id),
-        Some(folder.account_email),
-    ))
+    let st = state.inner().clone();
+    let folder_path = PathBuf::from(folder.folder_path);
+    let folder_id = folder.id;
+    let folder_email = folder.account_email;
+    tokio::task::spawn_blocking(move || {
+        st.enqueue_upload_paths(
+            vec![folder_path],
+            album,
+            "autosync",
+            Some(folder_id),
+            Some(folder_email),
+        )
+    })
+    .await
+    .map_err(|e| e.to_string())
 }
 
 #[tauri::command]
@@ -1352,8 +1431,11 @@ async fn import_takeout(
 }
 
 #[tauri::command]
-fn scan_all_sync_folders(state: State<'_, Arc<AppState>>) -> CmdResult<UploadQueueSnapshot> {
-    state.inner().scan_all_enabled_folders()
+async fn scan_all_sync_folders(state: State<'_, Arc<AppState>>) -> CmdResult<UploadQueueSnapshot> {
+    let st = state.inner().clone();
+    tokio::task::spawn_blocking(move || st.scan_all_enabled_folders())
+        .await
+        .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
@@ -1540,13 +1622,30 @@ async fn download_and_install_update(
     let settings = state.settings();
     let proxy = (!settings.proxy_url.trim().is_empty()).then_some(settings.proxy_url.as_str());
     let st_ev = state.inner().clone();
-    let path = zq_core::updater::download_update_asset(&asset_url, &asset_name, proxy, move |p| {
+    let path = match zq_core::updater::download_update_asset(&asset_url, &asset_name, proxy, move |p| {
         st_ev.emit(
             "update:progress",
             serde_json::to_value(&p).unwrap_or(json!({})),
         );
     })
-    .await?;
+    .await
+    {
+        Ok(p) => p,
+        Err(err) => {
+            state.emit(
+                "update:progress",
+                json!({
+                    "stage": "error",
+                    "downloadedBytes": 0,
+                    "totalBytes": 0,
+                    "percent": 0,
+                    "filePath": null,
+                    "message": err
+                }),
+            );
+            return Err(err);
+        }
+    };
 
     state.emit(
         "update:progress",
@@ -1560,7 +1659,31 @@ async fn download_and_install_update(
         }),
     );
 
-    let should_exit = zq_core::updater::launch_installer(&path)?;
+    let path_for_launch = path.clone();
+    let launch_res = tokio::task::spawn_blocking(move || {
+        zq_core::updater::launch_installer(&path_for_launch)
+    })
+    .await
+    .map_err(|e| e.to_string())
+    .and_then(|r| r);
+
+    let should_exit = match launch_res {
+        Ok(v) => v,
+        Err(err) => {
+            state.emit(
+                "update:progress",
+                json!({
+                    "stage": "error",
+                    "downloadedBytes": 0,
+                    "totalBytes": 0,
+                    "percent": 100,
+                    "filePath": path.to_string_lossy().to_string(),
+                    "message": err
+                }),
+            );
+            return Err(err);
+        }
+    };
     state.emit(
         "update:progress",
         json!({
@@ -1750,7 +1873,28 @@ pub fn run() {
             }
         })
         .setup(move |app| {
+            boot_state.set_runtime_handle(tauri::async_runtime::handle().inner().clone());
             let boot_settings = boot_state.settings();
+            if let Some(main_win) = app.get_webview_window("main") {
+                let bg = if boot_settings.theme.eq_ignore_ascii_case("dark") {
+                    tauri::window::Color(9, 9, 11, 255)
+                } else {
+                    tauri::window::Color(248, 250, 252, 255)
+                };
+                let _ = main_win.set_background_color(Some(bg));
+            }
+            let boot_minimized = std::env::args().any(|a| a == "--minimized");
+            if !boot_minimized {
+                let app_reveal = app.handle().clone();
+                tauri::async_runtime::spawn(async move {
+                    tokio::time::sleep(std::time::Duration::from_millis(2500)).await;
+                    if let Some(w) = app_reveal.get_webview_window("main") {
+                        if !w.is_visible().unwrap_or(false) {
+                            let _ = w.show();
+                        }
+                    }
+                });
+            }
             let boot_paused = boot_state.queue_pause.load(Ordering::Relaxed);
             let (menu, tooltip) = build_tray_menu(
                 app.handle(),
@@ -1779,14 +1923,16 @@ pub fn run() {
                     "toggle_queue_pause" => {
                         let app_c = app.clone();
                         let st = app.state::<Arc<AppState>>().inner().clone();
-                        let is_paused = st.queue_pause.load(Ordering::Relaxed);
-                        if is_paused {
-                            let _ = st.resume_queue();
-                        } else {
-                            let _ = st.pause_queue();
-                        }
-                        let s = st.settings();
-                        refresh_tray(&app_c, &s.language, s.auto_sync_enabled, !is_paused);
+                        tauri::async_runtime::spawn(async move {
+                            let is_paused = st.queue_pause.load(Ordering::Relaxed);
+                            if is_paused {
+                                let _ = st.resume_queue();
+                            } else {
+                                let _ = st.pause_queue();
+                            }
+                            let s = st.settings();
+                            refresh_tray(&app_c, &s.language, s.auto_sync_enabled, !is_paused);
+                        });
                     }
                     "scan_folders_now" => {
                         let st = app.state::<Arc<AppState>>().inner().clone();
@@ -1892,9 +2038,11 @@ pub fn run() {
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
+            show_main_window,
             open_mobile_login,
             open_trash_window,
             open_locked_folder_window,
+            open_reauth_window,
             list_trash_items,
             restore_trash_items,
             delete_trash_permanently,
@@ -1903,6 +2051,7 @@ pub fn run() {
             move_to_locked_folder,
             remove_from_locked_folder,
             list_accounts,
+            check_account_health,
             add_account_manual,
             set_active_account,
             remove_account,
@@ -1945,6 +2094,8 @@ pub fn run() {
             clear_upload_queue,
             list_reclaim_jobs,
             list_reclaim_items,
+            get_reclaim_staging_stats,
+            cleanup_reclaim_staging,
             start_reclaim,
             pause_reclaim,
             stop_reclaim,

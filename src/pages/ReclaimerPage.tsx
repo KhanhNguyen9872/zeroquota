@@ -17,11 +17,13 @@ import { bridge } from "../lib/bridge";
 import { formatBytes, formatDate } from "../lib/format";
 import { useI18n, type TranslationKey } from "../lib/i18n";
 import type {
+  LiveActivity,
   PhotoFilter,
   PhotoRecord,
   ReclaimItemRecord,
   ReclaimJobRecord,
   ReclaimProgressEvent,
+  ReclaimStagingStats,
 } from "../lib/types";
 import { ConfirmDialog } from "../components/ConfirmDialog";
 
@@ -31,9 +33,12 @@ interface ReclaimerPageProps {
   usedByGphotos: number;
   syncing: boolean;
   reclaimThreads: number;
+  liveActivity?: LiveActivity;
   onChangeReclaimThreads: (threads: number) => void;
   onSyncLibrary: () => void;
   onOpenTrash: () => void;
+  onOpenSync?: () => void;
+  onToast?: (msg: string) => void;
   refreshSignal: number;
   onChanged: () => void;
 }
@@ -76,9 +81,12 @@ export function ReclaimerPage({
   usedByGphotos,
   syncing,
   reclaimThreads,
+  liveActivity,
   onChangeReclaimThreads,
   onSyncLibrary,
   onOpenTrash,
+  onOpenSync,
+  onToast,
   refreshSignal,
   onChanged,
 }: ReclaimerPageProps) {
@@ -103,7 +111,16 @@ export function ReclaimerPage({
   const pendingItemsTimerRef = useRef<number | null>(null);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
-  const [confirmKind, setConfirmKind] = useState<null | "start" | "stop" | "force">(null);
+  const [confirmKind, setConfirmKind] = useState<null | "start" | "stop" | "force" | "cleanup">(null);
+  const [stagingStats, setStagingStats] = useState<ReclaimStagingStats | null>(null);
+  const [cleanupTarget, setCleanupTarget] = useState<{
+    jobId: string;
+    completed: number;
+    files: number;
+    bytes: number;
+  } | null>(null);
+  const promptedCleanupJobsRef = useRef<Set<string>>(new Set());
+  const prevJobStatusRef = useRef<Record<string, string>>({});
 
   const [tab, setTab] = useState<"detected" | "jobs">("detected");
   const hasAutoSelectedTab = useRef(false);
@@ -272,6 +289,66 @@ export function ReclaimerPage({
   }, [activeJobId]);
 
   const activeJob = jobs.find((j) => j.id === activeJobId) || null;
+
+  useEffect(() => {
+    if (!activeJob) {
+      setStagingStats(null);
+      return;
+    }
+    bridge
+      .getReclaimStagingStats(activeJob.id)
+      .then((stats) => setStagingStats(stats))
+      .catch(() => setStagingStats(null));
+  }, [activeJob?.id, activeJob?.status, refreshSignal]);
+
+  // Prompt user Yes/No to delete local staged copies right when a restore job finishes.
+  useEffect(() => {
+    for (const j of jobs) {
+      const prev = prevJobStatusRef.current[j.id];
+      prevJobStatusRef.current[j.id] = j.status;
+      const justFinished =
+        prev &&
+        ["running", "reuploading", "await_trash_purge"].includes(prev) &&
+        (j.status === "done" || (j.status === "completed_with_errors" && j.completedItems > 0));
+      if (justFinished && !promptedCleanupJobsRef.current.has(j.id)) {
+        promptedCleanupJobsRef.current.add(j.id);
+        bridge
+          .getReclaimStagingStats(j.id)
+          .then((stats) => {
+            if (j.id === activeJobId) setStagingStats(stats);
+            if (stats.files > 0) {
+              setCleanupTarget({
+                jobId: j.id,
+                completed: j.completedItems,
+                files: stats.files,
+                bytes: stats.bytes,
+              });
+              setConfirmKind("cleanup");
+            }
+          })
+          .catch(() => {});
+      }
+    }
+  }, [jobs, activeJobId]);
+
+  const handleCleanupStaging = async (jobId: string) => {
+    setBusy(true);
+    try {
+      const res = await bridge.cleanupReclaimStaging(jobId);
+      const updated = await bridge.getReclaimStagingStats(jobId).catch(() => null);
+      if (activeJobId === jobId) setStagingStats(updated);
+      onToast?.(
+        t("reclaim.cleanupDoneToast", {
+          files: res.deletedFiles,
+          size: formatBytes(res.freedBytes),
+        })
+      );
+    } catch (e) {
+      setError(e instanceof Error ? e.message : String(e));
+    } finally {
+      setBusy(false);
+    }
+  };
 
   // Auto-poll Trash every 5s when waiting for user to empty Trash
   useEffect(() => {
@@ -898,8 +975,56 @@ export function ReclaimerPage({
                       </button>
                     </>
                   )}
+                  {stagingStats &&
+                    stagingStats.jobId === activeJob.id &&
+                    stagingStats.files > 0 &&
+                    ["done", "completed_with_errors", "stopped", "paused"].includes(
+                      activeJob.status
+                    ) && (
+                      <button
+                        onClick={() => {
+                          setCleanupTarget({
+                            jobId: activeJob.id,
+                            completed: activeJob.completedItems,
+                            files: stagingStats.files,
+                            bytes: stagingStats.bytes,
+                          });
+                          setConfirmKind("cleanup");
+                        }}
+                        disabled={busy}
+                        className="flex items-center gap-1.5 rounded-lg border border-zinc-700 bg-zinc-900 px-3 py-1.5 text-xs text-zinc-200 hover:bg-zinc-800 disabled:opacity-50 cursor-pointer"
+                      >
+                        <Trash2 className="h-3.5 w-3.5 text-amber-400" />
+                        {t("reclaim.cleanupBtn", { size: formatBytes(stagingStats.bytes) })}
+                      </button>
+                    )}
                 </div>
               </div>
+
+              {liveActivity &&
+                liveActivity.uploadQueue.status === "running" && (
+                  <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-emerald-500/30 bg-emerald-500/10 px-3 py-2 text-xs text-emerald-200">
+                    <span className="flex items-center gap-2">
+                      <Loader2 className="h-3.5 w-3.5 animate-spin text-emerald-400" />
+                      {t("reclaim.uploadActiveBanner", {
+                        done:
+                          liveActivity.uploadQueue.completed +
+                          liveActivity.uploadQueue.skipped +
+                          liveActivity.uploadQueue.failed,
+                        total: liveActivity.uploadQueue.total,
+                      })}
+                    </span>
+                    {onOpenSync && (
+                      <button
+                        type="button"
+                        onClick={onOpenSync}
+                        className="rounded-lg border border-emerald-400/40 bg-emerald-500/20 px-2.5 py-1 text-[11px] font-medium text-emerald-100 hover:bg-emerald-500/30 cursor-pointer"
+                      >
+                        {t("reclaim.openSync")}
+                      </button>
+                    )}
+                  </div>
+                )}
 
               {/* 5-step pipeline bar */}
               <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-2">
@@ -1099,6 +1224,29 @@ export function ReclaimerPage({
         onConfirm={async () => {
           setConfirmKind(null);
           if (activeJob) await finalize(activeJob.id, true);
+        }}
+      />
+
+      <ConfirmDialog
+        open={confirmKind === "cleanup" && cleanupTarget !== null}
+        title={t("reclaim.cleanupTitle")}
+        description={t("reclaim.cleanupMessage", {
+          completed: cleanupTarget?.completed ?? 0,
+          files: cleanupTarget?.files ?? 0,
+          size: formatBytes(cleanupTarget?.bytes ?? 0),
+        })}
+        confirmLabel={t("reclaim.cleanupConfirm")}
+        cancelLabel={t("reclaim.cleanupKeep")}
+        danger
+        onCancel={() => {
+          setConfirmKind(null);
+          setCleanupTarget(null);
+        }}
+        onConfirm={async () => {
+          const target = cleanupTarget;
+          setConfirmKind(null);
+          setCleanupTarget(null);
+          if (target) await handleCleanupStaging(target.jobId);
         }}
       />
     </div>

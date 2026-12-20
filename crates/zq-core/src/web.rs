@@ -91,6 +91,7 @@ pub fn build_router(state: Arc<AppState>, dist_dir: Option<PathBuf>) -> Router {
         .route("/health", get(api_health))
         .route("/network/status", get(api_network_status))
         .route("/accounts", get(api_list_accounts).post(api_add_account_manual))
+        .route("/accounts/health", get(api_check_account_health))
         .route("/accounts/active", post(api_set_active_account))
         .route("/accounts/remove", delete(api_remove_account))
         .route("/accounts/export", get(api_export_accounts))
@@ -135,6 +136,10 @@ pub fn build_router(state: Arc<AppState>, dist_dir: Option<PathBuf>) -> Router {
         .route("/reclaimer/stop", post(api_reclaim_stop))
         .route("/reclaimer/finalize", post(api_reclaim_finalize))
         .route("/reclaimer/items", get(api_list_reclaim_items))
+        .route(
+            "/reclaimer/jobs/{job_id}/staging",
+            get(api_get_reclaim_staging_stats).delete(api_cleanup_reclaim_staging),
+        )
         .route("/sync/folders", get(api_list_sync_folders).post(api_add_sync_folder))
         .route("/sync/folders/toggle", post(api_toggle_sync_folder))
         .route("/sync/folders/remove", delete(api_remove_sync_folder))
@@ -240,6 +245,21 @@ async fn api_list_accounts(State(state): State<Arc<AppState>>) -> impl IntoRespo
     match state.db.list_accounts() {
         Ok(list) => Json(list).into_response(),
         Err(e) => internal_err(e.to_string()).into_response(),
+    }
+}
+
+#[derive(Deserialize)]
+struct HealthQuery {
+    email: Option<String>,
+}
+
+async fn api_check_account_health(
+    State(state): State<Arc<AppState>>,
+    Query(q): Query<HealthQuery>,
+) -> impl IntoResponse {
+    match state.check_account_health(q.email.as_deref()).await {
+        Ok(status) => Json(status).into_response(),
+        Err(e) => internal_err(e).into_response(),
     }
 }
 
@@ -1661,6 +1681,26 @@ async fn api_list_reclaim_items(
 ) -> impl IntoResponse {
     match state.db.list_reclaim_items(&q.job_id) {
         Ok(items) => Json(items).into_response(),
+        Err(e) => internal_err(e.to_string()).into_response(),
+    }
+}
+
+async fn api_get_reclaim_staging_stats(
+    State(state): State<Arc<AppState>>,
+    AxumPath(job_id): AxumPath<String>,
+) -> impl IntoResponse {
+    let stats = reclaimer::get_job_staging_stats(&state.paths.reclaim_staging_dir, &job_id);
+    Json(stats).into_response()
+}
+
+async fn api_cleanup_reclaim_staging(
+    State(state): State<Arc<AppState>>,
+    AxumPath(job_id): AxumPath<String>,
+) -> impl IntoResponse {
+    match reclaimer::cleanup_job_staging(&state.db, &state.paths.reclaim_staging_dir, &job_id) {
+        Ok((deleted_files, freed_bytes)) => {
+            Json(json!({ "deletedFiles": deleted_files, "freedBytes": freed_bytes })).into_response()
+        }
         Err(e) => internal_err(e.to_string()).into_response(),
     }
 }

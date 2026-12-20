@@ -435,6 +435,56 @@ export interface LockedFolderPageResult {
   nextPageId: string | null;
 }
 
+export interface ReclaimStagingStats {
+  jobId: string;
+  files: number;
+  bytes: number;
+  dirPath: string;
+}
+
+export interface ActiveReclaimSummary {
+  jobId: string;
+  status: string;
+  step: string;
+  completed: number;
+  failed: number;
+  total: number;
+}
+
+export interface LiveActivity {
+  librarySyncing: boolean;
+  librarySyncLabel: string;
+  uploadQueue: UploadQueueSnapshot;
+  activeReclaim: ActiveReclaimSummary | null;
+}
+
+export interface AccountHealthStatus {
+  email: string;
+  status:
+    | "ok"
+    | "session_expired"
+    | "rapt_required"
+    | "account_locked"
+    | "account_disabled"
+    | "account_blocked"
+    | "service_unavailable"
+    | "missing_auth"
+    | "offline"
+    | string;
+  message: string;
+  httpStatus: number | null;
+  needsFullOauth: boolean;
+  checkedAtMs: number;
+}
+
+export interface AuthRequiredEvent {
+  email: string;
+  status: string;
+  httpStatus: number | null;
+  message: string;
+  needsFullOauth: boolean;
+}
+
 export type PageId =
   | "photos"
   | "albums"
