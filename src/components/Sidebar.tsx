@@ -1,5 +1,4 @@
 import {
-  Copy,
   FolderSync,
   Images,
   PackageOpen,
@@ -22,7 +21,6 @@ const NAV_ITEMS: Array<{ id: PageId; label: string; icon: typeof Images }> = [
   { id: "reclaimer", label: "Quota Reclaimer", icon: Sparkles },
   { id: "sync", label: "Auto-Sync & Upload", icon: FolderSync },
   { id: "takeout", label: "Smart Takeout", icon: PackageOpen },
-  { id: "duplicates", label: "Duplicates", icon: Copy },
   { id: "accounts", label: "Accounts", icon: Users },
   { id: "settings", label: "Settings", icon: Settings },
 ];
@@ -42,7 +40,7 @@ export function Sidebar({
         </div>
         <div>
           <div className="text-sm font-semibold tracking-tight text-zinc-100">ZeroQuota</div>
-          <div className="text-[11px] text-zinc-500">Pixel Unlimited Client</div>
+          <div className="text-[11px] text-zinc-500">Google Photos Client</div>
         </div>
       </div>
 

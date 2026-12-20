@@ -70,7 +70,7 @@ export function TopBar({
           className="flex items-center gap-1.5 rounded-lg bg-emerald-500 px-3 py-1.5 text-xs font-semibold text-zinc-950 hover:bg-emerald-400 cursor-pointer"
         >
           <Upload className="h-3.5 w-3.5" />
-          Upload Unlimited
+          Upload
         </button>
       </div>
     </header>

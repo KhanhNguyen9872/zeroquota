@@ -10,7 +10,7 @@ import {
   Trash2,
 } from "lucide-react";
 import { bridge } from "../lib/bridge";
-import { formatBytes, formatDayHeading, formatDuration, sizedThumbUrl } from "../lib/format";
+import { formatBytes, formatDayHeading, formatDuration } from "../lib/format";
 import type { AlbumRecord, PhotoFilter, PhotoRecord } from "../lib/types";
 import { Lightbox } from "../components/Lightbox";
 
@@ -22,7 +22,7 @@ interface PhotosPageProps {
 const MODES: Array<{ id: NonNullable<PhotoFilter["mode"]>; label: string }> = [
   { id: "all", label: "All" },
   { id: "space_consuming", label: "Space-Consuming" },
-  { id: "free", label: "Free / Unlimited" },
+  { id: "free", label: "Zero Quota" },
   { id: "videos", label: "Videos" },
   { id: "favorites", label: "Favorites" },
   { id: "archived", label: "Archived" },
@@ -187,7 +187,7 @@ export function PhotosPage({ refreshSignal, onChanged }: PhotosPageProps) {
               onClick={handleReclaimSelected}
               className="flex items-center gap-1.5 rounded-lg bg-emerald-500 px-2.5 py-1 font-semibold text-zinc-950 hover:bg-emerald-400 cursor-pointer"
             >
-              <Sparkles className="h-3.5 w-3.5" /> Reclaim to Unlimited
+              <Sparkles className="h-3.5 w-3.5" /> Reclaim Storage
             </button>
             <button
               onClick={handleTrashSelected}
@@ -253,7 +253,7 @@ export function PhotosPage({ refreshSignal, onChanged }: PhotosPageProps) {
                           >
                             {p.thumbUrl ? (
                               <img
-                                src={sizedThumbUrl(p.thumbUrl, 360, 360)}
+                                src={bridge.thumbProxyUrl(p.mediaKey, 360, 360, true)}
                                 alt={p.filename}
                                 loading="lazy"
                                 className="h-full w-full object-cover transition duration-300 group-hover:scale-[1.03]"

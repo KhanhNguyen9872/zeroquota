@@ -8,6 +8,7 @@ pub struct AppPaths {
     pub gotohp_config_path: PathBuf,
     pub reclaim_staging_dir: PathBuf,
     pub takeout_staging_dir: PathBuf,
+    pub thumb_cache_dir: PathBuf,
     pub logs_dir: PathBuf,
     pub fallback_secrets_path: PathBuf,
 }
@@ -43,6 +44,7 @@ impl AppPaths {
             gotohp_config_path: data_dir.join("gotohp.config"),
             reclaim_staging_dir: data_dir.join("reclaim_staging"),
             takeout_staging_dir: data_dir.join("takeout_staging"),
+            thumb_cache_dir: data_dir.join("thumb_cache"),
             logs_dir: data_dir.join("logs"),
             fallback_secrets_path: data_dir.join("secrets.fallback.json"),
             data_dir,
@@ -53,19 +55,28 @@ impl AppPaths {
         std::fs::create_dir_all(&self.data_dir)?;
         std::fs::create_dir_all(&self.reclaim_staging_dir)?;
         std::fs::create_dir_all(&self.takeout_staging_dir)?;
+        std::fs::create_dir_all(&self.thumb_cache_dir)?;
         std::fs::create_dir_all(&self.logs_dir)?;
         Ok(())
     }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", default)]
 pub struct AppSettings {
     pub upload_threads: u32,
     pub proxy_url: String,
     pub exiftool_path: String,
     pub use_quota: bool,
     pub storage_saver: bool,
+    pub recursive_upload: bool,
+    pub force_upload: bool,
+    pub pair_live_photos: bool,
+    pub skip_incomplete_live_photos: bool,
+    pub update_existing_to_live_photos: bool,
+    pub disable_unsupported_filter: bool,
+    pub date_from_filename: bool,
+    pub delete_from_host: bool,
     pub default_timezone_offset_hours: i32,
     pub web_enabled: bool,
     pub web_host: String,
@@ -75,16 +86,49 @@ pub struct AppSettings {
     pub frontend_dist_dir: String,
 }
 
+impl AppSettings {
+    pub fn to_upload_options(
+        &self,
+        account: Option<String>,
+        album: Option<String>,
+    ) -> crate::uploader::UploadOptions {
+        crate::uploader::UploadOptions {
+            account,
+            proxy: (!self.proxy_url.trim().is_empty()).then_some(self.proxy_url.trim().to_string()),
+            use_quota: self.use_quota,
+            saver: self.storage_saver,
+            recursive: self.recursive_upload,
+            threads: self.upload_threads.clamp(1, 16),
+            force: self.force_upload,
+            delete_from_host: self.delete_from_host,
+            date_from_filename: self.date_from_filename,
+            disable_filter: self.disable_unsupported_filter,
+            pair_live_photos: self.pair_live_photos,
+            upload_incomplete_live_photos: self.pair_live_photos && !self.skip_incomplete_live_photos,
+            update_existing_photos_to_live: self.pair_live_photos && self.update_existing_to_live_photos,
+            album,
+        }
+    }
+}
+
 impl Default for AppSettings {
     fn default() -> Self {
         Self {
-            upload_threads: 4,
+            upload_threads: 3,
             proxy_url: String::new(),
             exiftool_path: crate::exif::detect_exiftool_path()
                 .map(|p| p.to_string_lossy().to_string())
                 .unwrap_or_default(),
             use_quota: false,
             storage_saver: false,
+            recursive_upload: true,
+            force_upload: false,
+            pair_live_photos: false,
+            skip_incomplete_live_photos: true,
+            update_existing_to_live_photos: false,
+            disable_unsupported_filter: false,
+            date_from_filename: true,
+            delete_from_host: false,
             default_timezone_offset_hours: 7,
             web_enabled: false,
             web_host: "127.0.0.1".to_string(),

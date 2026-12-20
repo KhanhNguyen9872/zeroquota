@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useState } from "react";
-import { UploadCloud } from "lucide-react";
+import { AlertTriangle, UploadCloud, X } from "lucide-react";
 import { bridge, isTauri } from "./lib/bridge";
+import { formatBytes } from "./lib/format";
 import type {
   AccountRecord,
   AppSettings,
@@ -14,7 +15,6 @@ import { PhotosPage } from "./pages/PhotosPage";
 import { ReclaimerPage } from "./pages/ReclaimerPage";
 import { SyncPage } from "./pages/SyncPage";
 import { TakeoutPage } from "./pages/TakeoutPage";
-import { DuplicatesPage } from "./pages/DuplicatesPage";
 import { AccountsPage } from "./pages/AccountsPage";
 import { SettingsPage } from "./pages/SettingsPage";
 
@@ -30,6 +30,7 @@ export function App() {
   const [tools, setTools] = useState<ToolsStatus | null>(null);
   const [spaceCount, setSpaceCount] = useState(0);
   const [spaceBytes, setSpaceBytes] = useState(0);
+  const [bannerDismissed, setBannerDismissed] = useState(false);
   const [syncing, setSyncing] = useState(false);
   const [refreshSignal, setRefreshSignal] = useState(0);
   const [dragging, setDragging] = useState(false);
@@ -65,9 +66,25 @@ export function App() {
 
     let cleanupEvents: (() => void) | undefined;
     bridge
-      .subscribeEvents(() => {
-        setRefreshSignal((n) => n + 1);
-        refreshAll();
+      .subscribeEvents((kind, payload) => {
+        if (kind === "library:synced") {
+          const data = payload as {
+            spaceConsumingCount?: number;
+            spaceConsumingBytes?: number;
+          };
+          if (typeof data?.spaceConsumingCount === "number") {
+            setSpaceCount(data.spaceConsumingCount);
+            setSpaceBytes(data.spaceConsumingBytes || 0);
+            if (data.spaceConsumingCount > 0) {
+              setBannerDismissed(false);
+            }
+          }
+          setRefreshSignal((n) => n + 1);
+          refreshAll();
+        } else if (kind === "auth:complete" || kind === "reclaim:updated" || kind === "takeout:done" || kind === "upload:done") {
+          setRefreshSignal((n) => n + 1);
+          refreshAll();
+        }
       })
       .then((fn) => {
         cleanupEvents = fn;
@@ -91,13 +108,12 @@ export function App() {
                 setPage("takeout");
                 return;
               }
-              showToast(`Uploading ${paths.length} item(s)...`);
               try {
-                const res = await bridge.uploadPaths(paths, undefined, true);
-                showToast(`Uploaded ${res.succeeded}/${res.total} (skipped ${res.skipped})`);
-                setRefreshSignal((n) => n + 1);
+                const snap = await bridge.enqueueUploads(paths);
+                showToast(`Queued ${snap.total} item(s) for upload`);
+                setPage("sync");
               } catch (e) {
-                showToast(`Upload failed: ${String(e)}`);
+                showToast(`Queue failed: ${String(e)}`);
               }
             }
           })
@@ -118,7 +134,17 @@ export function App() {
   const handleSyncLibrary = async () => {
     setSyncing(true);
     try {
-      await bridge.syncLibrary();
+      const res = await bridge.syncLibrary();
+      setSpaceCount(res.spaceConsumingCount || 0);
+      setSpaceBytes(res.spaceConsumingBytes || 0);
+      if ((res.spaceConsumingCount || 0) > 0) {
+        setBannerDismissed(false);
+        showToast(
+          `Synced ${res.items} items — ${res.spaceConsumingCount} use Drive storage`
+        );
+      } else {
+        showToast(`Synced ${res.items} items`);
+      }
       setRefreshSignal((n) => n + 1);
       await refreshAll();
     } finally {
@@ -132,10 +158,13 @@ export function App() {
       setPage("sync");
       return;
     }
-    showToast(`Uploading ${files.length} file(s)...`);
-    const res = await bridge.uploadPaths(files, undefined, true);
-    showToast(`Uploaded ${res.succeeded}/${res.total}`);
-    setRefreshSignal((n) => n + 1);
+    try {
+      const snap = await bridge.enqueueUploads(files);
+      showToast(`Queued ${snap.total} item(s)`);
+      setPage("sync");
+    } catch (e) {
+      showToast(`Queue failed: ${String(e)}`);
+    }
   };
 
   return (
@@ -176,6 +205,32 @@ export function App() {
           onQuickUpload={handleQuickUpload}
         />
 
+        {spaceCount > 0 && !bannerDismissed && (
+          <div className="flex items-center justify-between gap-3 border-b border-amber-500/30 bg-amber-500/10 px-5 py-2 text-xs text-amber-200">
+            <div className="flex items-center gap-2 min-w-0">
+              <AlertTriangle className="h-4 w-4 shrink-0 text-amber-400" />
+              <span className="truncate">
+                Detected <strong>{spaceCount}</strong> items ({formatBytes(spaceBytes)}) using Google Drive storage.
+              </span>
+            </div>
+            <div className="flex items-center gap-2 shrink-0">
+              <button
+                onClick={() => setPage("reclaimer")}
+                className="rounded-lg bg-amber-400 px-3 py-1 text-[11px] font-semibold text-zinc-950 hover:bg-amber-300 cursor-pointer"
+              >
+                Open Quota Reclaimer
+              </button>
+              <button
+                onClick={() => setBannerDismissed(true)}
+                className="rounded-lg p-1 text-amber-300 hover:bg-amber-500/20 cursor-pointer"
+                aria-label="Dismiss alert"
+              >
+                <X className="h-3.5 w-3.5" />
+              </button>
+            </div>
+          </div>
+        )}
+
         <main className="min-h-0 flex-1 overflow-hidden">
           {page === "photos" && (
             <PhotosPage refreshSignal={refreshSignal} onChanged={refreshAll} />
@@ -190,7 +245,6 @@ export function App() {
           )}
           {page === "sync" && <SyncPage refreshSignal={refreshSignal} />}
           {page === "takeout" && <TakeoutPage initialPath={takeoutPrefill} />}
-          {page === "duplicates" && <DuplicatesPage />}
           {page === "accounts" && (
             <AccountsPage accounts={accounts} onChanged={refreshAll} />
           )}
@@ -211,7 +265,7 @@ export function App() {
           <div className="flex flex-col items-center gap-3 rounded-3xl border-2 border-dashed border-emerald-400 bg-emerald-500/10 px-16 py-12">
             <UploadCloud className="h-12 w-12 text-emerald-400" />
             <div className="text-lg font-semibold text-emerald-200">
-              Drop files or ZIP to upload
+              Drop files, folders, or ZIP to upload
             </div>
           </div>
         </div>

@@ -1,11 +1,55 @@
 import { useEffect, useState } from "react";
-import { Save, Wrench } from "lucide-react";
+import { Minus, Plus, Save, Wrench } from "lucide-react";
 import { bridge } from "../lib/bridge";
 import type { AppSettings, ToolsStatus } from "../lib/types";
 
 interface SettingsPageProps {
   settings: AppSettings | null;
   onSaved: (s: AppSettings) => void;
+}
+
+function ToggleRow({
+  label,
+  hint,
+  checked,
+  disabled,
+  indent,
+  onChange,
+}: {
+  label: string;
+  hint?: string;
+  checked: boolean;
+  disabled?: boolean;
+  indent?: boolean;
+  onChange: (val: boolean) => void;
+}) {
+  return (
+    <div
+      className={`flex items-center justify-between gap-4 py-2 ${
+        indent ? "pl-6" : ""
+      } ${disabled ? "opacity-45" : ""}`}
+    >
+      <div>
+        <div className="text-sm font-medium text-zinc-100">{label}</div>
+        {hint && <div className="text-[11px] text-zinc-500">{hint}</div>}
+      </div>
+      <button
+        type="button"
+        disabled={disabled}
+        onClick={() => onChange(!checked)}
+        className={`relative h-6 w-11 shrink-0 rounded-full transition-colors cursor-pointer disabled:cursor-not-allowed ${
+          checked ? "bg-emerald-500" : "bg-zinc-700"
+        }`}
+        aria-pressed={checked}
+      >
+        <span
+          className={`block h-5 w-5 rounded-full bg-white shadow transition-transform ${
+            checked ? "translate-x-[22px]" : "translate-x-[2px]"
+          }`}
+        />
+      </button>
+    </div>
+  );
 }
 
 export function SettingsPage({ settings, onSaved }: SettingsPageProps) {
@@ -33,18 +77,112 @@ export function SettingsPage({ settings, onSaved }: SettingsPageProps) {
 
   return (
     <div className="h-full overflow-auto p-6 space-y-6">
-      <div className="rounded-2xl border border-zinc-800 bg-zinc-950 p-5 space-y-4">
-        <h2 className="text-base font-semibold text-zinc-100">Uploads</h2>
-        <div className="grid gap-4 sm:grid-cols-2 text-xs">
-          <label className="space-y-1.5">
-            <span className="text-zinc-400">Parallel Uploads</span>
+      {/* gotohp-style Upload Options */}
+      <div className="rounded-2xl border border-zinc-800 bg-zinc-950 p-5 space-y-3">
+        <div className="flex items-center justify-between pb-2 border-b border-zinc-800/80">
+          <h2 className="text-base font-semibold text-zinc-100">Upload Options</h2>
+          <div className="flex items-center gap-3">
+            <span className="text-xs text-zinc-400">Upload Threads</span>
+            <div className="flex items-center rounded-xl border border-emerald-500/40 bg-zinc-900">
+              <button
+                type="button"
+                onClick={() =>
+                  setForm({ ...form, uploadThreads: Math.max(1, form.uploadThreads - 1) })
+                }
+                className="px-2.5 py-1.5 text-zinc-300 hover:text-white cursor-pointer"
+              >
+                <Minus className="h-3.5 w-3.5" />
+              </button>
+              <span className="w-8 text-center text-xs font-semibold text-zinc-100">
+                {form.uploadThreads}
+              </span>
+              <button
+                type="button"
+                onClick={() =>
+                  setForm({ ...form, uploadThreads: Math.min(16, form.uploadThreads + 1) })
+                }
+                className="px-2.5 py-1.5 text-zinc-300 hover:text-white cursor-pointer"
+              >
+                <Plus className="h-3.5 w-3.5" />
+              </button>
+            </div>
+          </div>
+        </div>
+
+        <div className="divide-y divide-zinc-800/60">
+          <ToggleRow
+            label="Use Quota"
+            hint="Off = zero-quota backup mode"
+            checked={form.useQuota}
+            onChange={(v) => setForm({ ...form, useQuota: v })}
+          />
+          <ToggleRow
+            label="Storage Saver Quality"
+            checked={form.storageSaver}
+            onChange={(v) => setForm({ ...form, storageSaver: v })}
+          />
+          <ToggleRow
+            label="Recursive Directory Upload"
+            checked={form.recursiveUpload}
+            onChange={(v) => setForm({ ...form, recursiveUpload: v })}
+          />
+          <ToggleRow
+            label="Force Upload"
+            hint="Upload even if file already exists in library"
+            checked={form.forceUpload}
+            onChange={(v) => setForm({ ...form, forceUpload: v })}
+          />
+          <div className="py-1">
+            <ToggleRow
+              label="Pair Apple Live Photos"
+              checked={form.pairLivePhotos}
+              onChange={(v) => setForm({ ...form, pairLivePhotos: v })}
+            />
+            <ToggleRow
+              label="Skip Incomplete Live Photos"
+              indent
+              disabled={!form.pairLivePhotos}
+              checked={form.skipIncompleteLivePhotos}
+              onChange={(v) => setForm({ ...form, skipIncompleteLivePhotos: v })}
+            />
+            <ToggleRow
+              label="Update Existing Photos to Live Photos"
+              indent
+              disabled={!form.pairLivePhotos}
+              checked={form.updateExistingToLivePhotos}
+              onChange={(v) => setForm({ ...form, updateExistingToLivePhotos: v })}
+            />
+          </div>
+          <ToggleRow
+            label="Disable Unsupported Files Filter"
+            checked={form.disableUnsupportedFilter}
+            onChange={(v) => setForm({ ...form, disableUnsupportedFilter: v })}
+          />
+          <ToggleRow
+            label="Set Upload Date from Filename"
+            checked={form.dateFromFilename}
+            onChange={(v) => setForm({ ...form, dateFromFilename: v })}
+          />
+          <ToggleRow
+            label="Delete From Host After Upload"
+            checked={form.deleteFromHost}
+            onChange={(v) => setForm({ ...form, deleteFromHost: v })}
+          />
+          <ToggleRow
+            label="Auto-Sync Watched Folders"
+            checked={form.autoSyncEnabled}
+            onChange={(v) => setForm({ ...form, autoSyncEnabled: v })}
+          />
+        </div>
+
+        <div className="grid gap-4 pt-3 sm:grid-cols-3 text-xs border-t border-zinc-800/80">
+          <label className="space-y-1.5 sm:col-span-2">
+            <span className="text-zinc-400">Proxy URL (optional)</span>
             <input
-              type="number"
-              min={1}
-              max={16}
-              value={form.uploadThreads}
-              onChange={(e) => setForm({ ...form, uploadThreads: Number(e.target.value) || 4 })}
-              className="w-full rounded-lg border border-zinc-800 bg-zinc-900 px-3 py-2 text-zinc-100 outline-none"
+              value={form.proxyUrl}
+              onChange={(e) => setForm({ ...form, proxyUrl: e.target.value })}
+              placeholder="http://127.0.0.1:7890"
+              className="w-full rounded-lg border border-zinc-800 bg-zinc-900 px-3 py-2 text-zinc-100 outline-none focus:border-emerald-500/50"
             />
           </label>
           <label className="space-y-1.5">
@@ -55,44 +193,8 @@ export function SettingsPage({ settings, onSaved }: SettingsPageProps) {
               onChange={(e) =>
                 setForm({ ...form, defaultTimezoneOffsetHours: Number(e.target.value) || 0 })
               }
-              className="w-full rounded-lg border border-zinc-800 bg-zinc-900 px-3 py-2 text-zinc-100 outline-none"
+              className="w-full rounded-lg border border-zinc-800 bg-zinc-900 px-3 py-2 text-zinc-100 outline-none focus:border-emerald-500/50"
             />
-          </label>
-          <label className="space-y-1.5 sm:col-span-2">
-            <span className="text-zinc-400">Proxy (optional)</span>
-            <input
-              value={form.proxyUrl}
-              onChange={(e) => setForm({ ...form, proxyUrl: e.target.value })}
-              placeholder="http://127.0.0.1:7890"
-              className="w-full rounded-lg border border-zinc-800 bg-zinc-900 px-3 py-2 text-zinc-100 outline-none"
-            />
-          </label>
-        </div>
-
-        <div className="flex flex-wrap gap-5 pt-2 text-xs text-zinc-300">
-          <label className="flex items-center gap-2 cursor-pointer">
-            <input
-              type="checkbox"
-              checked={!form.useQuota}
-              onChange={(e) => setForm({ ...form, useQuota: !e.target.checked })}
-            />
-            Unlimited Uploads
-          </label>
-          <label className="flex items-center gap-2 cursor-pointer">
-            <input
-              type="checkbox"
-              checked={form.storageSaver}
-              onChange={(e) => setForm({ ...form, storageSaver: e.target.checked })}
-            />
-            Storage Saver
-          </label>
-          <label className="flex items-center gap-2 cursor-pointer">
-            <input
-              type="checkbox"
-              checked={form.autoSyncEnabled}
-              onChange={(e) => setForm({ ...form, autoSyncEnabled: e.target.checked })}
-            />
-            Auto-Sync
           </label>
         </div>
       </div>

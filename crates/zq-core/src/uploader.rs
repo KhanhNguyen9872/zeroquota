@@ -26,7 +26,7 @@ pub enum UploadError {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", default)]
 pub struct UploadOptions {
     pub account: Option<String>,
     pub proxy: Option<String>,
@@ -37,6 +37,10 @@ pub struct UploadOptions {
     pub force: bool,
     pub delete_from_host: bool,
     pub date_from_filename: bool,
+    pub disable_filter: bool,
+    pub pair_live_photos: bool,
+    pub upload_incomplete_live_photos: bool,
+    pub update_existing_photos_to_live: bool,
     pub album: Option<String>,
 }
 
@@ -48,10 +52,14 @@ impl Default for UploadOptions {
             use_quota: false,
             saver: false,
             recursive: true,
-            threads: 4,
+            threads: 3,
             force: false,
             delete_from_host: false,
             date_from_filename: true,
+            disable_filter: false,
+            pair_live_photos: false,
+            upload_incomplete_live_photos: false,
+            update_existing_photos_to_live: false,
             album: None,
         }
     }
@@ -127,6 +135,8 @@ pub fn detect_gotohp_binary() -> Option<PathBuf> {
         } else {
             "gotohp-cli-x86_64-apple-darwin"
         }
+    } else if cfg!(target_arch = "aarch64") {
+        "gotohp-cli-aarch64-unknown-linux-gnu"
     } else {
         "gotohp-cli-x86_64-unknown-linux-gnu"
     };
@@ -264,6 +274,10 @@ impl UploadEngine for GotohpSidecarEngine {
         cmd.arg(format!("--force={}", opts.force));
         cmd.arg(format!("--delete={}", opts.delete_from_host));
         cmd.arg(format!("--date-from-filename={}", opts.date_from_filename));
+        cmd.arg(format!("--disable-filter={}", opts.disable_filter));
+        cmd.arg(format!("--pair-live-photos={}", opts.pair_live_photos));
+        cmd.arg(format!("--upload-incomplete-live-photos={}", opts.upload_incomplete_live_photos));
+        cmd.arg(format!("--update-existing-photos-to-live={}", opts.update_existing_photos_to_live));
         if let Some(album) = &opts.album {
             if !album.trim().is_empty() {
                 cmd.args(["-a", album.trim()]);

@@ -13,7 +13,7 @@
     "windows": [
       {
         "label": "main",
-        "title": "ZeroQuota — Google Photos Unlimited",
+        "title": "ZeroQuota",
         "width": 1280,
         "height": 820,
         "minWidth": 960,
@@ -37,7 +37,9 @@
       "icons/32x32.png",
       "icons/128x128.png",
       "icons/128x128@2x.png",
-      "icons/icon.ico"
+      "icons/icon.icns",
+      "icons/icon.ico",
+      "icons/icon.png"
     ]
   }
 }

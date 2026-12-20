@@ -1,5 +1,6 @@
 import { X, Trash2, Sparkles, HardDrive, CheckCircle2, Calendar, Film } from "lucide-react";
-import { formatBytes, formatDate, formatDuration, sizedThumbUrl } from "../lib/format";
+import { bridge } from "../lib/bridge";
+import { formatBytes, formatDate, formatDuration } from "../lib/format";
 import type { PhotoRecord } from "../lib/types";
 
 interface LightboxProps {
@@ -10,7 +11,7 @@ interface LightboxProps {
 }
 
 export function Lightbox({ photo, onClose, onTrash, onReclaim }: LightboxProps) {
-  const fullUrl = sizedThumbUrl(photo.thumbUrl, 1600, 1600);
+  const fullUrl = bridge.thumbProxyUrl(photo.mediaKey, 1600, 1600, false);
   return (
     <div
       className="fixed inset-0 z-50 flex bg-black/90 backdrop-blur-sm"
@@ -126,7 +127,7 @@ export function Lightbox({ photo, onClose, onTrash, onReclaim }: LightboxProps) 
               className="flex w-full items-center justify-center gap-2 rounded-xl bg-emerald-500 px-3 py-2 text-xs font-semibold text-zinc-950 hover:bg-emerald-400 cursor-pointer"
             >
               <Sparkles className="h-3.5 w-3.5" />
-              Reclaim to Unlimited
+              Reclaim Storage
             </button>
           )}
           <button

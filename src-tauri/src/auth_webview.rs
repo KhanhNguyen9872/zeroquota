@@ -30,8 +30,7 @@ pub async fn open_mobile_login_window(
                     "hasMobileAuth": true,
                     "hasWebSession": true
                 });
-                state.emit("auth:complete", payload.clone());
-                let _ = app.emit("auth:complete", payload);
+                state.emit("auth:complete", payload);
                 return Ok(());
             }
         }
@@ -56,14 +55,7 @@ pub async fn open_mobile_login_window(
         .build()
         .map_err(|e| format!("failed opening login window: {e}"))?;
 
-    #[cfg(windows)]
-    {
-        spawn_windows_cookie_watcher(app, win, state, web_only);
-    }
-    #[cfg(not(windows))]
-    {
-        let _ = (win, state, web_only);
-    }
+    spawn_cookie_watcher(app, win, state, web_only);
 
     Ok(())
 }
@@ -85,8 +77,7 @@ pub async fn open_trash_window(app: AppHandle) -> Result<(), String> {
     Ok(())
 }
 
-#[cfg(windows)]
-fn spawn_windows_cookie_watcher(
+fn spawn_cookie_watcher(
     app: AppHandle,
     win: tauri::WebviewWindow,
     state: Arc<AppState>,
@@ -142,8 +133,7 @@ fn spawn_windows_cookie_watcher(
                             "hasMobileAuth": true,
                             "hasWebSession": has_web
                         });
-                        state.emit("auth:complete", payload.clone());
-                        let _ = app.emit("auth:complete", payload);
+                        state.emit("auth:complete", payload);
                     }
                     Ok(_) => {
                         let _ = app.emit(
@@ -231,13 +221,29 @@ fn spawn_windows_cookie_watcher(
                     );
                 }
                 let payload = json!({ "email": email, "hasWebSession": true });
-                state.emit("auth:complete", payload.clone());
-                let _ = app.emit("auth:complete", payload);
+                state.emit("auth:complete", payload);
                 let _ = win.close();
                 break;
             }
         }
     });
+}
+
+#[cfg(not(windows))]
+async fn get_cookies_for_url(
+    win: &tauri::WebviewWindow,
+    target_url: &str,
+) -> Result<Vec<(String, String)>, String> {
+    let parsed: tauri::Url = target_url
+        .parse()
+        .map_err(|e| format!("invalid url '{target_url}': {e}"))?;
+    let cookies = win
+        .cookies_for_url(parsed)
+        .map_err(|e| format!("cookies_for_url failed: {e}"))?;
+    Ok(cookies
+        .into_iter()
+        .map(|c| (c.name().to_string(), c.value().to_string()))
+        .collect())
 }
 
 #[cfg(windows)]

@@ -67,6 +67,7 @@ pub fn detect_exiftool_path() -> Option<PathBuf> {
     candidates.push(PathBuf::from(r"C:\Program Files\ExifTool\ExifTool.exe"));
     candidates.push(PathBuf::from(r"C:\Program Files (x86)\ExifTool\ExifTool.exe"));
     candidates.push(PathBuf::from("/usr/bin/exiftool"));
+    candidates.push(PathBuf::from("/usr/local/bin/exiftool"));
     candidates.push(PathBuf::from("/opt/homebrew/bin/exiftool"));
     if let Some(found) = candidates.into_iter().find(|p| p.is_file()) {
         return Some(found);

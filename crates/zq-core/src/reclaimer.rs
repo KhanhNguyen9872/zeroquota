@@ -1,6 +1,7 @@
 use async_trait::async_trait;
 use chrono::{DateTime, FixedOffset};
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -34,20 +35,47 @@ pub enum ReclaimError {
 pub struct ReclaimProgressEvent {
     pub job_id: String,
     pub status: String,
+    pub item_id: Option<i64>,
+    pub filename: Option<String>,
+    pub is_video: bool,
+    pub step: String,
+    pub item_percent: u8,
+    pub downloaded_bytes: u64,
+    pub total_bytes: Option<u64>,
     pub completed: i64,
     pub failed: i64,
     pub total: i64,
     pub message: String,
 }
 
+pub type ReclaimProgressCallback = Arc<dyn Fn(ReclaimProgressEvent) + Send + Sync>;
+
 #[async_trait]
 pub trait ReclaimCloudClient: Send + Sync {
     async fn resolve_download_url(&self, media_key: &str) -> Result<String, ReclaimError>;
-    async fn fetch_album_keys(&self, media_key: &str) -> Result<Vec<String>, ReclaimError>;
-    async fn download_to(&self, url: &str, dest: &Path) -> Result<u64, ReclaimError>;
+    async fn fetch_item_metadata(
+        &self,
+        media_key: &str,
+    ) -> Result<(Vec<String>, Option<String>), ReclaimError>;
+    async fn download_to_with_progress(
+        &self,
+        url: &str,
+        dest: &Path,
+        on_progress: Box<dyn FnMut(u64, Option<u64>) + Send>,
+    ) -> Result<u64, ReclaimError>;
     async fn move_to_trash(&self, dedup_keys: &[String]) -> Result<(), ReclaimError>;
     async fn is_trash_empty(&self) -> Result<bool, ReclaimError>;
     async fn add_to_album(&self, media_keys: &[String], album_key: &str) -> Result<(), ReclaimError>;
+    async fn resolve_dedup_key(&self, media_key: &str) -> Result<Option<String>, ReclaimError>;
+    async fn set_favorite(&self, dedup_key: &str, favorite: bool) -> Result<(), ReclaimError>;
+    async fn set_archive(&self, dedup_key: &str, archived: bool) -> Result<(), ReclaimError>;
+    async fn set_description(&self, dedup_key: &str, description: &str) -> Result<(), ReclaimError>;
+    async fn set_timestamp(
+        &self,
+        dedup_key: &str,
+        ts_sec: i64,
+        tz_sec: i64,
+    ) -> Result<(), ReclaimError>;
 }
 
 pub struct LiveReclaimCloudClient {
@@ -69,13 +97,27 @@ impl ReclaimCloudClient for LiveReclaimCloudClient {
             .ok_or_else(|| ReclaimError::SafetyViolation(format!("no download URL for {media_key}")))
     }
 
-    async fn fetch_album_keys(&self, media_key: &str) -> Result<Vec<String>, ReclaimError> {
+    async fn fetch_item_metadata(
+        &self,
+        media_key: &str,
+    ) -> Result<(Vec<String>, Option<String>), ReclaimError> {
         let ext = self.rpc.get_item_info_ext(media_key, None).await?;
-        Ok(ext.albums.into_iter().map(|a| a.media_key).collect())
+        let albums = ext.albums.into_iter().map(|a| a.media_key).collect();
+        Ok((albums, ext.description_full))
     }
 
-    async fn download_to(&self, url: &str, dest: &Path) -> Result<u64, ReclaimError> {
-        Ok(self.rpc.download_original(url, dest).await?)
+    async fn download_to_with_progress(
+        &self,
+        url: &str,
+        dest: &Path,
+        mut on_progress: Box<dyn FnMut(u64, Option<u64>) + Send>,
+    ) -> Result<u64, ReclaimError> {
+        Ok(self
+            .rpc
+            .download_original_with_progress(url, dest, move |done, total| {
+                on_progress(done, total);
+            })
+            .await?)
     }
 
     async fn move_to_trash(&self, dedup_keys: &[String]) -> Result<(), ReclaimError> {
@@ -89,6 +131,41 @@ impl ReclaimCloudClient for LiveReclaimCloudClient {
 
     async fn add_to_album(&self, media_keys: &[String], album_key: &str) -> Result<(), ReclaimError> {
         Ok(self.rpc.add_items_to_album(media_keys, album_key).await?)
+    }
+
+    async fn resolve_dedup_key(&self, media_key: &str) -> Result<Option<String>, ReclaimError> {
+        let info = self.rpc.get_item_info(media_key, None, None).await?;
+        Ok(info.dedup_key.filter(|s| !s.is_empty()))
+    }
+
+    async fn set_favorite(&self, dedup_key: &str, favorite: bool) -> Result<(), ReclaimError> {
+        Ok(self
+            .rpc
+            .set_favorite(&[dedup_key.to_string()], favorite)
+            .await?)
+    }
+
+    async fn set_archive(&self, dedup_key: &str, archived: bool) -> Result<(), ReclaimError> {
+        Ok(self
+            .rpc
+            .set_archive(&[dedup_key.to_string()], archived)
+            .await?)
+    }
+
+    async fn set_description(&self, dedup_key: &str, description: &str) -> Result<(), ReclaimError> {
+        Ok(self.rpc.set_item_description(dedup_key, description).await?)
+    }
+
+    async fn set_timestamp(
+        &self,
+        dedup_key: &str,
+        ts_sec: i64,
+        tz_sec: i64,
+    ) -> Result<(), ReclaimError> {
+        Ok(self
+            .rpc
+            .set_items_timestamp(&[(dedup_key.to_string(), ts_sec, tz_sec)])
+            .await?)
     }
 }
 
@@ -107,6 +184,12 @@ fn sanitize_filename(name: &str, fallback_key: &str) -> String {
     }
 }
 
+fn emit_progress(cb: &Option<ReclaimProgressCallback>, ev: ReclaimProgressEvent) {
+    if let Some(f) = cb {
+        f(ev);
+    }
+}
+
 pub fn create_job_from_space_consuming(
     db: &Database,
     account_email: &str,
@@ -122,9 +205,10 @@ pub fn create_job_from_space_consuming(
 }
 
 /// Runs Phase 1 of the Reclaimer pipeline:
-/// `pending -> downloading -> verified -> exif_fixed -> await_trash_purge`
+/// `pending -> downloading -> verified -> exif_fixed -> trashing -> await_trash_purge`
 /// Enforces the hard safety invariant: NEVER moves an item to Trash unless its local file
 /// exists, is non-empty, passes magic-header validation, and has a recorded SHA-1 hash.
+#[allow(clippy::too_many_arguments)]
 pub async fn run_reclaim_stage_to_trash(
     db: &Database,
     cloud: &dyn ReclaimCloudClient,
@@ -132,7 +216,9 @@ pub async fn run_reclaim_stage_to_trash(
     staging_root: &Path,
     job_id: &str,
     pause_flag: Arc<AtomicBool>,
+    stop_flag: Arc<AtomicBool>,
     default_tz_hours: i32,
+    on_progress: Option<ReclaimProgressCallback>,
 ) -> Result<ReclaimJobRecord, ReclaimError> {
     let job = db
         .get_reclaim_job(job_id)?
@@ -142,18 +228,69 @@ pub async fn run_reclaim_stage_to_trash(
     db.update_reclaim_job_status(job_id, "running")?;
 
     let items = db.list_reclaim_items(job_id)?;
+    let total = items.len() as i64;
+    let completed = items.iter().filter(|i| i.state == "done").count() as i64;
+    let mut failed = items.iter().filter(|i| i.state == "failed").count() as i64;
     let mut verified_for_trash: Vec<ReclaimItemRecord> = Vec::new();
-    let mut exif_batch: Vec<ExifWriteItem> = Vec::new();
 
     for item in items {
+        if stop_flag.load(Ordering::Relaxed) {
+            db.update_reclaim_job_status(job_id, "stopped")?;
+            emit_progress(
+                &on_progress,
+                ReclaimProgressEvent {
+                    job_id: job_id.to_string(),
+                    status: "stopped".to_string(),
+                    item_id: None,
+                    filename: None,
+                    is_video: false,
+                    step: "stopped".to_string(),
+                    item_percent: 0,
+                    downloaded_bytes: 0,
+                    total_bytes: None,
+                    completed,
+                    failed,
+                    total,
+                    message: "Stopped by user".to_string(),
+                },
+            );
+            return Ok(db.get_reclaim_job(job_id)?.unwrap_or(job));
+        }
         if pause_flag.load(Ordering::Relaxed) {
             db.update_reclaim_job_status(job_id, "paused")?;
+            emit_progress(
+                &on_progress,
+                ReclaimProgressEvent {
+                    job_id: job_id.to_string(),
+                    status: "paused".to_string(),
+                    item_id: None,
+                    filename: None,
+                    is_video: false,
+                    step: "paused".to_string(),
+                    item_percent: 0,
+                    downloaded_bytes: 0,
+                    total_bytes: None,
+                    completed,
+                    failed,
+                    total,
+                    message: "Paused".to_string(),
+                },
+            );
             return Ok(db.get_reclaim_job(job_id)?.unwrap_or(job));
         }
 
-        if matches!(item.state.as_str(), "done" | "trashed" | "await_trash_purge" | "reuploading" | "restoring_albums") {
+        if matches!(
+            item.state.as_str(),
+            "done" | "trashed" | "await_trash_purge" | "reuploading" | "restoring" | "restoring_albums"
+        ) {
             continue;
         }
+
+        let display_name = if item.filename.is_empty() {
+            item.media_key.clone()
+        } else {
+            item.filename.clone()
+        };
 
         let local_path = if let Some(existing) = &item.local_path {
             PathBuf::from(existing)
@@ -162,29 +299,114 @@ pub async fn run_reclaim_stage_to_trash(
             job_dir.join(format!("{}_{}", item.id, safe_name))
         };
 
-        // 1. Download & Verify
-        if matches!(item.state.as_str(), "pending" | "failed") {
-            // Snapshot album memberships if not already populated
-            let _albums = if item.album_keys.is_empty() {
-                cloud.fetch_album_keys(&item.media_key).await.unwrap_or_default()
-            } else {
-                item.album_keys.clone()
-            };
+        // 1. Snapshot metadata (albums + description) & Download with live progress
+        if matches!(item.state.as_str(), "pending" | "failed" | "downloading") {
+            db.update_reclaim_item(item.id, "downloading", None, None, None, None)?;
+            emit_progress(
+                &on_progress,
+                ReclaimProgressEvent {
+                    job_id: job_id.to_string(),
+                    status: "running".to_string(),
+                    item_id: Some(item.id),
+                    filename: Some(display_name.clone()),
+                    is_video: item.is_video,
+                    step: "downloading".to_string(),
+                    item_percent: 0,
+                    downloaded_bytes: 0,
+                    total_bytes: (item.size_bytes > 0).then_some(item.size_bytes as u64),
+                    completed,
+                    failed,
+                    total,
+                    message: format!("Downloading {display_name}"),
+                },
+            );
+
+            if let Ok((fetched_albums, fetched_desc)) = cloud.fetch_item_metadata(&item.media_key).await {
+                let mut merged: BTreeSet<String> = item.album_keys.iter().cloned().collect();
+                for a in fetched_albums {
+                    merged.insert(a);
+                }
+                let merged_vec: Vec<String> = merged.into_iter().collect();
+                let desc_opt = fetched_desc.as_deref().filter(|s| !s.trim().is_empty());
+                let _ = db.update_reclaim_item_metadata(item.id, &merged_vec, desc_opt);
+            }
 
             let url = match cloud.resolve_download_url(&item.media_key).await {
                 Ok(u) => u,
                 Err(e) => {
+                    failed += 1;
                     db.update_reclaim_item(item.id, "failed", None, None, None, Some(&e.to_string()))?;
+                    emit_progress(
+                        &on_progress,
+                        ReclaimProgressEvent {
+                            job_id: job_id.to_string(),
+                            status: "running".to_string(),
+                            item_id: Some(item.id),
+                            filename: Some(display_name.clone()),
+                            is_video: item.is_video,
+                            step: "failed".to_string(),
+                            item_percent: 0,
+                            downloaded_bytes: 0,
+                            total_bytes: None,
+                            completed,
+                            failed,
+                            total,
+                            message: e.to_string(),
+                        },
+                    );
                     continue;
                 }
             };
-            if let Err(e) = cloud.download_to(&url, &local_path).await {
+
+            let cb_dl = on_progress.clone();
+            let jid_dl = job_id.to_string();
+            let fn_dl = display_name.clone();
+            let item_id = item.id;
+            let is_vid = item.is_video;
+            let fallback_total = (item.size_bytes > 0).then_some(item.size_bytes as u64);
+            let dl_res = cloud
+                .download_to_with_progress(
+                    &url,
+                    &local_path,
+                    Box::new(move |done, total_b| {
+                        let denom = total_b.or(fallback_total).unwrap_or(0);
+                        let pct = if denom > 0 {
+                            ((done as f64 / denom as f64) * 100.0).clamp(0.0, 100.0) as u8
+                        } else {
+                            0
+                        };
+                        emit_progress(
+                            &cb_dl,
+                            ReclaimProgressEvent {
+                                job_id: jid_dl.clone(),
+                                status: "running".to_string(),
+                                item_id: Some(item_id),
+                                filename: Some(fn_dl.clone()),
+                                is_video: is_vid,
+                                step: "downloading".to_string(),
+                                item_percent: pct,
+                                downloaded_bytes: done,
+                                total_bytes: total_b.or(fallback_total),
+                                completed,
+                                failed,
+                                total,
+                                message: format!("Downloading {fn_dl} ({pct}%)"),
+                            },
+                        );
+                    }),
+                )
+                .await;
+
+            if let Err(e) = dl_res {
+                failed += 1;
                 db.update_reclaim_item(item.id, "failed", None, None, None, Some(&e.to_string()))?;
                 continue;
             }
+
             let valid = exif::has_valid_media_magic(&local_path).unwrap_or(false);
             let meta_len = std::fs::metadata(&local_path).map(|m| m.len()).unwrap_or(0);
             if !valid || meta_len == 0 {
+                failed += 1;
                 db.update_reclaim_item(
                     item.id,
                     "failed",
@@ -206,26 +428,57 @@ pub async fn run_reclaim_stage_to_trash(
             )?;
         }
 
-        // Queue EXIF fix for verified item
+        // 2. Embed verified timestamp into local copy before trashing original
+        emit_progress(
+            &on_progress,
+            ReclaimProgressEvent {
+                job_id: job_id.to_string(),
+                status: "running".to_string(),
+                item_id: Some(item.id),
+                filename: Some(display_name.clone()),
+                is_video: item.is_video,
+                step: "exif".to_string(),
+                item_percent: 100,
+                downloaded_bytes: 0,
+                total_bytes: None,
+                completed,
+                failed,
+                total,
+                message: format!("Embedding date for {display_name}"),
+            },
+        );
         if let Some(dt_utc) = DateTime::from_timestamp_millis(item.timestamp_ms) {
-            let off_sec = if item.timezone_offset_ms != 0 {
-                (item.timezone_offset_ms / 1000) as i32
-            } else {
-                default_tz_hours * 3600
-            };
-            let tz = FixedOffset::east_opt(off_sec)
-                .unwrap_or_else(|| FixedOffset::east_opt(7 * 3600).unwrap());
-            let ext = local_path
-                .extension()
-                .and_then(|e| e.to_str())
-                .unwrap_or("jpg")
-                .to_uppercase();
-            exif_batch.push(ExifWriteItem {
-                path: local_path.clone(),
-                file_type: if ext == "JPG" { "JPEG".to_string() } else { ext },
-                dt: dt_utc.with_timezone(&tz),
-            });
+            if let Some(et) = exiftool_path {
+                if et.is_file() || et.to_string_lossy().to_lowercase().contains("exiftool") {
+                    let off_sec = if item.timezone_offset_ms != 0 {
+                        (item.timezone_offset_ms / 1000) as i32
+                    } else {
+                        default_tz_hours * 3600
+                    };
+                    let tz = FixedOffset::east_opt(off_sec)
+                        .unwrap_or_else(|| FixedOffset::east_opt(7 * 3600).unwrap());
+                    let ext = local_path
+                        .extension()
+                        .and_then(|e| e.to_str())
+                        .unwrap_or("jpg")
+                        .to_uppercase();
+                    let batch = [ExifWriteItem {
+                        path: local_path.clone(),
+                        file_type: if ext == "JPG" { "JPEG".to_string() } else { ext },
+                        dt: dt_utc.with_timezone(&tz),
+                    }];
+                    let _ = exif::write_dates_batch(et, &batch);
+                }
+            }
         }
+        db.update_reclaim_item(
+            item.id,
+            "exif_fixed",
+            Some(&local_path.to_string_lossy()),
+            None,
+            None,
+            None,
+        )?;
 
         let mut updated = item.clone();
         updated.local_path = Some(local_path.to_string_lossy().to_string());
@@ -233,15 +486,6 @@ pub async fn run_reclaim_stage_to_trash(
             updated.local_sha1 = sha1_file_hex(&local_path).ok();
         }
         verified_for_trash.push(updated);
-    }
-
-    // 2. Embed verified timestamps into local copies before trashing originals
-    if !exif_batch.is_empty() {
-        if let Some(et) = exiftool_path {
-            if et.is_file() || et.to_string_lossy().to_lowercase().contains("exiftool") {
-                let _ = exif::write_dates_batch(et, &exif_batch);
-            }
-        }
     }
 
     // 3. Hard Safety Gate: Trash ONLY items whose local copy exists, is non-empty, and has SHA-1
@@ -253,7 +497,10 @@ pub async fn run_reclaim_stage_to_trash(
             .as_deref()
             .ok_or_else(|| ReclaimError::SafetyViolation(item.media_key.clone()))?;
         let p = Path::new(lp);
-        if !p.is_file() || std::fs::metadata(p).map(|m| m.len()).unwrap_or(0) == 0 || item.local_sha1.is_none() {
+        if !p.is_file()
+            || std::fs::metadata(p).map(|m| m.len()).unwrap_or(0) == 0
+            || item.local_sha1.is_none()
+        {
             return Err(ReclaimError::SafetyViolation(item.media_key.clone()));
         }
         if !item.dedup_key.is_empty() {
@@ -262,20 +509,69 @@ pub async fn run_reclaim_stage_to_trash(
         }
     }
 
-    for chunk in dedup_keys_to_trash.chunks(100) {
-        cloud.move_to_trash(chunk).await?;
-    }
-    for id in trashed_ids {
-        db.update_reclaim_item(id, "await_trash_purge", None, None, None, None)?;
+    if !dedup_keys_to_trash.is_empty() {
+        emit_progress(
+            &on_progress,
+            ReclaimProgressEvent {
+                job_id: job_id.to_string(),
+                status: "running".to_string(),
+                item_id: None,
+                filename: None,
+                is_video: false,
+                step: "trashing".to_string(),
+                item_percent: 100,
+                downloaded_bytes: 0,
+                total_bytes: None,
+                completed,
+                failed,
+                total,
+                message: format!("Moving {} verified items to Trash", dedup_keys_to_trash.len()),
+            },
+        );
+        for chunk in dedup_keys_to_trash.chunks(100) {
+            cloud.move_to_trash(chunk).await?;
+        }
+        for id in trashed_ids {
+            db.update_reclaim_item(id, "await_trash_purge", None, None, None, None)?;
+        }
     }
 
-    db.update_reclaim_job_status(job_id, "await_trash_purge")?;
+    let final_status = if verified_for_trash.is_empty() && failed > 0 {
+        "failed"
+    } else {
+        "await_trash_purge"
+    };
+    db.update_reclaim_job_status(job_id, final_status)?;
+    emit_progress(
+        &on_progress,
+        ReclaimProgressEvent {
+            job_id: job_id.to_string(),
+            status: final_status.to_string(),
+            item_id: None,
+            filename: None,
+            is_video: false,
+            step: final_status.to_string(),
+            item_percent: 100,
+            downloaded_bytes: 0,
+            total_bytes: None,
+            completed,
+            failed,
+            total,
+            message: if final_status == "await_trash_purge" {
+                "Waiting for Trash to be emptied".to_string()
+            } else {
+                "Stage 1 failed for all items".to_string()
+            },
+        },
+    );
     Ok(db.get_reclaim_job(job_id)?.unwrap_or(job))
 }
 
 /// Runs Phase 2 of the Reclaimer pipeline after Trash is emptied:
 /// Verifies Trash is empty (unless `skip_trash_check` is explicitly set), re-uploads all local
-/// verified copies via `UploadEngine` (`--use-quota=false --saver=false`), and restores album memberships.
+/// verified copies via `UploadEngine` (`--use-quota=false --saver=false`), restores albums,
+/// favorite, archive, description, and timestamp metadata, and cleans up staged local files.
+#[allow(clippy::too_many_arguments)]
 pub async fn run_reclaim_finalize(
     db: &Database,
     cloud: &dyn ReclaimCloudClient,
@@ -283,6 +579,9 @@ pub async fn run_reclaim_finalize(
     job_id: &str,
     skip_trash_check: bool,
     upload_opts: &UploadOptions,
+    pause_flag: Arc<AtomicBool>,
+    stop_flag: Arc<AtomicBool>,
+    on_progress: Option<ReclaimProgressCallback>,
 ) -> Result<ReclaimJobRecord, ReclaimError> {
     let job = db
         .get_reclaim_job(job_id)?
@@ -298,35 +597,137 @@ pub async fn run_reclaim_finalize(
 
     db.update_reclaim_job_status(job_id, "reuploading")?;
     let items = db.list_reclaim_items(job_id)?;
+    let total = items.len() as i64;
+    let mut completed = items.iter().filter(|i| i.state == "done").count() as i64;
+    let mut failed = items.iter().filter(|i| i.state == "failed").count() as i64;
     let mut old_keys_to_drop = Vec::new();
 
     for item in items {
+        if stop_flag.load(Ordering::Relaxed) {
+            db.update_reclaim_job_status(job_id, "stopped")?;
+            emit_progress(
+                &on_progress,
+                ReclaimProgressEvent {
+                    job_id: job_id.to_string(),
+                    status: "stopped".to_string(),
+                    item_id: None,
+                    filename: None,
+                    is_video: false,
+                    step: "stopped".to_string(),
+                    item_percent: 0,
+                    downloaded_bytes: 0,
+                    total_bytes: None,
+                    completed,
+                    failed,
+                    total,
+                    message: "Stopped by user".to_string(),
+                },
+            );
+            return Ok(db.get_reclaim_job(job_id)?.unwrap_or(job));
+        }
+        if pause_flag.load(Ordering::Relaxed) {
+            db.update_reclaim_job_status(job_id, "paused")?;
+            emit_progress(
+                &on_progress,
+                ReclaimProgressEvent {
+                    job_id: job_id.to_string(),
+                    status: "paused".to_string(),
+                    item_id: None,
+                    filename: None,
+                    is_video: false,
+                    step: "paused".to_string(),
+                    item_percent: 0,
+                    downloaded_bytes: 0,
+                    total_bytes: None,
+                    completed,
+                    failed,
+                    total,
+                    message: "Paused".to_string(),
+                },
+            );
+            return Ok(db.get_reclaim_job(job_id)?.unwrap_or(job));
+        }
+
         if item.state == "done" {
             continue;
         }
+        let display_name = if item.filename.is_empty() {
+            item.media_key.clone()
+        } else {
+            item.filename.clone()
+        };
         let Some(lp) = item.local_path.as_deref() else {
+            failed += 1;
             db.update_reclaim_item(item.id, "failed", None, None, None, Some("missing local copy"))?;
             continue;
         };
         let path = PathBuf::from(lp);
         if !path.is_file() {
-            db.update_reclaim_item(item.id, "failed", None, None, None, Some("local copy missing on disk"))?;
+            failed += 1;
+            db.update_reclaim_item(
+                item.id,
+                "failed",
+                None,
+                None,
+                None,
+                Some("local copy missing on disk"),
+            )?;
             continue;
         }
+
+        db.update_reclaim_item(item.id, "reuploading", None, None, None, None)?;
+        emit_progress(
+            &on_progress,
+            ReclaimProgressEvent {
+                job_id: job_id.to_string(),
+                status: "reuploading".to_string(),
+                item_id: Some(item.id),
+                filename: Some(display_name.clone()),
+                is_video: item.is_video,
+                step: "reuploading".to_string(),
+                item_percent: 30,
+                downloaded_bytes: 0,
+                total_bytes: None,
+                completed,
+                failed,
+                total,
+                message: format!("Re-uploading {display_name}"),
+            },
+        );
 
         let mut opts = upload_opts.clone();
         opts.use_quota = false;
         opts.saver = false;
         opts.recursive = false;
+        opts.delete_from_host = false;
+        opts.date_from_filename = true;
+        opts.force = skip_trash_check;
         opts.account = Some(job.account_email.clone());
 
         let summary = uploader.upload_paths(std::slice::from_ref(&path), &opts).await?;
-        let new_key = summary
-            .results
-            .first()
-            .and_then(|r| r.media_key.clone());
+        let new_key = summary.results.first().and_then(|r| r.media_key.clone());
 
         if summary.succeeded > 0 || summary.skipped > 0 {
+            db.update_reclaim_item(item.id, "restoring", None, None, new_key.as_deref(), None)?;
+            emit_progress(
+                &on_progress,
+                ReclaimProgressEvent {
+                    job_id: job_id.to_string(),
+                    status: "reuploading".to_string(),
+                    item_id: Some(item.id),
+                    filename: Some(display_name.clone()),
+                    is_video: item.is_video,
+                    step: "restoring".to_string(),
+                    item_percent: 80,
+                    downloaded_bytes: 0,
+                    total_bytes: None,
+                    completed,
+                    failed,
+                    total,
+                    message: format!("Restoring albums & metadata for {display_name}"),
+                },
+            );
+
             if let Some(ref nk) = new_key {
                 // Restore original album memberships
                 for album_key in &item.album_keys {
@@ -334,7 +735,30 @@ pub async fn run_reclaim_finalize(
                         .add_to_album(std::slice::from_ref(nk), album_key)
                         .await;
                 }
+                // Restore Favorite / Archive / Description / Timestamp via resolved new dedupKey
+                if let Ok(Some(new_dk)) = cloud.resolve_dedup_key(nk).await {
+                    if item.is_favorite {
+                        let _ = cloud.set_favorite(&new_dk, true).await;
+                    }
+                    if item.is_archived {
+                        let _ = cloud.set_archive(&new_dk, true).await;
+                    }
+                    if !item.description.trim().is_empty() {
+                        let _ = cloud.set_description(&new_dk, &item.description).await;
+                    }
+                    if item.timestamp_ms > 0 {
+                        let tz_sec = if item.timezone_offset_ms != 0 {
+                            item.timezone_offset_ms / 1000
+                        } else {
+                            7 * 3600
+                        };
+                        let _ = cloud
+                            .set_timestamp(&new_dk, item.timestamp_ms / 1000, tz_sec)
+                            .await;
+                    }
+                }
             }
+
             if let Some(ref sha1) = item.local_sha1 {
                 let _ = db.insert_sha1(
                     sha1,
@@ -344,9 +768,31 @@ pub async fn run_reclaim_finalize(
                     "reclaimer",
                 );
             }
+            // Remove temporary staged file only after successful upload & restore
+            let _ = std::fs::remove_file(&path);
+            completed += 1;
             db.update_reclaim_item(item.id, "done", None, None, new_key.as_deref(), None)?;
             old_keys_to_drop.push(item.media_key.clone());
+            emit_progress(
+                &on_progress,
+                ReclaimProgressEvent {
+                    job_id: job_id.to_string(),
+                    status: "reuploading".to_string(),
+                    item_id: Some(item.id),
+                    filename: Some(display_name.clone()),
+                    is_video: item.is_video,
+                    step: "done".to_string(),
+                    item_percent: 100,
+                    downloaded_bytes: 0,
+                    total_bytes: None,
+                    completed,
+                    failed,
+                    total,
+                    message: format!("Completed {display_name}"),
+                },
+            );
         } else {
+            failed += 1;
             let err = summary
                 .results
                 .first()
@@ -362,10 +808,34 @@ pub async fn run_reclaim_finalize(
 
     let final_items = db.list_reclaim_items(job_id)?;
     let any_failed = final_items.iter().any(|i| i.state == "failed");
-    db.update_reclaim_job_status(
-        job_id,
-        if any_failed { "completed_with_errors" } else { "done" },
-    )?;
+    let final_status = if any_failed {
+        "completed_with_errors"
+    } else {
+        "done"
+    };
+    db.update_reclaim_job_status(job_id, final_status)?;
+    emit_progress(
+        &on_progress,
+        ReclaimProgressEvent {
+            job_id: job_id.to_string(),
+            status: final_status.to_string(),
+            item_id: None,
+            filename: None,
+            is_video: false,
+            step: final_status.to_string(),
+            item_percent: 100,
+            downloaded_bytes: 0,
+            total_bytes: None,
+            completed,
+            failed,
+            total,
+            message: if any_failed {
+                "Finished with some errors".to_string()
+            } else {
+                "All items reclaimed".to_string()
+            },
+        },
+    );
     Ok(db.get_reclaim_job(job_id)?.unwrap_or(job))
 }
 
@@ -379,6 +849,10 @@ mod tests {
     struct MockCloud {
         trashed: Mutex<Vec<String>>,
         restored_albums: Mutex<Vec<(String, String)>>,
+        restored_favorites: Mutex<Vec<String>>,
+        restored_archived: Mutex<Vec<String>>,
+        restored_descriptions: Mutex<Vec<(String, String)>>,
+        restored_timestamps: Mutex<Vec<(String, i64, i64)>>,
         trash_empty: AtomicBool,
     }
 
@@ -387,13 +861,23 @@ mod tests {
         async fn resolve_download_url(&self, media_key: &str) -> Result<String, ReclaimError> {
             Ok(format!("https://mock.local/{media_key}"))
         }
-        async fn fetch_album_keys(&self, _media_key: &str) -> Result<Vec<String>, ReclaimError> {
-            Ok(vec!["alb1".into()])
+        async fn fetch_item_metadata(
+            &self,
+            _media_key: &str,
+        ) -> Result<(Vec<String>, Option<String>), ReclaimError> {
+            Ok((vec!["alb1".into()], Some("Summer trip".into())))
         }
-        async fn download_to(&self, _url: &str, dest: &Path) -> Result<u64, ReclaimError> {
-            // Minimal valid JPEG header bytes
-            let bytes = [0xFFu8, 0xD8, 0xFF, 0xE0, 0x00, 0x10, b'J', b'F', b'I', b'F', 0x00, 0x01, 0x02];
+        async fn download_to_with_progress(
+            &self,
+            _url: &str,
+            dest: &Path,
+            mut on_progress: Box<dyn FnMut(u64, Option<u64>) + Send>,
+        ) -> Result<u64, ReclaimError> {
+            let bytes = [
+                0xFFu8, 0xD8, 0xFF, 0xE0, 0x00, 0x10, b'J', b'F', b'I', b'F', 0x00, 0x01, 0x02,
+            ];
             std::fs::write(dest, &bytes)?;
+            on_progress(bytes.len() as u64, Some(bytes.len() as u64));
             Ok(bytes.len() as u64)
         }
         async fn move_to_trash(&self, dedup_keys: &[String]) -> Result<(), ReclaimError> {
@@ -403,18 +887,66 @@ mod tests {
         async fn is_trash_empty(&self) -> Result<bool, ReclaimError> {
             Ok(self.trash_empty.load(Ordering::Relaxed))
         }
-        async fn add_to_album(&self, media_keys: &[String], album_key: &str) -> Result<(), ReclaimError> {
+        async fn add_to_album(
+            &self,
+            media_keys: &[String],
+            album_key: &str,
+        ) -> Result<(), ReclaimError> {
             for mk in media_keys {
-                self.restored_albums.lock().unwrap().push((mk.clone(), album_key.to_string()));
+                self.restored_albums
+                    .lock()
+                    .unwrap()
+                    .push((mk.clone(), album_key.to_string()));
             }
+            Ok(())
+        }
+        async fn resolve_dedup_key(&self, media_key: &str) -> Result<Option<String>, ReclaimError> {
+            Ok(Some(format!("dk_{media_key}")))
+        }
+        async fn set_favorite(&self, dedup_key: &str, _favorite: bool) -> Result<(), ReclaimError> {
+            self.restored_favorites
+                .lock()
+                .unwrap()
+                .push(dedup_key.to_string());
+            Ok(())
+        }
+        async fn set_archive(&self, dedup_key: &str, _archived: bool) -> Result<(), ReclaimError> {
+            self.restored_archived
+                .lock()
+                .unwrap()
+                .push(dedup_key.to_string());
+            Ok(())
+        }
+        async fn set_description(
+            &self,
+            dedup_key: &str,
+            description: &str,
+        ) -> Result<(), ReclaimError> {
+            self.restored_descriptions
+                .lock()
+                .unwrap()
+                .push((dedup_key.to_string(), description.to_string()));
+            Ok(())
+        }
+        async fn set_timestamp(
+            &self,
+            dedup_key: &str,
+            ts_sec: i64,
+            tz_sec: i64,
+        ) -> Result<(), ReclaimError> {
+            self.restored_timestamps
+                .lock()
+                .unwrap()
+                .push((dedup_key.to_string(), ts_sec, tz_sec));
             Ok(())
         }
     }
 
     #[tokio::test]
-    async fn test_reclaimer_full_state_machine_and_album_restore() {
+    async fn test_reclaimer_full_state_machine_and_metadata_restore() {
         let db = Database::open_in_memory().unwrap();
-        db.upsert_account("op@gmail.com", Some(true), Some(true), true).unwrap();
+        db.upsert_account("op@gmail.com", Some(true), Some(true), true)
+            .unwrap();
         db.upsert_media_items(
             "op@gmail.com",
             &[MediaItem {
@@ -422,11 +954,21 @@ mod tests {
                 dedup_key: Some("old_dk".into()),
                 timestamp: Some(1_700_000_000_000),
                 timezone_offset: Some(25_200_000),
+                is_favorite: Some(true),
+                is_archived: Some(true),
                 ..Default::default()
             }],
         )
         .unwrap();
-        db.update_media_enrichment("old_mk", Some("pic.jpg"), Some(13), Some(true), Some(13), Some(true)).unwrap();
+        db.update_media_enrichment(
+            "old_mk",
+            Some("pic.jpg"),
+            Some(13),
+            Some(true),
+            Some(13),
+            Some(true),
+        )
+        .unwrap();
         db.upsert_albums(
             "op@gmail.com",
             &[Album {
@@ -445,30 +987,109 @@ mod tests {
         let cloud = MockCloud {
             trashed: Mutex::new(Vec::new()),
             restored_albums: Mutex::new(Vec::new()),
+            restored_favorites: Mutex::new(Vec::new()),
+            restored_archived: Mutex::new(Vec::new()),
+            restored_descriptions: Mutex::new(Vec::new()),
+            restored_timestamps: Mutex::new(Vec::new()),
             trash_empty: AtomicBool::new(false),
         };
         let pause = Arc::new(AtomicBool::new(false));
-        let stage1 = run_reclaim_stage_to_trash(&db, &cloud, None, tmp.path(), &job.id, pause, 7)
-            .await
-            .unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stage1 = run_reclaim_stage_to_trash(
+            &db,
+            &cloud,
+            None,
+            tmp.path(),
+            &job.id,
+            pause.clone(),
+            stop.clone(),
+            7,
+            None,
+        )
+        .await
+        .unwrap();
         assert_eq!(stage1.status, "await_trash_purge");
         assert_eq!(*cloud.trashed.lock().unwrap(), vec!["old_dk".to_string()]);
 
         // Must refuse to finalize while Trash isn't empty
         let uploader = MockUploadEngine;
-        let waiting = run_reclaim_finalize(&db, &cloud, &uploader, &job.id, false, &UploadOptions::default())
-            .await
-            .unwrap();
+        let waiting = run_reclaim_finalize(
+            &db,
+            &cloud,
+            &uploader,
+            &job.id,
+            false,
+            &UploadOptions::default(),
+            pause.clone(),
+            stop.clone(),
+            None,
+        )
+        .await
+        .unwrap();
         assert_eq!(waiting.status, "await_trash_purge");
 
         // Now mark Trash empty and finalize
         cloud.trash_empty.store(true, Ordering::Relaxed);
-        let done = run_reclaim_finalize(&db, &cloud, &uploader, &job.id, false, &UploadOptions::default())
-            .await
-            .unwrap();
+        let done = run_reclaim_finalize(
+            &db,
+            &cloud,
+            &uploader,
+            &job.id,
+            false,
+            &UploadOptions::default(),
+            pause,
+            stop,
+            None,
+        )
+        .await
+        .unwrap();
         assert_eq!(done.status, "done");
         assert_eq!(done.completed_items, 1);
         assert_eq!(cloud.restored_albums.lock().unwrap().len(), 1);
         assert_eq!(cloud.restored_albums.lock().unwrap()[0].1, "alb1");
+        assert_eq!(cloud.restored_favorites.lock().unwrap().len(), 1);
+        assert_eq!(cloud.restored_archived.lock().unwrap().len(), 1);
+        assert_eq!(
+            cloud.restored_descriptions.lock().unwrap()[0].1,
+            "Summer trip"
+        );
+        assert_eq!(cloud.restored_timestamps.lock().unwrap()[0].1, 1_700_000_000);
+    }
+
+    #[tokio::test]
+    async fn test_reclaimer_respects_stop_flag() {
+        let db = Database::open_in_memory().unwrap();
+        db.upsert_account("op@gmail.com", Some(true), Some(true), true)
+            .unwrap();
+        db.upsert_media_items(
+            "op@gmail.com",
+            &[MediaItem {
+                media_key: "mk1".into(),
+                dedup_key: Some("dk1".into()),
+                timestamp: Some(1_700_000_000_000),
+                ..Default::default()
+            }],
+        )
+        .unwrap();
+        db.update_media_enrichment("mk1", Some("a.jpg"), Some(13), Some(true), Some(13), Some(true))
+            .unwrap();
+        let job = create_job_from_space_consuming(&db, "op@gmail.com", None).unwrap();
+        let tmp = tempfile::tempdir().unwrap();
+        let cloud = MockCloud {
+            trashed: Mutex::new(Vec::new()),
+            restored_albums: Mutex::new(Vec::new()),
+            restored_favorites: Mutex::new(Vec::new()),
+            restored_archived: Mutex::new(Vec::new()),
+            restored_descriptions: Mutex::new(Vec::new()),
+            restored_timestamps: Mutex::new(Vec::new()),
+            trash_empty: AtomicBool::new(false),
+        };
+        let pause = Arc::new(AtomicBool::new(false));
+        let stop = Arc::new(AtomicBool::new(true));
+        let res = run_reclaim_stage_to_trash(&db, &cloud, None, tmp.path(), &job.id, pause, stop, 7, None)
+            .await
+            .unwrap();
+        assert_eq!(res.status, "stopped");
+        assert!(cloud.trashed.lock().unwrap().is_empty());
     }
 }

@@ -78,7 +78,7 @@ export function AccountsPage({ accounts, onChanged }: AccountsPageProps) {
         <div>
           <h2 className="text-base font-semibold text-zinc-100">Google Accounts</h2>
           <p className="mt-0.5 text-xs text-zinc-400">
-            Sign in once to enable unlimited uploads and library sync.
+            Sign in once to enable zero-quota backup and library sync.
           </p>
         </div>
         <button

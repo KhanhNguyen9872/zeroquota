@@ -143,6 +143,10 @@ pub struct ReclaimItemRecord {
     pub timezone_offset_ms: i64,
     pub size_bytes: i64,
     pub album_keys: Vec<String>,
+    pub is_video: bool,
+    pub is_favorite: bool,
+    pub is_archived: bool,
+    pub description: String,
     pub local_path: Option<String>,
     pub local_sha1: Option<String>,
     pub state: String,
@@ -313,6 +317,10 @@ impl Database {
                 timezone_offset_ms INTEGER NOT NULL,
                 size_bytes INTEGER NOT NULL DEFAULT 0,
                 album_keys_json TEXT NOT NULL DEFAULT '[]',
+                is_video INTEGER NOT NULL DEFAULT 0,
+                is_favorite INTEGER NOT NULL DEFAULT 0,
+                is_archived INTEGER NOT NULL DEFAULT 0,
+                description TEXT NOT NULL DEFAULT '',
                 local_path TEXT,
                 local_sha1 TEXT,
                 state TEXT NOT NULL,
@@ -344,6 +352,15 @@ impl Database {
             );
             ",
         )?;
+        // Idempotent migrations for existing SQLite databases
+        for sql in [
+            "ALTER TABLE reclaim_items ADD COLUMN is_video INTEGER NOT NULL DEFAULT 0",
+            "ALTER TABLE reclaim_items ADD COLUMN is_favorite INTEGER NOT NULL DEFAULT 0",
+            "ALTER TABLE reclaim_items ADD COLUMN is_archived INTEGER NOT NULL DEFAULT 0",
+            "ALTER TABLE reclaim_items ADD COLUMN description TEXT NOT NULL DEFAULT ''",
+        ] {
+            let _ = conn.execute(sql, []);
+        }
         Ok(())
     }
 
@@ -850,6 +867,38 @@ impl Database {
         Ok(res.items)
     }
 
+    pub fn get_media_thumb(&self, media_key: &str) -> Result<Option<(String, String)>, DbError> {
+        let conn = self.conn.lock().unwrap();
+        let row = conn
+            .query_row(
+                "SELECT account_email, thumb_url FROM media_items WHERE media_key = ?1",
+                params![media_key],
+                |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
+            )
+            .optional()?;
+        Ok(row)
+    }
+
+    pub fn get_space_consuming_stats(&self, account_email: Option<&str>) -> Result<(i64, i64), DbError> {
+        let conn = self.conn.lock().unwrap();
+        let res = if let Some(email) = account_email.filter(|s| !s.trim().is_empty()) {
+            conn.query_row(
+                "SELECT COUNT(*), COALESCE(SUM(CASE WHEN space_taken > 0 THEN space_taken ELSE size_bytes END), 0)
+                 FROM media_items WHERE account_email = ?1 AND takes_up_space = 1",
+                params![email],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )?
+        } else {
+            conn.query_row(
+                "SELECT COUNT(*), COALESCE(SUM(CASE WHEN space_taken > 0 THEN space_taken ELSE size_bytes END), 0)
+                 FROM media_items WHERE takes_up_space = 1",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )?
+        };
+        Ok(res)
+    }
+
     pub fn list_keys_needing_enrichment(&self, account_email: &str, limit: i64) -> Result<Vec<String>, DbError> {
         let conn = self.conn.lock().unwrap();
         let mut stmt = conn.prepare(
@@ -886,62 +935,6 @@ impl Database {
             params![sha1_hex, account_email, media_key, filename, source_label, Self::now_ms()],
         )?;
         Ok(())
-    }
-
-    pub fn list_sha1_duplicates(&self) -> Result<Vec<(String, Vec<PhotoRecord>)>, DbError> {
-        let conn = self.conn.lock().unwrap();
-        let mut stmt = conn.prepare(
-            "SELECT sha1_hex FROM media_items
-             WHERE sha1_hex IS NOT NULL AND sha1_hex != ''
-             GROUP BY sha1_hex HAVING COUNT(*) > 1",
-        )?;
-        let hashes: Vec<String> = stmt
-            .query_map([], |r| r.get(0))?
-            .collect::<Result<Vec<_>, _>>()?;
-        drop(stmt);
-
-        let mut groups = Vec::new();
-        let mut item_stmt = conn.prepare(
-            "SELECT account_email, media_key, dedup_key, filename, thumb_url,
-                    res_width, res_height, timestamp_ms, timezone_offset_ms,
-                    creation_timestamp_ms, size_bytes, takes_up_space, space_taken,
-                    is_original_quality, is_archived, is_favorite, is_video,
-                    duration_ms, is_live_photo, is_owned, sha1_hex, dhash_hex
-             FROM media_items WHERE sha1_hex = ?1 ORDER BY timestamp_ms ASC",
-        )?;
-        for h in hashes {
-            let items = item_stmt
-                .query_map(params![&h], |r| {
-                    Ok(PhotoRecord {
-                        account_email: r.get(0)?,
-                        media_key: r.get(1)?,
-                        dedup_key: r.get(2)?,
-                        filename: r.get(3)?,
-                        thumb_url: r.get(4)?,
-                        res_width: r.get(5)?,
-                        res_height: r.get(6)?,
-                        timestamp_ms: r.get(7)?,
-                        timezone_offset_ms: r.get(8)?,
-                        creation_timestamp_ms: r.get(9)?,
-                        size_bytes: r.get(10)?,
-                        takes_up_space: r.get::<_, Option<i64>>(11)?.map(|v| v != 0),
-                        space_taken: r.get(12)?,
-                        is_original_quality: r.get::<_, Option<i64>>(13)?.map(|v| v != 0),
-                        is_archived: r.get::<_, i64>(14)? != 0,
-                        is_favorite: r.get::<_, i64>(15)? != 0,
-                        is_video: r.get::<_, i64>(16)? != 0,
-                        duration_ms: r.get(17)?,
-                        is_live_photo: r.get::<_, i64>(18)? != 0,
-                        is_owned: r.get::<_, i64>(19)? != 0,
-                        sha1_hex: r.get(20)?,
-                        dhash_hex: r.get(21)?,
-                        albums: Vec::new(),
-                    })
-                })?
-                .collect::<Result<Vec<_>, _>>()?;
-            groups.push((h, items));
-        }
-        Ok(groups)
     }
 
     // ---------------- Sync Folders ----------------
@@ -1066,8 +1059,9 @@ impl Database {
             let mut stmt = tx.prepare(
                 "INSERT INTO reclaim_items (
                     job_id, media_key, dedup_key, filename, timestamp_ms, timezone_offset_ms,
-                    size_bytes, album_keys_json, state, updated_at
-                ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,'pending',?9)",
+                    size_bytes, album_keys_json, is_video, is_favorite, is_archived, description,
+                    state, updated_at
+                ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,'','pending',?12)",
             )?;
             for item in items {
                 let albums_json = serde_json::to_string(&item.albums)?;
@@ -1080,6 +1074,9 @@ impl Database {
                     item.timezone_offset_ms,
                     if item.space_taken > 0 { item.space_taken } else { item.size_bytes },
                     albums_json,
+                    item.is_video as i64,
+                    item.is_favorite as i64,
+                    item.is_archived as i64,
                     now,
                 ])?;
             }
@@ -1164,7 +1161,8 @@ impl Database {
         let conn = self.conn.lock().unwrap();
         let mut stmt = conn.prepare(
             "SELECT id, job_id, media_key, dedup_key, filename, timestamp_ms, timezone_offset_ms,
-                    size_bytes, album_keys_json, local_path, local_sha1, state, new_media_key, error, updated_at
+                    size_bytes, album_keys_json, is_video, is_favorite, is_archived, description,
+                    local_path, local_sha1, state, new_media_key, error, updated_at
              FROM reclaim_items WHERE job_id = ?1 ORDER BY id ASC",
         )?;
         let rows = stmt.query_map(params![job_id], |r| {
@@ -1180,15 +1178,38 @@ impl Database {
                 timezone_offset_ms: r.get(6)?,
                 size_bytes: r.get(7)?,
                 album_keys,
-                local_path: r.get(9)?,
-                local_sha1: r.get(10)?,
-                state: r.get(11)?,
-                new_media_key: r.get(12)?,
-                error: r.get(13)?,
-                updated_at: r.get(14)?,
+                is_video: r.get::<_, i64>(9)? != 0,
+                is_favorite: r.get::<_, i64>(10)? != 0,
+                is_archived: r.get::<_, i64>(11)? != 0,
+                description: r.get::<_, Option<String>>(12)?.unwrap_or_default(),
+                local_path: r.get(13)?,
+                local_sha1: r.get(14)?,
+                state: r.get(15)?,
+                new_media_key: r.get(16)?,
+                error: r.get(17)?,
+                updated_at: r.get(18)?,
             })
         })?;
         Ok(rows.collect::<Result<Vec<_>, _>>()?)
+    }
+
+    pub fn update_reclaim_item_metadata(
+        &self,
+        item_id: i64,
+        album_keys: &[String],
+        description: Option<&str>,
+    ) -> Result<(), DbError> {
+        let conn = self.conn.lock().unwrap();
+        let albums_json = serde_json::to_string(album_keys)?;
+        conn.execute(
+            "UPDATE reclaim_items SET
+                album_keys_json = ?2,
+                description = COALESCE(?3, description),
+                updated_at = ?4
+             WHERE id = ?1",
+            params![item_id, albums_json, description, Self::now_ms()],
+        )?;
+        Ok(())
     }
 
     pub fn update_reclaim_item(

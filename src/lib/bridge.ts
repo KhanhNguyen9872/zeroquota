@@ -2,7 +2,6 @@ import type {
   AccountRecord,
   AlbumRecord,
   AppSettings,
-  DuplicateGroup,
   PhotoFilter,
   PhotoQueryResult,
   ReclaimItemRecord,
@@ -13,6 +12,7 @@ import type {
   TakeoutReport,
   TakeoutRunRecord,
   ToolsStatus,
+  UploadQueueSnapshot,
   UploadSummary,
 } from "./types";
 
@@ -115,7 +115,27 @@ export const bridge = {
     return apiFetch(`/api/photos?${qs.toString()}`);
   },
 
-  syncLibrary: (): Promise<{ items: number; albums: number; quota: StorageQuota }> =>
+  thumbProxyUrl: (mediaKey: string, width = 360, height = 360, crop = true): string => {
+    const encoded = encodeURIComponent(mediaKey);
+    const cropFlag = crop ? 1 : 0;
+    if (isTauri()) {
+      const isWin = typeof navigator !== "undefined" && navigator.userAgent.includes("Windows");
+      if (isWin) {
+        return `http://zqthumb.localhost/${encoded}?w=${width}&h=${height}&crop=${cropFlag}`;
+      }
+      return `zqthumb://localhost/${encoded}?w=${width}&h=${height}&crop=${cropFlag}`;
+    }
+    const token = getWebToken();
+    return `/api/thumb/${encoded}?w=${width}&h=${height}&crop=${cropFlag}${token ? `&token=${encodeURIComponent(token)}` : ""}`;
+  },
+
+  syncLibrary: (): Promise<{
+    items: number;
+    albums: number;
+    quota: StorageQuota;
+    spaceConsumingCount: number;
+    spaceConsumingBytes: number;
+  }> =>
     isTauri()
       ? tauriInvoke("sync_library")
       : apiFetch("/api/photos/sync", { method: "POST" }),
@@ -155,6 +175,37 @@ export const bridge = {
           body: JSON.stringify({ paths, album, dateFromFilename }),
         }),
 
+  enqueueUploads: (paths: string[], album?: string): Promise<UploadQueueSnapshot> =>
+    isTauri()
+      ? tauriInvoke("enqueue_uploads", { paths, album })
+      : apiFetch("/api/queue/enqueue", {
+          method: "POST",
+          body: JSON.stringify({ paths, album }),
+        }),
+
+  getUploadQueue: (): Promise<UploadQueueSnapshot> =>
+    isTauri() ? tauriInvoke("get_upload_queue") : apiFetch("/api/queue"),
+
+  pauseUploadQueue: (): Promise<UploadQueueSnapshot> =>
+    isTauri()
+      ? tauriInvoke("pause_upload_queue")
+      : apiFetch("/api/queue/pause", { method: "POST" }),
+
+  resumeUploadQueue: (): Promise<UploadQueueSnapshot> =>
+    isTauri()
+      ? tauriInvoke("resume_upload_queue")
+      : apiFetch("/api/queue/resume", { method: "POST" }),
+
+  stopUploadQueue: (): Promise<UploadQueueSnapshot> =>
+    isTauri()
+      ? tauriInvoke("stop_upload_queue")
+      : apiFetch("/api/queue/stop", { method: "POST" }),
+
+  clearUploadQueue: (): Promise<UploadQueueSnapshot> =>
+    isTauri()
+      ? tauriInvoke("clear_upload_queue")
+      : apiFetch("/api/queue/clear", { method: "POST" }),
+
   listReclaimJobs: (): Promise<ReclaimJobRecord[]> =>
     isTauri() ? tauriInvoke("list_reclaim_jobs") : apiFetch("/api/reclaimer/jobs"),
 
@@ -175,6 +226,11 @@ export const bridge = {
     isTauri()
       ? tauriInvoke("pause_reclaim")
       : apiFetch("/api/reclaimer/pause", { method: "POST" }),
+
+  stopReclaim: (): Promise<void> =>
+    isTauri()
+      ? tauriInvoke("stop_reclaim")
+      : apiFetch("/api/reclaimer/stop", { method: "POST" }),
 
   resumeReclaim: (jobId: string): Promise<void> =>
     isTauri()
@@ -210,7 +266,7 @@ export const bridge = {
       ? tauriInvoke("remove_sync_folder", { id })
       : apiFetch(`/api/sync/folders/remove?id=${encodeURIComponent(id)}`, { method: "DELETE" }),
 
-  scanSyncFolder: (id: string): Promise<{ uploaded: number; skipped: number; failed: number }> =>
+  scanSyncFolder: (id: string): Promise<UploadQueueSnapshot> =>
     isTauri()
       ? tauriInvoke("scan_sync_folder", { id })
       : apiFetch("/api/sync/scan", { method: "POST", body: JSON.stringify({ id }) }),
@@ -228,9 +284,6 @@ export const bridge = {
           method: "POST",
           body: JSON.stringify({ sourcePath, dryRun }),
         }),
-
-  findDuplicates: (): Promise<DuplicateGroup[]> =>
-    isTauri() ? tauriInvoke("find_duplicates") : apiFetch("/api/duplicates"),
 
   getSettings: (): Promise<AppSettings> =>
     isTauri() ? tauriInvoke("get_settings") : apiFetch("/api/settings"),
@@ -251,7 +304,9 @@ export const bridge = {
         listen("auth:progress", (e) => onEvent("auth:progress", e.payload)),
         listen("library:synced", (e) => onEvent("library:synced", e.payload)),
         listen("upload:done", (e) => onEvent("upload:done", e.payload)),
+        listen("queue:updated", (e) => onEvent("queue:updated", e.payload)),
         listen("reclaim:updated", (e) => onEvent("reclaim:updated", e.payload)),
+        listen("reclaim:progress", (e) => onEvent("reclaim:progress", e.payload)),
         listen("takeout:done", (e) => onEvent("takeout:done", e.payload)),
       ]);
       return () => unsubs.forEach((u) => u());

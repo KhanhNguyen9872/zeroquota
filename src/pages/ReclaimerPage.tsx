@@ -1,14 +1,55 @@
 import { useEffect, useState } from "react";
-import { CheckCircle2, ExternalLink, Pause, Play, Sparkles } from "lucide-react";
+import {
+  CheckCircle2,
+  ExternalLink,
+  Film,
+  Image as ImageIcon,
+  Loader2,
+  Pause,
+  Play,
+  Sparkles,
+  Square,
+} from "lucide-react";
 import { bridge } from "../lib/bridge";
 import { formatBytes, formatDate } from "../lib/format";
-import type { ReclaimItemRecord, ReclaimJobRecord } from "../lib/types";
+import type {
+  ReclaimItemRecord,
+  ReclaimJobRecord,
+  ReclaimProgressEvent,
+} from "../lib/types";
 
 interface ReclaimerPageProps {
   spaceConsumingCount: number;
   spaceConsumingBytes: number;
   refreshSignal: number;
   onChanged: () => void;
+}
+
+const STEPS = [
+  { id: "downloading", label: "Download Local" },
+  { id: "exif", label: "Fix Date/EXIF" },
+  { id: "trashing", label: "Move to Trash" },
+  { id: "await_trash_purge", label: "Empty Trash" },
+  { id: "reuploading", label: "Re-upload & Restore" },
+];
+
+function stepIndex(status: string, progressStep?: string): number {
+  const s = progressStep || status;
+  if (s === "downloading" || s === "running") return 0;
+  if (s === "exif" || s === "verified" || s === "exif_fixed") return 1;
+  if (s === "trashing") return 2;
+  if (s === "await_trash_purge") return 3;
+  if (s === "reuploading" || s === "restoring" || s === "restoring_albums") return 4;
+  if (s === "done" || s === "completed_with_errors") return 5;
+  return -1;
+}
+
+function itemStepFlags(state: string) {
+  const dl = !["pending", "downloading", "failed"].includes(state);
+  const exif = ["exif_fixed", "trashing", "await_trash_purge", "reuploading", "restoring", "done"].includes(state);
+  const trash = ["await_trash_purge", "reuploading", "restoring", "done"].includes(state);
+  const up = state === "done";
+  return { dl, exif, trash, up };
 }
 
 export function ReclaimerPage({
@@ -20,6 +61,7 @@ export function ReclaimerPage({
   const [jobs, setJobs] = useState<ReclaimJobRecord[]>([]);
   const [activeJobId, setActiveJobId] = useState<string | null>(null);
   const [items, setItems] = useState<ReclaimItemRecord[]>([]);
+  const [liveProgress, setLiveProgress] = useState<ReclaimProgressEvent | null>(null);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
 
@@ -38,11 +80,58 @@ export function ReclaimerPage({
     bridge.listReclaimItems(activeJobId).then(setItems).catch(() => {});
   }, [activeJobId, refreshSignal]);
 
+  useEffect(() => {
+    let cleanup: (() => void) | undefined;
+    bridge
+      .subscribeEvents((kind, payload) => {
+        if (kind === "reclaim:progress") {
+          const ev = payload as ReclaimProgressEvent;
+          setLiveProgress(ev);
+          if (ev.jobId === activeJobId) {
+            bridge.listReclaimItems(ev.jobId).then(setItems).catch(() => {});
+          }
+          if (["done", "paused", "stopped", "await_trash_purge", "failed"].includes(ev.status)) {
+            loadJobs();
+          }
+        } else if (kind === "reclaim:updated") {
+          loadJobs();
+          if (activeJobId) {
+            bridge.listReclaimItems(activeJobId).then(setItems).catch(() => {});
+          }
+        }
+      })
+      .then((fn) => {
+        cleanup = fn;
+      });
+    return () => {
+      if (cleanup) cleanup();
+    };
+  }, [activeJobId]);
+
   const activeJob = jobs.find((j) => j.id === activeJobId) || null;
+
+  // Auto-poll Trash every 5s when waiting for user to empty Trash
+  useEffect(() => {
+    if (!activeJob || activeJob.status !== "await_trash_purge") return;
+    const timer = setInterval(async () => {
+      try {
+        const updated = await bridge.finalizeReclaim(activeJob.id, false);
+        if (updated.status !== "await_trash_purge") {
+          await loadJobs();
+          setItems(await bridge.listReclaimItems(activeJob.id));
+          onChanged();
+        }
+      } catch {
+        // Ignore transient poll error
+      }
+    }, 5000);
+    return () => clearInterval(timer);
+  }, [activeJob?.id, activeJob?.status]);
 
   const start = async () => {
     setBusy(true);
     setError("");
+    setLiveProgress(null);
     try {
       const job = await bridge.startReclaim();
       setActiveJobId(job.id);
@@ -70,13 +159,21 @@ export function ReclaimerPage({
     }
   };
 
+  const currentProgress =
+    liveProgress && activeJob && liveProgress.jobId === activeJob.id ? liveProgress : null;
+  const activeIdx = activeJob ? stepIndex(activeJob.status, currentProgress?.step) : -1;
+  const overallPct =
+    activeJob && activeJob.totalItems > 0
+      ? Math.round((activeJob.completedItems / activeJob.totalItems) * 100)
+      : 0;
+
   return (
-    <div className="h-full overflow-auto p-6 space-y-6">
+    <div className="h-full overflow-auto p-6 space-y-5">
       <div className="flex flex-wrap items-center justify-between gap-4 rounded-2xl border border-zinc-800 bg-zinc-900/60 p-5">
         <div>
           <h2 className="text-lg font-semibold text-zinc-100">Quota Reclaimer</h2>
           <p className="mt-0.5 text-xs text-zinc-400">
-            Move storage-counting items to unlimited while keeping dates and albums.
+            Re-upload storage-counting items as zero-quota while keeping dates, albums, favorites, and descriptions.
           </p>
         </div>
 
@@ -144,22 +241,30 @@ export function ReclaimerPage({
                 <div>
                   <div className="text-sm font-semibold text-zinc-100">{activeJob.status}</div>
                   <div className="text-xs text-zinc-400">
-                    {activeJob.completedItems} done · {activeJob.failedItems} failed · {activeJob.totalItems} total
+                    {activeJob.completedItems} done · {activeJob.failedItems} failed · {activeJob.totalItems} total ({overallPct}%)
                   </div>
                 </div>
-                <div className="flex items-center gap-2">
-                  {activeJob.status === "running" && (
-                    <button
-                      onClick={() => bridge.pauseReclaim()}
-                      className="flex items-center gap-1.5 rounded-lg border border-zinc-700 bg-zinc-900 px-3 py-1.5 text-xs text-zinc-200 hover:bg-zinc-800 cursor-pointer"
-                    >
-                      <Pause className="h-3.5 w-3.5" /> Pause
-                    </button>
+                <div className="flex flex-wrap items-center gap-2">
+                  {(activeJob.status === "running" || activeJob.status === "reuploading") && (
+                    <>
+                      <button
+                        onClick={() => bridge.pauseReclaim()}
+                        className="flex items-center gap-1.5 rounded-lg border border-zinc-700 bg-zinc-900 px-3 py-1.5 text-xs text-zinc-200 hover:bg-zinc-800 cursor-pointer"
+                      >
+                        <Pause className="h-3.5 w-3.5" /> Pause
+                      </button>
+                      <button
+                        onClick={() => bridge.stopReclaim()}
+                        className="flex items-center gap-1.5 rounded-lg border border-rose-500/40 bg-rose-500/10 px-3 py-1.5 text-xs text-rose-200 hover:bg-rose-500/20 cursor-pointer"
+                      >
+                        <Square className="h-3.5 w-3.5" /> Stop
+                      </button>
+                    </>
                   )}
-                  {activeJob.status === "paused" && (
+                  {(activeJob.status === "paused" || activeJob.status === "stopped") && (
                     <button
                       onClick={() => bridge.resumeReclaim(activeJob.id)}
-                      className="flex items-center gap-1.5 rounded-lg bg-emerald-500 px-3 py-1.5 text-xs font-semibold text-zinc-950 cursor-pointer"
+                      className="flex items-center gap-1.5 rounded-lg bg-emerald-500 px-3 py-1.5 text-xs font-semibold text-zinc-950 hover:bg-emerald-400 cursor-pointer"
                     >
                       <Play className="h-3.5 w-3.5" /> Resume
                     </button>
@@ -179,10 +284,80 @@ export function ReclaimerPage({
                       >
                         <CheckCircle2 className="h-3.5 w-3.5" /> Continue
                       </button>
+                      <button
+                        onClick={() => finalize(activeJob.id, true)}
+                        disabled={busy}
+                        className="flex items-center gap-1.5 rounded-lg border border-zinc-700 bg-zinc-900 px-3 py-1.5 text-xs text-zinc-300 hover:bg-zinc-800 cursor-pointer"
+                      >
+                        Force Re-upload
+                      </button>
                     </>
                   )}
                 </div>
               </div>
+
+              {/* 5-step pipeline bar */}
+              <div className="grid grid-cols-5 gap-2">
+                {STEPS.map((st, idx) => {
+                  const done = activeIdx > idx || activeJob.status === "done";
+                  const current = activeIdx === idx && activeJob.status !== "done";
+                  return (
+                    <div
+                      key={st.id}
+                      className={`rounded-xl border px-2.5 py-2 text-[11px] ${
+                        done
+                          ? "border-emerald-500/40 bg-emerald-500/10 text-emerald-300"
+                          : current
+                          ? "border-sky-500/40 bg-sky-500/10 text-sky-200"
+                          : "border-zinc-800 bg-zinc-900/40 text-zinc-500"
+                      }`}
+                    >
+                      <div className="flex items-center gap-1.5 font-medium">
+                        {done ? (
+                          <CheckCircle2 className="h-3.5 w-3.5 shrink-0 text-emerald-400" />
+                        ) : current ? (
+                          <Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin text-sky-400" />
+                        ) : (
+                          <span className="h-2 w-2 rounded-full bg-zinc-600 shrink-0" />
+                        )}
+                        <span className="truncate">{st.label}</span>
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+
+              {currentProgress && currentProgress.filename && (
+                <div className="rounded-xl border border-zinc-800 bg-zinc-900/50 p-3 space-y-2">
+                  <div className="flex items-center justify-between text-xs">
+                    <span className="flex items-center gap-2 font-medium text-zinc-100 truncate">
+                      {currentProgress.isVideo ? (
+                        <Film className="h-3.5 w-3.5 text-sky-400 shrink-0" />
+                      ) : (
+                        <ImageIcon className="h-3.5 w-3.5 text-emerald-400 shrink-0" />
+                      )}
+                      <span className="truncate">{currentProgress.message}</span>
+                    </span>
+                    <span className="text-[11px] text-zinc-400 shrink-0 ml-2">
+                      {currentProgress.totalBytes
+                        ? `${formatBytes(currentProgress.downloadedBytes)} / ${formatBytes(currentProgress.totalBytes)}`
+                        : `${currentProgress.itemPercent}%`}
+                    </span>
+                  </div>
+                  <div className="h-1.5 w-full overflow-hidden rounded-full bg-zinc-800">
+                    <div
+                      className="h-full rounded-full bg-emerald-400 transition-all duration-200"
+                      style={{ width: `${currentProgress.itemPercent}%` }}
+                    />
+                  </div>
+                </div>
+              )}
+
+              {activeJob.status === "await_trash_purge" && (
+                <div className="rounded-xl border border-amber-500/30 bg-amber-500/10 p-3 text-xs text-amber-200">
+                  Cloud originals are in Trash. Click <strong>Empty Trash</strong> to finish deleting them — ZeroQuota auto-checks every 5s and resumes re-upload automatically.
+                </div>
+              )}
 
               <div className="max-h-96 overflow-auto rounded-xl border border-zinc-800">
                 <table className="w-full text-left text-xs">
@@ -190,24 +365,49 @@ export function ReclaimerPage({
                     <tr>
                       <th className="px-3 py-2">File</th>
                       <th className="px-3 py-2">Size</th>
+                      <th className="px-3 py-2">Steps</th>
                       <th className="px-3 py-2">Status</th>
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-zinc-800/80">
-                    {items.map((it) => (
-                      <tr key={it.id} className="hover:bg-zinc-900/40">
-                        <td className="px-3 py-2 text-zinc-200 truncate max-w-[260px]">
-                          {it.filename || it.mediaKey}
-                        </td>
-                        <td className="px-3 py-2 text-zinc-400">{formatBytes(it.sizeBytes)}</td>
-                        <td className="px-3 py-2">
-                          <span className="rounded-md bg-zinc-800 px-2 py-0.5 text-[10px] font-medium text-zinc-200">
-                            {it.state}
-                          </span>
-                          {it.error && <div className="mt-1 text-[10px] text-rose-400">{it.error}</div>}
-                        </td>
-                      </tr>
-                    ))}
+                    {items.map((it) => {
+                      const f = itemStepFlags(it.state);
+                      return (
+                        <tr key={it.id} className="hover:bg-zinc-900/40">
+                          <td className="px-3 py-2 text-zinc-200 max-w-[230px]">
+                            <div className="flex items-center gap-1.5 truncate">
+                              {it.isVideo ? (
+                                <Film className="h-3.5 w-3.5 text-sky-400 shrink-0" />
+                              ) : (
+                                <ImageIcon className="h-3.5 w-3.5 text-zinc-500 shrink-0" />
+                              )}
+                              <span className="truncate">{it.filename || it.mediaKey}</span>
+                            </div>
+                          </td>
+                          <td className="px-3 py-2 text-zinc-400">{formatBytes(it.sizeBytes)}</td>
+                          <td className="px-3 py-2 text-[10px] whitespace-nowrap space-x-1.5">
+                            <span className={f.dl ? "text-emerald-400" : "text-zinc-600"}>DL{f.dl ? " ✓" : ""}</span>
+                            <span className={f.exif ? "text-emerald-400" : "text-zinc-600"}>EXIF{f.exif ? " ✓" : ""}</span>
+                            <span className={f.trash ? "text-emerald-400" : "text-zinc-600"}>Trash{f.trash ? " ✓" : ""}</span>
+                            <span className={f.up ? "text-emerald-400" : "text-zinc-600"}>Up{f.up ? " ✓" : ""}</span>
+                          </td>
+                          <td className="px-3 py-2">
+                            <span
+                              className={`rounded-md px-2 py-0.5 text-[10px] font-medium ${
+                                it.state === "done"
+                                  ? "bg-emerald-500/20 text-emerald-300"
+                                  : it.state === "failed"
+                                  ? "bg-rose-500/20 text-rose-300"
+                                  : "bg-zinc-800 text-zinc-200"
+                              }`}
+                            >
+                              {it.state}
+                            </span>
+                            {it.error && <div className="mt-1 text-[10px] text-rose-400">{it.error}</div>}
+                          </td>
+                        </tr>
+                      );
+                    })}
                   </tbody>
                 </table>
               </div>

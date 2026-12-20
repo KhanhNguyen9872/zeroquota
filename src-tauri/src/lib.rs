@@ -6,25 +6,32 @@ use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use tauri::{
     menu::{Menu, MenuItem},
-    tray::TrayIconBuilder,
-    AppHandle, Emitter, Manager, State,
+    tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent},
+    AppHandle, Emitter, Manager, State, WindowEvent,
 };
 use zq_core::config::AppSettings;
 use zq_core::db::{
     AccountRecord, AlbumRecord, PhotoFilter, PhotoQueryResult, ReclaimItemRecord, ReclaimJobRecord,
     SyncFolderRecord, SyncHistoryRecord, TakeoutRunRecord,
 };
-use zq_core::dedup::{find_duplicates_in_db, DuplicateGroup};
 use zq_core::keyring_store::StoredWebSession;
-use zq_core::reclaimer::{self, LiveReclaimCloudClient};
+use zq_core::reclaimer::{self, LiveReclaimCloudClient, ReclaimProgressCallback};
 use zq_core::rpc::{client::sync_library_to_db, GooglePhotosRpcClient};
-use zq_core::sync_engine::scan_folder_now;
+use zq_core::sync_engine::UploadQueueSnapshot;
 use zq_core::takeout::{run_smart_takeout_import, TakeoutReport};
-use zq_core::uploader::{UploadOptions, UploadSummary};
+use zq_core::uploader::UploadSummary;
 use zq_core::web;
 use zq_core::AppState;
 
 type CmdResult<T> = Result<T, String>;
+
+fn restore_main_window(app: &AppHandle) {
+    if let Some(w) = app.get_webview_window("main") {
+        let _ = w.unminimize();
+        let _ = w.show();
+        let _ = w.set_focus();
+    }
+}
 
 #[tauri::command]
 async fn open_mobile_login(
@@ -48,7 +55,6 @@ fn list_accounts(state: State<'_, Arc<AppState>>) -> CmdResult<Vec<AccountRecord
 
 #[tauri::command]
 async fn add_account_manual(
-    app: AppHandle,
     state: State<'_, Arc<AppState>>,
     oauth_token: Option<String>,
     web_cookies: Option<String>,
@@ -93,10 +99,8 @@ async fn add_account_manual(
     if email.is_empty() {
         return Err("Provide oauth_token or web cookies".into());
     }
-    if has_mobile == Some(true) && has_web.is_none() {
-        if state.link_web_session_from_mobile(&email).await.is_ok() {
-            has_web = Some(true);
-        }
+    if has_mobile == Some(true) && has_web.is_none() && state.link_web_session_from_mobile(&email).await.is_ok() {
+        has_web = Some(true);
     }
     state
         .db
@@ -107,7 +111,7 @@ async fn add_account_manual(
         "hasMobileAuth": has_mobile.unwrap_or(false),
         "hasWebSession": has_web.unwrap_or(false),
     });
-    let _ = app.emit("auth:complete", payload.clone());
+    state.emit("auth:complete", payload.clone());
     Ok(payload)
 }
 
@@ -157,14 +161,24 @@ fn query_photos(state: State<'_, Arc<AppState>>, mut filter: PhotoFilter) -> Cmd
 }
 
 #[tauri::command]
-async fn sync_library(app: AppHandle, state: State<'_, Arc<AppState>>) -> CmdResult<serde_json::Value> {
+async fn sync_library(state: State<'_, Arc<AppState>>) -> CmdResult<serde_json::Value> {
     let email = state.active_email()?;
     let rpc = state.rpc_client_for(&email)?;
     let (items, albums, quota) = sync_library_to_db(&state.db, &rpc, &email, 40)
         .await
         .map_err(|e| e.to_string())?;
-    let payload = json!({ "items": items, "albums": albums, "quota": quota });
-    let _ = app.emit("library:synced", payload.clone());
+    let (space_count, space_bytes) = state
+        .db
+        .get_space_consuming_stats(Some(&email))
+        .unwrap_or((0, 0));
+    let payload = json!({
+        "items": items,
+        "albums": albums,
+        "quota": quota,
+        "spaceConsumingCount": space_count,
+        "spaceConsumingBytes": space_bytes,
+    });
+    state.emit("library:synced", payload.clone());
     Ok(payload)
 }
 
@@ -227,33 +241,59 @@ fn list_albums(state: State<'_, Arc<AppState>>) -> CmdResult<Vec<AlbumRecord>> {
 
 #[tauri::command]
 async fn upload_paths(
-    app: AppHandle,
     state: State<'_, Arc<AppState>>,
     paths: Vec<String>,
     album: Option<String>,
     date_from_filename: Option<bool>,
 ) -> CmdResult<UploadSummary> {
     let settings = state.settings();
-    let opts = UploadOptions {
-        account: state.active_email().ok(),
-        proxy: (!settings.proxy_url.trim().is_empty()).then_some(settings.proxy_url),
-        use_quota: settings.use_quota,
-        saver: settings.storage_saver,
-        recursive: true,
-        threads: settings.upload_threads,
-        force: false,
-        delete_from_host: false,
-        date_from_filename: date_from_filename.unwrap_or(true),
-        album,
-    };
+    let mut opts = settings.to_upload_options(state.active_email().ok(), album);
+    if let Some(dff) = date_from_filename {
+        opts.date_from_filename = dff;
+    }
     let pb: Vec<PathBuf> = paths.into_iter().map(PathBuf::from).collect();
     let summary = state
         .uploader
         .upload_paths(&pb, &opts)
         .await
         .map_err(|e| e.to_string())?;
-    let _ = app.emit("upload:done", &summary);
+    state.emit("upload:done", serde_json::to_value(&summary).unwrap_or(json!({})));
     Ok(summary)
+}
+
+#[tauri::command]
+fn enqueue_uploads(
+    state: State<'_, Arc<AppState>>,
+    paths: Vec<String>,
+    album: Option<String>,
+) -> CmdResult<UploadQueueSnapshot> {
+    let pb: Vec<PathBuf> = paths.into_iter().map(PathBuf::from).collect();
+    Ok(state.inner().enqueue_upload_paths(pb, album, "manual", None))
+}
+
+#[tauri::command]
+fn get_upload_queue(state: State<'_, Arc<AppState>>) -> CmdResult<UploadQueueSnapshot> {
+    Ok(state.queue_snapshot())
+}
+
+#[tauri::command]
+fn pause_upload_queue(state: State<'_, Arc<AppState>>) -> CmdResult<UploadQueueSnapshot> {
+    Ok(state.pause_queue())
+}
+
+#[tauri::command]
+fn resume_upload_queue(state: State<'_, Arc<AppState>>) -> CmdResult<UploadQueueSnapshot> {
+    Ok(state.inner().resume_queue())
+}
+
+#[tauri::command]
+fn stop_upload_queue(state: State<'_, Arc<AppState>>) -> CmdResult<UploadQueueSnapshot> {
+    Ok(state.stop_queue())
+}
+
+#[tauri::command]
+fn clear_upload_queue(state: State<'_, Arc<AppState>>) -> CmdResult<UploadQueueSnapshot> {
+    Ok(state.clear_queue())
 }
 
 #[tauri::command]
@@ -268,7 +308,6 @@ fn list_reclaim_items(state: State<'_, Arc<AppState>>, job_id: String) -> CmdRes
 
 #[tauri::command]
 async fn start_reclaim(
-    app: AppHandle,
     state: State<'_, Arc<AppState>>,
     media_keys: Option<Vec<String>>,
 ) -> CmdResult<ReclaimJobRecord> {
@@ -277,12 +316,17 @@ async fn start_reclaim(
     let job = reclaimer::create_job_from_space_consuming(&state.db, &email, media_keys.as_deref())
         .map_err(|e| e.to_string())?;
     state.reclaim_pause.store(false, Ordering::Relaxed);
+    state.reclaim_stop.store(false, Ordering::Relaxed);
     let st = state.inner().clone();
     let jid = job.id.clone();
     tokio::spawn(async move {
         let cloud = LiveReclaimCloudClient::new(rpc);
         let et = st.exiftool_path();
         let tz = st.settings().default_timezone_offset_hours;
+        let st_cb = st.clone();
+        let cb: ReclaimProgressCallback = Arc::new(move |ev| {
+            st_cb.emit("reclaim:progress", serde_json::to_value(&ev).unwrap_or(json!({})));
+        });
         let _ = reclaimer::run_reclaim_stage_to_trash(
             &st.db,
             &cloud,
@@ -290,10 +334,12 @@ async fn start_reclaim(
             &st.paths.reclaim_staging_dir,
             &jid,
             st.reclaim_pause.clone(),
+            st.reclaim_stop.clone(),
             tz,
+            Some(cb),
         )
         .await;
-        let _ = app.emit("reclaim:updated", json!({ "jobId": jid }));
+        st.emit("reclaim:updated", json!({ "jobId": jid }));
     });
     Ok(job)
 }
@@ -304,15 +350,26 @@ fn pause_reclaim(state: State<'_, Arc<AppState>>) {
 }
 
 #[tauri::command]
-async fn resume_reclaim(app: AppHandle, state: State<'_, Arc<AppState>>, job_id: String) -> CmdResult<()> {
+fn stop_reclaim(state: State<'_, Arc<AppState>>) {
+    state.reclaim_stop.store(true, Ordering::Relaxed);
+    state.reclaim_pause.store(false, Ordering::Relaxed);
+}
+
+#[tauri::command]
+async fn resume_reclaim(state: State<'_, Arc<AppState>>, job_id: String) -> CmdResult<()> {
     let email = state.active_email()?;
     let rpc = state.rpc_client_for(&email)?;
     state.reclaim_pause.store(false, Ordering::Relaxed);
+    state.reclaim_stop.store(false, Ordering::Relaxed);
     let st = state.inner().clone();
     tokio::spawn(async move {
         let cloud = LiveReclaimCloudClient::new(rpc);
         let et = st.exiftool_path();
         let tz = st.settings().default_timezone_offset_hours;
+        let st_cb = st.clone();
+        let cb: ReclaimProgressCallback = Arc::new(move |ev| {
+            st_cb.emit("reclaim:progress", serde_json::to_value(&ev).unwrap_or(json!({})));
+        });
         let _ = reclaimer::run_reclaim_stage_to_trash(
             &st.db,
             &cloud,
@@ -320,10 +377,12 @@ async fn resume_reclaim(app: AppHandle, state: State<'_, Arc<AppState>>, job_id:
             &st.paths.reclaim_staging_dir,
             &job_id,
             st.reclaim_pause.clone(),
+            st.reclaim_stop.clone(),
             tz,
+            Some(cb),
         )
         .await;
-        let _ = app.emit("reclaim:updated", json!({ "jobId": job_id }));
+        st.emit("reclaim:updated", json!({ "jobId": job_id }));
     });
     Ok(())
 }
@@ -336,30 +395,34 @@ async fn finalize_reclaim(
 ) -> CmdResult<ReclaimJobRecord> {
     let email = state.active_email()?;
     let rpc = state.rpc_client_for(&email)?;
+    state.reclaim_pause.store(false, Ordering::Relaxed);
+    state.reclaim_stop.store(false, Ordering::Relaxed);
     let cloud = LiveReclaimCloudClient::new(rpc);
     let settings = state.settings();
-    let opts = UploadOptions {
-        account: Some(email),
-        proxy: (!settings.proxy_url.trim().is_empty()).then_some(settings.proxy_url),
-        use_quota: false,
-        saver: false,
-        recursive: false,
-        threads: settings.upload_threads,
-        force: false,
-        delete_from_host: false,
-        date_from_filename: true,
-        album: None,
-    };
-    reclaimer::run_reclaim_finalize(
+    let mut opts = settings.to_upload_options(Some(email), None);
+    opts.use_quota = false;
+    opts.saver = false;
+    opts.recursive = false;
+    opts.delete_from_host = false;
+    let st_cb = state.inner().clone();
+    let cb: ReclaimProgressCallback = Arc::new(move |ev| {
+        st_cb.emit("reclaim:progress", serde_json::to_value(&ev).unwrap_or(json!({})));
+    });
+    let res = reclaimer::run_reclaim_finalize(
         &state.db,
         &cloud,
         state.uploader.as_ref(),
         &job_id,
         skip_trash_check.unwrap_or(false),
         &opts,
+        state.reclaim_pause.clone(),
+        state.reclaim_stop.clone(),
+        Some(cb),
     )
     .await
-    .map_err(|e| e.to_string())
+    .map_err(|e| e.to_string())?;
+    state.emit("reclaim:updated", json!({ "jobId": job_id }));
+    Ok(res)
 }
 
 #[tauri::command]
@@ -401,14 +464,25 @@ async fn remove_sync_folder(state: State<'_, Arc<AppState>>, id: String) -> CmdR
 }
 
 #[tauri::command]
-async fn scan_sync_folder(state: State<'_, Arc<AppState>>, id: String) -> CmdResult<serde_json::Value> {
+async fn scan_sync_folder(state: State<'_, Arc<AppState>>, id: String) -> CmdResult<UploadQueueSnapshot> {
     let folders = state.db.list_sync_folders().map_err(|e| e.to_string())?;
     let folder = folders
         .into_iter()
         .find(|f| f.id == id)
         .ok_or_else(|| "Folder not found".to_string())?;
-    let (up, sk, fa) = scan_folder_now(&state.db, state.uploader.as_ref(), &folder, &state.sync_tx).await;
-    Ok(json!({ "uploaded": up, "skipped": sk, "failed": fa }))
+    let album = if folder.create_album {
+        std::path::Path::new(&folder.folder_path)
+            .file_name()
+            .map(|n| n.to_string_lossy().to_string())
+    } else {
+        None
+    };
+    Ok(state.inner().enqueue_upload_paths(
+        vec![PathBuf::from(folder.folder_path)],
+        album,
+        "autosync",
+        Some(folder.id),
+    ))
 }
 
 #[tauri::command]
@@ -423,25 +497,16 @@ fn list_takeout_runs(state: State<'_, Arc<AppState>>) -> CmdResult<Vec<TakeoutRu
 
 #[tauri::command]
 async fn import_takeout(
-    app: AppHandle,
     state: State<'_, Arc<AppState>>,
     source_path: String,
     dry_run: Option<bool>,
 ) -> CmdResult<TakeoutReport> {
     let email = state.active_email()?;
     let settings = state.settings();
-    let opts = UploadOptions {
-        account: Some(email.clone()),
-        proxy: (!settings.proxy_url.trim().is_empty()).then_some(settings.proxy_url),
-        use_quota: settings.use_quota,
-        saver: settings.storage_saver,
-        recursive: true,
-        threads: settings.upload_threads,
-        force: false,
-        delete_from_host: false,
-        date_from_filename: true,
-        album: None,
-    };
+    let mut opts = settings.to_upload_options(Some(email.clone()), None);
+    opts.recursive = true;
+    opts.delete_from_host = false;
+    opts.date_from_filename = true;
     let et = state.exiftool_path();
     let rep = run_smart_takeout_import(
         &state.db,
@@ -456,13 +521,8 @@ async fn import_takeout(
     )
     .await
     .map_err(|e| e.to_string())?;
-    let _ = app.emit("takeout:done", &rep);
+    state.emit("takeout:done", serde_json::to_value(&rep).unwrap_or(json!({})));
     Ok(rep)
-}
-
-#[tauri::command]
-fn find_duplicates(state: State<'_, Arc<AppState>>) -> CmdResult<Vec<DuplicateGroup>> {
-    find_duplicates_in_db(&state.db, 5).map_err(|e| e.to_string())
 }
 
 #[tauri::command]
@@ -502,6 +562,17 @@ fn tools_status(state: State<'_, Arc<AppState>>) -> CmdResult<serde_json::Value>
     }))
 }
 
+fn parse_query_param(query: &str, name: &str) -> Option<String> {
+    query.split('&').find_map(|pair| {
+        let (k, v) = pair.split_once('=')?;
+        if k == name {
+            Some(v.to_string())
+        } else {
+            None
+        }
+    })
+}
+
 pub fn run() {
     let _ = tracing_subscriber::fmt()
         .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
@@ -509,29 +580,96 @@ pub fn run() {
 
     let state = AppState::init_default().expect("failed initializing ZeroQuota AppState");
     let boot_state = state.clone();
+    let thumb_state = state.clone();
 
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_shell::init())
+        .register_asynchronous_uri_scheme_protocol("zqthumb", move |_ctx, request, responder| {
+            let st = thumb_state.clone();
+            let raw_key = request.uri().path().trim_start_matches('/').to_string();
+            let query = request.uri().query().unwrap_or("").to_string();
+            let w = parse_query_param(&query, "w")
+                .and_then(|s| s.parse::<u32>().ok())
+                .unwrap_or(360);
+            let h = parse_query_param(&query, "h")
+                .and_then(|s| s.parse::<u32>().ok())
+                .unwrap_or(360);
+            let crop = parse_query_param(&query, "crop")
+                .map(|s| s != "0")
+                .unwrap_or(true);
+
+            tauri::async_runtime::spawn(async move {
+                let response = match st.fetch_or_cache_thumb(&raw_key, w, h, crop).await {
+                    Ok((bytes, mime)) => http::Response::builder()
+                        .status(200)
+                        .header("Content-Type", mime)
+                        .header("Cache-Control", "public, max-age=86400")
+                        .header("Access-Control-Allow-Origin", "*")
+                        .body(bytes)
+                        .unwrap(),
+                    Err(_) => http::Response::builder()
+                        .status(404)
+                        .body(Vec::new())
+                        .unwrap(),
+                };
+                responder.respond(response);
+            });
+        })
         .manage(state)
+        .on_window_event(|window, event| {
+            if window.label() == "main" {
+                if let WindowEvent::CloseRequested { api, .. } = event {
+                    // Stay alive in background system tray; quit only via tray menu -> Quit ZeroQuota
+                    api.prevent_close();
+                    let _ = window.hide();
+                }
+            }
+        })
         .setup(move |app| {
-            let show_i = MenuItem::with_id(app, "show", "Show ZeroQuota", true, None::<&str>)?;
-            let quit_i = MenuItem::with_id(app, "quit", "Quit", true, None::<&str>)?;
+            let show_i = MenuItem::with_id(app, "show", "Open ZeroQuota", true, None::<&str>)?;
+            let quit_i = MenuItem::with_id(app, "quit", "Quit ZeroQuota", true, None::<&str>)?;
             let menu = Menu::with_items(app, &[&show_i, &quit_i])?;
-            let _tray = TrayIconBuilder::new()
+            let _tray = TrayIconBuilder::with_id("main-tray")
                 .icon(app.default_window_icon().unwrap().clone())
+                .tooltip("ZeroQuota — Running in background")
                 .menu(&menu)
+                .show_menu_on_left_click(false)
                 .on_menu_event(|app, ev| match ev.id().as_ref() {
-                    "show" => {
-                        if let Some(w) = app.get_webview_window("main") {
-                            let _ = w.show();
-                            let _ = w.set_focus();
-                        }
-                    }
+                    "show" => restore_main_window(app),
                     "quit" => app.exit(0),
                     _ => {}
                 })
+                .on_tray_icon_event(|tray, event| {
+                    if let TrayIconEvent::Click {
+                        button: MouseButton::Left,
+                        button_state: MouseButtonState::Up,
+                        ..
+                    }
+                    | TrayIconEvent::DoubleClick {
+                        button: MouseButton::Left,
+                        ..
+                    } = event
+                    {
+                        restore_main_window(tray.app_handle());
+                    }
+                })
                 .build(app)?;
+
+            // Forward AppState events to Tauri frontend
+            let app_handle = app.handle().clone();
+            let mut ev_rx = boot_state.events_tx.subscribe();
+            tauri::async_runtime::spawn(async move {
+                loop {
+                    match ev_rx.recv().await {
+                        Ok(ev) => {
+                            let _ = app_handle.emit(&ev.kind, &ev.payload);
+                        }
+                        Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                        Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                    }
+                }
+            });
 
             let settings = boot_state.settings();
             let st_sync = boot_state.clone();
@@ -564,10 +702,17 @@ pub fn run() {
             add_to_album,
             list_albums,
             upload_paths,
+            enqueue_uploads,
+            get_upload_queue,
+            pause_upload_queue,
+            resume_upload_queue,
+            stop_upload_queue,
+            clear_upload_queue,
             list_reclaim_jobs,
             list_reclaim_items,
             start_reclaim,
             pause_reclaim,
+            stop_reclaim,
             resume_reclaim,
             finalize_reclaim,
             list_sync_folders,
@@ -578,7 +723,6 @@ pub fn run() {
             list_sync_history,
             list_takeout_runs,
             import_takeout,
-            find_duplicates,
             get_settings,
             save_settings,
             tools_status,

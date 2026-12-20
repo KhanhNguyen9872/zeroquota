@@ -105,6 +105,10 @@ export interface ReclaimItemRecord {
   timezoneOffsetMs: number;
   sizeBytes: number;
   albumKeys: string[];
+  isVideo: boolean;
+  isFavorite: boolean;
+  isArchived: boolean;
+  description: string;
   localPath: string | null;
   localSha1: string | null;
   state: string;
@@ -168,10 +172,45 @@ export interface TakeoutReport {
   stagingDir: string;
 }
 
-export interface DuplicateGroup {
-  kind: string;
-  signature: string;
-  items: PhotoRecord[];
+export interface ReclaimProgressEvent {
+  jobId: string;
+  status: string;
+  itemId: number | null;
+  filename: string | null;
+  isVideo: boolean;
+  step: string;
+  itemPercent: number;
+  downloadedBytes: number;
+  totalBytes: number | null;
+  completed: number;
+  failed: number;
+  total: number;
+  message: string;
+}
+
+export interface UploadQueueItem {
+  id: string;
+  path: string;
+  filename: string;
+  isVideo: boolean;
+  sizeBytes: number;
+  source: string;
+  album: string | null;
+  folderId: string | null;
+  status: string;
+  progressPct: number;
+  error: string | null;
+  updatedAt: number;
+}
+
+export interface UploadQueueSnapshot {
+  status: string;
+  total: number;
+  completed: number;
+  skipped: number;
+  failed: number;
+  currentId: string | null;
+  items: UploadQueueItem[];
 }
 
 export interface AppSettings {
@@ -180,6 +219,14 @@ export interface AppSettings {
   exiftoolPath: string;
   useQuota: boolean;
   storageSaver: boolean;
+  recursiveUpload: boolean;
+  forceUpload: boolean;
+  pairLivePhotos: boolean;
+  skipIncompleteLivePhotos: boolean;
+  updateExistingToLivePhotos: boolean;
+  disableUnsupportedFilter: boolean;
+  dateFromFilename: boolean;
+  deleteFromHost: boolean;
   defaultTimezoneOffsetHours: number;
   webEnabled: boolean;
   webHost: string;
@@ -202,6 +249,5 @@ export type PageId =
   | "reclaimer"
   | "sync"
   | "takeout"
-  | "duplicates"
   | "accounts"
   | "settings";

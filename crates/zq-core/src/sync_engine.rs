@@ -9,12 +9,63 @@ use walkdir::WalkDir;
 
 use crate::db::{Database, SyncFolderRecord};
 use crate::dedup::sha1_file_hex;
-use crate::uploader::{UploadEngine, UploadOptions};
+use crate::uploader::UploadEngine;
 
 const MEDIA_EXTS: &[&str] = &[
     "jpg", "jpeg", "png", "webp", "gif", "heic", "heif", "avif", "dng", "mp4", "mov", "mkv",
     "webm", "avi", "m4v", "3gp",
 ];
+
+const VIDEO_EXTS: &[&str] = &["mp4", "mov", "mkv", "webm", "avi", "m4v", "3gp"];
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UploadQueueItem {
+    pub id: String,
+    pub path: String,
+    pub filename: String,
+    pub is_video: bool,
+    pub size_bytes: u64,
+    pub source: String,
+    pub album: Option<String>,
+    pub folder_id: Option<String>,
+    pub status: String,
+    pub progress_pct: u8,
+    pub error: Option<String>,
+    pub updated_at: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UploadQueueSnapshot {
+    pub status: String,
+    pub total: usize,
+    pub completed: usize,
+    pub skipped: usize,
+    pub failed: usize,
+    pub current_id: Option<String>,
+    pub items: Vec<UploadQueueItem>,
+}
+
+impl Default for UploadQueueSnapshot {
+    fn default() -> Self {
+        Self {
+            status: "idle".to_string(),
+            total: 0,
+            completed: 0,
+            skipped: 0,
+            failed: 0,
+            current_id: None,
+            items: Vec::new(),
+        }
+    }
+}
+
+pub fn is_video_path(path: &Path) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| VIDEO_EXTS.contains(&e.to_lowercase().as_str()))
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -250,18 +301,10 @@ async fn process_single_sync_file(
     } else {
         None
     };
-    let opts = UploadOptions {
-        account: Some(folder.account_email.clone()),
-        proxy: (!settings.proxy_url.is_empty()).then_some(settings.proxy_url.clone()),
-        use_quota: settings.use_quota,
-        saver: settings.storage_saver,
-        recursive: false,
-        threads: 1,
-        force: false,
-        delete_from_host: folder.delete_after_upload,
-        date_from_filename: true,
-        album,
-    };
+    let mut opts = settings.to_upload_options(Some(folder.account_email.clone()), album);
+    opts.recursive = false;
+    opts.threads = 1;
+    opts.delete_from_host = folder.delete_after_upload;
 
     let summary = uploader
         .upload_paths(&[path.to_path_buf()], &opts)

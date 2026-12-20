@@ -69,8 +69,20 @@ fn host_target_triple() -> String {
         } else {
             "x86_64-apple-darwin".to_string()
         }
+    } else if cfg!(target_arch = "aarch64") {
+        "aarch64-unknown-linux-gnu".to_string()
     } else {
         "x86_64-unknown-linux-gnu".to_string()
+    }
+}
+
+fn target_to_go_env(triple: &str) -> (&'static str, &'static str, &'static str) {
+    if triple.contains("windows") {
+        ("windows", if triple.contains("aarch64") { "arm64" } else { "amd64" }, ".exe")
+    } else if triple.contains("darwin") || triple.contains("apple") {
+        ("darwin", if triple.contains("aarch64") { "arm64" } else { "amd64" }, "")
+    } else {
+        ("linux", if triple.contains("aarch64") { "arm64" } else { "amd64" }, "")
     }
 }
 
@@ -232,22 +244,25 @@ fn cmd_fetch(root: &Path, force: bool) -> Result<(), String> {
     Ok(())
 }
 
-fn sidecar_path(root: &Path) -> PathBuf {
-    let triple = host_target_triple();
-    let ext = if cfg!(windows) { ".exe" } else { "" };
+fn sidecar_path(root: &Path, triple: &str) -> PathBuf {
+    let (_, _, ext) = target_to_go_env(triple);
     root.join("src-tauri")
         .join("binaries")
         .join(format!("gotohp-cli-{triple}{ext}"))
 }
 
-fn cmd_build_sidecar(root: &Path) -> Result<(), String> {
+fn cmd_build_sidecar(root: &Path, target_override: Option<&str>) -> Result<(), String> {
     let gotohp_dir = root.join(".vendor").join("gotohp");
     if !gotohp_dir.join("go.mod").is_file() {
         println!("[xtask] .vendor/gotohp missing, fetching first...");
         cmd_fetch(root, false)?;
     }
 
-    let out = sidecar_path(root);
+    let host_triple = host_target_triple();
+    let triple = target_override.unwrap_or(&host_triple);
+    let (goos, goarch, _) = target_to_go_env(triple);
+    let is_cross = triple != host_triple;
+    let out = sidecar_path(root, triple);
     if let Some(parent) = out.parent() {
         fs::create_dir_all(parent)
             .map_err(|e| format!("failed creating {}: {e}", parent.display()))?;
@@ -256,6 +271,8 @@ fn cmd_build_sidecar(root: &Path) -> Result<(), String> {
     run_cmd(
         Command::new("go")
             .current_dir(&gotohp_dir)
+            .env("GOOS", goos)
+            .env("GOARCH", goarch)
             .args([
                 "build",
                 "-tags",
@@ -267,24 +284,28 @@ fn cmd_build_sidecar(root: &Path) -> Result<(), String> {
                 out.to_str().ok_or("non-utf8 sidecar path")?,
                 ".",
             ]),
-        &format!("go build gotohp-cli -> {}", out.display()),
+        &format!("go build gotohp-cli ({goos}/{goarch}) -> {}", out.display()),
     )?;
 
-    let ver_out = Command::new(&out)
-        .arg("version")
-        .output()
-        .map_err(|e| format!("failed running built sidecar: {e}"))?;
-    if !ver_out.status.success() {
-        return Err(format!(
-            "sidecar version check failed: {}",
-            String::from_utf8_lossy(&ver_out.stderr)
-        ));
+    if !is_cross {
+        let ver_out = Command::new(&out)
+            .arg("version")
+            .output()
+            .map_err(|e| format!("failed running built sidecar: {e}"))?;
+        if !ver_out.status.success() {
+            return Err(format!(
+                "sidecar version check failed: {}",
+                String::from_utf8_lossy(&ver_out.stderr)
+            ));
+        }
+        println!(
+            "[xtask] Sidecar OK: {} ({})",
+            out.display(),
+            String::from_utf8_lossy(&ver_out.stdout).trim()
+        );
+    } else {
+        println!("[xtask] Cross-compiled sidecar OK: {}", out.display());
     }
-    println!(
-        "[xtask] Sidecar OK: {} ({})",
-        out.display(),
-        String::from_utf8_lossy(&ver_out.stdout).trim()
-    );
     Ok(())
 }
 
@@ -298,7 +319,7 @@ fn pnpm_cmd() -> Command {
 
 fn cmd_build(root: &Path, bundle: bool) -> Result<(), String> {
     cmd_fetch(root, false)?;
-    cmd_build_sidecar(root)?;
+    cmd_build_sidecar(root, None)?;
     run_cmd(
         pnpm_cmd().current_dir(root).args(["run", "build"]),
         "pnpm run build",
@@ -315,7 +336,8 @@ fn cmd_build(root: &Path, bundle: bool) -> Result<(), String> {
                 .args(["build", "--release", "-p", "zeroquota", "--features", "custom-protocol"]),
             "cargo build --release -p zeroquota --features custom-protocol",
         )?;
-        let src_sidecar = sidecar_path(root);
+        let triple = host_target_triple();
+        let src_sidecar = sidecar_path(root, &triple);
         let sidecar_name = if cfg!(windows) { "gotohp-cli.exe" } else { "gotohp-cli" };
         let dst_sidecar = root.join("target").join("release").join(sidecar_name);
         if src_sidecar.is_file() {
@@ -332,12 +354,18 @@ fn print_help() {
         "ZeroQuota build orchestrator (xtask)
 
 Usage:
-  cargo xtask check-tools       Verify required local toolchain & ExifTool
-  cargo xtask fetch [--force]   Shallow-clone pinned upstreams from upstream.lock.json into .vendor/
-  cargo xtask build-sidecar     Compile gotohp-cli sidecar into src-tauri/binaries/
-  cargo xtask build [--bundle]  Fetch, build sidecar, build frontend, build release binary (or Tauri installer with --bundle)
-  cargo xtask help              Show this message"
+  cargo xtask check-tools                 Verify required local toolchain & ExifTool
+  cargo xtask fetch [--force]             Shallow-clone pinned upstreams from upstream.lock.json into .vendor/
+  cargo xtask build-sidecar [--target T]  Compile gotohp-cli sidecar into src-tauri/binaries/
+  cargo xtask build [--bundle]            Fetch, build sidecar, build frontend, build release binary (or Tauri installer with --bundle)
+  cargo xtask help                        Show this message"
     );
+}
+
+fn parse_target_arg(args: &[String]) -> Option<&str> {
+    args.windows(2)
+        .find(|w| w[0] == "--target")
+        .map(|w| w[1].as_str())
 }
 
 fn main() -> ExitCode {
@@ -348,7 +376,7 @@ fn main() -> ExitCode {
     let res = match sub {
         "check-tools" => cmd_check_tools(&root),
         "fetch" => cmd_fetch(&root, args.iter().any(|a| a == "--force")),
-        "build-sidecar" => cmd_build_sidecar(&root),
+        "build-sidecar" => cmd_build_sidecar(&root, parse_target_arg(&args)),
         "build" => cmd_build(&root, args.iter().any(|a| a == "--bundle")),
         "help" | "-h" | "--help" => {
             print_help();

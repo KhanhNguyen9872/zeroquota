@@ -354,6 +354,11 @@ impl GooglePhotosRpcClient {
         Ok(())
     }
 
+    pub async fn set_item_description(&self, dedup_key: &str, description: &str) -> Result<(), RpcError> {
+        self.call_rpc("AQNOFd", json!([null, description, dedup_key])).await?;
+        Ok(())
+    }
+
     pub async fn get_remote_matches_by_hash(&self, hashes_b64: &[String]) -> Result<Vec<RemoteMatch>, RpcError> {
         let val = self
             .call_rpc("swbisb", json!([hashes_b64, null, 3, 0]))
@@ -362,6 +367,18 @@ impl GooglePhotosRpcClient {
     }
 
     pub async fn download_original(&self, url: &str, dest_path: &Path) -> Result<u64, RpcError> {
+        self.download_original_with_progress(url, dest_path, |_, _| {}).await
+    }
+
+    pub async fn download_original_with_progress<F>(
+        &self,
+        url: &str,
+        dest_path: &Path,
+        mut on_progress: F,
+    ) -> Result<u64, RpcError>
+    where
+        F: FnMut(u64, Option<u64>) + Send,
+    {
         if let Some(parent) = dest_path.parent() {
             std::fs::create_dir_all(parent)?;
         }
@@ -374,15 +391,24 @@ impl GooglePhotosRpcClient {
             .await?
             .error_for_status()?;
 
+        let total = resp.content_length();
+        on_progress(0, total);
+
         let mut file = tokio::fs::File::create(dest_path).await?;
         let mut stream = resp.bytes_stream();
         let mut written = 0u64;
+        let mut last_emit = 0u64;
         while let Some(chunk) = stream.next().await {
             let bytes = chunk?;
             file.write_all(&bytes).await?;
             written += bytes.len() as u64;
+            if written.saturating_sub(last_emit) >= 262_144 {
+                last_emit = written;
+                on_progress(written, total);
+            }
         }
         file.flush().await?;
+        on_progress(written, total.or(Some(written)));
         Ok(written)
     }
 }
@@ -444,7 +470,7 @@ pub async fn sync_library_to_db(
     let mut enriched = 0usize;
     loop {
         let pending = db.list_keys_needing_enrichment(account_email, 100)?;
-        if pending.is_empty() || enriched >= 5000 {
+        if pending.is_empty() || enriched >= 25_000 {
             break;
         }
         let info_list = rpc.get_batch_media_info(&pending).await?;

@@ -1,7 +1,7 @@
 use axum::{
     extract::{
         ws::{Message, WebSocket, WebSocketUpgrade},
-        Query, Request, State,
+        Path as AxumPath, Query, Request, State,
     },
     http::{header, StatusCode},
     middleware::{self, Next},
@@ -20,16 +20,13 @@ use tower_http::services::{ServeDir, ServeFile};
 
 use crate::config::AppSettings;
 use crate::db::{PhotoFilter, SyncFolderRecord};
-use crate::dedup::find_duplicates_in_db;
 use crate::keyring_store::StoredWebSession;
 use crate::reclaimer::{
-    self, LiveReclaimCloudClient,
+    self, LiveReclaimCloudClient, ReclaimProgressCallback,
 };
 use crate::rpc::{client::sync_library_to_db, GooglePhotosRpcClient};
 use crate::state::AppState;
-use crate::sync_engine::scan_folder_now;
 use crate::takeout::run_smart_takeout_import;
-use crate::uploader::UploadOptions;
 
 #[derive(Debug, Serialize)]
 struct ApiError {
@@ -81,12 +78,20 @@ pub fn build_router(state: Arc<AppState>, dist_dir: Option<PathBuf>) -> Router {
         .route("/photos/trash", post(api_trash_photos))
         .route("/photos/timestamp", post(api_set_timestamp))
         .route("/photos/album", post(api_add_to_album))
+        .route("/thumb/{media_key}", get(api_thumb))
         .route("/albums", get(api_list_albums))
         .route("/upload", post(api_upload_paths))
+        .route("/queue", get(api_get_queue))
+        .route("/queue/enqueue", post(api_enqueue_queue))
+        .route("/queue/pause", post(api_pause_queue))
+        .route("/queue/resume", post(api_resume_queue))
+        .route("/queue/stop", post(api_stop_queue))
+        .route("/queue/clear", post(api_clear_queue))
         .route("/reclaimer/jobs", get(api_list_reclaim_jobs))
         .route("/reclaimer/start", post(api_reclaim_start))
         .route("/reclaimer/pause", post(api_reclaim_pause))
         .route("/reclaimer/resume", post(api_reclaim_resume))
+        .route("/reclaimer/stop", post(api_reclaim_stop))
         .route("/reclaimer/finalize", post(api_reclaim_finalize))
         .route("/reclaimer/items", get(api_list_reclaim_items))
         .route("/sync/folders", get(api_list_sync_folders).post(api_add_sync_folder))
@@ -96,7 +101,6 @@ pub fn build_router(state: Arc<AppState>, dist_dir: Option<PathBuf>) -> Router {
         .route("/sync/history", get(api_sync_history))
         .route("/takeout/runs", get(api_takeout_runs))
         .route("/takeout/import", post(api_takeout_import))
-        .route("/duplicates", get(api_duplicates))
         .route("/settings", get(api_get_settings).post(api_save_settings))
         .route("/tools/status", get(api_tools_status))
         .route("/ws", get(api_ws));
@@ -300,10 +304,50 @@ async fn api_sync_library(State(state): State<Arc<AppState>>) -> impl IntoRespon
     };
     match sync_library_to_db(&state.db, &rpc, &email, 40).await {
         Ok((items, albums, quota)) => {
-            state.emit("library:synced", json!({ "items": items, "albums": albums }));
-            Json(json!({ "items": items, "albums": albums, "quota": quota })).into_response()
+            let (space_count, space_bytes) = state
+                .db
+                .get_space_consuming_stats(Some(&email))
+                .unwrap_or((0, 0));
+            let payload = json!({
+                "items": items,
+                "albums": albums,
+                "quota": quota,
+                "spaceConsumingCount": space_count,
+                "spaceConsumingBytes": space_bytes,
+            });
+            state.emit("library:synced", payload.clone());
+            Json(payload).into_response()
         }
         Err(e) => internal_err(e.to_string()).into_response(),
+    }
+}
+
+#[derive(Deserialize)]
+struct ThumbQuery {
+    w: Option<u32>,
+    h: Option<u32>,
+    crop: Option<u8>,
+}
+
+async fn api_thumb(
+    State(state): State<Arc<AppState>>,
+    AxumPath(media_key): AxumPath<String>,
+    Query(q): Query<ThumbQuery>,
+) -> Response {
+    let w = q.w.unwrap_or(360);
+    let h = q.h.unwrap_or(360);
+    let crop = q.crop.unwrap_or(1) != 0;
+    match state.fetch_or_cache_thumb(&media_key, w, h, crop).await {
+        Ok((bytes, mime)) => (
+            StatusCode::OK,
+            [
+                (header::CONTENT_TYPE, mime),
+                (header::CACHE_CONTROL, "public, max-age=86400".to_string()),
+            ],
+            bytes,
+        )
+            .into_response(),
+        Err(_) => StatusCode::NOT_FOUND.into_response(),
     }
 }
 
@@ -421,18 +465,10 @@ async fn api_upload_paths(
     Json(req): Json<UploadReq>,
 ) -> impl IntoResponse {
     let settings = state.settings();
-    let opts = UploadOptions {
-        account: state.active_email().ok(),
-        proxy: (!settings.proxy_url.trim().is_empty()).then_some(settings.proxy_url),
-        use_quota: settings.use_quota,
-        saver: settings.storage_saver,
-        recursive: true,
-        threads: settings.upload_threads,
-        force: false,
-        delete_from_host: false,
-        date_from_filename: req.date_from_filename.unwrap_or(true),
-        album: req.album,
-    };
+    let mut opts = settings.to_upload_options(state.active_email().ok(), req.album);
+    if let Some(dff) = req.date_from_filename {
+        opts.date_from_filename = dff;
+    }
     let paths: Vec<PathBuf> = req.paths.into_iter().map(PathBuf::from).collect();
     match state.uploader.upload_paths(&paths, &opts).await {
         Ok(summary) => {
@@ -441,6 +477,41 @@ async fn api_upload_paths(
         }
         Err(e) => internal_err(e.to_string()).into_response(),
     }
+}
+
+async fn api_get_queue(State(state): State<Arc<AppState>>) -> impl IntoResponse {
+    Json(state.queue_snapshot())
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct EnqueueReq {
+    paths: Vec<String>,
+    album: Option<String>,
+}
+
+async fn api_enqueue_queue(
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<EnqueueReq>,
+) -> impl IntoResponse {
+    let paths: Vec<PathBuf> = req.paths.into_iter().map(PathBuf::from).collect();
+    Json(state.enqueue_upload_paths(paths, req.album, "manual", None))
+}
+
+async fn api_pause_queue(State(state): State<Arc<AppState>>) -> impl IntoResponse {
+    Json(state.pause_queue())
+}
+
+async fn api_resume_queue(State(state): State<Arc<AppState>>) -> impl IntoResponse {
+    Json(state.resume_queue())
+}
+
+async fn api_stop_queue(State(state): State<Arc<AppState>>) -> impl IntoResponse {
+    Json(state.stop_queue())
+}
+
+async fn api_clear_queue(State(state): State<Arc<AppState>>) -> impl IntoResponse {
+    Json(state.clear_queue())
 }
 
 async fn api_list_reclaim_jobs(State(state): State<Arc<AppState>>) -> impl IntoResponse {
@@ -480,12 +551,17 @@ async fn api_reclaim_start(
         Err(e) => return internal_err(e.to_string()).into_response(),
     };
     state.reclaim_pause.store(false, Ordering::Relaxed);
+    state.reclaim_stop.store(false, Ordering::Relaxed);
     let st = state.clone();
     let jid = job.id.clone();
     tokio::spawn(async move {
         let cloud = LiveReclaimCloudClient::new(rpc);
         let et = st.exiftool_path();
         let tz = st.settings().default_timezone_offset_hours;
+        let st_cb = st.clone();
+        let cb: ReclaimProgressCallback = Arc::new(move |ev| {
+            st_cb.emit("reclaim:progress", serde_json::to_value(&ev).unwrap_or(json!({})));
+        });
         let res = reclaimer::run_reclaim_stage_to_trash(
             &st.db,
             &cloud,
@@ -493,7 +569,9 @@ async fn api_reclaim_start(
             &st.paths.reclaim_staging_dir,
             &jid,
             st.reclaim_pause.clone(),
+            st.reclaim_stop.clone(),
             tz,
+            Some(cb),
         )
         .await;
         st.emit("reclaim:updated", json!({ "jobId": jid, "ok": res.is_ok() }));
@@ -503,6 +581,12 @@ async fn api_reclaim_start(
 
 async fn api_reclaim_pause(State(state): State<Arc<AppState>>) -> impl IntoResponse {
     state.reclaim_pause.store(true, Ordering::Relaxed);
+    Json(json!({ "ok": true }))
+}
+
+async fn api_reclaim_stop(State(state): State<Arc<AppState>>) -> impl IntoResponse {
+    state.reclaim_stop.store(true, Ordering::Relaxed);
+    state.reclaim_pause.store(false, Ordering::Relaxed);
     Json(json!({ "ok": true }))
 }
 
@@ -519,12 +603,17 @@ async fn api_reclaim_resume(
         Err(e) => return bad_req(e).into_response(),
     };
     state.reclaim_pause.store(false, Ordering::Relaxed);
+    state.reclaim_stop.store(false, Ordering::Relaxed);
     let st = state.clone();
     let jid = req.job_id.clone();
     tokio::spawn(async move {
         let cloud = LiveReclaimCloudClient::new(rpc);
         let et = st.exiftool_path();
         let tz = st.settings().default_timezone_offset_hours;
+        let st_cb = st.clone();
+        let cb: ReclaimProgressCallback = Arc::new(move |ev| {
+            st_cb.emit("reclaim:progress", serde_json::to_value(&ev).unwrap_or(json!({})));
+        });
         let _ = reclaimer::run_reclaim_stage_to_trash(
             &st.db,
             &cloud,
@@ -532,7 +621,9 @@ async fn api_reclaim_resume(
             &st.paths.reclaim_staging_dir,
             &jid,
             st.reclaim_pause.clone(),
+            st.reclaim_stop.clone(),
             tz,
+            Some(cb),
         )
         .await;
         st.emit("reclaim:updated", json!({ "jobId": jid }));
@@ -552,20 +643,19 @@ async fn api_reclaim_finalize(
         Ok(r) => r,
         Err(e) => return bad_req(e).into_response(),
     };
+    state.reclaim_pause.store(false, Ordering::Relaxed);
+    state.reclaim_stop.store(false, Ordering::Relaxed);
     let cloud = LiveReclaimCloudClient::new(rpc);
     let settings = state.settings();
-    let opts = UploadOptions {
-        account: Some(email),
-        proxy: (!settings.proxy_url.trim().is_empty()).then_some(settings.proxy_url),
-        use_quota: false,
-        saver: false,
-        recursive: false,
-        threads: settings.upload_threads,
-        force: false,
-        delete_from_host: false,
-        date_from_filename: true,
-        album: None,
-    };
+    let mut opts = settings.to_upload_options(Some(email), None);
+    opts.use_quota = false;
+    opts.saver = false;
+    opts.recursive = false;
+    opts.delete_from_host = false;
+    let st_cb = state.clone();
+    let cb: ReclaimProgressCallback = Arc::new(move |ev| {
+        st_cb.emit("reclaim:progress", serde_json::to_value(&ev).unwrap_or(json!({})));
+    });
     match reclaimer::run_reclaim_finalize(
         &state.db,
         &cloud,
@@ -573,10 +663,16 @@ async fn api_reclaim_finalize(
         &req.job_id,
         req.skip_trash_check.unwrap_or(false),
         &opts,
+        state.reclaim_pause.clone(),
+        state.reclaim_stop.clone(),
+        Some(cb),
     )
     .await
     {
-        Ok(job) => Json(job).into_response(),
+        Ok(job) => {
+            state.emit("reclaim:updated", json!({ "jobId": req.job_id }));
+            Json(job).into_response()
+        }
         Err(e) => internal_err(e.to_string()).into_response(),
     }
 }
@@ -658,8 +754,20 @@ async fn api_scan_sync_folder(
     let Some(folder) = folders.into_iter().find(|f| f.id == q.id) else {
         return bad_req("Sync folder not found").into_response();
     };
-    let (up, sk, fa) = scan_folder_now(&state.db, state.uploader.as_ref(), &folder, &state.sync_tx).await;
-    Json(json!({ "uploaded": up, "skipped": sk, "failed": fa })).into_response()
+    let album = if folder.create_album {
+        std::path::Path::new(&folder.folder_path)
+            .file_name()
+            .map(|n| n.to_string_lossy().to_string())
+    } else {
+        None
+    };
+    let snap = state.enqueue_upload_paths(
+        vec![PathBuf::from(folder.folder_path)],
+        album,
+        "autosync",
+        Some(folder.id),
+    );
+    Json(snap).into_response()
 }
 
 async fn api_sync_history(State(state): State<Arc<AppState>>) -> impl IntoResponse {
@@ -692,18 +800,10 @@ async fn api_takeout_import(
         Err(e) => return bad_req(e).into_response(),
     };
     let settings = state.settings();
-    let opts = UploadOptions {
-        account: Some(email.clone()),
-        proxy: (!settings.proxy_url.trim().is_empty()).then_some(settings.proxy_url),
-        use_quota: settings.use_quota,
-        saver: settings.storage_saver,
-        recursive: true,
-        threads: settings.upload_threads,
-        force: false,
-        delete_from_host: false,
-        date_from_filename: true,
-        album: None,
-    };
+    let mut opts = settings.to_upload_options(Some(email.clone()), None);
+    opts.recursive = true;
+    opts.delete_from_host = false;
+    opts.date_from_filename = true;
     let et = state.exiftool_path();
     match run_smart_takeout_import(
         &state.db,
@@ -722,13 +822,6 @@ async fn api_takeout_import(
             state.emit("takeout:done", serde_json::to_value(&rep).unwrap_or(json!({})));
             Json(rep).into_response()
         }
-        Err(e) => internal_err(e.to_string()).into_response(),
-    }
-}
-
-async fn api_duplicates(State(state): State<Arc<AppState>>) -> impl IntoResponse {
-    match find_duplicates_in_db(&state.db, 5) {
-        Ok(groups) => Json(groups).into_response(),
         Err(e) => internal_err(e.to_string()).into_response(),
     }
 }
