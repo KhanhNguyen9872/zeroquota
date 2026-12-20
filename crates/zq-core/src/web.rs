@@ -216,6 +216,11 @@ async fn api_add_account_manual(
     if email.is_empty() {
         return bad_req("Provide oauthToken or webCookies to sign in").into_response();
     }
+    if has_mobile == Some(true) && has_web.is_none() {
+        if state.link_web_session_from_mobile(&email).await.is_ok() {
+            has_web = Some(true);
+        }
+    }
     let _ = state.db.upsert_account(&email, has_mobile, has_web, true);
     state.emit("auth:complete", json!({ "email": email }));
     Json(json!({ "email": email, "hasMobileAuth": has_mobile.unwrap_or(false), "hasWebSession": has_web.unwrap_or(false) })).into_response()

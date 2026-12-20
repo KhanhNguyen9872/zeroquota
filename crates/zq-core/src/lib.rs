@@ -10,6 +10,7 @@ pub mod sync_engine;
 pub mod takeout;
 pub mod uploader;
 pub mod web;
+pub mod weblogin;
 
 pub use config::{AppPaths, AppSettings};
 pub use db::Database;

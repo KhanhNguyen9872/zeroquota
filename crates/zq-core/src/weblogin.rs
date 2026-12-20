@@ -1,0 +1,214 @@
+//! Bridges an Android master token (`aas_et/...`) stored in `gotohp.config` into a full
+//! authenticated `photos.google.com` web session using Google's `weblogin` → `MergeSession` flow.
+
+use reqwest::cookie::{CookieStore, Jar};
+use reqwest::header::{CONTENT_TYPE, USER_AGENT};
+use std::collections::BTreeMap;
+use std::path::Path;
+use std::sync::Arc;
+use std::time::Duration;
+
+use crate::keyring_store::StoredWebSession;
+use crate::rpc::client::{parse_wiz_global_data, RpcError};
+
+const ANDROID_AUTH_ENDPOINT: &str = "https://android.clients.google.com/auth";
+const GMS_SIG: &str = "38918a453d07199354f8b19af05ec6562ced5788";
+const WEBLOGIN_SERVICE: &str = "weblogin:continue=https%3A%2F%2Fphotos.google.com%2F";
+const CHROME_UA: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
+
+/// Extracts `(email, master_token, android_id)` from `gotohp.config` for the requested email
+/// (case-insensitive). If `email` is empty, returns the first valid credential found.
+pub fn parse_gotohp_credential_for_email(
+    config_path: &Path,
+    email: &str,
+) -> Result<(String, String, String), String> {
+    let text = std::fs::read_to_string(config_path)
+        .map_err(|e| format!("failed reading {}: {e}", config_path.display()))?;
+    let target = email.trim().to_lowercase();
+    let mut first_valid: Option<(String, String, String)> = None;
+
+    for raw_line in text.lines() {
+        let mut line = raw_line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        if let Some(rest) = line.strip_prefix('-') {
+            line = rest.trim();
+        }
+        line = line.trim_matches(|c| c == '"' || c == '\'');
+        if !line.contains("Email=") || !line.contains("Token=") || !line.contains("androidId=") {
+            continue;
+        }
+
+        let mut em = String::new();
+        let mut tok = String::new();
+        let mut aid = String::new();
+        for (k, v) in url::form_urlencoded::parse(line.as_bytes()) {
+            match k.to_lowercase().as_str() {
+                "email" => em = v.into_owned(),
+                "token" => tok = v.into_owned(),
+                "androidid" => aid = v.into_owned(),
+                _ => {}
+            }
+        }
+        if em.is_empty() || tok.is_empty() || aid.is_empty() {
+            continue;
+        }
+        if target.is_empty() || em.to_lowercase() == target {
+            return Ok((em, tok, aid));
+        }
+        if first_valid.is_none() {
+            first_valid = Some((em, tok, aid));
+        }
+    }
+
+    first_valid.ok_or_else(|| format!("no mobile credential found for '{email}' in gotohp.config"))
+}
+
+/// Exchanges an Android master token (`aas_et/...`) for a live `photos.google.com` web session
+/// (`cookie_header` + bootstrapped `WIZ_global_data`).
+pub async fn mint_photos_web_session(
+    email: &str,
+    master_token: &str,
+    android_id: &str,
+    proxy_url: Option<&str>,
+) -> Result<StoredWebSession, RpcError> {
+    let jar = Arc::new(Jar::default());
+    let mut builder = reqwest::Client::builder()
+        .timeout(Duration::from_secs(30))
+        .cookie_provider(jar.clone())
+        .redirect(reqwest::redirect::Policy::limited(10));
+    if let Some(p) = proxy_url {
+        if !p.trim().is_empty() {
+            builder = builder.proxy(reqwest::Proxy::all(p.trim())?);
+        }
+    }
+    let http = builder.build()?;
+
+    let form = url::form_urlencoded::Serializer::new(String::new())
+        .append_pair("accountType", "HOSTED_OR_GOOGLE")
+        .append_pair("Email", email)
+        .append_pair("has_permission", "1")
+        .append_pair("Token", master_token)
+        .append_pair("service", WEBLOGIN_SERVICE)
+        .append_pair("source", "android")
+        .append_pair("androidId", android_id)
+        .append_pair("app", "com.google.android.gms")
+        .append_pair("client_sig", GMS_SIG)
+        .append_pair("callerPkg", "com.google.android.gms")
+        .append_pair("callerSig", GMS_SIG)
+        .append_pair("device_country", "us")
+        .append_pair("operatorCountry", "us")
+        .append_pair("lang", "en")
+        .append_pair("sdk_version", "28")
+        .append_pair("google_play_services_version", "240913000")
+        .finish();
+
+    let auth_body = http
+        .post(ANDROID_AUTH_ENDPOINT)
+        .header(CONTENT_TYPE, "application/x-www-form-urlencoded")
+        .header(USER_AGENT, "GoogleAuth/1.4")
+        .body(form)
+        .send()
+        .await?
+        .error_for_status()?
+        .text()
+        .await?;
+
+    let mut merge_url = String::new();
+    let mut auth_err = String::new();
+    for line in auth_body.lines() {
+        if let Some((k, v)) = line.split_once('=') {
+            match k.trim() {
+                "Auth" => merge_url = v.trim().to_string(),
+                "Error" => auth_err = v.trim().to_string(),
+                _ => {}
+            }
+        }
+    }
+    if merge_url.is_empty() || !merge_url.starts_with("https://") {
+        return Err(RpcError::Bootstrap(if auth_err.is_empty() {
+            "weblogin did not return a MergeSession URL".into()
+        } else {
+            format!("weblogin failed: {auth_err}")
+        }));
+    }
+
+    let html = http
+        .get(&merge_url)
+        .header(USER_AGENT, CHROME_UA)
+        .send()
+        .await?
+        .error_for_status()?
+        .text()
+        .await?;
+
+    let wiz = parse_wiz_global_data(&html)?;
+
+    // Collect merged cookies across google.com and photos.google.com (photos wins on conflict)
+    let mut merged: BTreeMap<String, String> = BTreeMap::new();
+    for u in ["https://www.google.com/", "https://photos.google.com/"] {
+        if let Ok(parsed_url) = reqwest::Url::parse(u) {
+            if let Some(hdr) = jar.cookies(&parsed_url) {
+                if let Ok(s) = hdr.to_str() {
+                    for pair in s.split(';') {
+                        if let Some((k, v)) = pair.trim().split_once('=') {
+                            merged.insert(k.trim().to_string(), v.trim().to_string());
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let cookie_header = merged
+        .iter()
+        .map(|(k, v)| format!("{k}={v}"))
+        .collect::<Vec<_>>()
+        .join("; ");
+
+    if cookie_header.is_empty() {
+        return Err(RpcError::Bootstrap("MergeSession returned empty cookie jar".into()));
+    }
+
+    Ok(StoredWebSession { cookie_header, wiz })
+}
+
+pub async fn mint_web_session_from_gotohp_config(
+    config_path: &Path,
+    email: &str,
+    proxy_url: Option<&str>,
+) -> Result<StoredWebSession, String> {
+    let (em, tok, aid) = parse_gotohp_credential_for_email(config_path, email)?;
+    mint_photos_web_session(&em, &tok, &aid, proxy_url)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_parse_gotohp_credential_for_email() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = dir.path().join("gotohp.config");
+        let content = r#"
+account:
+  credentials:
+    - "Email=alice%40gmail.com&Token=aas_et%2FAK_SECRET_1&androidId=1111222233334444&app=com.google.android.apps.photos"
+    - 'androidId=aaaabbbbccccdddd&Email=bob%40gmail.com&Token=aas_et%2FAK_SECRET_2&source=android'
+  selected: bob@gmail.com
+"#;
+        std::fs::write(&cfg, content).unwrap();
+
+        let (em, tok, aid) = parse_gotohp_credential_for_email(&cfg, "BOB@gmail.com").unwrap();
+        assert_eq!(em, "bob@gmail.com");
+        assert_eq!(tok, "aas_et/AK_SECRET_2");
+        assert_eq!(aid, "aaaabbbbccccdddd");
+
+        let (em2, tok2, aid2) = parse_gotohp_credential_for_email(&cfg, "alice@gmail.com").unwrap();
+        assert_eq!(em2, "alice@gmail.com");
+        assert_eq!(tok2, "aas_et/AK_SECRET_1");
+        assert_eq!(aid2, "1111222233334444");
+    }
+}

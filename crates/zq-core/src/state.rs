@@ -142,4 +142,45 @@ impl AppState {
         }
         (Some(p.clone()), ver)
     }
+
+    /// Silently mints and stores a `photos.google.com` web session from the account's
+    /// Android master token in `gotohp.config` via `weblogin` → `MergeSession`.
+    pub async fn link_web_session_from_mobile(
+        &self,
+        email: &str,
+    ) -> Result<crate::rpc::types::StorageQuota, String> {
+        let settings = self.settings();
+        let proxy = (!settings.proxy_url.trim().is_empty()).then_some(settings.proxy_url.as_str());
+        let stored = crate::weblogin::mint_web_session_from_gotohp_config(
+            &self.paths.gotohp_config_path,
+            email,
+            proxy,
+        )
+        .await?;
+        let final_email = if !email.trim().is_empty() {
+            email.trim().to_string()
+        } else {
+            stored.wiz.account.clone()
+        };
+        if final_email.is_empty() {
+            return Err("Could not determine account email from web session".into());
+        }
+        self.secrets
+            .save_web_session(&final_email, &stored)
+            .map_err(|e| e.to_string())?;
+        self.db
+            .upsert_account(&final_email, Some(true), Some(true), true)
+            .map_err(|e| e.to_string())?;
+
+        let client = GooglePhotosRpcClient::new(stored.cookie_header, stored.wiz, proxy)
+            .map_err(|e| e.to_string())?;
+        let quota = client.get_storage_quota().await.unwrap_or_default();
+        let _ = self.db.update_account_quota(
+            &final_email,
+            quota.total_used,
+            quota.total_available,
+            quota.used_by_gphotos,
+        );
+        Ok(quota)
+    }
 }

@@ -11,15 +11,32 @@ const SERVICE_LOGIN_PHOTOS_URL: &str =
     "https://accounts.google.com/ServiceLogin?service=lh2&continue=https%3A%2F%2Fphotos.google.com%2F";
 const PHOTOS_TRASH_URL: &str = "https://photos.google.com/trash";
 
-/// Opens a mini embedded WebView window pointed at Google's mobile sign-in flow.
-/// On Windows, reads WebView2 cookies to auto-capture `oauth_token` (persisting the mobile
-/// account immediately), then continues through ServiceLogin into `photos.google.com` to
-/// harvest and verify the web session before closing the window automatically.
+/// Opens Google sign-in once in a compact mini-window.
+/// - When `web_only` is true ("Link Library"), tries silent `weblogin` → `MergeSession` minting
+///   from the saved mobile master token first so zero popup window is needed.
+/// - When `web_only` is false ("Sign in with Google"), captures `oauth_token` from
+///   `EmbeddedSetup`, **closes the popup immediately**, exchanges the mobile credential, and
+///   mints the `photos.google.com` web session automatically via `MergeSession`.
 pub async fn open_mobile_login_window(
     app: AppHandle,
     state: Arc<AppState>,
     web_only: bool,
 ) -> Result<(), String> {
+    if web_only {
+        if let Ok(email) = state.active_email() {
+            if state.link_web_session_from_mobile(&email).await.is_ok() {
+                let payload = json!({
+                    "email": email,
+                    "hasMobileAuth": true,
+                    "hasWebSession": true
+                });
+                state.emit("auth:complete", payload.clone());
+                let _ = app.emit("auth:complete", payload);
+                return Ok(());
+            }
+        }
+    }
+
     if let Some(existing) = app.get_webview_window("google-login") {
         let _ = existing.set_focus();
         return Ok(());
@@ -76,78 +93,98 @@ fn spawn_windows_cookie_watcher(
     web_only: bool,
 ) {
     tokio::spawn(async move {
-        let mut oauth_handled = web_only;
-        let mut captured_email = String::new();
+        if !web_only {
+            // 1-shot mobile sign-in: capture oauth_token, close popup immediately, then mint web session.
+            for _ in 0..450 {
+                if app.get_webview_window("google-login").is_none() {
+                    return;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(900)).await;
 
+                let Ok(cookies) = get_cookies_for_url(&win, "https://accounts.google.com").await else {
+                    continue;
+                };
+                let Some((_, tok)) = cookies
+                    .iter()
+                    .find(|(k, v)| k == "oauth_token" && !v.trim().is_empty())
+                    .cloned()
+                else {
+                    continue;
+                };
+
+                // Close popup immediately so the user never sees a second sign-in page
+                let _ = win.close();
+                let _ = app.emit(
+                    "auth:progress",
+                    json!({
+                        "stage": "mobile_connecting",
+                        "message": "Completing sign-in..."
+                    }),
+                );
+
+                let settings = state.settings();
+                let proxy = (!settings.proxy_url.trim().is_empty()).then_some(settings.proxy_url.as_str());
+
+                match state.uploader.creds_add_stdin(tok.trim(), proxy).await {
+                    Ok(em) if !em.is_empty() => {
+                        let _ = state.db.upsert_account(&em, Some(true), None, true);
+                        let _ = app.emit(
+                            "auth:progress",
+                            json!({
+                                "stage": "mobile_connected",
+                                "email": em,
+                                "message": format!("Connected {em} — linking Photos library...")
+                            }),
+                        );
+                        let has_web = state.link_web_session_from_mobile(&em).await.is_ok();
+                        let payload = json!({
+                            "email": em,
+                            "hasMobileAuth": true,
+                            "hasWebSession": has_web
+                        });
+                        state.emit("auth:complete", payload.clone());
+                        let _ = app.emit("auth:complete", payload);
+                    }
+                    Ok(_) => {
+                        let _ = app.emit(
+                            "auth:progress",
+                            json!({
+                                "stage": "mobile_error",
+                                "message": "Google sign-in completed but no email was returned."
+                            }),
+                        );
+                    }
+                    Err(e) => {
+                        let _ = app.emit(
+                            "auth:progress",
+                            json!({
+                                "stage": "mobile_error",
+                                "message": format!("Sign-in failed: {e}")
+                            }),
+                        );
+                    }
+                }
+                return;
+            }
+            return;
+        }
+
+        // Fallback web-only sign-in (only reached if silent MergeSession failed)
+        let settings = state.settings();
+        let proxy = (!settings.proxy_url.trim().is_empty()).then_some(settings.proxy_url.as_str());
         for _ in 0..450 {
             if app.get_webview_window("google-login").is_none() {
                 break;
             }
             tokio::time::sleep(std::time::Duration::from_millis(1000)).await;
-
-            let settings = state.settings();
-            let proxy = (!settings.proxy_url.trim().is_empty()).then_some(settings.proxy_url.as_str());
-
-            if !oauth_handled {
-                if let Ok(cookies) = get_cookies_for_url(&win, "https://accounts.google.com").await {
-                    if let Some((_, tok)) = cookies
-                        .iter()
-                        .find(|(k, v)| k == "oauth_token" && !v.trim().is_empty())
-                    {
-                        oauth_handled = true;
-                        let _ = app.emit(
-                            "auth:progress",
-                            json!({
-                                "stage": "mobile_connecting",
-                                "message": "Finishing Google sign-in..."
-                            }),
-                        );
-                        match state.uploader.creds_add_stdin(tok.trim(), proxy).await {
-                            Ok(em) => {
-                                captured_email = em.clone();
-                                if !em.is_empty() {
-                                    let _ = state.db.upsert_account(&em, Some(true), None, true);
-                                    state.emit("auth:progress", json!({ "stage": "mobile_connected", "email": em }));
-                                    let _ = app.emit(
-                                        "auth:progress",
-                                        json!({
-                                            "stage": "mobile_connected",
-                                            "email": em,
-                                            "message": format!("Connected {em} — linking Photos library...")
-                                        }),
-                                    );
-                                }
-                            }
-                            Err(e) => {
-                                let _ = app.emit(
-                                    "auth:progress",
-                                    json!({
-                                        "stage": "mobile_error",
-                                        "message": format!("Sign-in exchange failed: {e}")
-                                    }),
-                                );
-                            }
-                        }
-                        if let Ok(u) = SERVICE_LOGIN_PHOTOS_URL.parse() {
-                            let _ = win.navigate(u);
-                        }
-                        tokio::time::sleep(std::time::Duration::from_millis(2000)).await;
-                        continue;
-                    }
-                }
-                continue;
-            }
-
-            // Only harvest Photos session once the window is actually on photos.google.com
-            let current_host = win
+            let host = win
                 .url()
                 .ok()
                 .and_then(|u| u.host_str().map(|h| h.to_lowercase()))
                 .unwrap_or_default();
-            if current_host != "photos.google.com" {
+            if host != "photos.google.com" {
                 continue;
             }
-
             let mut merged: BTreeMap<String, String> = BTreeMap::new();
             if let Ok(www_cookies) = get_cookies_for_url(&win, "https://www.google.com").await {
                 for (k, v) in www_cookies {
@@ -159,60 +196,43 @@ fn spawn_windows_cookie_watcher(
                     merged.insert(k, v);
                 }
             }
-
-            let has_session_cookie = merged.contains_key("SAPISID")
+            let has_session = merged.contains_key("SAPISID")
                 || merged.contains_key("__Secure-1PSID")
                 || merged.contains_key("__Secure-3PSID");
-            if !has_session_cookie {
+            if !has_session {
                 continue;
             }
-
             let cookie_header = merged
                 .iter()
                 .map(|(k, v)| format!("{k}={v}"))
                 .collect::<Vec<_>>()
                 .join("; ");
-
             if let Ok(client) =
                 GooglePhotosRpcClient::bootstrap_from_cookies(&cookie_header, proxy).await
             {
-                let wiz_email = client.wiz.account.trim().to_string();
-                if wiz_email.is_empty() && captured_email.is_empty() {
+                let email = client.wiz.account.trim().to_string();
+                if email.is_empty() {
                     continue;
                 }
-                let final_email = if !captured_email.is_empty() {
-                    captured_email.clone()
-                } else {
-                    wiz_email
-                };
                 let _ = state.secrets.save_web_session(
-                    &final_email,
+                    &email,
                     &StoredWebSession {
                         cookie_header,
                         wiz: client.wiz.clone(),
                     },
                 );
-                let _ = state.db.upsert_account(
-                    &final_email,
-                    if web_only { None } else { Some(true) },
-                    Some(true),
-                    true,
-                );
+                let _ = state.db.upsert_account(&email, None, Some(true), true);
                 if let Ok(q) = client.get_storage_quota().await {
                     let _ = state.db.update_account_quota(
-                        &final_email,
+                        &email,
                         q.total_used,
                         q.total_available,
                         q.used_by_gphotos,
                     );
                 }
-                let done_payload = json!({
-                    "email": final_email,
-                    "hasMobileAuth": !web_only,
-                    "hasWebSession": true
-                });
-                state.emit("auth:complete", done_payload.clone());
-                let _ = app.emit("auth:complete", done_payload);
+                let payload = json!({ "email": email, "hasWebSession": true });
+                state.emit("auth:complete", payload.clone());
+                let _ = app.emit("auth:complete", payload);
                 let _ = win.close();
                 break;
             }

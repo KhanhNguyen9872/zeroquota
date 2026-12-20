@@ -93,6 +93,11 @@ async fn add_account_manual(
     if email.is_empty() {
         return Err("Provide oauth_token or web cookies".into());
     }
+    if has_mobile == Some(true) && has_web.is_none() {
+        if state.link_web_session_from_mobile(&email).await.is_ok() {
+            has_web = Some(true);
+        }
+    }
     state
         .db
         .upsert_account(&email, has_mobile, has_web, true)
