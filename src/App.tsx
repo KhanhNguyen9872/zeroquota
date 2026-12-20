@@ -14,6 +14,7 @@ import { Sidebar } from "./components/Sidebar";
 import { TopBar } from "./components/TopBar";
 import { QuotaModal } from "./components/QuotaModal";
 import { PhotosPage } from "./pages/PhotosPage";
+import { AlbumsPage } from "./pages/AlbumsPage";
 import { ReclaimerPage } from "./pages/ReclaimerPage";
 import { SyncPage } from "./pages/SyncPage";
 import { TakeoutPage } from "./pages/TakeoutPage";
@@ -22,6 +23,7 @@ import { SettingsPage } from "./pages/SettingsPage";
 
 export function App() {
   const [page, setPage] = useState<PageId>("photos");
+  const [activeAlbumFilter, setActiveAlbumFilter] = useState("");
   const [accounts, setAccounts] = useState<AccountRecord[]>([]);
   const [quota, setQuota] = useState<StorageQuota>({
     totalUsed: 0,
@@ -278,7 +280,22 @@ export function App() {
 
         <main className="min-h-0 flex-1 overflow-hidden">
           {page === "photos" && (
-            <PhotosPage refreshSignal={refreshSignal} onChanged={refreshAll} />
+            <PhotosPage
+              refreshSignal={refreshSignal}
+              initialAlbumKey={activeAlbumFilter}
+              onChanged={refreshAll}
+              onToast={showToast}
+            />
+          )}
+          {page === "albums" && (
+            <AlbumsPage
+              refreshSignal={refreshSignal}
+              onOpenAlbum={(albumKey) => {
+                setActiveAlbumFilter(albumKey);
+                setPage("photos");
+              }}
+              onToast={showToast}
+            />
           )}
           {page === "reclaimer" && (
             <ReclaimerPage

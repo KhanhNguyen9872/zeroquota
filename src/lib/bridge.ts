@@ -216,13 +216,53 @@ export const bridge = {
           body: JSON.stringify({ dedupKeys, mediaKeys }),
         }),
 
-  setPhotoTimestamp: (dedupKey: string, timestampSec: number, timezoneSec: number): Promise<void> =>
+  setPhotoTimestamp: (
+    dedupKey: string,
+    timestampSec: number,
+    timezoneSec: number,
+    mediaKey?: string
+  ): Promise<void> =>
     isTauri()
-      ? tauriInvoke("set_photo_timestamp", { dedupKey, timestampSec, timezoneSec })
+      ? tauriInvoke("set_photo_timestamp", { dedupKey, mediaKey, timestampSec, timezoneSec })
       : apiFetch("/api/photos/timestamp", {
           method: "POST",
-          body: JSON.stringify({ dedupKey, timestampSec, timezoneSec }),
+          body: JSON.stringify({ dedupKey, mediaKey, timestampSec, timezoneSec }),
         }),
+
+  setPhotoFavorite: (dedupKeys: string[], mediaKeys: string[], favorite: boolean): Promise<void> =>
+    isTauri()
+      ? tauriInvoke("set_photo_favorite", { dedupKeys, mediaKeys, favorite })
+      : apiFetch("/api/photos/favorite", {
+          method: "POST",
+          body: JSON.stringify({ dedupKeys, mediaKeys, favorite }),
+        }),
+
+  setPhotoArchive: (dedupKeys: string[], mediaKeys: string[], archived: boolean): Promise<void> =>
+    isTauri()
+      ? tauriInvoke("set_photo_archive", { dedupKeys, mediaKeys, archived })
+      : apiFetch("/api/photos/archive", {
+          method: "POST",
+          body: JSON.stringify({ dedupKeys, mediaKeys, archived }),
+        }),
+
+  setPhotoDescription: (dedupKey: string, description: string): Promise<void> =>
+    isTauri()
+      ? tauriInvoke("set_photo_description", { dedupKey, description })
+      : apiFetch("/api/photos/description", {
+          method: "POST",
+          body: JSON.stringify({ dedupKey, description }),
+        }),
+
+  createAlbum: (name: string): Promise<string> =>
+    isTauri()
+      ? tauriInvoke("create_album", { name })
+      : apiFetch<{ albumKey: string }>("/api/albums/create", {
+          method: "POST",
+          body: JSON.stringify({ name }),
+        }).then((r) => r.albumKey),
+
+  downloadPhotoOriginal: (mediaKey: string, destPath: string): Promise<number> =>
+    tauriInvoke("download_photo_original", { mediaKey, destPath }),
 
   addToAlbum: (mediaKeys: string[], albumKey?: string, albumName?: string): Promise<unknown> =>
     isTauri()

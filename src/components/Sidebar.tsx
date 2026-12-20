@@ -1,4 +1,5 @@
 import {
+  Folder,
   FolderSync,
   Images,
   PackageOpen,
@@ -21,6 +22,7 @@ interface SidebarProps {
 
 const NAV_ITEMS: Array<{ id: PageId; label: string; icon: typeof Images }> = [
   { id: "photos", label: "Photos", icon: Images },
+  { id: "albums", label: "Albums", icon: Folder },
   { id: "reclaimer", label: "Quota Reclaimer", icon: Sparkles },
   { id: "sync", label: "Auto-Sync & Upload", icon: FolderSync },
   { id: "takeout", label: "Smart Takeout", icon: PackageOpen },

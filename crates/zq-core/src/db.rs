@@ -1025,7 +1025,58 @@ impl Database {
                 |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
             )
             .optional()?;
-        Ok(row)
+        if row.is_some() {
+            return Ok(row);
+        }
+        // Fallback to album cover thumbnails so Albums grid shares the same proxy/cache
+        let album_row = conn
+            .query_row(
+                "SELECT account_email, thumb_url FROM albums WHERE album_key = ?1",
+                params![media_key],
+                |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
+            )
+            .optional()?;
+        Ok(album_row)
+    }
+
+    pub fn set_media_favorite(&self, media_keys: &[String], favorite: bool) -> Result<(), DbError> {
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction()?;
+        for mk in media_keys {
+            tx.execute(
+                "UPDATE media_items SET is_favorite = ?2 WHERE media_key = ?1",
+                params![mk, favorite as i64],
+            )?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn set_media_archived(&self, media_keys: &[String], archived: bool) -> Result<(), DbError> {
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction()?;
+        for mk in media_keys {
+            tx.execute(
+                "UPDATE media_items SET is_archived = ?2 WHERE media_key = ?1",
+                params![mk, archived as i64],
+            )?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn update_media_timestamp(
+        &self,
+        media_key: &str,
+        timestamp_ms: i64,
+        timezone_offset_ms: i64,
+    ) -> Result<(), DbError> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "UPDATE media_items SET timestamp_ms = ?2, timezone_offset_ms = ?3 WHERE media_key = ?1",
+            params![media_key, timestamp_ms, timezone_offset_ms],
+        )?;
+        Ok(())
     }
 
     pub fn get_space_consuming_stats(&self, account_email: Option<&str>) -> Result<(i64, i64), DbError> {

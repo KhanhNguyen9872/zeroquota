@@ -326,6 +326,7 @@ export interface AccountImportReport {
 
 export type PageId =
   | "photos"
+  | "albums"
   | "reclaimer"
   | "sync"
   | "takeout"

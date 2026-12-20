@@ -1,8 +1,10 @@
 import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useVirtualizer } from "@tanstack/react-virtual";
 import {
+  Archive,
   Check,
   Film,
+  FolderPlus,
   HardDrive,
   Heart,
   Image as ImageIcon,
@@ -16,6 +18,7 @@ import { formatBytes, formatDayHeading, formatDuration } from "../lib/format";
 import type { AlbumRecord, PhotoFilter, PhotoRecord } from "../lib/types";
 import { Lightbox } from "../components/Lightbox";
 import { ConfirmDialog } from "../components/ConfirmDialog";
+import { AddToAlbumModal } from "../components/AddToAlbumModal";
 
 const PhotoTile = memo(function PhotoTile({
   photo,
@@ -26,7 +29,7 @@ const PhotoTile = memo(function PhotoTile({
   photo: PhotoRecord;
   isSelected: boolean;
   onOpen: (p: PhotoRecord) => void;
-  onToggleSelect: (mk: string) => void;
+  onToggleSelect: (mk: string, shiftKey: boolean) => void;
 }) {
   const [loaded, setLoaded] = useState(false);
   const [errored, setErrored] = useState(false);
@@ -38,7 +41,13 @@ const PhotoTile = memo(function PhotoTile({
 
   return (
     <div
-      onClick={() => onOpen(photo)}
+      onClick={(e) => {
+        if (e.shiftKey) {
+          onToggleSelect(photo.mediaKey, true);
+          return;
+        }
+        onOpen(photo);
+      }}
       className={`group relative overflow-hidden rounded-xl border bg-zinc-900 cursor-pointer transition-all duration-150 ${
         isSelected
           ? "border-emerald-400 ring-2 ring-emerald-500/40"
@@ -72,8 +81,9 @@ const PhotoTile = memo(function PhotoTile({
       <button
         onClick={(e) => {
           e.stopPropagation();
-          onToggleSelect(photo.mediaKey);
+          onToggleSelect(photo.mediaKey, e.shiftKey);
         }}
+        title="Select (Shift+Click for range)"
         className={`absolute left-2 top-2 flex h-5 w-5 items-center justify-center rounded-full border transition cursor-pointer ${
           isSelected
             ? "border-emerald-400 bg-emerald-400 text-zinc-950"
@@ -112,7 +122,9 @@ const PhotoTile = memo(function PhotoTile({
 
 interface PhotosPageProps {
   refreshSignal: number;
+  initialAlbumKey?: string;
   onChanged: () => void;
+  onToast?: (msg: string) => void;
 }
 
 const PAGE_SIZE = 300;
@@ -136,22 +148,52 @@ function computeCols(width: number): number {
   return 2;
 }
 
-export function PhotosPage({ refreshSignal, onChanged }: PhotosPageProps) {
+export function PhotosPage({
+  refreshSignal,
+  initialAlbumKey,
+  onChanged,
+  onToast,
+}: PhotosPageProps) {
   const [mode, setMode] = useState<NonNullable<PhotoFilter["mode"]>>("all");
   const [search, setSearch] = useState("");
   const [debouncedSearch, setDebouncedSearch] = useState("");
   const [minMb, setMinMb] = useState("");
-  const [albumKey, setAlbumKey] = useState("");
+  const [albumKey, setAlbumKey] = useState(initialAlbumKey || "");
   const [albums, setAlbums] = useState<AlbumRecord[]>([]);
   const [items, setItems] = useState<PhotoRecord[]>([]);
   const [total, setTotal] = useState(0);
   const [selected, setSelected] = useState<Set<string>>(new Set());
-  const [lightbox, setLightbox] = useState<PhotoRecord | null>(null);
+  const [lastSelectedKey, setLastSelectedKey] = useState<string | null>(null);
+  const [lightboxIndex, setLightboxIndex] = useState<number | null>(null);
+  const [albumModalOpen, setAlbumModalOpen] = useState(false);
+  const [batchBusy, setBatchBusy] = useState(false);
   const [loading, setLoading] = useState(false);
   const [loadingMore, setLoadingMore] = useState(false);
   const [cols, setCols] = useState(5);
   const [tileSize, setTileSize] = useState(192);
   const [confirmAction, setConfirmAction] = useState<null | "trash" | "reclaim">(null);
+
+  useEffect(() => {
+    if (initialAlbumKey !== undefined) {
+      setAlbumKey(initialAlbumKey);
+    }
+  }, [initialAlbumKey]);
+
+  useEffect(() => {
+    if (lightboxIndex !== null && lightboxIndex >= items.length) {
+      setLightboxIndex(items.length > 0 ? items.length - 1 : null);
+    }
+  }, [items.length, lightboxIndex]);
+
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape" && lightboxIndex === null && !albumModalOpen && !confirmAction && selected.size > 0) {
+        setSelected(new Set());
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [lightboxIndex, albumModalOpen, confirmAction, selected.size]);
 
   useEffect(() => {
     const t = setTimeout(() => setDebouncedSearch(search), 300);
@@ -267,14 +309,82 @@ export function PhotosPage({ refreshSignal, onChanged }: PhotosPageProps) {
     }
   };
 
-  const toggleSelect = useCallback((mk: string) => {
-    setSelected((prev) => {
-      const next = new Set(prev);
-      if (next.has(mk)) next.delete(mk);
-      else next.add(mk);
-      return next;
-    });
-  }, []);
+  const toggleSelect = useCallback(
+    (mk: string, shiftKey: boolean) => {
+      setSelected((prev) => {
+        const next = new Set(prev);
+        if (shiftKey && lastSelectedKey) {
+          const a = items.findIndex((x) => x.mediaKey === lastSelectedKey);
+          const b = items.findIndex((x) => x.mediaKey === mk);
+          if (a !== -1 && b !== -1) {
+            const [lo, hi] = a <= b ? [a, b] : [b, a];
+            for (let i = lo; i <= hi; i++) {
+              next.add(items[i].mediaKey);
+            }
+            return next;
+          }
+        }
+        if (next.has(mk)) next.delete(mk);
+        else next.add(mk);
+        return next;
+      });
+      setLastSelectedKey(mk);
+    },
+    [items, lastSelectedKey]
+  );
+
+  const handleOpenPhoto = useCallback(
+    (p: PhotoRecord) => {
+      const idx = items.findIndex((x) => x.mediaKey === p.mediaKey);
+      if (idx !== -1) setLightboxIndex(idx);
+    },
+    [items]
+  );
+
+  const selectedItems = useMemo(
+    () => items.filter((i) => selected.has(i.mediaKey)),
+    [items, selected]
+  );
+  const allSelectedFav = selectedItems.length > 0 && selectedItems.every((i) => i.isFavorite);
+  const allSelectedArchived = selectedItems.length > 0 && selectedItems.every((i) => i.isArchived);
+
+  const handleBatchFavorite = async () => {
+    const dks = selectedItems.map((t) => t.dedupKey).filter(Boolean);
+    const mks = selectedItems.map((t) => t.mediaKey);
+    if (dks.length === 0) return;
+    setBatchBusy(true);
+    try {
+      const targetFav = !allSelectedFav;
+      await bridge.setPhotoFavorite(dks, mks, targetFav);
+      onToast?.(targetFav ? `Favorited ${mks.length} item(s)` : `Unfavorited ${mks.length} item(s)`);
+      setSelected(new Set());
+      loadPage(0, false);
+      onChanged();
+    } catch (e) {
+      onToast?.(`Favorite failed: ${String(e)}`);
+    } finally {
+      setBatchBusy(false);
+    }
+  };
+
+  const handleBatchArchive = async () => {
+    const dks = selectedItems.map((t) => t.dedupKey).filter(Boolean);
+    const mks = selectedItems.map((t) => t.mediaKey);
+    if (dks.length === 0) return;
+    setBatchBusy(true);
+    try {
+      const targetArchived = !allSelectedArchived;
+      await bridge.setPhotoArchive(dks, mks, targetArchived);
+      onToast?.(targetArchived ? `Archived ${mks.length} item(s)` : `Unarchived ${mks.length} item(s)`);
+      setSelected(new Set());
+      loadPage(0, false);
+      onChanged();
+    } catch (e) {
+      onToast?.(`Archive failed: ${String(e)}`);
+    } finally {
+      setBatchBusy(false);
+    }
+  };
 
   const handleTrashSelected = async () => {
     const targets = items.filter((i) => selected.has(i.mediaKey));
@@ -282,6 +392,7 @@ export function PhotosPage({ refreshSignal, onChanged }: PhotosPageProps) {
     const mks = targets.map((t) => t.mediaKey);
     if (dks.length === 0) return;
     await bridge.trashPhotos(dks, mks);
+    onToast?.(`Moved ${mks.length} item(s) to Trash`);
     setSelected(new Set());
     loadPage(0, false);
     onChanged();
@@ -290,6 +401,7 @@ export function PhotosPage({ refreshSignal, onChanged }: PhotosPageProps) {
   const handleReclaimSelected = async () => {
     const mks = Array.from(selected);
     await bridge.startReclaim(mks.length > 0 ? mks : undefined);
+    onToast?.(`Queued ${mks.length} item(s) for reclaim`);
     setSelected(new Set());
     onChanged();
   };
@@ -351,16 +463,41 @@ export function PhotosPage({ refreshSignal, onChanged }: PhotosPageProps) {
       {selected.size > 0 && (
         <div className="flex flex-wrap items-center justify-between gap-2 border-b border-emerald-500/30 bg-emerald-500/10 px-4 sm:px-5 py-2 text-xs">
           <span className="font-medium text-emerald-200">{selected.size} items selected</span>
-          <div className="flex items-center gap-2">
+          <div className="flex flex-wrap items-center gap-1.5 sm:gap-2">
             <button
+              disabled={batchBusy}
+              onClick={handleBatchFavorite}
+              className="flex items-center gap-1.5 rounded-lg border border-zinc-700 bg-zinc-900 px-2.5 py-1 font-medium text-zinc-200 hover:bg-zinc-800 disabled:opacity-50 cursor-pointer"
+            >
+              <Heart className={`h-3.5 w-3.5 ${allSelectedFav ? "fill-rose-400 text-rose-400" : ""}`} />
+              {allSelectedFav ? "Unfavorite" : "Favorite"}
+            </button>
+            <button
+              disabled={batchBusy}
+              onClick={handleBatchArchive}
+              className="flex items-center gap-1.5 rounded-lg border border-zinc-700 bg-zinc-900 px-2.5 py-1 font-medium text-zinc-200 hover:bg-zinc-800 disabled:opacity-50 cursor-pointer"
+            >
+              <Archive className="h-3.5 w-3.5" />
+              {allSelectedArchived ? "Unarchive" : "Archive"}
+            </button>
+            <button
+              disabled={batchBusy}
+              onClick={() => setAlbumModalOpen(true)}
+              className="flex items-center gap-1.5 rounded-lg border border-zinc-700 bg-zinc-900 px-2.5 py-1 font-medium text-zinc-200 hover:bg-zinc-800 disabled:opacity-50 cursor-pointer"
+            >
+              <FolderPlus className="h-3.5 w-3.5" /> Album
+            </button>
+            <button
+              disabled={batchBusy}
               onClick={() => setConfirmAction("reclaim")}
-              className="flex items-center gap-1.5 rounded-lg bg-emerald-500 px-2.5 py-1 font-semibold text-zinc-950 hover:bg-emerald-400 cursor-pointer"
+              className="flex items-center gap-1.5 rounded-lg bg-emerald-500 px-2.5 py-1 font-semibold text-zinc-950 hover:bg-emerald-400 disabled:opacity-50 cursor-pointer"
             >
               <Sparkles className="h-3.5 w-3.5" /> Reclaim Storage
             </button>
             <button
+              disabled={batchBusy}
               onClick={() => setConfirmAction("trash")}
-              className="flex items-center gap-1.5 rounded-lg border border-rose-500/40 bg-rose-500/15 px-2.5 py-1 font-medium text-rose-200 hover:bg-rose-500/25 cursor-pointer"
+              className="flex items-center gap-1.5 rounded-lg border border-rose-500/40 bg-rose-500/15 px-2.5 py-1 font-medium text-rose-200 hover:bg-rose-500/25 disabled:opacity-50 cursor-pointer"
             >
               <Trash2 className="h-3.5 w-3.5" /> Move to Trash
             </button>
@@ -438,7 +575,7 @@ export function PhotosPage({ refreshSignal, onChanged }: PhotosPageProps) {
                           key={p.mediaKey}
                           photo={p}
                           isSelected={selected.has(p.mediaKey)}
-                          onOpen={setLightbox}
+                          onOpen={handleOpenPhoto}
                           onToggleSelect={toggleSelect}
                         />
                       ))}
@@ -469,24 +606,45 @@ export function PhotosPage({ refreshSignal, onChanged }: PhotosPageProps) {
         ) : null}
       </div>
 
-      {lightbox && (
+      {lightboxIndex !== null && items[lightboxIndex] && (
         <Lightbox
-          photo={lightbox}
-          onClose={() => setLightbox(null)}
+          photos={items}
+          currentIndex={lightboxIndex}
+          onNavigate={setLightboxIndex}
+          onClose={() => setLightboxIndex(null)}
           onTrash={async (p) => {
             if (!p.dedupKey) return;
             await bridge.trashPhotos([p.dedupKey], [p.mediaKey]);
-            setLightbox(null);
+            onToast?.("Moved item to Trash");
+            setLightboxIndex(null);
             loadPage(0, false);
             onChanged();
           }}
           onReclaim={async (p) => {
             await bridge.startReclaim([p.mediaKey]);
-            setLightbox(null);
+            onToast?.("Queued item for reclaim");
+            setLightboxIndex(null);
             onChanged();
           }}
+          onChanged={() => {
+            loadPage(0, false);
+            onChanged();
+          }}
+          onToast={onToast}
         />
       )}
+
+      <AddToAlbumModal
+        open={albumModalOpen}
+        mediaKeys={Array.from(selected)}
+        onClose={() => setAlbumModalOpen(false)}
+        onAdded={(albumName) => {
+          onToast?.(`Added ${selected.size} item(s) to "${albumName}"`);
+          setSelected(new Set());
+          loadInitial();
+          onChanged();
+        }}
+      />
 
       <ConfirmDialog
         open={confirmAction === "trash"}

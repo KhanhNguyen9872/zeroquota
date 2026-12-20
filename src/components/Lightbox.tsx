@@ -1,55 +1,134 @@
-import { useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import {
+  Archive,
   Calendar,
   Camera,
+  Check,
   CheckCircle2,
+  ChevronLeft,
+  ChevronRight,
+  Download,
   Film,
   Folder,
+  FolderPlus,
   HardDrive,
+  Heart,
   Info,
   Loader2,
   MapPin,
+  Maximize2,
+  Pencil,
   Play,
   Smartphone,
   Sparkles,
   Trash2,
   Upload,
   X,
+  ZoomIn,
+  ZoomOut,
 } from "lucide-react";
-import { bridge } from "../lib/bridge";
+import { bridge, isTauri } from "../lib/bridge";
 import { formatBytes, formatDate, formatDuration } from "../lib/format";
 import type { PhotoRecord, RichMediaDetails } from "../lib/types";
 import { ConfirmDialog } from "./ConfirmDialog";
+import { AddToAlbumModal } from "./AddToAlbumModal";
 
 interface LightboxProps {
-  photo: PhotoRecord;
+  photos: PhotoRecord[];
+  currentIndex: number;
+  onNavigate: (index: number) => void;
   onClose: () => void;
   onTrash: (p: PhotoRecord) => void;
   onReclaim: (p: PhotoRecord) => void;
+  onChanged: () => void;
+  onToast?: (msg: string) => void;
 }
 
-export function Lightbox({ photo, onClose, onTrash, onReclaim }: LightboxProps) {
+function toDatetimeLocalValue(ms: number): string {
+  if (!ms || ms <= 0) return "";
+  const d = new Date(ms);
+  const pad = (n: number) => String(n).padStart(2, "0");
+  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}T${pad(d.getHours())}:${pad(d.getMinutes())}`;
+}
+
+export function Lightbox({
+  photos,
+  currentIndex,
+  onNavigate,
+  onClose,
+  onTrash,
+  onReclaim,
+  onChanged,
+  onToast,
+}: LightboxProps) {
+  const photo = photos[currentIndex];
   const [details, setDetails] = useState<RichMediaDetails | null>(null);
   const [loadingDetails, setLoadingDetails] = useState(true);
   const [fullLoaded, setFullLoaded] = useState(false);
   const [playingVideo, setPlayingVideo] = useState(false);
   const [showInfo, setShowInfo] = useState(true);
   const [confirmKind, setConfirmKind] = useState<null | "trash" | "reclaim">(null);
+  const [albumModalOpen, setAlbumModalOpen] = useState(false);
+  const [downloading, setDownloading] = useState(false);
 
-  const previewUrl = bridge.thumbProxyUrl(photo.mediaKey, 280, 280, true, false);
-  const fullUrl = bridge.thumbProxyUrl(photo.mediaKey, 2048, 2048, false, true);
-  const videoUrl = bridge.mediaStreamUrl(photo.mediaKey);
+  // Local optimistic state for favorite / archive
+  const [isFav, setIsFav] = useState(false);
+  const [isArch, setIsArch] = useState(false);
+
+  // Inline description & date editing
+  const [editingDesc, setEditingDesc] = useState(false);
+  const [descDraft, setDescDraft] = useState("");
+  const [editingDate, setEditingDate] = useState(false);
+  const [dateDraft, setDateDraft] = useState("");
+  const [savingMeta, setSavingMeta] = useState(false);
+
+  // Zoom & Pan state
+  const [zoom, setZoom] = useState(1);
+  const [pan, setPan] = useState({ x: 0, y: 0 });
+  const draggingRef = useRef<{ active: boolean; startX: number; startY: number; origX: number; origY: number }>({
+    active: false,
+    startX: 0,
+    startY: 0,
+    origX: 0,
+    origY: 0,
+  });
+
+  const hasPrev = currentIndex > 0;
+  const hasNext = currentIndex < photos.length - 1;
+
+  const resetZoom = useCallback(() => {
+    setZoom(1);
+    setPan({ x: 0, y: 0 });
+  }, []);
+
+  const changeZoom = useCallback((next: number) => {
+    const clamped = Math.min(5, Math.max(1, Math.round(next * 100) / 100));
+    setZoom(clamped);
+    if (clamped <= 1) setPan({ x: 0, y: 0 });
+  }, []);
 
   useEffect(() => {
+    if (!photo) return;
     setDetails(null);
     setFullLoaded(false);
     setPlayingVideo(false);
     setLoadingDetails(true);
+    setEditingDesc(false);
+    setEditingDate(false);
+    setIsFav(photo.isFavorite);
+    setIsArch(photo.isArchived);
+    resetZoom();
+
     let cancelled = false;
     bridge
       .getPhotoDetails(photo.mediaKey)
       .then((d) => {
-        if (!cancelled) setDetails(d);
+        if (cancelled) return;
+        setDetails(d);
+        setIsFav(d.isFavorite);
+        setIsArch(d.isArchived);
+        setDescDraft(d.description || "");
+        setDateDraft(toDatetimeLocalValue(d.timestampMs || photo.timestampMs));
       })
       .catch(() => {})
       .finally(() => {
@@ -58,7 +137,76 @@ export function Lightbox({ photo, onClose, onTrash, onReclaim }: LightboxProps) 
     return () => {
       cancelled = true;
     };
-  }, [photo.mediaKey]);
+  }, [photo?.mediaKey, resetZoom]);
+
+  const toggleFavorite = useCallback(async () => {
+    if (!photo) return;
+    const dk = details?.dedupKey || photo.dedupKey;
+    if (!dk) return;
+    const next = !isFav;
+    setIsFav(next);
+    try {
+      await bridge.setPhotoFavorite([dk], [photo.mediaKey], next);
+      onChanged();
+    } catch (e) {
+      setIsFav(!next);
+      onToast?.(`Favorite failed: ${String(e)}`);
+    }
+  }, [photo, details?.dedupKey, isFav, onChanged, onToast]);
+
+  const toggleArchive = useCallback(async () => {
+    if (!photo) return;
+    const dk = details?.dedupKey || photo.dedupKey;
+    if (!dk) return;
+    const next = !isArch;
+    setIsArch(next);
+    try {
+      await bridge.setPhotoArchive([dk], [photo.mediaKey], next);
+      onToast?.(next ? "Moved to Archive" : "Removed from Archive");
+      onChanged();
+    } catch (e) {
+      setIsArch(!next);
+      onToast?.(`Archive failed: ${String(e)}`);
+    }
+  }, [photo, details?.dedupKey, isArch, onChanged, onToast]);
+
+  // Keyboard shortcuts (ignored when typing in inputs)
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      const tag = (e.target as HTMLElement | null)?.tagName;
+      if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") return;
+      if (confirmKind || albumModalOpen) return;
+
+      if (e.key === "Escape") onClose();
+      else if (e.key === "ArrowLeft" && hasPrev) onNavigate(currentIndex - 1);
+      else if (e.key === "ArrowRight" && hasNext) onNavigate(currentIndex + 1);
+      else if (e.key === "+" || e.key === "=") changeZoom(zoom + 0.5);
+      else if (e.key === "-") changeZoom(zoom - 0.5);
+      else if (e.key === "0") resetZoom();
+      else if (e.key.toLowerCase() === "f") toggleFavorite();
+      else if (e.key.toLowerCase() === "i") setShowInfo((s) => !s);
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [
+    confirmKind,
+    albumModalOpen,
+    onClose,
+    hasPrev,
+    hasNext,
+    currentIndex,
+    onNavigate,
+    zoom,
+    changeZoom,
+    resetZoom,
+    toggleFavorite,
+  ]);
+
+  if (!photo) return null;
+
+  const previewUrl = bridge.thumbProxyUrl(photo.mediaKey, 280, 280, true, false);
+  const fullUrl = bridge.thumbProxyUrl(photo.mediaKey, 2048, 2048, false, true);
+  const videoUrl = bridge.mediaStreamUrl(photo.mediaKey);
 
   const filename = details?.filename || photo.filename || photo.mediaKey;
   const width = details?.resWidth || photo.resWidth;
@@ -71,36 +219,197 @@ export function Lightbox({ photo, onClose, onTrash, onReclaim }: LightboxProps) 
   const uploadMs = details?.uploadTimestampMs || photo.creationTimestampMs;
   const isVideo = details?.isVideo ?? photo.isVideo;
   const mp = width > 0 && height > 0 ? ((width * height) / 1_000_000).toFixed(1) : null;
+  const effectiveDedupKey = details?.dedupKey || photo.dedupKey;
+
+  const handleDownload = async () => {
+    if (!isTauri()) {
+      window.open(isVideo ? videoUrl : fullUrl, "_blank", "noopener,noreferrer");
+      return;
+    }
+    const dest = await bridge.saveFile(filename);
+    if (!dest) return;
+    setDownloading(true);
+    try {
+      const bytes = await bridge.downloadPhotoOriginal(photo.mediaKey, dest);
+      onToast?.(`Downloaded ${formatBytes(bytes)} to ${dest}`);
+    } catch (e) {
+      onToast?.(`Download failed: ${String(e)}`);
+    } finally {
+      setDownloading(false);
+    }
+  };
+
+  const handleSaveDescription = async () => {
+    if (!effectiveDedupKey) return;
+    setSavingMeta(true);
+    try {
+      await bridge.setPhotoDescription(effectiveDedupKey, descDraft);
+      setDetails((prev) => (prev ? { ...prev, description: descDraft } : prev));
+      setEditingDesc(false);
+      onToast?.("Description saved");
+    } catch (e) {
+      onToast?.(`Failed saving description: ${String(e)}`);
+    } finally {
+      setSavingMeta(false);
+    }
+  };
+
+  const handleSaveDate = async () => {
+    if (!effectiveDedupKey || !dateDraft) return;
+    const ms = new Date(dateDraft).getTime();
+    if (Number.isNaN(ms)) return;
+    setSavingMeta(true);
+    try {
+      const tzSec = -new Date().getTimezoneOffset() * 60;
+      await bridge.setPhotoTimestamp(
+        effectiveDedupKey,
+        Math.floor(ms / 1000),
+        tzSec,
+        photo.mediaKey
+      );
+      setDetails((prev) => (prev ? { ...prev, timestampMs: ms } : prev));
+      setEditingDate(false);
+      onToast?.("Date updated");
+      onChanged();
+    } catch (e) {
+      onToast?.(`Failed updating date: ${String(e)}`);
+    } finally {
+      setSavingMeta(false);
+    }
+  };
+
+  const onWheelViewport = (e: React.WheelEvent) => {
+    if (isVideo) return;
+    e.preventDefault();
+    const delta = e.deltaY < 0 ? 0.25 : -0.25;
+    changeZoom(zoom + delta);
+  };
+
+  const onMouseDownImage = (e: React.MouseEvent) => {
+    if (zoom <= 1) return;
+    e.preventDefault();
+    draggingRef.current = {
+      active: true,
+      startX: e.clientX,
+      startY: e.clientY,
+      origX: pan.x,
+      origY: pan.y,
+    };
+  };
+
+  const onMouseMoveViewport = (e: React.MouseEvent) => {
+    if (!draggingRef.current.active) return;
+    setPan({
+      x: draggingRef.current.origX + (e.clientX - draggingRef.current.startX),
+      y: draggingRef.current.origY + (e.clientY - draggingRef.current.startY),
+    });
+  };
+
+  const stopDragging = () => {
+    draggingRef.current.active = false;
+  };
 
   return (
     <div
-      className="zq-animate-fade fixed inset-0 z-50 flex flex-col lg:flex-row bg-black/92 backdrop-blur-sm"
+      className="zq-animate-fade fixed inset-0 z-50 flex flex-col lg:flex-row bg-black/94 backdrop-blur-sm"
       onClick={onClose}
     >
       {/* Media Viewport */}
       <div
-        className="relative flex flex-1 min-h-0 items-center justify-center p-4 sm:p-8"
+        className="relative flex flex-1 min-h-0 items-center justify-center p-4 sm:p-8 overflow-hidden select-none"
         onClick={(e) => e.stopPropagation()}
+        onWheel={onWheelViewport}
+        onMouseMove={onMouseMoveViewport}
+        onMouseUp={stopDragging}
+        onMouseLeave={stopDragging}
       >
-        <div className="absolute right-3 top-3 z-20 flex items-center gap-2">
+        {/* Top-right Action Bar */}
+        <div className="absolute right-3 top-3 z-30 flex items-center gap-1.5">
+          <button
+            onClick={toggleFavorite}
+            className={`rounded-lg border p-2 transition cursor-pointer ${
+              isFav
+                ? "border-rose-500/40 bg-rose-500/20 text-rose-400"
+                : "border-zinc-700 bg-zinc-900/80 text-zinc-200 hover:bg-zinc-800"
+            }`}
+            title="Favorite (F)"
+          >
+            <Heart className={`h-4 w-4 ${isFav ? "fill-current" : ""}`} />
+          </button>
+          <button
+            onClick={toggleArchive}
+            className={`rounded-lg border p-2 transition cursor-pointer ${
+              isArch
+                ? "border-amber-500/40 bg-amber-500/20 text-amber-300"
+                : "border-zinc-700 bg-zinc-900/80 text-zinc-200 hover:bg-zinc-800"
+            }`}
+            title={isArch ? "Unarchive" : "Archive"}
+          >
+            <Archive className="h-4 w-4" />
+          </button>
+          <button
+            onClick={() => setAlbumModalOpen(true)}
+            className="rounded-lg border border-zinc-700 bg-zinc-900/80 p-2 text-zinc-200 hover:bg-zinc-800 cursor-pointer"
+            title="Add to album"
+          >
+            <FolderPlus className="h-4 w-4" />
+          </button>
+          <button
+            onClick={handleDownload}
+            disabled={downloading}
+            className="rounded-lg border border-zinc-700 bg-zinc-900/80 p-2 text-zinc-200 hover:bg-zinc-800 disabled:opacity-50 cursor-pointer"
+            title="Download original"
+          >
+            {downloading ? (
+              <Loader2 className="h-4 w-4 animate-spin text-emerald-400" />
+            ) : (
+              <Download className="h-4 w-4" />
+            )}
+          </button>
           <button
             onClick={() => setShowInfo((s) => !s)}
-            className={`rounded-lg p-2 text-xs transition cursor-pointer ${
+            className={`rounded-lg border p-2 text-xs transition cursor-pointer ${
               showInfo
-                ? "bg-emerald-500/20 text-emerald-300 border border-emerald-500/40"
-                : "bg-zinc-900/80 text-zinc-300 border border-zinc-700"
+                ? "bg-emerald-500/20 text-emerald-300 border-emerald-500/40"
+                : "bg-zinc-900/80 text-zinc-300 border-zinc-700 hover:bg-zinc-800"
             }`}
-            title="Toggle info panel"
+            title="Toggle info (I)"
           >
             <Info className="h-4 w-4" />
           </button>
           <button
             onClick={onClose}
             className="rounded-lg border border-zinc-700 bg-zinc-900/80 p-2 text-zinc-200 hover:bg-zinc-800 cursor-pointer"
+            title="Close (Esc)"
           >
             <X className="h-4 w-4" />
           </button>
         </div>
+
+        {/* Counter badge top-left */}
+        <div className="absolute left-3 top-3 z-20 rounded-lg border border-zinc-800 bg-zinc-900/80 px-2.5 py-1 text-[11px] text-zinc-300 backdrop-blur">
+          {currentIndex + 1} / {photos.length}
+        </div>
+
+        {/* Prev / Next Navigation */}
+        {hasPrev && (
+          <button
+            onClick={() => onNavigate(currentIndex - 1)}
+            className="absolute left-3 top-1/2 z-20 -translate-y-1/2 rounded-full border border-zinc-700/80 bg-zinc-900/75 p-2.5 text-zinc-100 backdrop-blur hover:bg-zinc-800 cursor-pointer"
+            title="Previous (←)"
+          >
+            <ChevronLeft className="h-5 w-5" />
+          </button>
+        )}
+        {hasNext && (
+          <button
+            onClick={() => onNavigate(currentIndex + 1)}
+            className="absolute right-3 top-1/2 z-20 -translate-y-1/2 rounded-full border border-zinc-700/80 bg-zinc-900/75 p-2.5 text-zinc-100 backdrop-blur hover:bg-zinc-800 cursor-pointer"
+            title="Next (→)"
+          >
+            <ChevronRight className="h-5 w-5" />
+          </button>
+        )}
 
         {isVideo ? (
           playingVideo ? (
@@ -128,19 +437,31 @@ export function Lightbox({ photo, onClose, onTrash, onReclaim }: LightboxProps) 
             </div>
           )
         ) : (
-          <div className="relative flex items-center justify-center max-h-full max-w-full">
+          <div
+            className={`relative flex items-center justify-center max-h-full max-w-full ${
+              zoom > 1 ? "cursor-grab active:cursor-grabbing" : "cursor-zoom-in"
+            }`}
+            onMouseDown={onMouseDownImage}
+            onDoubleClick={() => (zoom > 1 ? resetZoom() : changeZoom(2.5))}
+          >
             {!fullLoaded && (
               <img
                 src={previewUrl}
                 alt={filename}
+                draggable={false}
                 className="max-h-[80vh] max-w-full rounded-lg object-contain opacity-85 blur-[1px]"
               />
             )}
             <img
               src={fullUrl}
               alt={filename}
+              draggable={false}
               onLoad={() => setFullLoaded(true)}
-              className={`max-h-[85vh] max-w-full rounded-lg object-contain shadow-2xl transition-opacity duration-200 ${
+              style={{
+                transform: `translate(${pan.x}px, ${pan.y}px) scale(${zoom})`,
+                transition: draggingRef.current.active ? "none" : "transform 160ms cubic-bezier(0.16, 1, 0.3, 1)",
+              }}
+              className={`max-h-[85vh] max-w-full rounded-lg object-contain shadow-2xl ${
                 fullLoaded ? "opacity-100" : "opacity-0 absolute inset-0 m-auto"
               }`}
             />
@@ -150,6 +471,39 @@ export function Lightbox({ photo, onClose, onTrash, onReclaim }: LightboxProps) 
                 Loading full resolution...
               </div>
             )}
+          </div>
+        )}
+
+        {/* Zoom Controls Pill (Photos) */}
+        {!isVideo && (
+          <div className="absolute bottom-4 left-1/2 z-20 -translate-x-1/2 flex items-center gap-1 rounded-full border border-zinc-700/80 bg-zinc-900/85 px-2 py-1 text-xs text-zinc-200 backdrop-blur shadow-xl">
+            <button
+              onClick={() => changeZoom(zoom - 0.5)}
+              disabled={zoom <= 1}
+              className="rounded-full p-1.5 hover:bg-zinc-800 disabled:opacity-40 cursor-pointer"
+              title="Zoom out (-)"
+            >
+              <ZoomOut className="h-3.5 w-3.5" />
+            </button>
+            <span className="w-12 text-center text-[11px] font-medium tabular-nums">
+              {Math.round(zoom * 100)}%
+            </span>
+            <button
+              onClick={() => changeZoom(zoom + 0.5)}
+              disabled={zoom >= 5}
+              className="rounded-full p-1.5 hover:bg-zinc-800 disabled:opacity-40 cursor-pointer"
+              title="Zoom in (+)"
+            >
+              <ZoomIn className="h-3.5 w-3.5" />
+            </button>
+            <button
+              onClick={resetZoom}
+              disabled={zoom <= 1}
+              className="rounded-full px-2 py-1 text-[11px] text-zinc-400 hover:bg-zinc-800 hover:text-zinc-100 disabled:opacity-40 cursor-pointer flex items-center gap-1"
+              title="Reset zoom (0)"
+            >
+              <Maximize2 className="h-3 w-3" /> Fit
+            </button>
           </div>
         )}
       </div>
@@ -192,19 +546,102 @@ export function Lightbox({ photo, onClose, onTrash, onReclaim }: LightboxProps) 
               )}
             </div>
 
-            {details?.description && (
-              <div className="rounded-xl border border-zinc-800 bg-zinc-900/40 p-3 text-zinc-300 whitespace-pre-wrap">
-                {details.description}
+            {/* Editable Description */}
+            <div className="rounded-xl border border-zinc-800 bg-zinc-900/40 p-3 space-y-2">
+              <div className="flex items-center justify-between text-[11px] text-zinc-500">
+                <span>Description</span>
+                {effectiveDedupKey && !editingDesc && (
+                  <button
+                    onClick={() => {
+                      setDescDraft(details?.description || "");
+                      setEditingDesc(true);
+                    }}
+                    className="flex items-center gap-1 text-zinc-400 hover:text-emerald-400 cursor-pointer"
+                  >
+                    <Pencil className="h-3 w-3" /> Edit
+                  </button>
+                )}
               </div>
-            )}
+              {editingDesc ? (
+                <div className="space-y-2">
+                  <textarea
+                    value={descDraft}
+                    onChange={(e) => setDescDraft(e.target.value)}
+                    rows={3}
+                    placeholder="Add a description..."
+                    className="w-full rounded-lg border border-zinc-700 bg-zinc-950 p-2 text-xs text-zinc-100 outline-none focus:border-emerald-500/50"
+                  />
+                  <div className="flex justify-end gap-1.5">
+                    <button
+                      onClick={() => setEditingDesc(false)}
+                      className="rounded-lg px-2.5 py-1 text-[11px] text-zinc-400 hover:bg-zinc-800 cursor-pointer"
+                    >
+                      Cancel
+                    </button>
+                    <button
+                      onClick={handleSaveDescription}
+                      disabled={savingMeta}
+                      className="flex items-center gap-1 rounded-lg bg-emerald-500 px-2.5 py-1 text-[11px] font-semibold text-zinc-950 hover:bg-emerald-400 disabled:opacity-50 cursor-pointer"
+                    >
+                      <Check className="h-3 w-3" /> Save
+                    </button>
+                  </div>
+                </div>
+              ) : (
+                <div className="text-zinc-300 whitespace-pre-wrap">
+                  {details?.description || (
+                    <span className="text-zinc-600 italic">No description</span>
+                  )}
+                </div>
+              )}
+            </div>
 
             <div className="space-y-2 rounded-xl border border-zinc-800 bg-zinc-900/60 p-3">
-              <div className="flex items-center justify-between gap-2">
-                <span className="flex items-center gap-1.5 text-zinc-500">
-                  <Calendar className="h-3.5 w-3.5" /> Captured
-                </span>
-                <span className="text-zinc-200 text-right">{formatDate(capturedMs)}</span>
+              {/* Editable Captured Date */}
+              <div className="space-y-1.5">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="flex items-center gap-1.5 text-zinc-500">
+                    <Calendar className="h-3.5 w-3.5" /> Captured
+                  </span>
+                  {!editingDate ? (
+                    <button
+                      onClick={() => {
+                        setDateDraft(toDatetimeLocalValue(capturedMs));
+                        setEditingDate(true);
+                      }}
+                      className="flex items-center gap-1 text-zinc-200 hover:text-emerald-400 text-right cursor-pointer"
+                      title="Click to edit date"
+                    >
+                      <span>{formatDate(capturedMs)}</span>
+                      <Pencil className="h-3 w-3 text-zinc-500" />
+                    </button>
+                  ) : null}
+                </div>
+                {editingDate && (
+                  <div className="flex items-center gap-1.5">
+                    <input
+                      type="datetime-local"
+                      value={dateDraft}
+                      onChange={(e) => setDateDraft(e.target.value)}
+                      className="flex-1 rounded-lg border border-zinc-700 bg-zinc-950 px-2 py-1 text-[11px] text-zinc-100 outline-none"
+                    />
+                    <button
+                      onClick={handleSaveDate}
+                      disabled={savingMeta}
+                      className="rounded-lg bg-emerald-500 p-1.5 text-zinc-950 hover:bg-emerald-400 cursor-pointer"
+                    >
+                      <Check className="h-3 w-3" />
+                    </button>
+                    <button
+                      onClick={() => setEditingDate(false)}
+                      className="rounded-lg border border-zinc-700 p-1.5 text-zinc-400 hover:text-zinc-100 cursor-pointer"
+                    >
+                      <X className="h-3 w-3" />
+                    </button>
+                  </div>
+                )}
               </div>
+
               {uploadMs > 0 && (
                 <div className="flex items-center justify-between gap-2">
                   <span className="flex items-center gap-1.5 text-zinc-500">
@@ -306,9 +743,7 @@ export function Lightbox({ photo, onClose, onTrash, onReclaim }: LightboxProps) 
 
             <div className="break-all rounded-xl border border-zinc-800 bg-zinc-900/40 p-2.5 font-mono text-[10px] text-zinc-500">
               <div>mediaKey: {photo.mediaKey}</div>
-              {(details?.dedupKey || photo.dedupKey) && (
-                <div className="mt-1">dedupKey: {details?.dedupKey || photo.dedupKey}</div>
-              )}
+              {effectiveDedupKey && <div className="mt-1">dedupKey: {effectiveDedupKey}</div>}
             </div>
           </div>
 
@@ -332,6 +767,16 @@ export function Lightbox({ photo, onClose, onTrash, onReclaim }: LightboxProps) 
           </div>
         </div>
       )}
+
+      <AddToAlbumModal
+        open={albumModalOpen}
+        mediaKeys={[photo.mediaKey]}
+        onClose={() => setAlbumModalOpen(false)}
+        onAdded={(albName) => {
+          onToast?.(`Added to "${albName}"`);
+          onChanged();
+        }}
+      />
 
       <ConfirmDialog
         open={confirmKind === "trash"}

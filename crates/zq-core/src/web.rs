@@ -82,10 +82,14 @@ pub fn build_router(state: Arc<AppState>, dist_dir: Option<PathBuf>) -> Router {
         .route("/photos/sync", post(api_sync_library))
         .route("/photos/trash", post(api_trash_photos))
         .route("/photos/timestamp", post(api_set_timestamp))
+        .route("/photos/favorite", post(api_set_favorite))
+        .route("/photos/archive", post(api_set_archive))
+        .route("/photos/description", post(api_set_description))
         .route("/photos/album", post(api_add_to_album))
         .route("/thumb/{media_key}", get(api_thumb))
         .route("/media/{media_key}", get(api_media_stream))
         .route("/albums", get(api_list_albums))
+        .route("/albums/create", post(api_create_album))
         .route("/upload", post(api_upload_paths))
         .route("/queue", get(api_get_queue))
         .route("/queue/enqueue", post(api_enqueue_queue))
@@ -499,6 +503,7 @@ async fn api_trash_photos(
 #[serde(rename_all = "camelCase")]
 struct TimestampReq {
     dedup_key: String,
+    media_key: Option<String>,
     timestamp_sec: i64,
     timezone_sec: i64,
 }
@@ -519,7 +524,137 @@ async fn api_set_timestamp(
         .set_items_timestamp(&[(req.dedup_key, req.timestamp_sec, req.timezone_sec)])
         .await
     {
+        Ok(()) => {
+            if let Some(mk) = req.media_key.filter(|s| !s.is_empty()) {
+                let _ = state.db.update_media_timestamp(
+                    &mk,
+                    req.timestamp_sec * 1000,
+                    req.timezone_sec * 1000,
+                );
+            }
+            Json(json!({ "ok": true })).into_response()
+        }
+        Err(e) => internal_err(e.to_string()).into_response(),
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct FavoriteReq {
+    dedup_keys: Vec<String>,
+    media_keys: Option<Vec<String>>,
+    favorite: bool,
+}
+
+async fn api_set_favorite(
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<FavoriteReq>,
+) -> impl IntoResponse {
+    let email = match state.active_email() {
+        Ok(e) => e,
+        Err(e) => return bad_req(e).into_response(),
+    };
+    let rpc = match state.rpc_client_for(&email) {
+        Ok(r) => r,
+        Err(e) => return bad_req(e).into_response(),
+    };
+    match rpc.set_favorite(&req.dedup_keys, req.favorite).await {
+        Ok(()) => {
+            if let Some(mks) = req.media_keys {
+                let _ = state.db.set_media_favorite(&mks, req.favorite);
+            }
+            Json(json!({ "ok": true })).into_response()
+        }
+        Err(e) => internal_err(e.to_string()).into_response(),
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ArchiveReq {
+    dedup_keys: Vec<String>,
+    media_keys: Option<Vec<String>>,
+    archived: bool,
+}
+
+async fn api_set_archive(
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<ArchiveReq>,
+) -> impl IntoResponse {
+    let email = match state.active_email() {
+        Ok(e) => e,
+        Err(e) => return bad_req(e).into_response(),
+    };
+    let rpc = match state.rpc_client_for(&email) {
+        Ok(r) => r,
+        Err(e) => return bad_req(e).into_response(),
+    };
+    match rpc.set_archive(&req.dedup_keys, req.archived).await {
+        Ok(()) => {
+            if let Some(mks) = req.media_keys {
+                let _ = state.db.set_media_archived(&mks, req.archived);
+            }
+            Json(json!({ "ok": true })).into_response()
+        }
+        Err(e) => internal_err(e.to_string()).into_response(),
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct DescriptionReq {
+    dedup_key: String,
+    description: String,
+}
+
+async fn api_set_description(
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<DescriptionReq>,
+) -> impl IntoResponse {
+    let email = match state.active_email() {
+        Ok(e) => e,
+        Err(e) => return bad_req(e).into_response(),
+    };
+    let rpc = match state.rpc_client_for(&email) {
+        Ok(r) => r,
+        Err(e) => return bad_req(e).into_response(),
+    };
+    match rpc.set_item_description(&req.dedup_key, &req.description).await {
         Ok(()) => Json(json!({ "ok": true })).into_response(),
+        Err(e) => internal_err(e.to_string()).into_response(),
+    }
+}
+
+#[derive(Deserialize)]
+struct CreateAlbumReq {
+    name: String,
+}
+
+async fn api_create_album(
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<CreateAlbumReq>,
+) -> impl IntoResponse {
+    let email = match state.active_email() {
+        Ok(e) => e,
+        Err(e) => return bad_req(e).into_response(),
+    };
+    let rpc = match state.rpc_client_for(&email) {
+        Ok(r) => r,
+        Err(e) => return bad_req(e).into_response(),
+    };
+    match rpc.create_album(req.name.trim()).await {
+        Ok(album_key) => {
+            let _ = state.db.upsert_albums(
+                &email,
+                &[crate::rpc::types::Album {
+                    media_key: album_key.clone(),
+                    title: Some(req.name.trim().to_string()),
+                    item_count: Some(0),
+                    ..Default::default()
+                }],
+            );
+            Json(json!({ "albumKey": album_key, "title": req.name.trim() })).into_response()
+        }
         Err(e) => internal_err(e.to_string()).into_response(),
     }
 }

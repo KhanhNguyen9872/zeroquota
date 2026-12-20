@@ -272,12 +272,110 @@ async fn trash_photos(
 async fn set_photo_timestamp(
     state: State<'_, Arc<AppState>>,
     dedup_key: String,
+    media_key: Option<String>,
     timestamp_sec: i64,
     timezone_sec: i64,
 ) -> CmdResult<()> {
     let email = state.active_email()?;
     let rpc = state.rpc_client_for(&email)?;
     rpc.set_items_timestamp(&[(dedup_key, timestamp_sec, timezone_sec)])
+        .await
+        .map_err(|e| e.to_string())?;
+    if let Some(mk) = media_key.filter(|s| !s.is_empty()) {
+        let _ = state
+            .db
+            .update_media_timestamp(&mk, timestamp_sec * 1000, timezone_sec * 1000);
+    }
+    Ok(())
+}
+
+#[tauri::command]
+async fn set_photo_favorite(
+    state: State<'_, Arc<AppState>>,
+    dedup_keys: Vec<String>,
+    media_keys: Option<Vec<String>>,
+    favorite: bool,
+) -> CmdResult<()> {
+    let email = state.active_email()?;
+    let rpc = state.rpc_client_for(&email)?;
+    rpc.set_favorite(&dedup_keys, favorite)
+        .await
+        .map_err(|e| e.to_string())?;
+    if let Some(mks) = media_keys {
+        let _ = state.db.set_media_favorite(&mks, favorite);
+    }
+    Ok(())
+}
+
+#[tauri::command]
+async fn set_photo_archive(
+    state: State<'_, Arc<AppState>>,
+    dedup_keys: Vec<String>,
+    media_keys: Option<Vec<String>>,
+    archived: bool,
+) -> CmdResult<()> {
+    let email = state.active_email()?;
+    let rpc = state.rpc_client_for(&email)?;
+    rpc.set_archive(&dedup_keys, archived)
+        .await
+        .map_err(|e| e.to_string())?;
+    if let Some(mks) = media_keys {
+        let _ = state.db.set_media_archived(&mks, archived);
+    }
+    Ok(())
+}
+
+#[tauri::command]
+async fn set_photo_description(
+    state: State<'_, Arc<AppState>>,
+    dedup_key: String,
+    description: String,
+) -> CmdResult<()> {
+    let email = state.active_email()?;
+    let rpc = state.rpc_client_for(&email)?;
+    rpc.set_item_description(&dedup_key, &description)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn create_album(state: State<'_, Arc<AppState>>, name: String) -> CmdResult<String> {
+    let trimmed = name.trim();
+    if trimmed.is_empty() {
+        return Err("Album name cannot be empty".into());
+    }
+    let email = state.active_email()?;
+    let rpc = state.rpc_client_for(&email)?;
+    let album_key = rpc.create_album(trimmed).await.map_err(|e| e.to_string())?;
+    let _ = state.db.upsert_albums(
+        &email,
+        &[zq_core::rpc::types::Album {
+            media_key: album_key.clone(),
+            title: Some(trimmed.to_string()),
+            item_count: Some(0),
+            ..Default::default()
+        }],
+    );
+    Ok(album_key)
+}
+
+#[tauri::command]
+async fn download_photo_original(
+    state: State<'_, Arc<AppState>>,
+    media_key: String,
+    dest_path: String,
+) -> CmdResult<u64> {
+    let email = state.active_email()?;
+    let rpc = state.rpc_client_for(&email)?;
+    let info = rpc
+        .get_item_info(&media_key, None, None)
+        .await
+        .map_err(|e| e.to_string())?;
+    let url = info
+        .download_original_url
+        .or(info.download_url)
+        .ok_or_else(|| "No download URL available for this item".to_string())?;
+    rpc.download_original(&url, std::path::Path::new(&dest_path))
         .await
         .map_err(|e| e.to_string())
 }
@@ -862,6 +960,11 @@ pub fn run() {
             sync_library,
             trash_photos,
             set_photo_timestamp,
+            set_photo_favorite,
+            set_photo_archive,
+            set_photo_description,
+            create_album,
+            download_photo_original,
             add_to_album,
             list_albums,
             upload_paths,
