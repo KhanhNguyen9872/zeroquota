@@ -731,22 +731,25 @@ async fn start_reclaim(
     media_keys: Option<Vec<String>>,
 ) -> CmdResult<ReclaimJobRecord> {
     let email = state.active_email()?;
-    let rpc = state.rpc_client_for(&email)?;
+    if state.secrets.load_web_session(&email).map_err(|e| e.to_string())?.is_none() {
+        return Err(format!("No web session saved for {email}. Sign in via Google first."));
+    }
     let job = reclaimer::create_job_from_space_consuming(&state.db, &email, media_keys.as_deref())
         .map_err(|e| e.to_string())?;
     state.reclaim_pause.store(false, Ordering::Relaxed);
     state.reclaim_stop.store(false, Ordering::Relaxed);
     let st = state.inner().clone();
     let jid = job.id.clone();
+    let total_items = job.total_items;
     tokio::spawn(async move {
-        let cloud = LiveReclaimCloudClient::new(rpc);
+        let cloud = LiveReclaimCloudClient::new(st.clone(), email);
         let et = st.exiftool_path();
         let tz = st.settings().default_timezone_offset_hours;
         let st_cb = st.clone();
         let cb: ReclaimProgressCallback = Arc::new(move |ev| {
             st_cb.emit("reclaim:progress", serde_json::to_value(&ev).unwrap_or(json!({})));
         });
-        let _ = reclaimer::run_reclaim_stage_to_trash(
+        match reclaimer::run_reclaim_stage_to_trash(
             &st.db,
             &cloud,
             et.as_deref(),
@@ -757,8 +760,42 @@ async fn start_reclaim(
             tz,
             Some(cb),
         )
-        .await;
-        st.emit("reclaim:updated", json!({ "jobId": jid }));
+        .await
+        {
+            Ok(_) => {
+                st.emit("reclaim:updated", json!({ "jobId": jid, "ok": true }));
+            }
+            Err(e) => {
+                let msg = e.to_string();
+                let _ = st.db.update_reclaim_job_status(&jid, "failed");
+                let _ = zq_core::diagnostics::append_error_log(
+                    &st.paths.logs_dir,
+                    "reclaimer",
+                    &msg,
+                    None,
+                    Some(&format!("job_id={jid}")),
+                );
+                st.emit(
+                    "reclaim:progress",
+                    json!({
+                        "jobId": jid,
+                        "status": "failed",
+                        "itemId": null,
+                        "filename": null,
+                        "isVideo": false,
+                        "step": "failed",
+                        "itemPercent": 0,
+                        "downloadedBytes": 0,
+                        "totalBytes": null,
+                        "completed": 0,
+                        "failed": 0,
+                        "total": total_items,
+                        "message": msg,
+                    }),
+                );
+                st.emit("reclaim:updated", json!({ "jobId": jid, "ok": false, "error": msg }));
+            }
+        }
     });
     Ok(job)
 }
@@ -777,27 +814,30 @@ fn stop_reclaim(state: State<'_, Arc<AppState>>) {
 #[tauri::command]
 async fn resume_reclaim(state: State<'_, Arc<AppState>>, job_id: String) -> CmdResult<()> {
     let email = state.active_email()?;
-    let rpc = state.rpc_client_for(&email)?;
+    if state.secrets.load_web_session(&email).map_err(|e| e.to_string())?.is_none() {
+        return Err(format!("No web session saved for {email}. Sign in via Google first."));
+    }
     state.reclaim_pause.store(false, Ordering::Relaxed);
     state.reclaim_stop.store(false, Ordering::Relaxed);
     let st = state.inner().clone();
     tokio::spawn(async move {
-        let cloud = LiveReclaimCloudClient::new(rpc);
+        let cloud = LiveReclaimCloudClient::new(st.clone(), email.clone());
         let et = st.exiftool_path();
         let settings = st.settings();
         let tz = settings.default_timezone_offset_hours;
         let items = st.db.list_reclaim_items(&job_id).unwrap_or_default();
+        let total_items = items.len() as i64;
         let st_cb = st.clone();
         let cb: ReclaimProgressCallback = Arc::new(move |ev| {
             st_cb.emit("reclaim:progress", serde_json::to_value(&ev).unwrap_or(json!({})));
         });
-        if reclaimer::should_resume_phase2(&items) {
+        let res = if reclaimer::should_resume_phase2(&items) {
             let mut opts = settings.to_upload_options(Some(email), None);
             opts.use_quota = false;
             opts.saver = false;
             opts.recursive = false;
             opts.delete_from_host = false;
-            let _ = reclaimer::run_reclaim_finalize(
+            reclaimer::run_reclaim_finalize(
                 &st.db,
                 &cloud,
                 st.uploader.as_ref(),
@@ -808,9 +848,9 @@ async fn resume_reclaim(state: State<'_, Arc<AppState>>, job_id: String) -> CmdR
                 st.reclaim_stop.clone(),
                 Some(cb),
             )
-            .await;
+            .await
         } else {
-            let _ = reclaimer::run_reclaim_stage_to_trash(
+            reclaimer::run_reclaim_stage_to_trash(
                 &st.db,
                 &cloud,
                 et.as_deref(),
@@ -821,9 +861,43 @@ async fn resume_reclaim(state: State<'_, Arc<AppState>>, job_id: String) -> CmdR
                 tz,
                 Some(cb),
             )
-            .await;
+            .await
+        };
+        match res {
+            Ok(_) => {
+                st.emit("reclaim:updated", json!({ "jobId": job_id, "ok": true }));
+            }
+            Err(e) => {
+                let msg = e.to_string();
+                let _ = st.db.update_reclaim_job_status(&job_id, "failed");
+                let _ = zq_core::diagnostics::append_error_log(
+                    &st.paths.logs_dir,
+                    "reclaimer",
+                    &msg,
+                    None,
+                    Some(&format!("job_id={job_id}")),
+                );
+                st.emit(
+                    "reclaim:progress",
+                    json!({
+                        "jobId": job_id,
+                        "status": "failed",
+                        "itemId": null,
+                        "filename": null,
+                        "isVideo": false,
+                        "step": "failed",
+                        "itemPercent": 0,
+                        "downloadedBytes": 0,
+                        "totalBytes": null,
+                        "completed": 0,
+                        "failed": 0,
+                        "total": total_items,
+                        "message": msg,
+                    }),
+                );
+                st.emit("reclaim:updated", json!({ "jobId": job_id, "ok": false, "error": msg }));
+            }
         }
-        st.emit("reclaim:updated", json!({ "jobId": job_id }));
     });
     Ok(())
 }
@@ -835,10 +909,12 @@ async fn finalize_reclaim(
     skip_trash_check: Option<bool>,
 ) -> CmdResult<ReclaimJobRecord> {
     let email = state.active_email()?;
-    let rpc = state.rpc_client_for(&email)?;
+    if state.secrets.load_web_session(&email).map_err(|e| e.to_string())?.is_none() {
+        return Err(format!("No web session saved for {email}. Sign in via Google first."));
+    }
     state.reclaim_pause.store(false, Ordering::Relaxed);
     state.reclaim_stop.store(false, Ordering::Relaxed);
-    let cloud = LiveReclaimCloudClient::new(rpc);
+    let cloud = LiveReclaimCloudClient::new(state.inner().clone(), email.clone());
     let settings = state.settings();
     let mut opts = settings.to_upload_options(Some(email), None);
     opts.use_quota = false;

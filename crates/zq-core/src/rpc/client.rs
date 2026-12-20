@@ -74,6 +74,19 @@ pub struct GooglePhotosRpcClient {
     pub wiz: WizSession,
 }
 
+pub(crate) fn build_batch_media_info_payload(media_keys: &[String]) -> Value {
+    let mapped: Vec<Vec<&str>> = media_keys.iter().map(|k| vec![k.as_str()]).collect();
+    // Exact 36-element GPTK v3.3.2 EWgK9e field mask: 24 nulls, [], 10 nulls, []
+    // (`[]` must be at indices 24 and 35 so Google returns quota flags [takesUpSpace, spaceTaken, isOriginalQuality]).
+    json!([[[mapped], [[
+        null, null, null, null, null, null, null, null, null, null, null, null,
+        null, null, null, null, null, null, null, null, null, null, null, null,
+        [],
+        null, null, null, null, null, null, null, null, null, null,
+        []
+    ]]]])
+}
+
 impl GooglePhotosRpcClient {
     pub fn new(cookie_header: String, wiz: WizSession, proxy_url: Option<&str>) -> Result<Self, RpcError> {
         let mut builder = reqwest::Client::builder()
@@ -402,14 +415,7 @@ impl GooglePhotosRpcClient {
         if media_keys.is_empty() {
             return Ok(Vec::new());
         }
-        let mapped: Vec<Vec<&str>> = media_keys.iter().map(|k| vec![k.as_str()]).collect();
-        let payload = json!([[[mapped], [[
-            null, null, null, null, null, null, null, null, null, null, null, null,
-            null, null, null, null, null, null, null, null, null, null, null, null,
-            [],
-            null, null, null, null, null, null, null, null, null, null, null,
-            []
-        ]]]]);
+        let payload = build_batch_media_info_payload(media_keys);
         let val = self.call_rpc("EWgK9e", payload).await?;
         let inner = val
             .get(0)
@@ -1090,13 +1096,15 @@ pub struct SmartSyncReport {
 
 /// Lightweight incremental sync: checks storage quota and first timeline page concurrently,
 /// walks recent pages until hitting an already-synced unchanged page (1 round-trip when idle),
-/// enriches pending items in parallel (bounded to 5,000), and refreshes albums concurrently.
+/// enriches pending items in parallel (bounded to `max_enrich`), and refreshes albums concurrently.
 pub async fn sync_library_smart_delta(
     db: &Database,
     rpc: &GooglePhotosRpcClient,
     account_email: &str,
     max_delta_pages: usize,
     refresh_albums: bool,
+    max_enrich: usize,
+    on_progress: Option<&(dyn Fn(SyncProgress) + Send + Sync)>,
 ) -> Result<SmartSyncReport, RpcError> {
     let prev_quota = db
         .list_accounts()
@@ -1166,8 +1174,19 @@ pub async fn sync_library_smart_delta(
         }
     }
 
-    // Parallel bounded enrichment so newly inserted or still-pending items catch up quickly.
-    let enriched = enrich_pending_parallel(db, rpc, account_email, 5000, |_| {}).await?;
+    // Parallel bounded enrichment so newly inserted or migrated pending items catch up quickly.
+    let enriched = enrich_pending_parallel(db, rpc, account_email, max_enrich, |e| {
+        if let Some(cb) = on_progress {
+            cb(SyncProgress {
+                phase: "enriching".to_string(),
+                pages: 0,
+                items: items_upserted,
+                enriched: e,
+                albums: 0,
+            });
+        }
+    })
+    .await?;
     if enriched > 0 {
         changed = true;
     }
@@ -1246,5 +1265,24 @@ mod tests {
         assert_eq!(wiz.f_sid, "-987654321");
         assert_eq!(wiz.account, "operator@gmail.com");
         assert_eq!(wiz.path, "/_/PhotosUi/");
+    }
+
+    #[test]
+    fn test_ewgk9e_field_mask_matches_gptk() {
+        let payload = build_batch_media_info_payload(&["AF1QipTest".to_string()]);
+        let mask = payload[0][1][0]
+            .as_array()
+            .expect("EWgK9e field mask must be an array");
+        assert_eq!(mask.len(), 36, "EWgK9e field mask must have length 36");
+        let array_indices: Vec<usize> = mask
+            .iter()
+            .enumerate()
+            .filter_map(|(i, v)| v.is_array().then_some(i))
+            .collect();
+        assert_eq!(
+            array_indices,
+            vec![24, 35],
+            "EWgK9e field mask must place empty arrays strictly at indices 24 and 35"
+        );
     }
 }

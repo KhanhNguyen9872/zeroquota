@@ -463,4 +463,32 @@ mod tests {
         assert!(info.download_url.is_none());
         assert!(info.download_original_url.is_none());
     }
+
+    #[test]
+    fn test_parse_bulk_media_info_quota_fields() {
+        let bulk = json!([
+            [
+                "AF1QipORIG",
+                [null, null, "desc", "orig.jpg", null, null, 1700000000000_i64, 0, 1700000001000_i64, 5242880, [1, 5242880, 2]]
+            ],
+            [
+                "AF1QipFREE",
+                [null, null, null, "free.jpg", null, null, 1700000000000_i64, 0, 1700000001000_i64, 123456, [2, 0, 1]]
+            ]
+        ]);
+        let parsed = parse_bulk_media_info(&bulk);
+        assert_eq!(parsed.len(), 2);
+
+        assert_eq!(parsed[0].media_key, "AF1QipORIG");
+        assert_eq!(parsed[0].file_name.as_deref(), Some("orig.jpg"));
+        assert_eq!(parsed[0].takes_up_space, Some(true));
+        assert_eq!(parsed[0].space_taken, Some(5242880));
+        assert_eq!(parsed[0].is_original_quality, Some(true));
+
+        assert_eq!(parsed[1].media_key, "AF1QipFREE");
+        assert_eq!(parsed[1].file_name.as_deref(), Some("free.jpg"));
+        assert_eq!(parsed[1].takes_up_space, Some(false));
+        assert_eq!(parsed[1].space_taken, Some(0));
+        assert_eq!(parsed[1].is_original_quality, Some(false));
+    }
 }

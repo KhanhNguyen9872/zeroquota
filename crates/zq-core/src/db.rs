@@ -463,6 +463,26 @@ impl Database {
                  COMMIT;",
             );
         }
+        // One-time migration: old EWgK9e field mask was off by 1 slot (length 37 vs 36),
+        // leaving legacy rows with takes_up_space = 0 and is_original_quality = NULL.
+        // Reset those rows once so the fixed 36-element mask re-enriches them.
+        let migrated_ewgk9e: Option<String> = conn
+            .query_row(
+                "SELECT value_json FROM settings WHERE key = 'migration_ewgk9e_mask_v1'",
+                [],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if migrated_ewgk9e.is_none() {
+            conn.execute(
+                "UPDATE media_items SET takes_up_space = NULL WHERE is_original_quality IS NULL",
+                [],
+            )?;
+            conn.execute(
+                "INSERT OR REPLACE INTO settings (key, value_json) VALUES ('migration_ewgk9e_mask_v1', '1')",
+                [],
+            )?;
+        }
         Ok(())
     }
 
@@ -2431,5 +2451,58 @@ mod tests {
         assert_eq!(q(PhotoFilter { date_field: Some("uploaded".into()), date_from_ms: Some(1_700_000_800_000), ..Default::default() }).items[0].media_key, "m_vid");
         assert_eq!(q(PhotoFilter { sort_by: Some("largest".into()), ..Default::default() }).items[0].media_key, "m_raw");
         assert_eq!(q(PhotoFilter { sort_by: Some("oldest".into()), ..Default::default() }).items[0].media_key, "m_jpg");
+    }
+
+    #[test]
+    fn test_migration_ewgk9e_mask_v1_resets_legacy_rows_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("legacy.db");
+
+        // Create initial DB, then clear migration marker to simulate a pre-fix DB.
+        {
+            let db = Database::open(&db_path).unwrap();
+            let email = "op@gmail.com";
+            db.upsert_account(email, Some(true), Some(true), true).unwrap();
+            db.upsert_media_items(
+                email,
+                &[
+                    MediaItem {
+                        media_key: "m_legacy".into(),
+                        timestamp: Some(1_700_000_000_000),
+                        ..Default::default()
+                    },
+                    MediaItem {
+                        media_key: "m_known".into(),
+                        timestamp: Some(1_700_000_001_000),
+                        ..Default::default()
+                    },
+                ],
+            )
+            .unwrap();
+            db.update_media_enrichment("m_legacy", Some("old.jpg"), Some(100), Some(false), Some(0), None)
+                .unwrap();
+            db.update_media_enrichment("m_known", Some("ok.jpg"), Some(200), Some(false), Some(0), Some(false))
+                .unwrap();
+            let conn = db.conn.lock().unwrap();
+            conn.execute("DELETE FROM settings WHERE key = 'migration_ewgk9e_mask_v1'", [])
+                .unwrap();
+        }
+
+        // First reopen runs migration: m_legacy -> takes_up_space IS NULL, m_known untouched.
+        {
+            let db = Database::open(&db_path).unwrap();
+            let pending = db.list_keys_needing_enrichment("op@gmail.com", 100).unwrap();
+            assert_eq!(pending, vec!["m_legacy".to_string()]);
+
+            // Simulate fallback marking m_legacy back to 0 without quality info (e.g. Google omitted it).
+            db.mark_enrichment_fallback(&["m_legacy".to_string()]).unwrap();
+            assert!(db.list_keys_needing_enrichment("op@gmail.com", 100).unwrap().is_empty());
+        }
+
+        // Second reopen must NOT reset m_legacy again.
+        {
+            let db = Database::open(&db_path).unwrap();
+            assert!(db.list_keys_needing_enrichment("op@gmail.com", 100).unwrap().is_empty());
+        }
     }
 }

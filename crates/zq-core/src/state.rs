@@ -703,6 +703,8 @@ impl AppState {
                             &em,
                             10,
                             should_refresh_albums,
+                            25_000,
+                            None,
                         )
                         .await
                     }
@@ -831,18 +833,28 @@ impl AppState {
             })
         } else {
             let st_db = self.clone();
+            let st_ev = self.clone();
             let email_cb = email.clone();
             let report = self
                 .rpc_with_refresh(&email, move |rpc| {
                     let st_db = st_db.clone();
+                    let st_ev = st_ev.clone();
                     let em = email_cb.clone();
                     async move {
+                        let cb = move |p: crate::rpc::client::SyncProgress| {
+                            st_ev.emit(
+                                "library:sync_progress",
+                                serde_json::to_value(&p).unwrap_or(json!({})),
+                            );
+                        };
                         crate::rpc::client::sync_library_smart_delta(
                             &st_db.db,
                             &rpc,
                             &em,
                             25,
                             true,
+                            250_000,
+                            Some(&cb),
                         )
                         .await
                     }

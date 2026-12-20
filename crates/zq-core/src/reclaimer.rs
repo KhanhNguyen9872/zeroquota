@@ -1,16 +1,30 @@
 use async_trait::async_trait;
 use chrono::{DateTime, FixedOffset};
+use futures_util::StreamExt;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+use tokio::io::AsyncWriteExt;
 
 use crate::db::{Database, PhotoRecord, ReclaimItemRecord, ReclaimJobRecord};
 use crate::dedup::sha1_file_hex;
 use crate::exif::{self, ExifWriteItem};
-use crate::rpc::GooglePhotosRpcClient;
+use crate::rpc::RpcError;
+use crate::state::AppState;
 use crate::uploader::{UploadEngine, UploadOptions};
+
+const RECLAIM_DL_UA: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
+
+fn rpc_api_err(rpcid: &str, message: String) -> ReclaimError {
+    ReclaimError::Rpc(RpcError::Api {
+        rpcid: rpcid.to_string(),
+        code: None,
+        message,
+        retryable: false,
+    })
+}
 
 #[derive(Debug, thiserror::Error)]
 pub enum ReclaimError {
@@ -79,25 +93,38 @@ pub trait ReclaimCloudClient: Send + Sync {
 }
 
 pub struct LiveReclaimCloudClient {
-    rpc: GooglePhotosRpcClient,
+    state: Arc<AppState>,
+    email: String,
 }
 
 impl LiveReclaimCloudClient {
-    pub fn new(rpc: GooglePhotosRpcClient) -> Self {
-        Self { rpc }
+    pub fn new(state: Arc<AppState>, email: String) -> Self {
+        Self { state, email }
     }
 }
 
 #[async_trait]
 impl ReclaimCloudClient for LiveReclaimCloudClient {
     async fn resolve_download_url(&self, media_key: &str) -> Result<String, ReclaimError> {
-        let info = self.rpc.get_item_info(media_key, None, None).await?;
+        let mk = media_key.to_string();
+        let info = self
+            .state
+            .rpc_with_refresh(&self.email, move |rpc| {
+                let mk = mk.clone();
+                async move { rpc.get_item_info(&mk, None, None).await }
+            })
+            .await
+            .map_err(|m| rpc_api_err("VrseUb", m))?;
         if let Some(u) = info.download_original_url.or(info.download_url) {
             return Ok(u);
         }
+        let mk_dl = media_key.to_string();
         if let Ok(Some(signed)) = self
-            .rpc
-            .get_download_url(&[media_key.to_string()], None)
+            .state
+            .rpc_with_refresh(&self.email, move |rpc| {
+                let mk = mk_dl.clone();
+                async move { rpc.get_download_url(&[mk], None).await }
+            })
             .await
         {
             return Ok(signed);
@@ -121,7 +148,15 @@ impl ReclaimCloudClient for LiveReclaimCloudClient {
         &self,
         media_key: &str,
     ) -> Result<(Vec<String>, Option<String>), ReclaimError> {
-        let ext = self.rpc.get_item_info_ext(media_key, None).await?;
+        let mk = media_key.to_string();
+        let ext = self
+            .state
+            .rpc_with_refresh(&self.email, move |rpc| {
+                let mk = mk.clone();
+                async move { rpc.get_item_info_ext(&mk, None).await }
+            })
+            .await
+            .map_err(|m| rpc_api_err("fDcn4b", m))?;
         let albums = ext.albums.into_iter().map(|a| a.media_key).collect();
         Ok((albums, ext.description_full))
     }
@@ -132,48 +167,174 @@ impl ReclaimCloudClient for LiveReclaimCloudClient {
         dest: &Path,
         mut on_progress: Box<dyn FnMut(u64, Option<u64>) + Send>,
     ) -> Result<u64, ReclaimError> {
-        Ok(self
-            .rpc
-            .download_original_with_progress(url, dest, move |done, total| {
-                on_progress(done, total);
-            })
-            .await?)
+        if let Some(parent) = dest.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        let mut last_err = String::new();
+        for attempt in 0..2 {
+            let client = self
+                .state
+                .ensure_media_client(&self.email, attempt == 1)
+                .await
+                .map_err(|m| rpc_api_err("download_client", m))?;
+            let resp = match client.get(url).header(reqwest::header::USER_AGENT, RECLAIM_DL_UA).send().await {
+                Ok(r) => r,
+                Err(e) => {
+                    last_err = e.to_string();
+                    continue;
+                }
+            };
+            let status = resp.status();
+            let content_type = resp
+                .headers()
+                .get(reqwest::header::CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or("")
+                .to_lowercase();
+            if !status.is_success() || content_type.contains("text/html") {
+                last_err = format!("HTTP {} ({})", status.as_u16(), content_type);
+                let should_retry = attempt == 0
+                    && (status.as_u16() == 401
+                        || status.as_u16() == 403
+                        || content_type.contains("text/html"));
+                if should_retry {
+                    continue;
+                }
+                return Err(rpc_api_err("download_original", last_err));
+            }
+
+            let total = resp.content_length();
+            on_progress(0, total);
+            let mut file = tokio::fs::File::create(dest).await?;
+            let mut stream = resp.bytes_stream();
+            let mut written = 0u64;
+            let mut last_emit = 0u64;
+            let mut stream_err: Option<ReclaimError> = None;
+
+            while let Some(chunk) = stream.next().await {
+                match chunk {
+                    Ok(bytes) => {
+                        if let Err(e) = file.write_all(&bytes).await {
+                            stream_err = Some(e.into());
+                            break;
+                        }
+                        written += bytes.len() as u64;
+                        if written.saturating_sub(last_emit) >= 262_144 {
+                            last_emit = written;
+                            on_progress(written, total);
+                        }
+                    }
+                    Err(e) => {
+                        stream_err = Some(ReclaimError::Rpc(RpcError::Http(e)));
+                        break;
+                    }
+                }
+            }
+            if let Some(err) = stream_err {
+                drop(file);
+                let _ = tokio::fs::remove_file(dest).await;
+                last_err = err.to_string();
+                if attempt == 0 {
+                    continue;
+                }
+                return Err(err);
+            }
+            if let Err(e) = file.flush().await {
+                drop(file);
+                let _ = tokio::fs::remove_file(dest).await;
+                return Err(e.into());
+            }
+            if let Err(e) = file.sync_all().await {
+                drop(file);
+                let _ = tokio::fs::remove_file(dest).await;
+                return Err(e.into());
+            }
+            on_progress(written, total.or(Some(written)));
+            return Ok(written);
+        }
+        let _ = tokio::fs::remove_file(dest).await;
+        Err(rpc_api_err("download_original", last_err))
     }
 
     async fn move_to_trash(&self, dedup_keys: &[String]) -> Result<(), ReclaimError> {
-        Ok(self.rpc.move_items_to_trash(dedup_keys).await?)
+        let dks = dedup_keys.to_vec();
+        self.state
+            .rpc_with_refresh(&self.email, move |rpc| {
+                let dks = dks.clone();
+                async move { rpc.move_items_to_trash(&dks).await }
+            })
+            .await
+            .map_err(|m| rpc_api_err("XwAOJf", m))
     }
 
     async fn is_trash_empty(&self) -> Result<bool, ReclaimError> {
-        let page = self.rpc.get_trash_items(None).await?;
+        let page = self
+            .state
+            .rpc_with_refresh(&self.email, |rpc| async move { rpc.get_trash_items(None).await })
+            .await
+            .map_err(|m| rpc_api_err("zy0IHe", m))?;
         Ok(page.items.is_empty())
     }
 
     async fn add_to_album(&self, media_keys: &[String], album_key: &str) -> Result<(), ReclaimError> {
-        Ok(self.rpc.add_items_to_album(media_keys, album_key).await?)
+        let mks = media_keys.to_vec();
+        let ak = album_key.to_string();
+        self.state
+            .rpc_with_refresh(&self.email, move |rpc| {
+                let mks = mks.clone();
+                let ak = ak.clone();
+                async move { rpc.add_items_to_album(&mks, &ak).await }
+            })
+            .await
+            .map_err(|m| rpc_api_err("E1Cajb", m))
     }
 
     async fn resolve_dedup_key(&self, media_key: &str) -> Result<Option<String>, ReclaimError> {
-        let info = self.rpc.get_item_info(media_key, None, None).await?;
+        let mk = media_key.to_string();
+        let info = self
+            .state
+            .rpc_with_refresh(&self.email, move |rpc| {
+                let mk = mk.clone();
+                async move { rpc.get_item_info(&mk, None, None).await }
+            })
+            .await
+            .map_err(|m| rpc_api_err("VrseUb", m))?;
         Ok(info.dedup_key.filter(|s| !s.is_empty()))
     }
 
     async fn set_favorite(&self, dedup_key: &str, favorite: bool) -> Result<(), ReclaimError> {
-        Ok(self
-            .rpc
-            .set_favorite(&[dedup_key.to_string()], favorite)
-            .await?)
+        let dk = dedup_key.to_string();
+        self.state
+            .rpc_with_refresh(&self.email, move |rpc| {
+                let dk = dk.clone();
+                async move { rpc.set_favorite(&[dk], favorite).await }
+            })
+            .await
+            .map_err(|m| rpc_api_err("Ftfh0", m))
     }
 
     async fn set_archive(&self, dedup_key: &str, archived: bool) -> Result<(), ReclaimError> {
-        Ok(self
-            .rpc
-            .set_archive(&[dedup_key.to_string()], archived)
-            .await?)
+        let dk = dedup_key.to_string();
+        self.state
+            .rpc_with_refresh(&self.email, move |rpc| {
+                let dk = dk.clone();
+                async move { rpc.set_archive(&[dk], archived).await }
+            })
+            .await
+            .map_err(|m| rpc_api_err("w7TP3c", m))
     }
 
     async fn set_description(&self, dedup_key: &str, description: &str) -> Result<(), ReclaimError> {
-        Ok(self.rpc.set_item_description(dedup_key, description).await?)
+        let dk = dedup_key.to_string();
+        let desc = description.to_string();
+        self.state
+            .rpc_with_refresh(&self.email, move |rpc| {
+                let dk = dk.clone();
+                let desc = desc.clone();
+                async move { rpc.set_item_description(&dk, &desc).await }
+            })
+            .await
+            .map_err(|m| rpc_api_err("AQNONd", m))
     }
 
     async fn set_timestamp(
@@ -182,10 +343,14 @@ impl ReclaimCloudClient for LiveReclaimCloudClient {
         ts_sec: i64,
         tz_sec: i64,
     ) -> Result<(), ReclaimError> {
-        Ok(self
-            .rpc
-            .set_items_timestamp(&[(dedup_key.to_string(), ts_sec, tz_sec)])
-            .await?)
+        let dk = dedup_key.to_string();
+        self.state
+            .rpc_with_refresh(&self.email, move |rpc| {
+                let dk = dk.clone();
+                async move { rpc.set_items_timestamp(&[(dk, ts_sec, tz_sec)]).await }
+            })
+            .await
+            .map_err(|m| rpc_api_err("DaSgWe", m))
     }
 }
 
@@ -261,6 +426,11 @@ pub fn create_job_from_space_consuming(
         if !keys.is_empty() {
             items.retain(|i| keys.iter().any(|k| k == &i.media_key));
         }
+    }
+    if items.is_empty() {
+        return Err(ReclaimError::SafetyViolation(
+            "No space-consuming items found. Run Sync Library first.".to_string(),
+        ));
     }
     Ok(db.create_reclaim_job(account_email, &items)?)
 }
@@ -1395,5 +1565,17 @@ mod tests {
         .unwrap();
         assert_eq!(s2.status, "done");
         assert!(!job_dir.exists(), "empty staging dir should be cleaned up on done");
+    }
+
+    #[test]
+    fn test_create_job_rejects_empty_space_consuming() {
+        let db = Database::open_in_memory().unwrap();
+        db.upsert_account("op@gmail.com", Some(true), Some(true), true)
+            .unwrap();
+        let err = create_job_from_space_consuming(&db, "op@gmail.com", None)
+            .expect_err("empty candidate list must not create a 0-item reclaim job");
+        assert!(matches!(err, ReclaimError::SafetyViolation(_)));
+        assert!(err.to_string().contains("No space-consuming items found"));
+        assert!(db.list_reclaim_jobs(Some("op@gmail.com")).unwrap().is_empty());
     }
 }

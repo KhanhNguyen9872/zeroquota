@@ -562,6 +562,9 @@ export function App() {
                 <ReclaimerPage
                   spaceConsumingCount={spaceCount}
                   spaceConsumingBytes={spaceBytes}
+                  usedByGphotos={quota.usedByGphotos}
+                  syncing={syncing}
+                  onSyncLibrary={handleSyncLibrary}
                   refreshSignal={refreshSignal}
                   onChanged={refreshAll}
                 />

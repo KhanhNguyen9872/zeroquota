@@ -1,5 +1,6 @@
 import { useEffect, useState } from "react";
 import {
+  AlertTriangle,
   CheckCircle2,
   ExternalLink,
   Film,
@@ -7,6 +8,7 @@ import {
   Loader2,
   Pause,
   Play,
+  RefreshCw,
   Sparkles,
   Square,
 } from "lucide-react";
@@ -23,6 +25,9 @@ import { ConfirmDialog } from "../components/ConfirmDialog";
 interface ReclaimerPageProps {
   spaceConsumingCount: number;
   spaceConsumingBytes: number;
+  usedByGphotos: number;
+  syncing: boolean;
+  onSyncLibrary: () => void;
   refreshSignal: number;
   onChanged: () => void;
 }
@@ -57,6 +62,9 @@ function itemStepFlags(state: string) {
 export function ReclaimerPage({
   spaceConsumingCount,
   spaceConsumingBytes,
+  usedByGphotos,
+  syncing,
+  onSyncLibrary,
   refreshSignal,
   onChanged,
 }: ReclaimerPageProps) {
@@ -98,6 +106,9 @@ export function ReclaimerPage({
           setLiveProgress(ev);
           if (ev.jobId === activeJobId) {
             bridge.listReclaimItems(ev.jobId).then(setItems).catch(() => {});
+          }
+          if (ev.status === "failed" && ev.message) {
+            setError(ev.message);
           }
           if (["done", "paused", "stopped", "await_trash_purge", "failed"].includes(ev.status)) {
             loadJobs();
@@ -212,13 +223,21 @@ export function ReclaimerPage({
           </p>
         </div>
 
-        <div className="flex items-center gap-4">
+        <div className="flex flex-wrap items-center gap-3 sm:gap-4">
           <div className="text-right">
             <div className="text-xl font-bold text-amber-300">{formatBytes(spaceConsumingBytes)}</div>
             <div className="text-[11px] text-zinc-400">
               {t("reclaim.itemsCount", { count: spaceConsumingCount })}
             </div>
           </div>
+          <button
+            onClick={onSyncLibrary}
+            disabled={busy || syncing}
+            className="flex items-center gap-2 rounded-xl border border-zinc-700 bg-zinc-900 px-3.5 py-2.5 text-sm font-medium text-zinc-200 hover:bg-zinc-800 disabled:opacity-50 cursor-pointer"
+          >
+            <RefreshCw className={`h-4 w-4 ${syncing ? "animate-spin" : ""}`} />
+            {syncing ? t("reclaim.scanning") : t("reclaim.scanLibrary")}
+          </button>
           <button
             onClick={() => setConfirmKind("start")}
             disabled={busy || spaceConsumingCount === 0}
@@ -229,6 +248,30 @@ export function ReclaimerPage({
           </button>
         </div>
       </div>
+
+      {spaceConsumingCount === 0 && usedByGphotos > 0 && (
+        <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-amber-500/30 bg-amber-500/10 p-3.5 text-xs text-amber-200">
+          <div className="flex items-start gap-2.5 min-w-0">
+            <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-amber-400" />
+            <div>
+              <div className="font-semibold text-amber-100">
+                {t("reclaim.detectedMismatchTitle", { size: formatBytes(usedByGphotos) })}
+              </div>
+              <div className="mt-0.5 text-amber-200/80">
+                {t("reclaim.detectedMismatchDesc")}
+              </div>
+            </div>
+          </div>
+          <button
+            onClick={onSyncLibrary}
+            disabled={busy || syncing}
+            className="flex shrink-0 items-center gap-1.5 rounded-lg bg-amber-400 px-3 py-1.5 text-xs font-semibold text-zinc-950 hover:bg-amber-300 disabled:opacity-50 cursor-pointer"
+          >
+            <RefreshCw className={`h-3.5 w-3.5 ${syncing ? "animate-spin" : ""}`} />
+            {syncing ? t("reclaim.scanning") : t("reclaim.scanNow")}
+          </button>
+        </div>
+      )}
 
       {error && (
         <div className="rounded-xl border border-rose-500/30 bg-rose-500/10 p-3 text-xs text-rose-300">
@@ -303,7 +346,7 @@ export function ReclaimerPage({
                       </button>
                     </>
                   )}
-                  {(activeJob.status === "paused" || activeJob.status === "paused_offline" || activeJob.status === "stopped") && (
+                  {(activeJob.status === "paused" || activeJob.status === "paused_offline" || activeJob.status === "stopped" || activeJob.status === "failed") && (
                     <button
                       onClick={() => bridge.resumeReclaim(activeJob.id)}
                       className="flex items-center gap-1.5 rounded-lg bg-emerald-500 px-3 py-1.5 text-xs font-semibold text-zinc-950 hover:bg-emerald-400 cursor-pointer"
