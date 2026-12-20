@@ -39,6 +39,7 @@ import { ContextMenu, type ContextMenuState } from "./ContextMenu";
 interface LightboxProps {
   photos: PhotoRecord[];
   currentIndex: number;
+  getPreviewUrl?: (p: PhotoRecord) => string;
   onNavigate: (index: number) => void;
   onClose: () => void;
   onTrash: (p: PhotoRecord) => void;
@@ -57,6 +58,7 @@ function toDatetimeLocalValue(ms: number): string {
 export function Lightbox({
   photos,
   currentIndex,
+  getPreviewUrl,
   onNavigate,
   onClose,
   onTrash,
@@ -68,7 +70,10 @@ export function Lightbox({
   const photo = photos[currentIndex];
   const [details, setDetails] = useState<RichMediaDetails | null>(null);
   const [loadingDetails, setLoadingDetails] = useState(true);
+  const [previewLoaded, setPreviewLoaded] = useState(false);
+  const [previewErrored, setPreviewErrored] = useState(false);
   const [fullLoaded, setFullLoaded] = useState(false);
+  const previewImgRef = useRef<HTMLImageElement>(null);
   const fullImgRef = useRef<HTMLImageElement>(null);
   const [playingVideo, setPlayingVideo] = useState(false);
   const [videoLoading, setVideoLoading] = useState(false);
@@ -119,6 +124,8 @@ export function Lightbox({
   useEffect(() => {
     if (!photo) return;
     setDetails(null);
+    setPreviewLoaded(false);
+    setPreviewErrored(false);
     setFullLoaded(false);
     setPlayingVideo(false);
     setVideoLoading(false);
@@ -214,7 +221,20 @@ export function Lightbox({
     toggleFavorite,
   ]);
 
+  const previewUrl = photo
+    ? getPreviewUrl
+      ? getPreviewUrl(photo)
+      : photo.thumbUrl
+      ? bridge.thumbProxyUrl(photo.mediaKey, 512, 512, false, false)
+      : ""
+    : "";
   const photoFullUrl = photo ? bridge.thumbProxyUrl(photo.mediaKey, 2048, 2048, false, true) : "";
+
+  useLayoutEffect(() => {
+    if (previewUrl && previewImgRef.current?.complete && previewImgRef.current.naturalWidth > 0) {
+      setPreviewLoaded(true);
+    }
+  }, [photo?.mediaKey, previewUrl]);
 
   useLayoutEffect(() => {
     if (photo && !photo.isVideo && fullImgRef.current?.complete && fullImgRef.current.naturalWidth > 0) {
@@ -235,7 +255,6 @@ export function Lightbox({
 
   if (!photo) return null;
 
-  const previewUrl = bridge.thumbProxyUrl(photo.mediaKey, 280, 280, true, false);
   const fullUrl = photoFullUrl;
   const videoUrl = bridge.mediaStreamUrl(photo.mediaKey);
 
@@ -250,6 +269,20 @@ export function Lightbox({
   const uploadMs = details?.uploadTimestampMs || photo.creationTimestampMs;
   const isVideo = details?.isVideo ?? photo.isVideo;
   const mp = width > 0 && height > 0 ? ((width * height) / 1_000_000).toFixed(1) : null;
+  const hasDims = width > 0 && height > 0;
+  const ar = hasDims ? width / height : 1;
+  const photoFrameStyle = hasDims
+    ? {
+        width: `min(100%, ${width}px, calc(85vh * ${ar}))`,
+        aspectRatio: `${width} / ${height}`,
+      }
+    : undefined;
+  const videoPosterStyle = hasDims
+    ? {
+        width: `min(100%, ${width}px, calc(75vh * ${ar}))`,
+        aspectRatio: `${width} / ${height}`,
+      }
+    : undefined;
   const effectiveDedupKey = details?.dedupKey || photo.dedupKey;
 
   const handleDownload = async () => {
@@ -342,8 +375,7 @@ export function Lightbox({
 
   return (
     <div
-      data-lightbox="true"
-      className="zq-animate-fade fixed inset-0 z-50 flex flex-col lg:flex-row bg-black/94 backdrop-blur-sm"
+      className="zq-animate-fade fixed inset-0 z-50 flex flex-col lg:flex-row bg-zinc-950/95 backdrop-blur-sm"
       onClick={onClose}
     >
       {/* Media Viewport */}
@@ -549,7 +581,7 @@ export function Lightbox({
                 className="max-h-[85vh] max-w-full rounded-lg shadow-2xl bg-black"
               />
               {videoLoading && !videoError && (
-                <div className="pointer-events-none absolute bottom-14 left-1/2 -translate-x-1/2 flex items-center gap-1.5 rounded-full border border-zinc-700/80 bg-black/80 px-3 py-1.5 text-[11px] text-zinc-200 backdrop-blur">
+                <div className="pointer-events-none absolute bottom-14 left-1/2 -translate-x-1/2 flex items-center gap-1.5 rounded-full border border-white/15 bg-black/80 px-3 py-1.5 text-[11px] text-white backdrop-blur">
                   <Loader2 className="h-3.5 w-3.5 animate-spin text-emerald-400" />
                   {t("lightbox.buffering")}
                 </div>
@@ -580,61 +612,102 @@ export function Lightbox({
               )}
             </div>
           ) : (
-            <div className="relative flex items-center justify-center max-h-full max-w-full">
-              <img
-                src={previewUrl}
-                alt={filename}
-                className="max-h-[75vh] max-w-full rounded-lg object-contain shadow-2xl"
-              />
-              <button
-                onClick={() => {
-                  setVideoError("");
-                  setVideoLoading(true);
-                  setPlayingVideo(true);
-                }}
-                className="absolute flex h-16 w-16 items-center justify-center rounded-full bg-black/70 text-white border border-white/30 backdrop-blur transition hover:scale-105 hover:bg-emerald-500 hover:text-zinc-950 cursor-pointer"
-                title={t("lightbox.playVideo")}
+            <div className="flex h-full w-full items-center justify-center">
+              <div
+                style={videoPosterStyle}
+                className={`relative flex items-center justify-center overflow-hidden rounded-xl shadow-2xl ${
+                  hasDims ? "max-h-[75vh]" : "min-h-[220px] min-w-[300px] max-h-[75vh] max-w-full"
+                } ${!previewUrl || previewErrored ? "border border-zinc-800 bg-zinc-900/90" : ""}`}
               >
-                <Play className="h-7 w-7 fill-current ml-0.5" />
-              </button>
+                {previewUrl && !previewErrored ? (
+                  <>
+                    {!previewLoaded && (
+                      <div className="absolute inset-0 flex items-center justify-center zq-skeleton">
+                        <Loader2 className="h-6 w-6 animate-spin text-emerald-400 opacity-70" />
+                      </div>
+                    )}
+                    <img
+                      ref={previewImgRef}
+                      src={previewUrl}
+                      alt={filename}
+                      draggable={false}
+                      onLoad={() => setPreviewLoaded(true)}
+                      onError={() => setPreviewErrored(true)}
+                      className={`h-full w-full object-contain transition-opacity duration-200 ${
+                        previewLoaded ? "opacity-100" : "opacity-0"
+                      }`}
+                    />
+                  </>
+                ) : (
+                  <div className="flex h-full w-full items-center justify-center text-zinc-500">
+                    <Film className="h-12 w-12 opacity-40" />
+                  </div>
+                )}
+                <button
+                  onClick={() => {
+                    setVideoError("");
+                    setVideoLoading(true);
+                    setPlayingVideo(true);
+                  }}
+                  className="absolute flex h-16 w-16 items-center justify-center rounded-full bg-black/65 text-white border border-white/30 backdrop-blur transition hover:scale-105 hover:bg-emerald-500 hover:text-white cursor-pointer"
+                  title={t("lightbox.playVideo")}
+                >
+                  <Play className="h-7 w-7 fill-current ml-0.5" />
+                </button>
+              </div>
             </div>
           )
         ) : (
-          <div
-            className={`relative flex items-center justify-center max-h-full max-w-full ${
-              zoom > 1 ? "cursor-grab active:cursor-grabbing" : "cursor-zoom-in"
-            }`}
-            onMouseDown={onMouseDownImage}
-            onDoubleClick={() => (zoom > 1 ? resetZoom() : changeZoom(2.5))}
-          >
-            {!fullLoaded && (
+          <div className="flex h-full w-full items-center justify-center">
+            <div
+              style={photoFrameStyle}
+              className={`relative flex items-center justify-center max-h-[85vh] max-w-full ${
+                !hasDims && !fullLoaded && !previewLoaded ? "min-h-[220px] min-w-[260px]" : ""
+              } ${zoom > 1 ? "cursor-grab active:cursor-grabbing" : "cursor-zoom-in"}`}
+              onMouseDown={onMouseDownImage}
+              onDoubleClick={() => (zoom > 1 ? resetZoom() : changeZoom(2.5))}
+            >
+              {!fullLoaded && (!previewUrl || previewErrored || !previewLoaded) && (
+                <div className="absolute inset-0 flex items-center justify-center rounded-lg border border-zinc-800/80 shadow-xl zq-skeleton">
+                  <Loader2 className="h-7 w-7 animate-spin text-emerald-400" />
+                </div>
+              )}
+              {!fullLoaded && previewUrl && !previewErrored && (
+                <img
+                  ref={previewImgRef}
+                  src={previewUrl}
+                  alt={filename}
+                  draggable={false}
+                  onLoad={() => setPreviewLoaded(true)}
+                  onError={() => setPreviewErrored(true)}
+                  className={`h-full w-full rounded-lg object-contain shadow-2xl transition-opacity duration-150 ${
+                    previewLoaded ? "opacity-100" : "opacity-0"
+                  }`}
+                />
+              )}
               <img
-                src={previewUrl}
+                ref={fullImgRef}
+                src={fullUrl}
                 alt={filename}
                 draggable={false}
-                className="max-h-[80vh] max-w-full rounded-lg object-contain opacity-85 blur-[1px]"
+                onLoad={() => setFullLoaded(true)}
+                style={{
+                  transform: `translate(${pan.x}px, ${pan.y}px) scale(${zoom})`,
+                  transition: draggingRef.current.active
+                    ? "none"
+                    : "transform 160ms cubic-bezier(0.16, 1, 0.3, 1)",
+                }}
+                className={`h-full w-full rounded-lg object-contain shadow-2xl transition-opacity duration-200 ${
+                  fullLoaded ? "opacity-100" : "opacity-0 absolute inset-0"
+                }`}
               />
-            )}
-            <img
-              ref={fullImgRef}
-              src={fullUrl}
-              alt={filename}
-              draggable={false}
-              onLoad={() => setFullLoaded(true)}
-              style={{
-                transform: `translate(${pan.x}px, ${pan.y}px) scale(${zoom})`,
-                transition: draggingRef.current.active ? "none" : "transform 160ms cubic-bezier(0.16, 1, 0.3, 1)",
-              }}
-              className={`max-h-[85vh] max-w-full rounded-lg object-contain shadow-2xl ${
-                fullLoaded ? "opacity-100" : "opacity-0 absolute inset-0 m-auto"
-              }`}
-            />
-            {!fullLoaded && (
-              <div className="absolute bottom-3 left-1/2 -translate-x-1/2 flex items-center gap-1.5 rounded-full bg-black/75 px-3 py-1 text-[11px] text-zinc-200 border border-zinc-700/80">
-                <Loader2 className="h-3 w-3 animate-spin text-emerald-400" />
-                {t("lightbox.loadingFull")}
-              </div>
-            )}
+              {!fullLoaded && previewLoaded && !previewErrored && (
+                <div className="absolute bottom-3 left-1/2 -translate-x-1/2 flex items-center gap-1.5 rounded-full border border-zinc-700/80 bg-zinc-900/90 px-3 py-1 text-[11px] text-zinc-100 shadow-lg backdrop-blur">
+                  <Loader2 className="h-3 w-3 animate-spin text-emerald-400" />
+                  {t("lightbox.loadingFull")}
+                </div>
+              )}
+            </div>
           </div>
         )}
 

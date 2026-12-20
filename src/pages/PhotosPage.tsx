@@ -442,6 +442,30 @@ export function PhotosPage({
     [items, containerWidth, lang]
   );
 
+  const previewUrlByKey = useMemo(() => {
+    const map = new Map<string, string>();
+    for (const r of rows) {
+      if (r.type !== "row") continue;
+      for (const tile of r.tiles) {
+        if (!tile.photo.thumbUrl) continue;
+        const reqW = snapThumbDim(tile.width, 768);
+        const reqH = snapThumbDim(tile.height, 512);
+        map.set(
+          tile.photo.mediaKey,
+          bridge.thumbProxyUrl(tile.photo.mediaKey, reqW, reqH, false, false)
+        );
+      }
+    }
+    return map;
+  }, [rows]);
+
+  const getPreviewUrl = useCallback(
+    (p: PhotoRecord) =>
+      previewUrlByKey.get(p.mediaKey) ||
+      (p.thumbUrl ? bridge.thumbProxyUrl(p.mediaKey, 512, 512, false, false) : ""),
+    [previewUrlByKey]
+  );
+
   const virtualizer = useVirtualizer({
     count: rows.length,
     getScrollElement: () => parentRef.current,
@@ -966,6 +990,7 @@ export function PhotosPage({
         <Lightbox
           photos={items}
           currentIndex={lightboxIndex}
+          getPreviewUrl={getPreviewUrl}
           onNavigate={setLightboxIndex}
           onClose={() => setLightboxIndex(null)}
           onTrash={async (p) => {

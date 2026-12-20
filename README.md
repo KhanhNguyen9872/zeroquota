@@ -1,85 +1,107 @@
+<div align="center">
+
 # ZeroQuota
 
-An all-in-one **Desktop + optional WebUI** Google Photos client built with **Rust (Tauri v2)** and **React/TypeScript** — combining a native gallery experience, automatic mobile OAuth token capture, drag-and-drop unlimited uploads, background folder auto-sync, Smart Takeout importing, and a safe 1-click **Quota → Unlimited** reclaimer.
+**A fast, modern desktop client for Google Photos — with automatic sync, Takeout import, and smart storage reclamation.**
 
-> All 6 phases (Phase 0 → Phase 5) are implemented and compile cleanly with passing automated tests. See [docs/PLAN.md](docs/PLAN.md) for architecture details.
+[![Latest Release](https://img.shields.io/github/v/release/KhanhNguyen9872/zeroquota?style=flat-square&color=059669)](https://github.com/KhanhNguyen9872/zeroquota/releases)
+[![Platforms](https://img.shields.io/badge/platforms-Windows%20%7C%20macOS%20%7C%20Linux-334155?style=flat-square)](#download--install)
+[![Languages](https://img.shields.io/badge/languages-English%20%7C%20Ti%E1%BA%BFng%20Vi%E1%BB%87t-0284c7?style=flat-square)](#features)
+[![License: MIT](https://img.shields.io/badge/license-MIT-64748b?style=flat-square)](LICENSE)
 
----
-
-## Implemented Features
-
-- **Mini-WebView Mobile Login (`src-tauri/src/auth_webview.rs`)**: Opens Google Android `EmbeddedSetup` in a compact embedded WebView2 window, automatically captures the `HttpOnly` `oauth_token` cookie (for mobile API) and `photos.google.com` session cookies (for web RPC) in one sign-in, and stores web sessions in OS Keyring / Windows DPAPI (`crates/zq-core/src/keyring_store.rs`). Manual token/cookie fallback is available for WebUI mode.
-- **Desktop + Optional Axum WebUI (`crates/zq-core/src/web.rs`)**: Native Tauri v2 desktop app plus a toggleable embedded `axum` HTTP + WebSocket server serving the exact same React/TS bundle for LAN/browser access (optional Bearer token auth).
-- **Gallery & Deep Filters (`src/pages/PhotosPage.tsx`, `crates/zq-core/src/rpc/`)**: Virtualized timeline grid (`@tanstack/react-virtual`) backed by local SQLite cache (`crates/zq-core/src/db.rs`). Port of `Google-Photos-Toolkit` Web RPC (`batchexecute`) with filters for `Space-Consuming`, `Free / Unlimited`, `Videos`, `Favorites`, `Archived`, `Missing EXIF`, minimum file size, album, and filename search.
-- **1-Click Quota → Unlimited Reclaimer (`crates/zq-core/src/reclaimer.rs`)**: Crash-recoverable SQLite state machine (`pending → verified → await_trash_purge → reuploading → done`) with Pause/Resume, album membership restoration, ExifTool date fixing, and a hard safety gate that refuses to trash cloud items until local downloads pass integrity validation and SHA-1 hashing.
-- **Auto-Sync & Drag-and-Drop (`crates/zq-core/src/sync_engine.rs`)**: Multi-folder background watcher (`notify`) with active-download exclusion (`.part`, `.mdm.part`, `.crdownload`, `.tmp`, `~$*`), file-size stability checks, and parallel SHA-1 deduplication (`rayon`).
-- **Smart Takeout Importer (`crates/zq-core/src/takeout.rs`)**: Accepts `takeout-*.zip` or extracted folders, skips `.MP` Motion Photo sidecars only when paired `.MP.jpg` exists, deduplicates by SHA-1 against SQLite, keeps already-dated files byte-identical (preserving cloud SHA-1 dedup), and injects `+07:00` EXIF/QuickTime timestamps via ExifTool (including JPEG-in-`.png` temp-rename handling) only when missing.
-- **Duplicate Finder (`crates/zq-core/src/dedup.rs`)**: Exact SHA-1 groups and 64-bit perceptual dHash clustering (Hamming distance).
-- **Non-Fork Build Orchestrator (`xtask/` + `upstream.lock.json`)**: Automatically shallow-clones `xob0t/gotohp@v0.11.1` into gitignored `.vendor/` and compiles `gotohp-cli` as a Tauri `externalBin` sidecar.
+</div>
 
 ---
 
-## Tech Stack
+ZeroQuota brings a responsive, desktop-native experience to Google Photos across **Windows, macOS, and Linux** — with an optional browser-based WebUI for access on your local network. Browse your library offline, monitor real-time storage usage, keep local folders automatically backed up, and reclaim Drive quota safely without losing your dates, albums, favorites, or descriptions.
 
-- **Desktop Shell & Core**: Rust, Tauri v2 (`WebView2`), SQLite (`rusqlite` bundled), `reqwest` (`rustls-tls`), `axum`, `notify`, `rayon`, `zip`, `image`, `keyring`
-- **Frontend**: React 19, TypeScript, Vite, Tailwind CSS v4, TanStack Virtual, `lucide-react`
-- **Upload Engine (v1)**: Sidecar `gotohp-cli` compiled from pinned `xob0t/gotohp` behind the `UploadEngine` trait (`crates/zq-core/src/uploader.rs`) so a future pure-Rust Protobuf engine can swap in cleanly.
-- **Metadata Engine**: ExifTool (`OliverBetz.ExifTool`)
+<p align="center">
+  <img src="docs/screenshots/reclaimer-light.png" alt="ZeroQuota Quota Reclaimer (Light Mode)" width="100%" />
+</p>
+
+## Screenshots
+
+<table>
+  <tr>
+    <td width="50%" align="center">
+      <img src="docs/screenshots/quota-modal-light.png" alt="Storage and Google One Plan Overview" />
+      <br />
+      <sub><b>Storage &amp; Google One Details</b> — per-service breakdown and plan info</sub>
+    </td>
+    <td width="50%" align="center">
+      <img src="docs/screenshots/sync-dark.png" alt="Auto-Sync and Transfer Queue in Dark Mode" />
+      <br />
+      <sub><b>Auto-Sync &amp; Transfer Queue</b> — live uploads &amp; watched folders (Dark Mode)</sub>
+    </td>
+  </tr>
+  <tr>
+    <td colspan="2" align="center">
+      <img src="docs/screenshots/settings-light.png" alt="Appearance, Language and Upload Settings" width="88%" />
+      <br />
+      <sub><b>Appearance, Language &amp; Upload Settings</b> — Light/Dark theme, English/Tiếng Việt, Live Photos &amp; WebUI</sub>
+    </td>
+  </tr>
+</table>
 
 ---
 
-## Prerequisites
+## Features
 
-- Rust (`rustc`, `cargo`)
-- Go (`>= 1.22`) — required by `cargo xtask build-sidecar` to compile `gotohp-cli`
-- Node.js + `pnpm`
-- Git
-- Optional (recommended for EXIF writing): ExifTool (`winget install -e --id OliverBetz.ExifTool`)
+- **Modern Desktop Experience** — Light & Dark themes (Light by default), full **English & Tiếng Việt** interface (including tray menu and dialogs), Google Photos-style justified aspect-ratio grid, zoom/pan media viewer with instant thumbnail previews and smooth video playback, right-click context menus, and background system tray support.
+- **Quota Reclaimer** — Automatically detects photos and videos consuming Google Drive storage and safely re-uploads them in zero-quota mode while restoring capture dates, albums, favorites, and descriptions. Includes a 5-step progress view, pause/resume, and automatic recovery if interrupted.
+- **Auto-Sync & Drag-and-Drop** — Watch local folders for automatic background backups, drag and drop files, folders, or ZIP archives anywhere in the window, and manage a live transfer queue with pause, resume, retry, and history.
+- **Smart Takeout Import** — Import Google Takeout ZIP archives or extracted folders with automatic duplicate skipping and accurate date/timestamp preservation.
+- **Multi-Account & Easy Portability** — Manage multiple Google accounts with isolated libraries, watched folders, queues, and history. Sign in via the built-in window, or import/export accounts via JSON file or clipboard.
+- **Fast & Offline-Ready** — Local metadata and bounded thumbnail caching keep browsing smooth even when offline, plus an optional LAN WebUI for browser access.
+- **Built-in Safety & Diagnostics** — Yes/No confirmations before destructive actions, automatic error capture, and one-click pre-filled GitHub issue reporting.
 
 ---
 
-## Build & Run
+## Download & Install
 
-```powershell
-# 1. Verify toolchain & install frontend packages
-cargo xtask check-tools
+Grab the latest prebuilt binary from [GitHub Releases](https://github.com/KhanhNguyen9872/zeroquota/releases):
+
+| Platform | Available Downloads |
+|---|---|
+| **Windows** | Setup installer (`.exe` / `.msi`) or portable `.zip` |
+| **macOS** (Apple Silicon) | Disk image (`_aarch64.dmg`) |
+| **Linux** | `.AppImage` or Debian/Ubuntu `.deb` |
+
+> **Tip:** Installing [ExifTool](https://exiftool.org/) is recommended for reliable date/timestamp preservation on imported and reclaimed media.
+
+---
+
+## Build from Source
+
+Prerequisites: **Rust**, **Go (1.22+)**, **Node.js + pnpm**, and **Git**.
+
+```bash
 pnpm install
-
-# 2. Fetch pinned upstream (xob0t/gotohp v0.11.1), compile sidecar, build frontend & release executable
 cargo xtask build
-
-# 3. Optional: build installer bundle (.msi / .exe NSIS)
-cargo xtask build --bundle
-
-# 4. Run ZeroQuota desktop app
-.\target\release\zeroquota.exe
 ```
 
-## Test in Under a Minute
-
-```powershell
-cargo test --workspace
-pnpm run build
-```
+Then launch the compiled app (for example, `target/release/zeroquota.exe` on Windows). To create platform installers, pass `--bundle` to `cargo xtask build`. For architectural details, see [docs/PLAN.md](docs/PLAN.md).
 
 ---
 
 ## Credits & Upstream
 
-ZeroQuota keeps this repository clean — it does **not** fork or vendor full upstream repositories.
+ZeroQuota stays lightweight and does **not** fork or vendor full upstream repositories — pinned tools are fetched automatically at build time.
 
-| Project | Version / Tag | License | Role |
+| Project | Version | License | Role |
 |---|---|---|---|
-| [`xob0t/gotohp`](https://github.com/xob0t/gotohp) | `v0.11.1` | MIT | Cloned at build time via `upstream.lock.json` to compile the `gotohp-cli` sidecar (Pixel 1 spoof uploads, SHA-1 dedup, Live Photos, albums) |
-| [`xob0t/Google-Photos-Toolkit`](https://github.com/xob0t/Google-Photos-Toolkit) | `v3.3.2` | MIT | Reference for Google Photos Web RPC (`batchexecute`) endpoints ported into pure Rust (`crates/zq-core/src/rpc/`) |
-| [ExifTool](https://exiftool.org/) (Phil Harvey / Oliver Betz Windows build) | `13.69` | Artistic / Perl | Reliable EXIF & QuickTime timestamp embedding (including extension/content mismatch handling) |
+| [`xob0t/gotohp`](https://github.com/xob0t/gotohp) | `v0.11.1` | MIT | Built at compile time as the upload engine (deduplication, Live Photos, albums) |
+| [`xob0t/Google-Photos-Toolkit`](https://github.com/xob0t/Google-Photos-Toolkit) | `v3.3.2` | MIT | Reference for Google Photos web library operations |
+| [ExifTool](https://exiftool.org/) | `13.69` | Artistic / Perl | Reliable photo & video timestamp preservation |
 
 See [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) for full license attributions.
 
+---
+
 ## Disclaimer
 
-ZeroQuota interacts with unofficial Google Photos endpoints and device-profile upload behavior. Use at your own risk and always keep independent local backups of important media.
+ZeroQuota interacts with unofficial Google Photos endpoints. Use it at your own risk and always keep independent backups of important photos and videos.
 
 ## License
 
-MIT — see [LICENSE](LICENSE).
+Released under the [MIT License](LICENSE).
