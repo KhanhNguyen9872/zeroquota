@@ -11,6 +11,7 @@ import type {
   QuotaDetails,
   StorageQuota,
   ToolsStatus,
+  UpdateCheckState,
   UpdateInfo,
   UpdateProgress,
 } from "./lib/types";
@@ -70,6 +71,11 @@ export function App() {
   const [bannerDismissed, setBannerDismissed] = useState(false);
   const [quotaModalOpen, setQuotaModalOpen] = useState(false);
   const [updateInfo, setUpdateInfo] = useState<UpdateInfo | null>(null);
+  const [updateCheckState, setUpdateCheckState] = useState<UpdateCheckState>({
+    status: "idle",
+    checkedAtMs: null,
+  });
+  const startupUpdateCheckedRef = useRef(false);
   const [updateModalOpen, setUpdateModalOpen] = useState(false);
   const [updateProgress, setUpdateProgress] = useState<UpdateProgress | null>(null);
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
@@ -345,9 +351,14 @@ export function App() {
 
   const handleCheckForUpdates = useCallback(
     async (silent = false): Promise<UpdateInfo | null> => {
+      setUpdateCheckState((prev) => ({ ...prev, status: "checking", error: undefined }));
       try {
         const info = await bridge.checkForUpdates();
         setUpdateInfo(info);
+        setUpdateCheckState({
+          status: info.hasUpdate ? "available" : "up_to_date",
+          checkedAtMs: Date.now(),
+        });
         if (info.hasUpdate) {
           let skipped = "";
           try {
@@ -364,12 +375,14 @@ export function App() {
         }
         return info;
       } catch (e) {
+        const msg = e instanceof Error ? e.message : String(e);
+        setUpdateCheckState({
+          status: "error",
+          checkedAtMs: Date.now(),
+          error: msg,
+        });
         if (!silent) {
-          showToast(
-            tRef.current("update.checkFailed", {
-              error: e instanceof Error ? e.message : String(e),
-            })
-          );
+          showToast(tRef.current("update.checkFailed", { error: msg }));
         }
         return null;
       }
@@ -377,13 +390,24 @@ export function App() {
     [showToast]
   );
 
-  // Silent startup update check against GitHub Releases (3s settle delay)
+  // Automatic startup & periodic background update check (default ON; respects toggle)
   useEffect(() => {
-    const timer = window.setTimeout(() => {
+    if (!settings || settings.autoCheckUpdates === false) return;
+    let startupTimer: number | undefined;
+    if (!startupUpdateCheckedRef.current) {
+      startupUpdateCheckedRef.current = true;
+      startupTimer = window.setTimeout(() => {
+        void handleCheckForUpdates(true);
+      }, 3000);
+    }
+    const interval = window.setInterval(() => {
       void handleCheckForUpdates(true);
-    }, 3000);
-    return () => window.clearTimeout(timer);
-  }, [handleCheckForUpdates]);
+    }, 6 * 60 * 60 * 1000);
+    return () => {
+      if (startupTimer !== undefined) window.clearTimeout(startupTimer);
+      window.clearInterval(interval);
+    };
+  }, [settings?.autoCheckUpdates, handleCheckForUpdates]);
 
   const handleToggleAutoSync = useCallback(
     async (enabled: boolean) => {
@@ -588,6 +612,11 @@ export function App() {
                     bridge.toolsStatus().then(setTools).catch(() => {});
                   }}
                   updateInfo={updateInfo}
+                  updateCheckState={updateCheckState}
+                  onOpenUpdate={() => {
+                    setUpdateProgress(null);
+                    setUpdateModalOpen(true);
+                  }}
                   onCheckUpdates={() => handleCheckForUpdates(false)}
                 />
               </KeepAlivePane>

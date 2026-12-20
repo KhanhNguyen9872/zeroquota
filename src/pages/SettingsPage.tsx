@@ -4,7 +4,7 @@ import { bridge, isTauri } from "../lib/bridge";
 import { buildBlankBugReportUrl } from "../lib/errorReporter";
 import { formatBytes } from "../lib/format";
 import { useI18n, type Language, type ThemeMode } from "../lib/i18n";
-import type { AppSettings, CacheStats, ToolsStatus, UpdateInfo } from "../lib/types";
+import type { AppSettings, CacheStats, ToolsStatus, UpdateCheckState, UpdateInfo } from "../lib/types";
 import { ConfirmDialog } from "../components/ConfirmDialog";
 
 interface SettingsPageProps {
@@ -12,6 +12,8 @@ interface SettingsPageProps {
   settings: AppSettings | null;
   onSaved: (s: AppSettings) => void;
   updateInfo?: UpdateInfo | null;
+  updateCheckState?: UpdateCheckState;
+  onOpenUpdate?: () => void;
   onCheckUpdates?: () => Promise<UpdateInfo | null>;
 }
 
@@ -64,6 +66,8 @@ export function SettingsPage({
   settings,
   onSaved,
   updateInfo,
+  updateCheckState,
+  onOpenUpdate,
   onCheckUpdates,
 }: SettingsPageProps) {
   const { lang, setLang, theme, setTheme, t } = useI18n();
@@ -99,6 +103,7 @@ export function SettingsPage({
               theme: settings.theme,
               language: settings.language,
               autoSyncEnabled: settings.autoSyncEnabled,
+              autoCheckUpdates: settings.autoCheckUpdates,
               cacheDir: settings.cacheDir,
             }
           : settings
@@ -124,7 +129,7 @@ export function SettingsPage({
     const next = override ?? form;
     const clamped: AppSettings = {
       ...next,
-      cacheMaxSizeMb: Math.max(50, Math.min(102400, Number(next.cacheMaxSizeMb) || 500)),
+      cacheMaxSizeMb: Math.max(500, Math.min(20480, Number(next.cacheMaxSizeMb) || 5120)),
     };
     const res = await bridge.saveSettings(clamped);
     setDirty(false);
@@ -611,18 +616,18 @@ export function SettingsPage({
               <span className="text-zinc-400">{t("settings.cacheMaxSize")}</span>
               <input
                 type="number"
-                min={50}
-                max={102400}
-                step={50}
+                min={500}
+                max={20480}
+                step={100}
                 value={form.cacheMaxSizeMb}
                 onChange={(e) =>
-                  patchForm({ ...form, cacheMaxSizeMb: Number(e.target.value) || 50 })
+                  patchForm({ ...form, cacheMaxSizeMb: Number(e.target.value) || 500 })
                 }
                 className="w-full rounded-lg border border-zinc-800 bg-zinc-900 px-3 py-2 text-zinc-100 outline-none focus:border-emerald-500/50 tabular-nums"
               />
             </label>
             <div className="flex flex-wrap gap-1.5 pb-0.5">
-              {[250, 500, 1024, 2048, 5120, 10240].map((mb) => {
+              {[500, 1024, 2048, 5120, 10240, 20480].map((mb) => {
                 const label = mb >= 1024 ? `${mb / 1024} GB` : `${mb} MB`;
                 const active = Number(form.cacheMaxSizeMb) === mb;
                 return (
@@ -710,25 +715,73 @@ export function SettingsPage({
               {tools.exiftoolVersion ? `ExifTool ${tools.exiftoolVersion}` : t("settings.notInstalled")}
             </span>
           </div>
+          <div className="pt-1 border-t border-zinc-800/70">
+            <ToggleRow
+              label={t("settings.autoCheckUpdates")}
+              hint={t("settings.autoCheckUpdatesHint")}
+              checked={form.autoCheckUpdates !== false}
+              onChange={(v) => {
+                const updated: AppSettings = { ...form, autoCheckUpdates: v };
+                setForm(updated);
+                void save(updated);
+              }}
+            />
+          </div>
           {tools.appVersion && (
             <div className="flex flex-wrap items-center gap-2">
               <span>
                 {t("update.versionLabel")}{" "}
                 <span className="font-mono text-zinc-200">v{tools.appVersion}</span>
               </span>
-              {updateInfo?.hasUpdate && (
+              {updateCheckState?.status === "checking" || checkingUpdate ? (
+                <span className="inline-flex items-center gap-1 text-[11px] text-sky-400">
+                  <Loader2 className="h-3 w-3 animate-spin" />
+                  {t("update.checking")}
+                </span>
+              ) : updateCheckState?.status === "available" && updateInfo?.hasUpdate ? (
+                <>
+                  <span className="rounded-full bg-emerald-500/15 px-2 py-0.5 text-[10px] font-semibold text-emerald-400">
+                    {t("update.badgeNew", { version: `v${updateInfo.latestVersion}` })}
+                  </span>
+                  {onOpenUpdate && (
+                    <button
+                      type="button"
+                      onClick={onOpenUpdate}
+                      className="text-[11px] font-medium text-emerald-400 hover:underline cursor-pointer"
+                    >
+                      {t("update.viewUpdate")}
+                    </button>
+                  )}
+                </>
+              ) : updateCheckState?.status === "up_to_date" ? (
+                <span className="text-[11px] text-emerald-400">
+                  {t("update.statusUpToDate", { version: `v${tools.appVersion}` })}
+                </span>
+              ) : updateCheckState?.status === "error" ? (
+                <span className="text-[11px] text-rose-400">
+                  {t("update.statusError", { error: updateCheckState.error || "Unknown" })}
+                </span>
+              ) : updateInfo?.hasUpdate ? (
                 <span className="rounded-full bg-emerald-500/15 px-2 py-0.5 text-[10px] font-semibold text-emerald-400">
                   {t("update.badgeNew", { version: `v${updateInfo.latestVersion}` })}
                 </span>
+              ) : updateMsg ? (
+                <span className="text-[11px] text-emerald-400">{updateMsg}</span>
+              ) : null}
+              {updateCheckState?.checkedAtMs && (
+                <span className="text-[11px] text-zinc-500">
+                  {t("update.lastChecked", {
+                    time: new Date(updateCheckState.checkedAtMs).toLocaleTimeString(),
+                  })}
+                </span>
               )}
-              {updateMsg && <span className="text-[11px] text-emerald-400">{updateMsg}</span>}
             </div>
           )}
           <div className="flex flex-wrap items-center gap-2 pt-2">
             {onCheckUpdates && (
               <button
                 type="button"
-                disabled={checkingUpdate}
+                disabled={checkingUpdate || updateCheckState?.status === "checking"}
                 onClick={async () => {
                   setCheckingUpdate(true);
                   setUpdateMsg("");
@@ -743,12 +796,14 @@ export function SettingsPage({
                 }}
                 className="flex items-center gap-1.5 rounded-lg border border-zinc-700 bg-zinc-900 px-3 py-1.5 text-[11px] font-medium text-zinc-200 hover:bg-zinc-800 cursor-pointer disabled:opacity-50"
               >
-                {checkingUpdate ? (
+                {checkingUpdate || updateCheckState?.status === "checking" ? (
                   <Loader2 className="h-3.5 w-3.5 animate-spin text-emerald-400" />
                 ) : (
                   <RefreshCw className="h-3.5 w-3.5 text-emerald-400" />
                 )}
-                {checkingUpdate ? t("update.checking") : t("update.checkButton")}
+                {checkingUpdate || updateCheckState?.status === "checking"
+                  ? t("update.checking")
+                  : t("update.checkButton")}
               </button>
             )}
             <button

@@ -90,6 +90,7 @@ pub struct AppSettings {
     pub web_token: String,
     pub auto_sync_enabled: bool,
     pub auto_start_enabled: bool,
+    pub auto_check_updates: bool,
     pub theme: String,
     pub language: String,
     pub cache_dir: String,
@@ -147,10 +148,11 @@ impl Default for AppSettings {
             web_token: String::new(),
             auto_sync_enabled: false,
             auto_start_enabled: false,
+            auto_check_updates: true,
             theme: "light".to_string(),
             language: "en".to_string(),
             cache_dir: String::new(),
-            cache_max_size_mb: 500,
+            cache_max_size_mb: 5120,
             frontend_dist_dir: detect_frontend_dist()
                 .map(|p| p.to_string_lossy().to_string())
                 .unwrap_or_default(),

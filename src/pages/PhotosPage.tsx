@@ -14,7 +14,9 @@ import {
   Image as ImageIcon,
   Loader2,
   Maximize2,
+  RotateCcw,
   Search,
+  SlidersHorizontal,
   Sparkles,
   Trash2,
 } from "lucide-react";
@@ -203,28 +205,37 @@ type GridRow =
   | { type: "header"; label: string; dayKeys: string[] }
   | { type: "row"; height: number; tiles: JustifiedTile[] };
 
-function packJustifiedRows(items: PhotoRecord[], containerWidth: number, lang: Language): GridRow[] {
+function packJustifiedRows(
+  items: PhotoRecord[],
+  containerWidth: number,
+  lang: Language,
+  singleGroupLabel?: string
+): GridRow[] {
   const grouped: GridRow[] = [];
   if (items.length === 0 || containerWidth <= 0) return grouped;
 
   const targetH = targetRowHeightFor(containerWidth);
   const days: Array<{ label: string; photos: PhotoRecord[] }> = [];
-  let currentLabel = "";
-  let currentPhotos: PhotoRecord[] = [];
-  for (const p of items) {
-    const label = formatDayHeading(p.timestampMs, lang);
-    if (label !== currentLabel) {
-      if (currentPhotos.length > 0) {
-        days.push({ label: currentLabel, photos: currentPhotos });
+  if (singleGroupLabel) {
+    days.push({ label: singleGroupLabel, photos: items });
+  } else {
+    let currentLabel = "";
+    let currentPhotos: PhotoRecord[] = [];
+    for (const p of items) {
+      const label = formatDayHeading(p.timestampMs, lang);
+      if (label !== currentLabel) {
+        if (currentPhotos.length > 0) {
+          days.push({ label: currentLabel, photos: currentPhotos });
+        }
+        currentLabel = label;
+        currentPhotos = [p];
+      } else {
+        currentPhotos.push(p);
       }
-      currentLabel = label;
-      currentPhotos = [p];
-    } else {
-      currentPhotos.push(p);
     }
-  }
-  if (currentPhotos.length > 0) {
-    days.push({ label: currentLabel, photos: currentPhotos });
+    if (currentPhotos.length > 0) {
+      days.push({ label: currentLabel, photos: currentPhotos });
+    }
   }
 
   for (const day of days) {
@@ -295,6 +306,29 @@ export function PhotosPage({
   const [debouncedSearch, setDebouncedSearch] = useState("");
   const [minMb, setMinMb] = useState("");
   const [debouncedMinMb, setDebouncedMinMb] = useState("");
+  const [maxMb, setMaxMb] = useState("");
+  const [debouncedMaxMb, setDebouncedMaxMb] = useState("");
+  const [minDurSec, setMinDurSec] = useState("");
+  const [debouncedMinDurSec, setDebouncedMinDurSec] = useState("");
+  const [maxDurSec, setMaxDurSec] = useState("");
+  const [debouncedMaxDurSec, setDebouncedMaxDurSec] = useState("");
+  const [minW, setMinW] = useState("");
+  const [debouncedMinW, setDebouncedMinW] = useState("");
+  const [minH, setMinH] = useState("");
+  const [debouncedMinH, setDebouncedMinH] = useState("");
+  const [filtersOpen, setFiltersOpen] = useState(false);
+  const [mediaType, setMediaType] = useState<NonNullable<PhotoFilter["mediaType"]>>("");
+  const [quality, setQuality] = useState<NonNullable<PhotoFilter["quality"]>>("");
+  const [owned, setOwned] = useState<NonNullable<PhotoFilter["owned"]>>("");
+  const [orientation, setOrientation] = useState<NonNullable<PhotoFilter["orientation"]>>("");
+  const [fileExt, setFileExt] = useState("");
+  const [dateField, setDateField] = useState<"taken" | "uploaded">("taken");
+  const [dateFrom, setDateFrom] = useState("");
+  const [dateTo, setDateTo] = useState("");
+  const [favoritesOnly, setFavoritesOnly] = useState(false);
+  const [excludeArchived, setExcludeArchived] = useState(false);
+  const [noAlbumOnly, setNoAlbumOnly] = useState(false);
+  const [sortBy, setSortBy] = useState<NonNullable<PhotoFilter["sortBy"]>>("newest");
   const [albumKey, setAlbumKey] = useState(initialAlbumKey || "");
   const [albums, setAlbums] = useState<AlbumRecord[]>([]);
   const [items, setItems] = useState<PhotoRecord[]>([]);
@@ -346,9 +380,92 @@ export function PhotosPage({
   }, [search]);
 
   useEffect(() => {
-    const t = setTimeout(() => setDebouncedMinMb(minMb), 300);
+    const t = setTimeout(() => {
+      setDebouncedMinMb(minMb);
+      setDebouncedMaxMb(maxMb);
+      setDebouncedMinDurSec(minDurSec);
+      setDebouncedMaxDurSec(maxDurSec);
+      setDebouncedMinW(minW);
+      setDebouncedMinH(minH);
+    }, 300);
     return () => clearTimeout(t);
-  }, [minMb]);
+  }, [minMb, maxMb, minDurSec, maxDurSec, minW, minH]);
+
+  const activeAdvancedCount = useMemo(() => {
+    let n = 0;
+    if (mediaType) n++;
+    if (quality) n++;
+    if (owned) n++;
+    if (orientation) n++;
+    if (fileExt) n++;
+    if (dateFrom) n++;
+    if (dateTo) n++;
+    if (minMb.trim()) n++;
+    if (maxMb.trim()) n++;
+    if (minDurSec.trim()) n++;
+    if (maxDurSec.trim()) n++;
+    if (minW.trim()) n++;
+    if (minH.trim()) n++;
+    if (favoritesOnly) n++;
+    if (excludeArchived) n++;
+    if (noAlbumOnly) n++;
+    return n;
+  }, [
+    mediaType,
+    quality,
+    owned,
+    orientation,
+    fileExt,
+    dateFrom,
+    dateTo,
+    minMb,
+    maxMb,
+    minDurSec,
+    maxDurSec,
+    minW,
+    minH,
+    favoritesOnly,
+    excludeArchived,
+    noAlbumOnly,
+  ]);
+
+  const hasAnyFilter =
+    mode !== "all" ||
+    Boolean(albumKey) ||
+    Boolean(search.trim()) ||
+    sortBy !== "newest" ||
+    activeAdvancedCount > 0;
+
+  const resetAllFilters = () => {
+    setMode("all");
+    setAlbumKey("");
+    setSearch("");
+    setDebouncedSearch("");
+    setMinMb("");
+    setMaxMb("");
+    setMinDurSec("");
+    setMaxDurSec("");
+    setMinW("");
+    setMinH("");
+    setDebouncedMinMb("");
+    setDebouncedMaxMb("");
+    setDebouncedMinDurSec("");
+    setDebouncedMaxDurSec("");
+    setDebouncedMinW("");
+    setDebouncedMinH("");
+    setMediaType("");
+    setQuality("");
+    setOwned("");
+    setOrientation("");
+    setFileExt("");
+    setDateField("taken");
+    setDateFrom("");
+    setDateTo("");
+    setFavoritesOnly(false);
+    setExcludeArchived(false);
+    setNoAlbumOnly(false);
+    setSortBy("newest");
+  };
 
   const parentRef = useRef<HTMLDivElement>(null);
 
@@ -376,14 +493,53 @@ export function PhotosPage({
             ? Math.max(PAGE_SIZE, Math.min(itemsCountRef.current, 1500))
             : PAGE_SIZE;
         const parsedMinMb = Number(debouncedMinMb);
+        const parsedMaxMb = Number(debouncedMaxMb);
+        const parsedMinDur = Number(debouncedMinDurSec);
+        const parsedMaxDur = Number(debouncedMaxDurSec);
+        const parsedMinW = Number(debouncedMinW);
+        const parsedMinH = Number(debouncedMinH);
+        const fromMs = dateFrom ? new Date(`${dateFrom}T00:00:00`).getTime() : NaN;
+        const toMs = dateTo ? new Date(`${dateTo}T23:59:59.999`).getTime() : NaN;
         const res = await bridge.queryPhotos({
           mode,
           search: debouncedSearch || undefined,
-          albumKey: albumKey || undefined,
+          albumKey: noAlbumOnly ? "__none__" : albumKey || undefined,
           minSizeBytes:
             debouncedMinMb.trim() && Number.isFinite(parsedMinMb) && parsedMinMb > 0
               ? Math.floor(parsedMinMb * 1024 * 1024)
               : undefined,
+          maxSizeBytes:
+            debouncedMaxMb.trim() && Number.isFinite(parsedMaxMb) && parsedMaxMb > 0
+              ? Math.floor(parsedMaxMb * 1024 * 1024)
+              : undefined,
+          mediaType: mediaType || undefined,
+          quality: quality || undefined,
+          owned: owned || undefined,
+          orientation: orientation || undefined,
+          fileExt: fileExt || undefined,
+          dateField: dateFrom || dateTo ? dateField : undefined,
+          dateFromMs: Number.isFinite(fromMs) ? fromMs : undefined,
+          dateToMs: Number.isFinite(toMs) ? toMs : undefined,
+          minDurationMs:
+            debouncedMinDurSec.trim() && Number.isFinite(parsedMinDur) && parsedMinDur > 0
+              ? Math.floor(parsedMinDur * 1000)
+              : undefined,
+          maxDurationMs:
+            debouncedMaxDurSec.trim() && Number.isFinite(parsedMaxDur) && parsedMaxDur > 0
+              ? Math.floor(parsedMaxDur * 1000)
+              : undefined,
+          minWidth:
+            debouncedMinW.trim() && Number.isFinite(parsedMinW) && parsedMinW > 0
+              ? Math.floor(parsedMinW)
+              : undefined,
+          minHeight:
+            debouncedMinH.trim() && Number.isFinite(parsedMinH) && parsedMinH > 0
+              ? Math.floor(parsedMinH)
+              : undefined,
+          favoritesOnly: favoritesOnly || undefined,
+          excludeArchived: excludeArchived || undefined,
+          noAlbumOnly: noAlbumOnly || undefined,
+          sortBy,
           offset,
           limit,
         });
@@ -405,7 +561,29 @@ export function PhotosPage({
         setLoadingMore(false);
       }
     },
-    [mode, debouncedSearch, albumKey, debouncedMinMb]
+    [
+      mode,
+      debouncedSearch,
+      albumKey,
+      debouncedMinMb,
+      debouncedMaxMb,
+      debouncedMinDurSec,
+      debouncedMaxDurSec,
+      debouncedMinW,
+      debouncedMinH,
+      mediaType,
+      quality,
+      owned,
+      orientation,
+      fileExt,
+      dateField,
+      dateFrom,
+      dateTo,
+      favoritesOnly,
+      excludeArchived,
+      noAlbumOnly,
+      sortBy,
+    ]
   );
 
   const loadInitial = useCallback(
@@ -435,11 +613,43 @@ export function PhotosPage({
     }
 
     void loadInitial(isSignalRefresh);
-  }, [mode, albumKey, debouncedSearch, debouncedMinMb, refreshSignal, activeAccountEmail]);
+  }, [
+    mode,
+    albumKey,
+    debouncedSearch,
+    debouncedMinMb,
+    debouncedMaxMb,
+    debouncedMinDurSec,
+    debouncedMaxDurSec,
+    debouncedMinW,
+    debouncedMinH,
+    mediaType,
+    quality,
+    owned,
+    orientation,
+    fileExt,
+    dateField,
+    dateFrom,
+    dateTo,
+    favoritesOnly,
+    excludeArchived,
+    noAlbumOnly,
+    sortBy,
+    refreshSignal,
+    activeAccountEmail,
+  ]);
+
+  const singleGroupHeader =
+    sortBy === "newest" || sortBy === "oldest"
+      ? undefined
+      : t("photos.sortedHeader", {
+          label: t(`photos.sort.${sortBy}` as TranslationKey),
+          count: total.toLocaleString(),
+        });
 
   const rows = useMemo(
-    () => packJustifiedRows(items, containerWidth, lang),
-    [items, containerWidth, lang]
+    () => packJustifiedRows(items, containerWidth, lang, singleGroupHeader),
+    [items, containerWidth, lang, singleGroupHeader]
   );
 
   const previewUrlByKey = useMemo(() => {
@@ -766,27 +976,42 @@ export function PhotosPage({
           ))}
         </div>
 
-        <div className="ml-auto flex flex-wrap items-center gap-2">
+        <div className="flex w-full sm:w-auto sm:ml-auto flex-wrap items-center gap-2">
           <select
-            value={albumKey}
-            onChange={(e) => setAlbumKey(e.target.value)}
+            value={sortBy}
+            onChange={(e) => setSortBy(e.target.value as NonNullable<PhotoFilter["sortBy"]>)}
+            className="rounded-lg border border-zinc-800 bg-zinc-900 px-2 py-1.5 text-xs text-zinc-200 outline-none"
+          >
+            <option value="newest">{t("photos.sort.newest")}</option>
+            <option value="oldest">{t("photos.sort.oldest")}</option>
+            <option value="largest">{t("photos.sort.largest")}</option>
+            <option value="smallest">{t("photos.sort.smallest")}</option>
+            <option value="longest">{t("photos.sort.longest")}</option>
+            <option value="recently_uploaded">{t("photos.sort.recently_uploaded")}</option>
+            <option value="name_asc">{t("photos.sort.name_asc")}</option>
+          </select>
+
+          <select
+            value={noAlbumOnly ? "__none__" : albumKey}
+            onChange={(e) => {
+              if (e.target.value === "__none__") {
+                setNoAlbumOnly(true);
+                setAlbumKey("");
+              } else {
+                setNoAlbumOnly(false);
+                setAlbumKey(e.target.value);
+              }
+            }}
             className="rounded-lg border border-zinc-800 bg-zinc-900 px-2 py-1.5 text-xs text-zinc-200 outline-none max-w-[160px]"
           >
             <option value="">{t("photos.allAlbums")}</option>
+            <option value="__none__">{t("photos.notInAnyAlbum")}</option>
             {albums.map((a) => (
               <option key={a.albumKey} value={a.albumKey}>
                 {a.title} ({a.itemCount})
               </option>
             ))}
           </select>
-
-          <input
-            value={minMb}
-            onChange={(e) => setMinMb(e.target.value)}
-            onKeyDown={(e) => e.key === "Enter" && loadPage(0, false)}
-            placeholder={t("photos.minMb")}
-            className="w-20 rounded-lg border border-zinc-800 bg-zinc-900 px-2.5 py-1.5 text-xs text-zinc-200 placeholder-zinc-500 outline-none focus:border-emerald-500/50"
-          />
 
           <div className="relative">
             <Search className="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-zinc-500" />
@@ -798,8 +1023,233 @@ export function PhotosPage({
               className="w-36 sm:w-44 rounded-lg border border-zinc-800 bg-zinc-900 py-1.5 pl-8 pr-2.5 text-xs text-zinc-200 placeholder-zinc-500 outline-none focus:border-emerald-500/50"
             />
           </div>
+
+          <button
+            type="button"
+            onClick={() => setFiltersOpen((v) => !v)}
+            className={`inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1.5 text-xs font-medium transition cursor-pointer ${
+              filtersOpen || activeAdvancedCount > 0
+                ? "border-emerald-500/40 bg-emerald-500/15 text-emerald-300"
+                : "border-zinc-800 bg-zinc-900 text-zinc-300 hover:bg-zinc-800"
+            }`}
+          >
+            <SlidersHorizontal className="h-3.5 w-3.5" />
+            <span>{t("photos.filtersBtn")}</span>
+            {activeAdvancedCount > 0 && (
+              <span className="rounded-full bg-emerald-500 px-1.5 text-[10px] font-bold text-zinc-950">
+                {activeAdvancedCount}
+              </span>
+            )}
+          </button>
+
+          {hasAnyFilter && (
+            <button
+              type="button"
+              onClick={resetAllFilters}
+              className="inline-flex items-center gap-1 rounded-lg border border-zinc-800 bg-zinc-900 px-2 py-1.5 text-xs text-zinc-400 hover:text-zinc-100 hover:bg-zinc-800 cursor-pointer"
+              title={t("photos.resetFilters")}
+            >
+              <RotateCcw className="h-3.5 w-3.5" />
+              <span className="hidden sm:inline">{t("photos.resetFilters")}</span>
+            </button>
+          )}
         </div>
       </div>
+
+      {filtersOpen && (
+        <div className="border-b border-zinc-800/80 bg-zinc-950/85 px-3 sm:px-5 py-3 text-xs space-y-3 zq-animate-fade">
+          <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-4 xl:grid-cols-5 gap-2.5">
+            <label className="space-y-1">
+              <span className="text-[10px] uppercase tracking-wide text-zinc-500">{t("photos.filter.mediaType")}</span>
+              <select
+                value={mediaType}
+                onChange={(e) => setMediaType(e.target.value as NonNullable<PhotoFilter["mediaType"]>)}
+                className="w-full rounded-lg border border-zinc-800 bg-zinc-900 px-2 py-1.5 text-xs text-zinc-200 outline-none"
+              >
+                <option value="">{t("photos.filter.any")}</option>
+                <option value="photo">{t("photos.filter.photo")}</option>
+                <option value="video">{t("photos.filter.video")}</option>
+                <option value="live">{t("photos.filter.live")}</option>
+              </select>
+            </label>
+
+            <label className="space-y-1">
+              <span className="text-[10px] uppercase tracking-wide text-zinc-500">{t("photos.filter.quality")}</span>
+              <select
+                value={quality}
+                onChange={(e) => setQuality(e.target.value as NonNullable<PhotoFilter["quality"]>)}
+                className="w-full rounded-lg border border-zinc-800 bg-zinc-900 px-2 py-1.5 text-xs text-zinc-200 outline-none"
+              >
+                <option value="">{t("photos.filter.any")}</option>
+                <option value="original">{t("photos.filter.original")}</option>
+                <option value="storage_saver">{t("photos.filter.storage_saver")}</option>
+              </select>
+            </label>
+
+            <label className="space-y-1">
+              <span className="text-[10px] uppercase tracking-wide text-zinc-500">{t("photos.filter.ownership")}</span>
+              <select
+                value={owned}
+                onChange={(e) => setOwned(e.target.value as NonNullable<PhotoFilter["owned"]>)}
+                className="w-full rounded-lg border border-zinc-800 bg-zinc-900 px-2 py-1.5 text-xs text-zinc-200 outline-none"
+              >
+                <option value="">{t("photos.filter.any")}</option>
+                <option value="owned">{t("photos.filter.owned")}</option>
+                <option value="shared">{t("photos.filter.shared")}</option>
+              </select>
+            </label>
+
+            <label className="space-y-1">
+              <span className="text-[10px] uppercase tracking-wide text-zinc-500">{t("photos.filter.orientation")}</span>
+              <select
+                value={orientation}
+                onChange={(e) => setOrientation(e.target.value as NonNullable<PhotoFilter["orientation"]>)}
+                className="w-full rounded-lg border border-zinc-800 bg-zinc-900 px-2 py-1.5 text-xs text-zinc-200 outline-none"
+              >
+                <option value="">{t("photos.filter.any")}</option>
+                <option value="landscape">{t("photos.filter.landscape")}</option>
+                <option value="portrait">{t("photos.filter.portrait")}</option>
+                <option value="square">{t("photos.filter.square")}</option>
+              </select>
+            </label>
+
+            <label className="space-y-1">
+              <span className="text-[10px] uppercase tracking-wide text-zinc-500">{t("photos.filter.format")}</span>
+              <select
+                value={fileExt}
+                onChange={(e) => setFileExt(e.target.value)}
+                className="w-full rounded-lg border border-zinc-800 bg-zinc-900 px-2 py-1.5 text-xs text-zinc-200 outline-none"
+              >
+                <option value="">{t("photos.filter.any")}</option>
+                <option value="jpg">JPG / JPEG</option>
+                <option value="png">PNG</option>
+                <option value="heic">HEIC</option>
+                <option value="webp">WEBP</option>
+                <option value="gif">GIF</option>
+                <option value="mp4">MP4</option>
+                <option value="mov">MOV</option>
+                <option value="raw">RAW (DNG/CR2/ARW/NEF)</option>
+              </select>
+            </label>
+
+            <label className="space-y-1">
+              <span className="text-[10px] uppercase tracking-wide text-zinc-500">{t("photos.filter.dateField")}</span>
+              <select
+                value={dateField}
+                onChange={(e) => setDateField(e.target.value as "taken" | "uploaded")}
+                className="w-full rounded-lg border border-zinc-800 bg-zinc-900 px-2 py-1.5 text-xs text-zinc-200 outline-none"
+              >
+                <option value="taken">{t("photos.filter.taken")}</option>
+                <option value="uploaded">{t("photos.filter.uploaded")}</option>
+              </select>
+            </label>
+
+            <label className="space-y-1">
+              <span className="text-[10px] uppercase tracking-wide text-zinc-500">{t("photos.filter.dateFrom")}</span>
+              <input
+                type="date"
+                value={dateFrom}
+                onChange={(e) => setDateFrom(e.target.value)}
+                className="w-full rounded-lg border border-zinc-800 bg-zinc-900 px-2 py-1.5 text-xs text-zinc-200 outline-none"
+              />
+            </label>
+
+            <label className="space-y-1">
+              <span className="text-[10px] uppercase tracking-wide text-zinc-500">{t("photos.filter.dateTo")}</span>
+              <input
+                type="date"
+                value={dateTo}
+                onChange={(e) => setDateTo(e.target.value)}
+                className="w-full rounded-lg border border-zinc-800 bg-zinc-900 px-2 py-1.5 text-xs text-zinc-200 outline-none"
+              />
+            </label>
+
+            <div className="space-y-1">
+              <span className="text-[10px] uppercase tracking-wide text-zinc-500">{t("photos.filter.sizeMb")}</span>
+              <div className="flex items-center gap-1.5">
+                <input
+                  value={minMb}
+                  onChange={(e) => setMinMb(e.target.value)}
+                  placeholder={t("photos.minMb")}
+                  className="w-1/2 rounded-lg border border-zinc-800 bg-zinc-900 px-2 py-1.5 text-xs text-zinc-200 placeholder-zinc-500 outline-none"
+                />
+                <input
+                  value={maxMb}
+                  onChange={(e) => setMaxMb(e.target.value)}
+                  placeholder={t("photos.maxMb")}
+                  className="w-1/2 rounded-lg border border-zinc-800 bg-zinc-900 px-2 py-1.5 text-xs text-zinc-200 placeholder-zinc-500 outline-none"
+                />
+              </div>
+            </div>
+
+            <div className="space-y-1">
+              <span className="text-[10px] uppercase tracking-wide text-zinc-500">{t("photos.filter.durationSec")}</span>
+              <div className="flex items-center gap-1.5">
+                <input
+                  value={minDurSec}
+                  onChange={(e) => setMinDurSec(e.target.value)}
+                  placeholder={t("photos.filter.minSec")}
+                  className="w-1/2 rounded-lg border border-zinc-800 bg-zinc-900 px-2 py-1.5 text-xs text-zinc-200 placeholder-zinc-500 outline-none"
+                />
+                <input
+                  value={maxDurSec}
+                  onChange={(e) => setMaxDurSec(e.target.value)}
+                  placeholder={t("photos.filter.maxSec")}
+                  className="w-1/2 rounded-lg border border-zinc-800 bg-zinc-900 px-2 py-1.5 text-xs text-zinc-200 placeholder-zinc-500 outline-none"
+                />
+              </div>
+            </div>
+
+            <div className="space-y-1">
+              <span className="text-[10px] uppercase tracking-wide text-zinc-500">{t("photos.filter.minRes")}</span>
+              <div className="flex items-center gap-1.5">
+                <input
+                  value={minW}
+                  onChange={(e) => setMinW(e.target.value)}
+                  placeholder={t("photos.filter.minW")}
+                  className="w-1/2 rounded-lg border border-zinc-800 bg-zinc-900 px-2 py-1.5 text-xs text-zinc-200 placeholder-zinc-500 outline-none"
+                />
+                <input
+                  value={minH}
+                  onChange={(e) => setMinH(e.target.value)}
+                  placeholder={t("photos.filter.minH")}
+                  className="w-1/2 rounded-lg border border-zinc-800 bg-zinc-900 px-2 py-1.5 text-xs text-zinc-200 placeholder-zinc-500 outline-none"
+                />
+              </div>
+            </div>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-4 pt-1 border-t border-zinc-800/60">
+            <label className="inline-flex items-center gap-2 text-zinc-300 cursor-pointer">
+              <input
+                type="checkbox"
+                checked={favoritesOnly}
+                onChange={(e) => setFavoritesOnly(e.target.checked)}
+              />
+              {t("photos.filter.favoritesOnly")}
+            </label>
+            <label className="inline-flex items-center gap-2 text-zinc-300 cursor-pointer">
+              <input
+                type="checkbox"
+                checked={excludeArchived}
+                onChange={(e) => setExcludeArchived(e.target.checked)}
+              />
+              {t("photos.filter.excludeArchived")}
+            </label>
+            <label className="inline-flex items-center gap-2 text-zinc-300 cursor-pointer">
+              <input
+                type="checkbox"
+                checked={noAlbumOnly}
+                onChange={(e) => {
+                  setNoAlbumOnly(e.target.checked);
+                  if (e.target.checked) setAlbumKey("");
+                }}
+              />
+              {t("photos.filter.noAlbumOnly")}
+            </label>
+          </div>
+        </div>
+      )}
 
       {selected.size > 0 && (
         <div className="flex flex-wrap items-center justify-between gap-2 border-b border-emerald-500/30 bg-emerald-500/10 px-4 sm:px-5 py-2 text-xs">

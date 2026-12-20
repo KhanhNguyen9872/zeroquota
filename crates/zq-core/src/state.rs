@@ -1165,7 +1165,7 @@ impl AppState {
     }
 
     pub fn cache_max_size_mb(&self) -> u64 {
-        self.settings().cache_max_size_mb.clamp(50, 102_400)
+        self.settings().cache_max_size_mb.clamp(500, 20_480)
     }
 
     pub fn cache_max_bytes(&self) -> u64 {

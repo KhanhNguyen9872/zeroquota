@@ -56,16 +56,38 @@ pub struct PhotoRecord {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", default)]
 pub struct PhotoFilter {
     pub account_email: Option<String>,
     /// all | space_consuming | free | videos | favorites | archived | missing_exif
     pub mode: Option<String>,
     pub min_size_bytes: Option<i64>,
+    pub max_size_bytes: Option<i64>,
     pub search: Option<String>,
     pub album_key: Option<String>,
     pub date_from_ms: Option<i64>,
     pub date_to_ms: Option<i64>,
+    /// "taken" (default) | "uploaded"
+    pub date_field: Option<String>,
+    /// "photo" | "video" | "live"
+    pub media_type: Option<String>,
+    /// "original" | "storage_saver"
+    pub quality: Option<String>,
+    /// "owned" | "shared"
+    pub owned: Option<String>,
+    /// "landscape" | "portrait" | "square"
+    pub orientation: Option<String>,
+    /// "jpg" | "png" | "heic" | "webp" | "gif" | "mp4" | "mov" | "raw" | custom ext
+    pub file_ext: Option<String>,
+    pub min_duration_ms: Option<i64>,
+    pub max_duration_ms: Option<i64>,
+    pub min_width: Option<i64>,
+    pub min_height: Option<i64>,
+    pub no_album_only: Option<bool>,
+    pub exclude_archived: Option<bool>,
+    pub favorites_only: Option<bool>,
+    /// "newest" | "oldest" | "largest" | "smallest" | "longest" | "recently_uploaded" | "name_asc"
+    pub sort_by: Option<String>,
     pub offset: Option<i64>,
     pub limit: Option<i64>,
 }
@@ -1062,6 +1084,115 @@ impl Database {
             }
         }
 
+        if let Some(max_sz) = filter.max_size_bytes {
+            if max_sz > 0 {
+                clauses.push(format!(
+                    "(m.size_bytes > 0 AND m.size_bytes <= ?{})",
+                    bind_values.len() + 1
+                ));
+                bind_values.push(rusqlite::types::Value::Integer(max_sz));
+            }
+        }
+
+        if let Some(mt) = &filter.media_type {
+            match mt.trim().to_ascii_lowercase().as_str() {
+                "photo" | "image" => clauses.push("m.is_video = 0".to_string()),
+                "video" => clauses.push("m.is_video = 1".to_string()),
+                "live" => clauses.push("m.is_live_photo = 1".to_string()),
+                _ => {}
+            }
+        }
+
+        if let Some(q) = &filter.quality {
+            match q.trim().to_ascii_lowercase().as_str() {
+                "original" => clauses.push("m.is_original_quality = 1".to_string()),
+                "storage_saver" | "saver" => clauses.push("m.is_original_quality = 0".to_string()),
+                _ => {}
+            }
+        }
+
+        if let Some(o) = &filter.owned {
+            match o.trim().to_ascii_lowercase().as_str() {
+                "owned" | "true" => clauses.push("m.is_owned = 1".to_string()),
+                "shared" | "false" => clauses.push("m.is_owned = 0".to_string()),
+                _ => {}
+            }
+        }
+
+        if let Some(orient) = &filter.orientation {
+            match orient.trim().to_ascii_lowercase().as_str() {
+                "landscape" => {
+                    clauses.push("(m.res_width > m.res_height AND m.res_height > 0)".to_string())
+                }
+                "portrait" => {
+                    clauses.push("(m.res_height > m.res_width AND m.res_width > 0)".to_string())
+                }
+                "square" => {
+                    clauses.push("(m.res_width = m.res_height AND m.res_width > 0)".to_string())
+                }
+                _ => {}
+            }
+        }
+
+        if let Some(ext) = &filter.file_ext {
+            let clean = ext.trim().trim_start_matches('.').to_ascii_lowercase();
+            match clean.as_str() {
+                "" => {}
+                "jpg" | "jpeg" => clauses.push(
+                    "(LOWER(m.filename) LIKE '%.jpg' OR LOWER(m.filename) LIKE '%.jpeg')"
+                        .to_string(),
+                ),
+                "raw" => clauses.push(
+                    "(LOWER(m.filename) LIKE '%.dng' OR LOWER(m.filename) LIKE '%.cr2' OR LOWER(m.filename) LIKE '%.cr3' OR LOWER(m.filename) LIKE '%.nef' OR LOWER(m.filename) LIKE '%.arw' OR LOWER(m.filename) LIKE '%.raf' OR LOWER(m.filename) LIKE '%.rw2')"
+                        .to_string(),
+                ),
+                other if other.chars().all(|c| c.is_ascii_alphanumeric()) => {
+                    clauses.push(format!("LOWER(m.filename) LIKE ?{}", bind_values.len() + 1));
+                    bind_values.push(rusqlite::types::Value::Text(format!("%.{}", other)));
+                }
+                _ => {}
+            }
+        }
+
+        if let Some(min_dur) = filter.min_duration_ms {
+            if min_dur > 0 {
+                clauses.push(format!("m.duration_ms >= ?{}", bind_values.len() + 1));
+                bind_values.push(rusqlite::types::Value::Integer(min_dur));
+            }
+        }
+
+        if let Some(max_dur) = filter.max_duration_ms {
+            if max_dur > 0 {
+                clauses.push(format!(
+                    "(m.duration_ms > 0 AND m.duration_ms <= ?{})",
+                    bind_values.len() + 1
+                ));
+                bind_values.push(rusqlite::types::Value::Integer(max_dur));
+            }
+        }
+
+        if let Some(min_w) = filter.min_width {
+            if min_w > 0 {
+                clauses.push(format!("m.res_width >= ?{}", bind_values.len() + 1));
+                bind_values.push(rusqlite::types::Value::Integer(min_w));
+            }
+        }
+
+        if let Some(min_h) = filter.min_height {
+            if min_h > 0 {
+                clauses.push(format!("m.res_height >= ?{}", bind_values.len() + 1));
+                bind_values.push(rusqlite::types::Value::Integer(min_h));
+            }
+        }
+
+        if filter.favorites_only == Some(true) {
+            clauses.push("m.is_favorite = 1".to_string());
+        }
+
+        if filter.exclude_archived == Some(true) {
+            clauses.push("m.is_archived = 0".to_string());
+        }
+
         if let Some(search) = &filter.search {
             let trimmed = search.trim();
             if !trimmed.is_empty() {
@@ -1070,7 +1201,12 @@ impl Database {
             }
         }
 
-        if let Some(album_key) = &filter.album_key {
+        if filter.no_album_only == Some(true) || filter.album_key.as_deref() == Some("__none__") {
+            clauses.push(
+                "NOT EXISTS (SELECT 1 FROM album_items ai WHERE ai.media_key = m.media_key)"
+                    .to_string(),
+            );
+        } else if let Some(album_key) = &filter.album_key {
             if !album_key.trim().is_empty() {
                 clauses.push(format!(
                     "EXISTS (SELECT 1 FROM album_items ai WHERE ai.media_key = m.media_key AND ai.album_key = ?{})",
@@ -1080,13 +1216,23 @@ impl Database {
             }
         }
 
+        let date_col = if filter
+            .date_field
+            .as_deref()
+            .is_some_and(|s| s.eq_ignore_ascii_case("uploaded"))
+        {
+            "m.creation_timestamp_ms"
+        } else {
+            "m.timestamp_ms"
+        };
+
         if let Some(from_ms) = filter.date_from_ms {
-            clauses.push(format!("m.timestamp_ms >= ?{}", bind_values.len() + 1));
+            clauses.push(format!("{date_col} >= ?{}", bind_values.len() + 1));
             bind_values.push(rusqlite::types::Value::Integer(from_ms));
         }
 
         if let Some(to_ms) = filter.date_to_ms {
-            clauses.push(format!("m.timestamp_ms <= ?{}", bind_values.len() + 1));
+            clauses.push(format!("{date_col} <= ?{}", bind_values.len() + 1));
             bind_values.push(rusqlite::types::Value::Integer(to_ms));
         }
 
@@ -1131,6 +1277,23 @@ impl Database {
         query_vals.push(rusqlite::types::Value::Integer(limit));
         query_vals.push(rusqlite::types::Value::Integer(offset));
 
+        let order_sql = match filter
+            .sort_by
+            .as_deref()
+            .unwrap_or("newest")
+            .trim()
+            .to_ascii_lowercase()
+            .as_str()
+        {
+            "oldest" => "m.timestamp_ms ASC, m.media_key ASC",
+            "largest" => "m.size_bytes DESC, m.timestamp_ms DESC",
+            "smallest" => "CASE WHEN m.size_bytes > 0 THEN 0 ELSE 1 END ASC, m.size_bytes ASC, m.timestamp_ms DESC",
+            "longest" => "m.duration_ms DESC, m.timestamp_ms DESC",
+            "recently_uploaded" => "m.creation_timestamp_ms DESC, m.media_key ASC",
+            "name_asc" => "LOWER(m.filename) ASC, m.media_key ASC",
+            _ => "m.timestamp_ms DESC, m.media_key ASC",
+        };
+
         let data_sql = format!(
             "SELECT m.account_email, m.media_key, m.dedup_key, m.filename, m.thumb_url,
                     m.res_width, m.res_height, m.timestamp_ms, m.timezone_offset_ms,
@@ -1139,7 +1302,7 @@ impl Database {
                     m.duration_ms, m.is_live_photo, m.is_owned, m.sha1_hex, m.dhash_hex
              FROM media_items m
              WHERE {where_sql}
-             ORDER BY m.timestamp_ms DESC, m.media_key ASC
+             ORDER BY {order_sql}
              LIMIT ?{limit_idx} OFFSET ?{offset_idx}"
         );
 
@@ -2195,5 +2358,78 @@ mod tests {
             ..Default::default()
         };
         assert!(!db.has_unchanged_media_batch(email, &[item, new_item]).unwrap());
+    }
+
+    #[test]
+    fn test_query_photos_advanced_filters() {
+        let db = Database::open_in_memory().unwrap();
+        let email = "filters@gmail.com";
+        db.upsert_account(email, Some(true), Some(true), true).unwrap();
+
+        db.upsert_media_items(
+            email,
+            &[
+                MediaItem {
+                    media_key: "m_jpg".into(),
+                    res_width: Some(4000),
+                    res_height: Some(2000),
+                    timestamp: Some(1_700_000_000_000),
+                    creation_timestamp: Some(1_700_000_500_000),
+                    is_favorite: Some(true),
+                    is_archived: Some(false),
+                    is_owned: Some(true),
+                    ..Default::default()
+                },
+                MediaItem {
+                    media_key: "m_raw".into(),
+                    res_width: Some(2000),
+                    res_height: Some(4000),
+                    timestamp: Some(1_700_000_100_000),
+                    creation_timestamp: Some(1_700_000_200_000),
+                    is_archived: Some(true),
+                    is_owned: Some(false),
+                    ..Default::default()
+                },
+                MediaItem {
+                    media_key: "m_vid".into(),
+                    res_width: Some(1080),
+                    res_height: Some(1080),
+                    timestamp: Some(1_700_000_200_000),
+                    creation_timestamp: Some(1_700_000_900_000),
+                    duration: Some(45_000),
+                    is_live_photo: Some(true),
+                    is_owned: Some(true),
+                    ..Default::default()
+                },
+            ],
+        )
+        .unwrap();
+
+        db.update_media_enrichment("m_jpg", Some("photo.JPEG"), Some(5_000_000), Some(true), Some(5_000_000), Some(true)).unwrap();
+        db.update_media_enrichment("m_raw", Some("shot.DNG"), Some(25_000_000), Some(false), Some(0), Some(false)).unwrap();
+        db.update_media_enrichment("m_vid", Some("clip.mp4"), Some(12_000_000), Some(true), Some(12_000_000), Some(true)).unwrap();
+        db.upsert_albums(email, &[Album { media_key: "alb_x".into(), title: Some("X".into()), item_count: Some(1), ..Default::default() }]).unwrap();
+        db.set_album_membership("alb_x", &["m_jpg".into()]).unwrap();
+
+        let q = |f: PhotoFilter| db.query_photos(&PhotoFilter { account_email: Some(email.into()), ..f }).unwrap();
+
+        assert_eq!(q(PhotoFilter { media_type: Some("video".into()), ..Default::default() }).items[0].media_key, "m_vid");
+        assert_eq!(q(PhotoFilter { media_type: Some("live".into()), ..Default::default() }).items[0].media_key, "m_vid");
+        assert_eq!(q(PhotoFilter { quality: Some("storage_saver".into()), ..Default::default() }).items[0].media_key, "m_raw");
+        assert_eq!(q(PhotoFilter { owned: Some("shared".into()), ..Default::default() }).items[0].media_key, "m_raw");
+        assert_eq!(q(PhotoFilter { orientation: Some("landscape".into()), ..Default::default() }).items[0].media_key, "m_jpg");
+        assert_eq!(q(PhotoFilter { orientation: Some("portrait".into()), ..Default::default() }).items[0].media_key, "m_raw");
+        assert_eq!(q(PhotoFilter { orientation: Some("square".into()), ..Default::default() }).items[0].media_key, "m_vid");
+        assert_eq!(q(PhotoFilter { file_ext: Some("jpg".into()), ..Default::default() }).items[0].media_key, "m_jpg");
+        assert_eq!(q(PhotoFilter { file_ext: Some("raw".into()), ..Default::default() }).items[0].media_key, "m_raw");
+        assert_eq!(q(PhotoFilter { no_album_only: Some(true), ..Default::default() }).total, 2);
+        assert_eq!(q(PhotoFilter { exclude_archived: Some(true), ..Default::default() }).total, 2);
+        assert_eq!(q(PhotoFilter { favorites_only: Some(true), ..Default::default() }).items[0].media_key, "m_jpg");
+        assert_eq!(q(PhotoFilter { min_size_bytes: Some(10_000_000), max_size_bytes: Some(20_000_000), ..Default::default() }).items[0].media_key, "m_vid");
+        assert_eq!(q(PhotoFilter { min_duration_ms: Some(30_000), max_duration_ms: Some(60_000), ..Default::default() }).items[0].media_key, "m_vid");
+        assert_eq!(q(PhotoFilter { min_width: Some(3000), ..Default::default() }).items[0].media_key, "m_jpg");
+        assert_eq!(q(PhotoFilter { date_field: Some("uploaded".into()), date_from_ms: Some(1_700_000_800_000), ..Default::default() }).items[0].media_key, "m_vid");
+        assert_eq!(q(PhotoFilter { sort_by: Some("largest".into()), ..Default::default() }).items[0].media_key, "m_raw");
+        assert_eq!(q(PhotoFilter { sort_by: Some("oldest".into()), ..Default::default() }).items[0].media_key, "m_jpg");
     }
 }

@@ -117,10 +117,25 @@ export interface PhotoFilter {
   accountEmail?: string;
   mode?: "all" | "space_consuming" | "free" | "videos" | "favorites" | "archived" | "missing_exif";
   minSizeBytes?: number;
+  maxSizeBytes?: number;
   search?: string;
   albumKey?: string;
   dateFromMs?: number;
   dateToMs?: number;
+  dateField?: "taken" | "uploaded";
+  mediaType?: "" | "photo" | "video" | "live";
+  quality?: "" | "original" | "storage_saver";
+  owned?: "" | "owned" | "shared";
+  orientation?: "" | "landscape" | "portrait" | "square";
+  fileExt?: string;
+  minDurationMs?: number;
+  maxDurationMs?: number;
+  minWidth?: number;
+  minHeight?: number;
+  noAlbumOnly?: boolean;
+  excludeArchived?: boolean;
+  favoritesOnly?: boolean;
+  sortBy?: "newest" | "oldest" | "largest" | "smallest" | "longest" | "recently_uploaded" | "name_asc";
   offset?: number;
   limit?: number;
 }
@@ -308,6 +323,7 @@ export interface AppSettings {
   webToken: string;
   autoSyncEnabled: boolean;
   autoStartEnabled: boolean;
+  autoCheckUpdates: boolean;
   theme: "light" | "dark";
   language: "en" | "vi";
   cacheDir: string;
@@ -362,6 +378,12 @@ export interface UpdateProgress {
   percent: number;
   filePath: string | null;
   message: string | null;
+}
+
+export interface UpdateCheckState {
+  status: "idle" | "checking" | "up_to_date" | "available" | "error";
+  checkedAtMs: number | null;
+  error?: string;
 }
 
 export interface AccountImportReport {
