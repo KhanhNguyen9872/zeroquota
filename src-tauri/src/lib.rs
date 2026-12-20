@@ -215,12 +215,19 @@ async fn get_photo_details(
     media_key: String,
 ) -> CmdResult<RichMediaDetails> {
     let email = state.active_email()?;
-    state
-        .rpc_with_refresh(&email, move |rpc| {
-            let mk = media_key.clone();
-            async move { rpc.get_rich_media_details(&mk).await }
-        })
-        .await
+    state.get_photo_details_cached(&email, &media_key).await
+}
+
+#[tauri::command]
+fn get_thumb_cache_stats(state: State<'_, Arc<AppState>>) -> CmdResult<serde_json::Value> {
+    let (files, bytes) = state.thumb_cache_stats();
+    Ok(json!({ "files": files, "bytes": bytes }))
+}
+
+#[tauri::command]
+fn clear_thumb_cache(state: State<'_, Arc<AppState>>) -> CmdResult<serde_json::Value> {
+    let (files, bytes) = state.clear_thumb_cache()?;
+    Ok(json!({ "files": files, "bytes": bytes }))
 }
 
 #[tauri::command]
@@ -284,6 +291,7 @@ async fn trash_photos(
         .await?;
     if let Some(mks) = media_keys {
         let _ = state.db.delete_media_by_keys(&mks);
+        state.invalidate_photo_details(&mks).await;
     }
     Ok(count)
 }
@@ -307,6 +315,9 @@ async fn set_photo_timestamp(
         let _ = state
             .db
             .update_media_timestamp(&mk, timestamp_sec * 1000, timezone_sec * 1000);
+        state.invalidate_photo_details(&[mk]).await;
+    } else {
+        state.clear_photo_details_cache().await;
     }
     Ok(())
 }
@@ -327,6 +338,7 @@ async fn set_photo_favorite(
         .await?;
     if let Some(mks) = media_keys {
         let _ = state.db.set_media_favorite(&mks, favorite);
+        state.invalidate_photo_details(&mks).await;
     }
     Ok(())
 }
@@ -347,6 +359,7 @@ async fn set_photo_archive(
         .await?;
     if let Some(mks) = media_keys {
         let _ = state.db.set_media_archived(&mks, archived);
+        state.invalidate_photo_details(&mks).await;
     }
     Ok(())
 }
@@ -364,7 +377,9 @@ async fn set_photo_description(
             let desc = description.clone();
             async move { rpc.set_item_description(&dk, &desc).await }
         })
-        .await
+        .await?;
+    state.clear_photo_details_cache().await;
+    Ok(())
 }
 
 #[tauri::command]
@@ -453,6 +468,7 @@ async fn add_to_album(
         })
         .await?;
     let _ = state.db.add_items_to_album_local(&target, &media_keys);
+    state.invalidate_photo_details(&media_keys).await;
     Ok(target)
 }
 
@@ -467,6 +483,7 @@ async fn delete_album(state: State<'_, Arc<AppState>>, album_key: String) -> Cmd
         })
         .await?;
     let _ = state.db.delete_album_local(&album_key);
+    state.clear_photo_details_cache().await;
     Ok(())
 }
 
@@ -488,6 +505,7 @@ async fn remove_from_album(
         })
         .await?;
     let _ = state.db.remove_items_from_album_local(&album_key, &media_keys);
+    state.invalidate_photo_details(&media_keys).await;
     Ok(())
 }
 
@@ -1079,7 +1097,7 @@ pub fn run() {
                         .header(
                             "Cache-Control",
                             if full {
-                                "no-store"
+                                "private, max-age=3600"
                             } else {
                                 "public, max-age=604800, immutable"
                             },
@@ -1220,6 +1238,10 @@ pub fn run() {
                 if settings.web_enabled {
                     let _ = web::start_web_server(st_sync.clone(), &settings.web_host, settings.web_port).await;
                 }
+                let st_prune = st_sync.clone();
+                tokio::task::spawn_blocking(move || {
+                    let _ = st_prune.prune_thumb_cache_if_needed();
+                });
                 // Background connectivity watchdog & crash-recovery auto-resume
                 loop {
                     let _ = st_sync.check_connectivity().await;
@@ -1244,6 +1266,8 @@ pub fn run() {
             get_quota,
             get_quota_details,
             get_photo_details,
+            get_thumb_cache_stats,
+            clear_thumb_cache,
             query_photos,
             sync_library,
             trash_photos,

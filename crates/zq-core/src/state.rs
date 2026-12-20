@@ -5,7 +5,7 @@ use serde_json::json;
 use std::collections::HashMap;
 use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::{broadcast, Mutex, Semaphore};
@@ -122,6 +122,65 @@ fn build_jar_client_from_session(session: &StoredWebSession, proxy: Option<&str>
     builder.build().unwrap_or_else(|_| reqwest::Client::new())
 }
 
+pub fn thumb_cache_stats_dir(dir: &Path) -> (usize, u64) {
+    let mut count = 0usize;
+    let mut total = 0u64;
+    if let Ok(entries) = std::fs::read_dir(dir) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.extension().and_then(|s| s.to_str()) == Some("bin") {
+                if let Ok(meta) = entry.metadata() {
+                    if meta.is_file() {
+                        count += 1;
+                        total = total.saturating_add(meta.len());
+                    }
+                }
+            }
+        }
+    }
+    (count, total)
+}
+
+pub fn prune_thumb_cache_dir(dir: &Path, max_bytes: u64, max_files: usize) -> usize {
+    let mut entries_vec: Vec<(PathBuf, u64, std::time::SystemTime)> = Vec::new();
+    let mut total_bytes = 0u64;
+    if let Ok(entries) = std::fs::read_dir(dir) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.extension().and_then(|s| s.to_str()) != Some("bin") {
+                continue;
+            }
+            if let Ok(meta) = entry.metadata() {
+                if meta.is_file() {
+                    let len = meta.len();
+                    let modified = meta.modified().unwrap_or(std::time::UNIX_EPOCH);
+                    total_bytes = total_bytes.saturating_add(len);
+                    entries_vec.push((path, len, modified));
+                }
+            }
+        }
+    }
+    if total_bytes <= max_bytes && entries_vec.len() <= max_files {
+        return 0;
+    }
+    let target_bytes = (max_bytes * 4) / 5;
+    let target_files = (max_files * 4) / 5;
+    entries_vec.sort_by_key(|(_, _, m)| *m);
+    let mut remaining_files = entries_vec.len();
+    let mut removed = 0usize;
+    for (path, len, _) in entries_vec {
+        if total_bytes <= target_bytes && remaining_files <= target_files {
+            break;
+        }
+        if std::fs::remove_file(&path).is_ok() {
+            total_bytes = total_bytes.saturating_sub(len);
+            remaining_files = remaining_files.saturating_sub(1);
+            removed += 1;
+        }
+    }
+    removed
+}
+
 fn format_bytes_simple(bytes: i64) -> String {
     if bytes <= 0 {
         return "0 B".to_string();
@@ -141,6 +200,10 @@ fn format_bytes_simple(bytes: i64) -> String {
 }
 
 pub const MAX_STREAM_CHUNK_BYTES: u64 = 2 * 1024 * 1024;
+pub const MAX_THUMB_CACHE_BYTES: u64 = 500 * 1024 * 1024;
+pub const MAX_THUMB_CACHE_FILES: usize = 15_000;
+const PHOTO_DETAILS_TTL_MS: i64 = 5 * 60 * 1000;
+const PHOTO_DETAILS_MAX_ENTRIES: usize = 200;
 
 /// Ensures video Range requests are always bounded to `max_chunk` bytes so WebViews/browsers
 /// sending `Range: bytes=0-` cannot buffer multi-GB videos into RAM.
@@ -194,6 +257,8 @@ pub struct AppState {
     thumb_semaphore: Arc<Semaphore>,
     quota_details_cache: Mutex<Option<(String, i64, QuotaDetails)>>,
     media_stream_cache: Mutex<HashMap<String, (i64, Vec<String>)>>,
+    photo_details_cache: Mutex<HashMap<String, (i64, crate::rpc::types::RichMediaDetails)>>,
+    thumb_write_counter: Arc<AtomicU64>,
     exiftool_ver_cache: std::sync::Mutex<Option<(String, Option<String>)>>,
 }
 
@@ -242,6 +307,8 @@ impl AppState {
             thumb_semaphore: Arc::new(Semaphore::new(8)),
             quota_details_cache: Mutex::new(None),
             media_stream_cache: Mutex::new(HashMap::new()),
+            photo_details_cache: Mutex::new(HashMap::new()),
+            thumb_write_counter: Arc::new(AtomicU64::new(0)),
             exiftool_ver_cache: std::sync::Mutex::new(None),
         });
         Ok(state)
@@ -273,6 +340,8 @@ impl AppState {
             thumb_semaphore: Arc::new(Semaphore::new(8)),
             quota_details_cache: Mutex::new(None),
             media_stream_cache: Mutex::new(HashMap::new()),
+            photo_details_cache: Mutex::new(HashMap::new()),
+            thumb_write_counter: Arc::new(AtomicU64::new(0)),
             exiftool_ver_cache: std::sync::Mutex::new(None),
         })
     }
@@ -483,6 +552,85 @@ impl AppState {
         Ok(client)
     }
 
+    pub async fn get_photo_details_cached(
+        &self,
+        email: &str,
+        media_key: &str,
+    ) -> Result<crate::rpc::types::RichMediaDetails, String> {
+        let cache_key = format!("{}:{}", email.trim().to_lowercase(), media_key);
+        let now = Database::now_ms();
+        {
+            let guard = self.photo_details_cache.lock().await;
+            if let Some((cached_at, details)) = guard.get(&cache_key) {
+                if now - *cached_at < PHOTO_DETAILS_TTL_MS {
+                    return Ok(details.clone());
+                }
+            }
+        }
+        let mk_rpc = media_key.to_string();
+        let details = self
+            .rpc_with_refresh(email, move |rpc| {
+                let mk = mk_rpc.clone();
+                async move { rpc.get_rich_media_details(&mk).await }
+            })
+            .await?;
+        {
+            let mut guard = self.photo_details_cache.lock().await;
+            if guard.len() >= PHOTO_DETAILS_MAX_ENTRIES {
+                guard.retain(|_, (ts, _)| now - *ts < PHOTO_DETAILS_TTL_MS);
+                if guard.len() >= PHOTO_DETAILS_MAX_ENTRIES {
+                    if let Some(oldest_key) = guard
+                        .iter()
+                        .min_by_key(|(_, (ts, _))| *ts)
+                        .map(|(k, _)| k.clone())
+                    {
+                        guard.remove(&oldest_key);
+                    }
+                }
+            }
+            guard.insert(cache_key, (now, details.clone()));
+        }
+        Ok(details)
+    }
+
+    pub async fn invalidate_photo_details(&self, media_keys: &[String]) {
+        if media_keys.is_empty() {
+            return;
+        }
+        let mut guard = self.photo_details_cache.lock().await;
+        guard.retain(|k, _| !media_keys.iter().any(|mk| k.ends_with(&format!(":{mk}"))));
+    }
+
+    pub async fn clear_photo_details_cache(&self) {
+        self.photo_details_cache.lock().await.clear();
+    }
+
+    pub fn thumb_cache_stats(&self) -> (usize, u64) {
+        thumb_cache_stats_dir(&self.paths.thumb_cache_dir)
+    }
+
+    pub fn clear_thumb_cache(&self) -> Result<(usize, u64), String> {
+        let mut removed = 0usize;
+        let mut freed = 0u64;
+        if let Ok(entries) = std::fs::read_dir(&self.paths.thumb_cache_dir) {
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if path.extension().and_then(|s| s.to_str()) == Some("bin") {
+                    let len = entry.metadata().map(|m| m.len()).unwrap_or(0);
+                    if std::fs::remove_file(&path).is_ok() {
+                        removed += 1;
+                        freed = freed.saturating_add(len);
+                    }
+                }
+            }
+        }
+        Ok((removed, freed))
+    }
+
+    pub fn prune_thumb_cache_if_needed(&self) -> usize {
+        prune_thumb_cache_dir(&self.paths.thumb_cache_dir, MAX_THUMB_CACHE_BYTES, MAX_THUMB_CACHE_FILES)
+    }
+
     /// Fetches a Google Photos thumbnail (or full-resolution photo when `full = true`).
     /// Never caches non-image responses (e.g. HTML sign-in redirects) to disk.
     pub async fn fetch_or_cache_thumb(
@@ -564,6 +712,17 @@ impl AppState {
                 if !full {
                     let _ = tokio::fs::create_dir_all(&self.paths.thumb_cache_dir).await;
                     let _ = tokio::fs::write(&cache_path, &bytes).await;
+                    let count = self.thumb_write_counter.fetch_add(1, Ordering::Relaxed) + 1;
+                    if count % 200 == 0 {
+                        let dir = self.paths.thumb_cache_dir.clone();
+                        tokio::task::spawn_blocking(move || {
+                            let _ = prune_thumb_cache_dir(
+                                &dir,
+                                MAX_THUMB_CACHE_BYTES,
+                                MAX_THUMB_CACHE_FILES,
+                            );
+                        });
+                    }
                 }
                 return Ok((bytes, mime.to_string()));
             }
@@ -1520,5 +1679,31 @@ mod tests {
             cap_range_header(Some("bytes=100-500"), max),
             "bytes=100-500"
         );
+    }
+
+    #[test]
+    fn test_thumb_cache_stats_prune_and_clear() {
+        let dir = std::env::temp_dir().join(format!("zq_thumb_cache_test_{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let base = std::time::UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+        for i in 0..5u64 {
+            let p = dir.join(format!("k{i}_256x256_n.bin"));
+            std::fs::write(&p, vec![1u8; 100]).unwrap();
+            let f = std::fs::File::options().write(true).open(&p).unwrap();
+            let _ = f.set_modified(base + Duration::from_secs(i * 10));
+        }
+        let (cnt, bytes) = thumb_cache_stats_dir(&dir);
+        assert_eq!(cnt, 5);
+        assert_eq!(bytes, 500);
+
+        let pruned = prune_thumb_cache_dir(&dir, 350, 10);
+        assert!(pruned >= 2, "expected at least 2 pruned, got {pruned}");
+        let (cnt_after, bytes_after) = thumb_cache_stats_dir(&dir);
+        assert!(bytes_after <= 280, "bytes_after={bytes_after}");
+        assert!(cnt_after <= 3, "cnt_after={cnt_after}");
+        assert!(dir.join("k4_256x256_n.bin").exists());
+        assert!(!dir.join("k0_256x256_n.bin").exists());
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

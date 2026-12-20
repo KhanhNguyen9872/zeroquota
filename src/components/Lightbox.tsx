@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import {
   Archive,
   Calendar,
@@ -69,6 +69,7 @@ export function Lightbox({
   const [details, setDetails] = useState<RichMediaDetails | null>(null);
   const [loadingDetails, setLoadingDetails] = useState(true);
   const [fullLoaded, setFullLoaded] = useState(false);
+  const fullImgRef = useRef<HTMLImageElement>(null);
   const [playingVideo, setPlayingVideo] = useState(false);
   const [videoLoading, setVideoLoading] = useState(false);
   const [videoError, setVideoError] = useState("");
@@ -213,10 +214,29 @@ export function Lightbox({
     toggleFavorite,
   ]);
 
+  const photoFullUrl = photo ? bridge.thumbProxyUrl(photo.mediaKey, 2048, 2048, false, true) : "";
+
+  useLayoutEffect(() => {
+    if (photo && !photo.isVideo && fullImgRef.current?.complete && fullImgRef.current.naturalWidth > 0) {
+      setFullLoaded(true);
+    }
+  }, [photo?.mediaKey, photo?.isVideo, photoFullUrl]);
+
+  useEffect(() => {
+    if (!photo || !fullLoaded) return;
+    const neighbors = [photos[currentIndex + 1], photos[currentIndex - 1]];
+    for (const n of neighbors) {
+      if (!n || n.isVideo) continue;
+      const img = new Image();
+      img.decoding = "async";
+      img.src = bridge.thumbProxyUrl(n.mediaKey, 2048, 2048, false, true);
+    }
+  }, [photo, fullLoaded, currentIndex, photos]);
+
   if (!photo) return null;
 
   const previewUrl = bridge.thumbProxyUrl(photo.mediaKey, 280, 280, true, false);
-  const fullUrl = bridge.thumbProxyUrl(photo.mediaKey, 2048, 2048, false, true);
+  const fullUrl = photoFullUrl;
   const videoUrl = bridge.mediaStreamUrl(photo.mediaKey);
 
   const filename = details?.filename || photo.filename || photo.mediaKey;
@@ -596,6 +616,7 @@ export function Lightbox({
               />
             )}
             <img
+              ref={fullImgRef}
               src={fullUrl}
               alt={filename}
               draggable={false}

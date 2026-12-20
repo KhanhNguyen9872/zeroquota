@@ -1,4 +1,4 @@
-import { useEffect, useState, type MouseEvent } from "react";
+import { useEffect, useRef, useState, type MouseEvent } from "react";
 import {
   Copy,
   ExternalLink,
@@ -17,6 +17,7 @@ import { ConfirmDialog } from "../components/ConfirmDialog";
 import { ContextMenu, type ContextMenuState } from "../components/ContextMenu";
 
 interface AlbumsPageProps {
+  activeAccountEmail?: string;
   refreshSignal: number;
   onOpenAlbum: (albumKey: string) => void;
   onToast?: (msg: string) => void;
@@ -99,7 +100,7 @@ function AlbumCard({
   );
 }
 
-export function AlbumsPage({ refreshSignal, onOpenAlbum, onToast }: AlbumsPageProps) {
+export function AlbumsPage({ activeAccountEmail = "", refreshSignal, onOpenAlbum, onToast }: AlbumsPageProps) {
   const { t } = useI18n();
   const [albums, setAlbums] = useState<AlbumRecord[]>([]);
   const [search, setSearch] = useState("");
@@ -108,6 +109,7 @@ export function AlbumsPage({ refreshSignal, onOpenAlbum, onToast }: AlbumsPagePr
   const [loading, setLoading] = useState(true);
   const [menu, setMenu] = useState<ContextMenuState | null>(null);
   const [pendingDelete, setPendingDelete] = useState<AlbumRecord | null>(null);
+  const prevAccountRef = useRef(activeAccountEmail);
 
   const load = async () => {
     setLoading(true);
@@ -120,8 +122,13 @@ export function AlbumsPage({ refreshSignal, onOpenAlbum, onToast }: AlbumsPagePr
   };
 
   useEffect(() => {
-    load();
-  }, [refreshSignal]);
+    if (prevAccountRef.current !== activeAccountEmail) {
+      prevAccountRef.current = activeAccountEmail;
+      setSearch("");
+      setAlbums([]);
+    }
+    void load();
+  }, [refreshSignal, activeAccountEmail]);
 
   const handleCreate = async () => {
     const trimmed = newTitle.trim();

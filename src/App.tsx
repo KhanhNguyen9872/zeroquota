@@ -30,6 +30,7 @@ export function App() {
   const tRef = useRef(t);
   tRef.current = t;
   const [page, setPage] = useState<PageId>("photos");
+  const [albumsMounted, setAlbumsMounted] = useState(false);
   const [activeAlbumFilter, setActiveAlbumFilter] = useState("");
   const [accounts, setAccounts] = useState<AccountRecord[]>([]);
   const [quota, setQuota] = useState<StorageQuota>({
@@ -202,6 +203,10 @@ export function App() {
   }, [refreshAll, showToast]);
 
   const activeAccount = accounts.find((a) => a.isActive) || null;
+
+  useEffect(() => {
+    if (page === "albums") setAlbumsMounted(true);
+  }, [page]);
 
   const handleSyncLibrary = useCallback(async () => {
     if (syncingRef.current) return;
@@ -389,23 +394,28 @@ export function App() {
         )}
 
         <main className="min-h-0 flex-1 overflow-hidden">
-          {page === "photos" && (
+          <div className={page === "photos" ? "h-full" : "hidden"}>
             <PhotosPage
+              isActive={page === "photos"}
+              activeAccountEmail={activeAccount?.email || ""}
               refreshSignal={refreshSignal}
               initialAlbumKey={activeAlbumFilter}
               onChanged={refreshAll}
               onToast={showToast}
             />
-          )}
-          {page === "albums" && (
-            <AlbumsPage
-              refreshSignal={refreshSignal}
-              onOpenAlbum={(albumKey) => {
-                setActiveAlbumFilter(albumKey);
-                setPage("photos");
-              }}
-              onToast={showToast}
-            />
+          </div>
+          {albumsMounted && (
+            <div className={page === "albums" ? "h-full" : "hidden"}>
+              <AlbumsPage
+                activeAccountEmail={activeAccount?.email || ""}
+                refreshSignal={refreshSignal}
+                onOpenAlbum={(albumKey) => {
+                  setActiveAlbumFilter(albumKey);
+                  setPage("photos");
+                }}
+                onToast={showToast}
+              />
+            </div>
           )}
           {page === "reclaimer" && (
             <ReclaimerPage
@@ -471,6 +481,7 @@ export function App() {
 
       <QuotaModal
         open={quotaModalOpen}
+        initialDetails={quotaDetails}
         spaceConsumingCount={spaceCount}
         spaceConsumingBytes={spaceBytes}
         onClose={() => setQuotaModalOpen(false)}

@@ -454,6 +454,14 @@ export const bridge = {
   toolsStatus: (): Promise<ToolsStatus> =>
     isTauri() ? tauriInvoke("tools_status") : apiFetch("/api/tools/status"),
 
+  getThumbCacheStats: (): Promise<{ files: number; bytes: number }> =>
+    isTauri() ? tauriInvoke("get_thumb_cache_stats") : apiFetch("/api/cache/stats"),
+
+  clearThumbCache: (): Promise<{ files: number; bytes: number }> =>
+    isTauri()
+      ? tauriInvoke("clear_thumb_cache")
+      : apiFetch("/api/cache/clear", { method: "POST" }),
+
   subscribeEvents: async (onEvent: (kind: string, payload: unknown) => void): Promise<() => void> => {
     if (isTauri()) {
       const { listen } = await import("@tauri-apps/api/event");

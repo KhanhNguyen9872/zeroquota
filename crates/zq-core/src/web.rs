@@ -136,6 +136,8 @@ pub fn build_router(state: Arc<AppState>, dist_dir: Option<PathBuf>) -> Router {
         .route("/takeout/runs", get(api_takeout_runs))
         .route("/takeout/import", post(api_takeout_import))
         .route("/settings", get(api_get_settings).post(api_save_settings))
+        .route("/cache/stats", get(api_cache_stats))
+        .route("/cache/clear", post(api_cache_clear))
         .route("/tools/status", get(api_tools_status))
         .route("/ws", get(api_ws));
 
@@ -349,7 +351,10 @@ async fn api_remove_account(
     let _ = state.uploader.creds_remove(&req.email).await;
     let _ = state.secrets.delete_web_session(&req.email);
     match state.db.remove_account(&req.email) {
-        Ok(()) => Json(json!({ "ok": true })).into_response(),
+        Ok(()) => {
+            state.clear_photo_details_cache().await;
+            Json(json!({ "ok": true })).into_response()
+        }
         Err(e) => internal_err(e.to_string()).into_response(),
     }
 }
@@ -462,15 +467,20 @@ async fn api_photo_details(
         Ok(e) => e,
         Err(e) => return bad_req(e).into_response(),
     };
-    let mk = q.media_key;
-    match state
-        .rpc_with_refresh(&email, move |rpc| {
-            let mk = mk.clone();
-            async move { rpc.get_rich_media_details(&mk).await }
-        })
-        .await
-    {
+    match state.get_photo_details_cached(&email, &q.media_key).await {
         Ok(d) => Json(d).into_response(),
+        Err(e) => internal_err(e).into_response(),
+    }
+}
+
+async fn api_cache_stats(State(state): State<Arc<AppState>>) -> impl IntoResponse {
+    let (files, bytes) = state.thumb_cache_stats();
+    Json(json!({ "files": files, "bytes": bytes }))
+}
+
+async fn api_cache_clear(State(state): State<Arc<AppState>>) -> impl IntoResponse {
+    match state.clear_thumb_cache() {
+        Ok((files, bytes)) => Json(json!({ "files": files, "bytes": bytes })).into_response(),
         Err(e) => internal_err(e).into_response(),
     }
 }
@@ -531,7 +541,14 @@ async fn api_thumb(
             StatusCode::OK,
             [
                 (header::CONTENT_TYPE, mime),
-                (header::CACHE_CONTROL, "public, max-age=86400".to_string()),
+                (
+                    header::CACHE_CONTROL,
+                    if full {
+                        "private, max-age=3600".to_string()
+                    } else {
+                        "public, max-age=604800, immutable".to_string()
+                    },
+                ),
             ],
             bytes,
         )
@@ -595,6 +612,7 @@ async fn api_trash_photos(
         Ok(()) => {
             if let Some(mks) = req.media_keys {
                 let _ = state.db.delete_media_by_keys(&mks);
+                state.invalidate_photo_details(&mks).await;
             }
             Json(json!({ "ok": true, "trashed": req.dedup_keys.len() })).into_response()
         }
@@ -632,6 +650,9 @@ async fn api_set_timestamp(
         Ok(()) => {
             if let Some(mk) = req.media_key.filter(|s| !s.is_empty()) {
                 let _ = state.db.update_media_timestamp(&mk, ts * 1000, tz * 1000);
+                state.invalidate_photo_details(&[mk]).await;
+            } else {
+                state.clear_photo_details_cache().await;
             }
             Json(json!({ "ok": true })).into_response()
         }
@@ -667,6 +688,7 @@ async fn api_set_favorite(
         Ok(()) => {
             if let Some(mks) = req.media_keys {
                 let _ = state.db.set_media_favorite(&mks, fav);
+                state.invalidate_photo_details(&mks).await;
             }
             Json(json!({ "ok": true })).into_response()
         }
@@ -702,6 +724,7 @@ async fn api_set_archive(
         Ok(()) => {
             if let Some(mks) = req.media_keys {
                 let _ = state.db.set_media_archived(&mks, arch);
+                state.invalidate_photo_details(&mks).await;
             }
             Json(json!({ "ok": true })).into_response()
         }
@@ -734,7 +757,10 @@ async fn api_set_description(
         })
         .await
     {
-        Ok(()) => Json(json!({ "ok": true })).into_response(),
+        Ok(()) => {
+            state.clear_photo_details_cache().await;
+            Json(json!({ "ok": true })).into_response()
+        }
         Err(e) => internal_err(e).into_response(),
     }
 }
@@ -844,6 +870,7 @@ async fn api_add_to_album(
     {
         Ok(()) => {
             let _ = state.db.add_items_to_album_local(&alb_key, &req.media_keys);
+            state.invalidate_photo_details(&req.media_keys).await;
             Json(json!({ "ok": true, "albumKey": alb_key })).into_response()
         }
         Err(e) => internal_err(e).into_response(),
@@ -874,6 +901,7 @@ async fn api_delete_album(
     {
         Ok(()) => {
             let _ = state.db.delete_album_local(&req.album_key);
+            state.clear_photo_details_cache().await;
             Json(json!({ "ok": true })).into_response()
         }
         Err(e) => internal_err(e).into_response(),
@@ -910,6 +938,7 @@ async fn api_remove_from_album(
             let _ = state
                 .db
                 .remove_items_from_album_local(&req.album_key, &req.media_keys);
+            state.invalidate_photo_details(&req.media_keys).await;
             Json(json!({ "ok": true })).into_response()
         }
         Err(e) => internal_err(e).into_response(),

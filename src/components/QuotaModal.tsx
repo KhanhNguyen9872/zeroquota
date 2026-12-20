@@ -17,6 +17,7 @@ import type { QuotaDetails } from "../lib/types";
 
 interface QuotaModalProps {
   open: boolean;
+  initialDetails?: QuotaDetails | null;
   spaceConsumingCount: number;
   spaceConsumingBytes: number;
   onClose: () => void;
@@ -34,6 +35,7 @@ function formatExpiry(sec: number, lang: "en" | "vi"): string {
 
 export function QuotaModal({
   open,
+  initialDetails = null,
   spaceConsumingCount,
   spaceConsumingBytes,
   onClose,
@@ -41,9 +43,13 @@ export function QuotaModal({
   onOpenReclaimer,
 }: QuotaModalProps) {
   const { lang, t } = useI18n();
-  const [details, setDetails] = useState<QuotaDetails | null>(null);
+  const [details, setDetails] = useState<QuotaDetails | null>(initialDetails);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState("");
+
+  useEffect(() => {
+    if (initialDetails) setDetails(initialDetails);
+  }, [initialDetails]);
 
   const load = async (refresh = false) => {
     setLoading(true);

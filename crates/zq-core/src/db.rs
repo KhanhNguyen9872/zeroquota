@@ -249,6 +249,9 @@ impl Database {
 
             CREATE INDEX IF NOT EXISTS idx_media_account_ts ON media_items(account_email, timestamp_ms DESC);
             CREATE INDEX IF NOT EXISTS idx_media_space ON media_items(account_email, takes_up_space);
+            CREATE INDEX IF NOT EXISTS idx_media_video ON media_items(account_email, is_video, timestamp_ms DESC);
+            CREATE INDEX IF NOT EXISTS idx_media_fav ON media_items(account_email, is_favorite, timestamp_ms DESC);
+            CREATE INDEX IF NOT EXISTS idx_media_arch ON media_items(account_email, is_archived, timestamp_ms DESC);
             CREATE INDEX IF NOT EXISTS idx_media_sha1 ON media_items(sha1_hex);
 
             CREATE TABLE IF NOT EXISTS albums (

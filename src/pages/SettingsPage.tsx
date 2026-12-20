@@ -1,7 +1,8 @@
 import { useEffect, useState } from "react";
-import { Bug, FolderOpen, Languages, Minus, Moon, Palette, Plus, Save, Sun, Wrench } from "lucide-react";
+import { Bug, FolderOpen, Languages, Minus, Moon, Palette, Plus, Save, Sun, Trash2, Wrench } from "lucide-react";
 import { bridge, isTauri } from "../lib/bridge";
 import { buildBlankBugReportUrl } from "../lib/errorReporter";
+import { formatBytes } from "../lib/format";
 import { useI18n, type Language, type ThemeMode } from "../lib/i18n";
 import type { AppSettings, ToolsStatus } from "../lib/types";
 import { ConfirmDialog } from "../components/ConfirmDialog";
@@ -59,6 +60,8 @@ export function SettingsPage({ settings, onSaved }: SettingsPageProps) {
   const { lang, setLang, theme, setTheme, t } = useI18n();
   const [form, setForm] = useState<AppSettings | null>(settings);
   const [tools, setTools] = useState<ToolsStatus | null>(null);
+  const [cacheStats, setCacheStats] = useState<{ files: number; bytes: number } | null>(null);
+  const [cacheMsg, setCacheMsg] = useState("");
   const [savedMsg, setSavedMsg] = useState("");
   const [confirmDeleteHost, setConfirmDeleteHost] = useState(false);
 
@@ -68,6 +71,7 @@ export function SettingsPage({ settings, onSaved }: SettingsPageProps) {
 
   useEffect(() => {
     bridge.toolsStatus().then(setTools).catch(() => {});
+    bridge.getThumbCacheStats().then(setCacheStats).catch(() => {});
   }, []);
 
   if (!form) return null;
@@ -388,6 +392,39 @@ export function SettingsPage({ settings, onSaved }: SettingsPageProps) {
               {tools.exiftoolVersion ? `ExifTool ${tools.exiftoolVersion}` : t("settings.notInstalled")}
             </span>
           </div>
+          {cacheStats && (
+            <div className="flex flex-wrap items-center gap-2">
+              <span>
+                {t("settings.thumbCache")}{" "}
+                <span className="text-zinc-200">
+                  {t("settings.thumbCacheVal", {
+                    size: formatBytes(cacheStats.bytes),
+                    files: cacheStats.files.toLocaleString(),
+                  })}
+                </span>
+              </span>
+              {cacheStats.files > 0 && (
+                <button
+                  type="button"
+                  onClick={async () => {
+                    const res = await bridge.clearThumbCache();
+                    setCacheMsg(
+                      t("settings.cacheCleared", {
+                        files: res.files,
+                        size: formatBytes(res.bytes),
+                      })
+                    );
+                    setCacheStats({ files: 0, bytes: 0 });
+                    setTimeout(() => setCacheMsg(""), 3000);
+                  }}
+                  className="inline-flex items-center gap-1 rounded-md border border-zinc-700 bg-zinc-900 px-2 py-0.5 text-[11px] font-medium text-zinc-200 hover:bg-zinc-800 cursor-pointer"
+                >
+                  <Trash2 className="h-3 w-3 text-rose-400" /> {t("settings.clearCache")}
+                </button>
+              )}
+              {cacheMsg && <span className="text-[11px] text-emerald-400">{cacheMsg}</span>}
+            </div>
+          )}
           <div className="flex flex-wrap items-center gap-2 pt-2">
             <button
               type="button"

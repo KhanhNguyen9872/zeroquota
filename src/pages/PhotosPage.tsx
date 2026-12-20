@@ -1,4 +1,4 @@
-import { memo, useCallback, useEffect, useMemo, useRef, useState, type MouseEvent } from "react";
+import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type MouseEvent } from "react";
 import { useVirtualizer } from "@tanstack/react-virtual";
 import {
   Archive,
@@ -27,6 +27,14 @@ import { ConfirmDialog } from "../components/ConfirmDialog";
 import { AddToAlbumModal } from "../components/AddToAlbumModal";
 import { ContextMenu, type ContextMenuState } from "../components/ContextMenu";
 
+function snapThumbDim(px: number, max = 768): number {
+  const scaled = px * 1.5;
+  if (scaled <= 256) return 256;
+  if (scaled <= 384) return 384;
+  if (scaled <= 512) return 512;
+  return max;
+}
+
 const PhotoTile = memo(function PhotoTile({
   photo,
   tileWidth,
@@ -45,16 +53,24 @@ const PhotoTile = memo(function PhotoTile({
   onContextMenu: (e: MouseEvent, p: PhotoRecord) => void;
 }) {
   const { t } = useI18n();
+  const imgRef = useRef<HTMLImageElement>(null);
   const [loaded, setLoaded] = useState(false);
   const [errored, setErrored] = useState(false);
 
-  useEffect(() => {
-    setLoaded(false);
-    setErrored(false);
-  }, [photo.mediaKey]);
+  const reqW = snapThumbDim(tileWidth, 768);
+  const reqH = snapThumbDim(tileHeight, 512);
+  const thumbSrc = photo.thumbUrl
+    ? bridge.thumbProxyUrl(photo.mediaKey, reqW, reqH, false, false)
+    : "";
 
-  const reqW = Math.min(896, Math.max(192, Math.ceil((tileWidth * 1.5) / 64) * 64));
-  const reqH = Math.min(640, Math.max(192, Math.ceil((tileHeight * 1.5) / 64) * 64));
+  useLayoutEffect(() => {
+    setErrored(false);
+    if (imgRef.current?.complete && imgRef.current.naturalWidth > 0) {
+      setLoaded(true);
+    } else {
+      setLoaded(false);
+    }
+  }, [photo.mediaKey, thumbSrc]);
 
   return (
     <div
@@ -73,11 +89,12 @@ const PhotoTile = memo(function PhotoTile({
           : "rounded-[4px] hover:brightness-105"
       }`}
     >
-      {photo.thumbUrl && !errored ? (
+      {thumbSrc && !errored ? (
         <>
           {!loaded && <div className="absolute inset-0 zq-skeleton" />}
           <img
-            src={bridge.thumbProxyUrl(photo.mediaKey, reqW, reqH, false, false)}
+            ref={imgRef}
+            src={thumbSrc}
             alt={photo.filename}
             loading="lazy"
             decoding="async"
@@ -140,6 +157,8 @@ const PhotoTile = memo(function PhotoTile({
 });
 
 interface PhotosPageProps {
+  isActive?: boolean;
+  activeAccountEmail?: string;
   refreshSignal: number;
   initialAlbumKey?: string;
   onChanged: () => void;
@@ -263,6 +282,8 @@ function packJustifiedRows(items: PhotoRecord[], containerWidth: number, lang: L
 }
 
 export function PhotosPage({
+  isActive = true,
+  activeAccountEmail = "",
   refreshSignal,
   initialAlbumKey,
   onChanged,
@@ -273,9 +294,14 @@ export function PhotosPage({
   const [search, setSearch] = useState("");
   const [debouncedSearch, setDebouncedSearch] = useState("");
   const [minMb, setMinMb] = useState("");
+  const [debouncedMinMb, setDebouncedMinMb] = useState("");
   const [albumKey, setAlbumKey] = useState(initialAlbumKey || "");
   const [albums, setAlbums] = useState<AlbumRecord[]>([]);
   const [items, setItems] = useState<PhotoRecord[]>([]);
+  const itemsCountRef = useRef(0);
+  itemsCountRef.current = items.length;
+  const prevAccountRef = useRef(activeAccountEmail);
+  const lastRefreshRef = useRef(refreshSignal);
   const [total, setTotal] = useState(0);
   const [selected, setSelected] = useState<Set<string>>(new Set());
   const [lastSelectedKey, setLastSelectedKey] = useState<string | null>(null);
@@ -318,12 +344,18 @@ export function PhotosPage({
     return () => clearTimeout(t);
   }, [search]);
 
+  useEffect(() => {
+    const t = setTimeout(() => setDebouncedMinMb(minMb), 300);
+    return () => clearTimeout(t);
+  }, [minMb]);
+
   const parentRef = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
     const el = parentRef.current;
     if (!el) return;
     const update = () => {
+      if (el.clientWidth <= 0) return;
       const pad = window.innerWidth >= 640 ? 40 : 24;
       setContainerWidth(Math.max(260, el.clientWidth - pad));
     };
@@ -334,17 +366,25 @@ export function PhotosPage({
   }, []);
 
   const loadPage = useCallback(
-    async (offset: number, append: boolean) => {
+    async (offset: number, append: boolean, preserveLoadedWindow = false) => {
       if (append) setLoadingMore(true);
       else setLoading(true);
       try {
+        const limit =
+          !append && preserveLoadedWindow
+            ? Math.max(PAGE_SIZE, Math.min(itemsCountRef.current, 1500))
+            : PAGE_SIZE;
+        const parsedMinMb = Number(debouncedMinMb);
         const res = await bridge.queryPhotos({
           mode,
           search: debouncedSearch || undefined,
           albumKey: albumKey || undefined,
-          minSizeBytes: minMb ? Math.floor(Number(minMb) * 1024 * 1024) : undefined,
+          minSizeBytes:
+            debouncedMinMb.trim() && Number.isFinite(parsedMinMb) && parsedMinMb > 0
+              ? Math.floor(parsedMinMb * 1024 * 1024)
+              : undefined,
           offset,
-          limit: PAGE_SIZE,
+          limit,
         });
         setTotal(res.total);
         if (append) {
@@ -364,20 +404,37 @@ export function PhotosPage({
         setLoadingMore(false);
       }
     },
-    [mode, debouncedSearch, albumKey, minMb]
+    [mode, debouncedSearch, albumKey, debouncedMinMb]
   );
 
-  const loadInitial = useCallback(async () => {
-    const [, albs] = await Promise.all([
-      loadPage(0, false),
-      bridge.listAlbums().catch(() => [] as AlbumRecord[]),
-    ]);
-    setAlbums(albs);
-  }, [loadPage]);
+  const loadInitial = useCallback(
+    async (preserveLoadedWindow = false) => {
+      const [, albs] = await Promise.all([
+        loadPage(0, false, preserveLoadedWindow),
+        bridge.listAlbums().catch(() => [] as AlbumRecord[]),
+      ]);
+      setAlbums(albs);
+    },
+    [loadPage]
+  );
 
   useEffect(() => {
-    loadInitial();
-  }, [mode, albumKey, debouncedSearch, refreshSignal]);
+    const accountChanged = prevAccountRef.current !== activeAccountEmail;
+    const isSignalRefresh = lastRefreshRef.current !== refreshSignal;
+    prevAccountRef.current = activeAccountEmail;
+    lastRefreshRef.current = refreshSignal;
+
+    if (accountChanged) {
+      setSelected(new Set());
+      setLastSelectedKey(null);
+      if (parentRef.current) parentRef.current.scrollTop = 0;
+      if (!initialAlbumKey) setAlbumKey("");
+      void loadInitial(false);
+      return;
+    }
+
+    void loadInitial(isSignalRefresh);
+  }, [mode, albumKey, debouncedSearch, debouncedMinMb, refreshSignal, activeAccountEmail]);
 
   const rows = useMemo(
     () => packJustifiedRows(items, containerWidth, lang),
@@ -396,8 +453,10 @@ export function PhotosPage({
   });
 
   useEffect(() => {
-    virtualizer.measure();
-  }, [rows, containerWidth]);
+    if (isActive && containerWidth > 0) {
+      virtualizer.measure();
+    }
+  }, [rows, containerWidth, isActive]);
 
   const toggleDaySelect = useCallback((dayKeys: string[]) => {
     setSelected((prev) => {
