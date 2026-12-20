@@ -140,6 +140,39 @@ fn format_bytes_simple(bytes: i64) -> String {
     }
 }
 
+pub const MAX_STREAM_CHUNK_BYTES: u64 = 4 * 1024 * 1024;
+
+/// Ensures video Range requests are always bounded to `max_chunk` bytes so WebViews/browsers
+/// sending `Range: bytes=0-` cannot buffer multi-GB videos into RAM.
+pub fn cap_range_header(range_header: Option<&str>, max_chunk: u64) -> String {
+    let chunk = max_chunk.max(1);
+    let Some(raw) = range_header.map(str::trim).filter(|s| !s.is_empty()) else {
+        return format!("bytes=0-{}", chunk - 1);
+    };
+    let Some(spec) = raw
+        .strip_prefix("bytes=")
+        .or_else(|| raw.strip_prefix("BYTES="))
+    else {
+        return raw.to_string();
+    };
+    let Some((start_s, end_s)) = spec.split_once('-') else {
+        return raw.to_string();
+    };
+    let Ok(start) = start_s.trim().parse::<u64>() else {
+        return raw.to_string();
+    };
+    let end_trimmed = end_s.trim();
+    if end_trimmed.is_empty() {
+        return format!("bytes={start}-{}", start.saturating_add(chunk - 1));
+    }
+    if let Ok(end) = end_trimmed.parse::<u64>() {
+        if end >= start && end.saturating_sub(start).saturating_add(1) > chunk {
+            return format!("bytes={start}-{}", start.saturating_add(chunk - 1));
+        }
+    }
+    raw.to_string()
+}
+
 pub struct AppState {
     pub paths: AppPaths,
     pub db: Database,
@@ -261,6 +294,29 @@ impl AppState {
         let settings = self.settings();
         let proxy = (!settings.proxy_url.trim().is_empty()).then_some(settings.proxy_url.as_str());
         GooglePhotosRpcClient::new(stored.cookie_header, stored.wiz, proxy).map_err(|e| e.to_string())
+    }
+
+    /// Runs an RPC operation and, on an expired session / CSRF (`at`) error, silently re-mints
+    /// fresh web cookies from the saved mobile credential (serialized by `session_refresh_lock`)
+    /// and retries the operation once.
+    pub async fn rpc_with_refresh<T, F, Fut>(&self, email: &str, mut op: F) -> Result<T, String>
+    where
+        F: FnMut(GooglePhotosRpcClient) -> Fut,
+        Fut: std::future::Future<Output = Result<T, crate::rpc::RpcError>>,
+    {
+        let client = self.rpc_client_for(email)?;
+        match op(client).await {
+            Ok(val) => Ok(val),
+            Err(err) if err.is_auth_error() => {
+                let _guard = self.session_refresh_lock.lock().await;
+                if let Err(mint_err) = self.link_web_session_from_mobile(email).await {
+                    return Err(format!("{err} (auto-refresh failed: {mint_err})"));
+                }
+                let fresh = self.rpc_client_for(email)?;
+                op(fresh).await.map_err(|e| e.to_string())
+            }
+            Err(err) => Err(err.to_string()),
+        }
     }
 
     pub fn active_email(&self) -> Result<String, String> {
@@ -514,7 +570,8 @@ impl AppState {
         Err("Upstream did not return a valid image (try signing in again)".into())
     }
 
-    /// Streams a full video/media item on-demand (called only when user opens it in Lightbox).
+    /// Streams a video/media chunk on-demand with bounded Range requests (`MAX_STREAM_CHUNK_BYTES`)
+    /// so opening large videos never reads the entire file into memory.
     pub async fn fetch_media_stream(
         &self,
         raw_media_key: &str,
@@ -524,43 +581,176 @@ impl AppState {
             .map(|s| s.into_owned())
             .unwrap_or_else(|_| raw_media_key.to_string());
         let email = self.active_email()?;
-        let rpc = self.rpc_client_for(&email)?;
-        let info = rpc
-            .get_item_info(&decoded, None, None)
-            .await
-            .map_err(|e| e.to_string())?;
+        let mk_for_rpc = decoded.clone();
+        let info = self
+            .rpc_with_refresh(&email, move |rpc| {
+                let mk = mk_for_rpc.clone();
+                async move { rpc.get_item_info(&mk, None, None).await }
+            })
+            .await?;
         let url = info
             .download_url
             .or(info.download_original_url)
             .ok_or_else(|| "No stream URL available for this item".to_string())?;
 
-        let client = self.ensure_media_client(&email, false).await?;
-        let mut req = client.get(&url).header(USER_AGENT, THUMB_UA);
-        if let Some(r) = range_header {
-            if !r.trim().is_empty() {
-                req = req.header(RANGE, r.trim());
+        let bounded_range = cap_range_header(range_header, MAX_STREAM_CHUNK_BYTES);
+        for attempt in 0..2 {
+            let client = self.ensure_media_client(&email, attempt == 1).await?;
+            let resp = client
+                .get(&url)
+                .header(USER_AGENT, THUMB_UA)
+                .header(RANGE, &bounded_range)
+                .send()
+                .await
+                .map_err(|e| e.to_string())?;
+            let status = resp.status().as_u16();
+            let content_type = resp
+                .headers()
+                .get(reqwest::header::CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or("video/mp4")
+                .to_string();
+            if attempt == 0
+                && (matches!(status, 401 | 403)
+                    || content_type.to_lowercase().contains("text/html"))
+            {
+                continue;
             }
+            let content_range = resp
+                .headers()
+                .get(reqwest::header::CONTENT_RANGE)
+                .and_then(|v| v.to_str().ok())
+                .map(|s| s.to_string());
+            let accept_ranges = resp
+                .headers()
+                .get(reqwest::header::ACCEPT_RANGES)
+                .and_then(|v| v.to_str().ok())
+                .map(|s| s.to_string())
+                .or_else(|| Some("bytes".to_string()));
+            let bytes = resp.bytes().await.map_err(|e| e.to_string())?.to_vec();
+            return Ok((status, content_type, content_range, accept_ranges, bytes));
         }
-        let resp = req.send().await.map_err(|e| e.to_string())?;
-        let status = resp.status().as_u16();
-        let content_type = resp
-            .headers()
-            .get(reqwest::header::CONTENT_TYPE)
-            .and_then(|v| v.to_str().ok())
-            .unwrap_or("video/mp4")
-            .to_string();
-        let content_range = resp
-            .headers()
-            .get(reqwest::header::CONTENT_RANGE)
-            .and_then(|v| v.to_str().ok())
-            .map(|s| s.to_string());
-        let accept_ranges = resp
-            .headers()
-            .get(reqwest::header::ACCEPT_RANGES)
-            .and_then(|v| v.to_str().ok())
-            .map(|s| s.to_string());
-        let bytes = resp.bytes().await.map_err(|e| e.to_string())?.to_vec();
-        Ok((status, content_type, content_range, accept_ranges, bytes))
+        Err("Failed to stream media after refreshing session".into())
+    }
+
+    /// Resolves and opens an authenticated streaming response for downloading an original item
+    /// using the multi-domain cookie `Jar` (with 1 automatic session refresh retry).
+    pub async fn fetch_original_response(
+        &self,
+        raw_media_key: &str,
+    ) -> Result<(reqwest::Response, String), String> {
+        let decoded = urlencoding::decode(raw_media_key)
+            .map(|s| s.into_owned())
+            .unwrap_or_else(|_| raw_media_key.to_string());
+        let email = self.active_email()?;
+        let mk_for_rpc = decoded.clone();
+        let info = self
+            .rpc_with_refresh(&email, move |rpc| {
+                let mk = mk_for_rpc.clone();
+                async move { rpc.get_item_info(&mk, None, None).await }
+            })
+            .await?;
+        let url = info
+            .download_original_url
+            .or(info.download_url)
+            .ok_or_else(|| "No download URL available for this item".to_string())?;
+        let fallback_name = format!("{}.bin", sanitize_thumb_key(&decoded));
+        let filename = self
+            .db
+            .get_media_filename(&decoded)
+            .ok()
+            .flatten()
+            .unwrap_or(fallback_name);
+
+        for attempt in 0..2 {
+            let client = self.ensure_media_client(&email, attempt == 1).await?;
+            let resp = client
+                .get(&url)
+                .header(USER_AGENT, THUMB_UA)
+                .send()
+                .await
+                .map_err(|e| e.to_string())?;
+            let ct = resp
+                .headers()
+                .get(reqwest::header::CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or("")
+                .to_lowercase();
+            if !resp.status().is_success() || ct.contains("text/html") {
+                if attempt == 0 {
+                    continue;
+                }
+                return Err(format!(
+                    "Upstream download failed (HTTP {}, content-type={ct})",
+                    resp.status()
+                ));
+            }
+            return Ok((resp, filename));
+        }
+        Err("Upstream download failed after refreshing session".into())
+    }
+
+    /// Streams an original photo/video to disk via the multi-domain cookie `Jar`, removing any
+    /// partial file on error.
+    pub async fn download_original_to_path(
+        &self,
+        raw_media_key: &str,
+        dest_path: &Path,
+    ) -> Result<u64, String> {
+        use futures_util::StreamExt;
+        use tokio::io::AsyncWriteExt;
+
+        let (resp, _) = self.fetch_original_response(raw_media_key).await?;
+        if let Some(parent) = dest_path.parent() {
+            std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+        }
+        let mut file = tokio::fs::File::create(dest_path)
+            .await
+            .map_err(|e| e.to_string())?;
+        let mut stream = resp.bytes_stream();
+        let mut written = 0u64;
+        while let Some(chunk_res) = stream.next().await {
+            let chunk = match chunk_res {
+                Ok(c) => c,
+                Err(e) => {
+                    drop(file);
+                    let _ = std::fs::remove_file(dest_path);
+                    return Err(e.to_string());
+                }
+            };
+            if let Err(e) = file.write_all(&chunk).await {
+                drop(file);
+                let _ = std::fs::remove_file(dest_path);
+                return Err(e.to_string());
+            }
+            written += chunk.len() as u64;
+        }
+        if let Err(e) = file.flush().await {
+            drop(file);
+            let _ = std::fs::remove_file(dest_path);
+            return Err(e.to_string());
+        }
+        Ok(written)
+    }
+
+    /// Starts (or reloads) the auto-sync filesystem watcher wired directly into the persistent
+    /// upload queue so watcher events show up in Transfer Queue, respect Pause/Stop, and survive
+    /// offline transitions.
+    pub async fn start_auto_sync(self: &Arc<Self>) -> Result<(), String> {
+        let st = self.clone();
+        let enqueue_fn: crate::sync_engine::SyncEnqueueFn =
+            Arc::new(move |path, album, folder_id, account_email| {
+                let _ = st.enqueue_upload_paths(
+                    vec![path],
+                    album,
+                    "autosync",
+                    Some(folder_id),
+                    Some(account_email),
+                );
+            });
+        self.sync_manager
+            .start(self.db.clone(), self.sync_tx.clone(), enqueue_fn)
+            .await
     }
 
     /// Fetches detailed Google One + per-service storage quota (cached for 5 minutes).
@@ -1007,6 +1197,15 @@ async fn run_queue_worker(state: Arc<AppState>) {
                         }
                         if let Some(fid) = item.folder_id.as_deref() {
                             let _ = state.db.record_sync_history(&item_email, fid, &item.path, sha1, "uploaded", mk.as_deref(), None);
+                            let should_delete = state
+                                .db
+                                .list_sync_folders(None)
+                                .ok()
+                                .and_then(|fs| fs.into_iter().find(|f| f.id == fid))
+                                .is_some_and(|f| f.delete_after_upload);
+                            if should_delete {
+                                let _ = std::fs::remove_file(path);
+                            }
                         }
                         ("done".to_string(), None)
                     }
@@ -1142,5 +1341,25 @@ mod tests {
             .to_string();
         assert!(acc_hdr.contains("LSID=acc_lsid"), "acc_hdr={acc_hdr}");
         assert!(acc_hdr.contains("__Host-1PLSID=acc_h1"), "acc_hdr={acc_hdr}");
+    }
+
+    #[test]
+    fn test_cap_range_header_bounds_open_and_large_ranges() {
+        let max = 4 * 1024 * 1024;
+        assert_eq!(cap_range_header(None, max), "bytes=0-4194303");
+        assert_eq!(cap_range_header(Some(""), max), "bytes=0-4194303");
+        assert_eq!(cap_range_header(Some("bytes=0-"), max), "bytes=0-4194303");
+        assert_eq!(
+            cap_range_header(Some("bytes=1048576-"), max),
+            "bytes=1048576-5242879"
+        );
+        assert_eq!(
+            cap_range_header(Some("bytes=0-99999999"), max),
+            "bytes=0-4194303"
+        );
+        assert_eq!(
+            cap_range_header(Some("bytes=100-500"), max),
+            "bytes=100-500"
+        );
     }
 }

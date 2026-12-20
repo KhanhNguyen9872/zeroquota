@@ -9,6 +9,7 @@ import {
   Globe,
   KeyRound,
   Plus,
+  RefreshCw,
   Trash2,
   Upload,
   X,
@@ -17,18 +18,21 @@ import { bridge, isTauri } from "../lib/bridge";
 import { formatBytes } from "../lib/format";
 import type { AccountRecord } from "../lib/types";
 import { ConfirmDialog } from "../components/ConfirmDialog";
+import { ContextMenu, type ContextMenuState } from "../components/ContextMenu";
 
 interface AccountsPageProps {
   accounts: AccountRecord[];
   onChanged: () => void;
+  onSyncAccount?: (email: string) => void;
 }
 
 type AddMode = "oauth" | "file" | "paste";
 
-export function AccountsPage({ accounts, onChanged }: AccountsPageProps) {
+export function AccountsPage({ accounts, onChanged, onSyncAccount }: AccountsPageProps) {
   const [msg, setMsg] = useState("");
   const [error, setError] = useState("");
   const [pendingRemoveEmail, setPendingRemoveEmail] = useState<string | null>(null);
+  const [menu, setMenu] = useState<ContextMenuState | null>(null);
 
   // Add Account modal
   const [addOpen, setAddOpen] = useState(false);
@@ -285,6 +289,66 @@ export function AccountsPage({ accounts, onChanged }: AccountsPageProps) {
             {accounts.map((a) => (
               <div
                 key={a.email}
+                onContextMenu={(e) => {
+                  e.preventDefault();
+                  e.stopPropagation();
+                  const items = [];
+                  if (!a.isActive) {
+                    items.push({
+                      id: "activate",
+                      label: "Set Active",
+                      icon: <CheckCircle2 className="h-3.5 w-3.5 text-emerald-400" />,
+                      onSelect: () => {
+                        void bridge.setActiveAccount(a.email).then(() => onChanged());
+                      },
+                    });
+                  }
+                  items.push(
+                    {
+                      id: "sync",
+                      label: "Sync Library",
+                      icon: <RefreshCw className="h-3.5 w-3.5" />,
+                      onSelect: () => {
+                        if (onSyncAccount) onSyncAccount(a.email);
+                        else void bridge.syncLibrary().then(() => onChanged());
+                      },
+                    },
+                    {
+                      id: "relink",
+                      label: "Link / Refresh Web Session",
+                      icon: <Globe className="h-3.5 w-3.5" />,
+                      onSelect: () => {
+                        void bridge
+                          .setActiveAccount(a.email)
+                          .then(() => openSignIn(true));
+                      },
+                    },
+                    {
+                      id: "export",
+                      label: "Export Account JSON...",
+                      icon: <Download className="h-3.5 w-3.5" />,
+                      onSelect: () => void openExportModal(a.email),
+                    },
+                    {
+                      id: "copy-email",
+                      label: "Copy Email",
+                      icon: <Copy className="h-3.5 w-3.5" />,
+                      onSelect: () => {
+                        void navigator.clipboard.writeText(a.email).catch(() => {});
+                        setMsg("Copied email.");
+                      },
+                    },
+                    { id: "sep-rm", separator: true },
+                    {
+                      id: "remove",
+                      label: "Remove Account",
+                      icon: <Trash2 className="h-3.5 w-3.5" />,
+                      danger: true,
+                      onSelect: () => setPendingRemoveEmail(a.email),
+                    }
+                  );
+                  setMenu({ x: e.clientX, y: e.clientY, header: a.email, items });
+                }}
                 className={`flex flex-wrap items-center justify-between gap-3 rounded-xl border p-4 text-xs ${
                   a.isActive
                     ? "border-emerald-500/40 bg-emerald-500/10"
@@ -546,6 +610,8 @@ export function AccountsPage({ accounts, onChanged }: AccountsPageProps) {
           </div>
         </div>
       )}
+
+      <ContextMenu menu={menu} onClose={() => setMenu(null)} />
 
       <ConfirmDialog
         open={pendingRemoveEmail !== null}

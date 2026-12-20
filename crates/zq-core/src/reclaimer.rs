@@ -554,7 +554,80 @@ pub async fn run_reclaim_stage_to_trash(
                         file_type: if ext == "JPG" { "JPEG".to_string() } else { ext },
                         dt: dt_utc.with_timezone(&tz),
                     }];
-                    let _ = exif::write_dates_batch(et, &batch);
+                    match exif::write_dates_batch(et, &batch) {
+                        Ok(rep) if rep.errors.is_empty() => {}
+                        Ok(rep) => {
+                            let detail = rep
+                                .errors
+                                .first()
+                                .cloned()
+                                .unwrap_or_else(|| format!("{} file(s) failed", rep.errors.len()));
+                            failed += 1;
+                            let msg = format!(
+                                "EXIF date write failed (refusing to trash original): {detail}"
+                            );
+                            db.update_reclaim_item(
+                                item.id,
+                                "failed",
+                                Some(&local_path.to_string_lossy()),
+                                None,
+                                None,
+                                Some(&msg),
+                            )?;
+                            emit_progress(
+                                &on_progress,
+                                ReclaimProgressEvent {
+                                    job_id: job_id.to_string(),
+                                    status: "running".to_string(),
+                                    item_id: Some(item.id),
+                                    filename: Some(display_name.clone()),
+                                    is_video: item.is_video,
+                                    step: "failed".to_string(),
+                                    item_percent: 0,
+                                    downloaded_bytes: 0,
+                                    total_bytes: None,
+                                    completed,
+                                    failed,
+                                    total,
+                                    message: msg,
+                                },
+                            );
+                            continue;
+                        }
+                        Err(e) => {
+                            failed += 1;
+                            let msg = format!(
+                                "EXIF date write failed (refusing to trash original): {e}"
+                            );
+                            db.update_reclaim_item(
+                                item.id,
+                                "failed",
+                                Some(&local_path.to_string_lossy()),
+                                None,
+                                None,
+                                Some(&msg),
+                            )?;
+                            emit_progress(
+                                &on_progress,
+                                ReclaimProgressEvent {
+                                    job_id: job_id.to_string(),
+                                    status: "running".to_string(),
+                                    item_id: Some(item.id),
+                                    filename: Some(display_name.clone()),
+                                    is_video: item.is_video,
+                                    step: "failed".to_string(),
+                                    item_percent: 0,
+                                    downloaded_bytes: 0,
+                                    total_bytes: None,
+                                    completed,
+                                    failed,
+                                    total,
+                                    message: msg,
+                                },
+                            );
+                            continue;
+                        }
+                    }
                 }
             }
         }
@@ -688,6 +761,7 @@ pub async fn run_reclaim_finalize(
     let mut completed = items.iter().filter(|i| i.state == "done").count() as i64;
     let mut failed = items.iter().filter(|i| i.state == "failed").count() as i64;
     let mut old_keys_to_drop = Vec::new();
+    let mut staging_dirs_seen: BTreeSet<PathBuf> = BTreeSet::new();
 
     for item in items {
         if stop_flag.load(Ordering::Relaxed) {
@@ -884,6 +958,9 @@ pub async fn run_reclaim_finalize(
                 );
             }
             // Remove temporary staged file only after successful upload & restore
+            if let Some(parent) = path.parent() {
+                staging_dirs_seen.insert(parent.to_path_buf());
+            }
             let _ = std::fs::remove_file(&path);
             completed += 1;
             db.update_reclaim_item(item.id, "done", None, None, new_key.as_deref(), None)?;
@@ -926,6 +1003,9 @@ pub async fn run_reclaim_finalize(
     let final_status = if any_failed {
         "completed_with_errors"
     } else {
+        for dir in staging_dirs_seen {
+            let _ = std::fs::remove_dir(dir);
+        }
         "done"
     };
     db.update_reclaim_job_status(job_id, final_status)?;
@@ -1206,5 +1286,94 @@ mod tests {
             .unwrap();
         assert_eq!(res.status, "stopped");
         assert!(cloud.trashed.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn test_reclaimer_refuses_trash_on_exif_failure_and_cleans_staging_dir() {
+        let db = Database::open_in_memory().unwrap();
+        db.upsert_account("op@gmail.com", Some(true), Some(true), true)
+            .unwrap();
+        db.upsert_media_items(
+            "op@gmail.com",
+            &[MediaItem {
+                media_key: "mk_exif".into(),
+                dedup_key: Some("dk_exif".into()),
+                timestamp: Some(1_700_000_000_000),
+                ..Default::default()
+            }],
+        )
+        .unwrap();
+        db.update_media_enrichment(
+            "mk_exif",
+            Some("a.jpg"),
+            Some(13),
+            Some(true),
+            Some(13),
+            Some(true),
+        )
+        .unwrap();
+        let job = create_job_from_space_consuming(&db, "op@gmail.com", None).unwrap();
+        let tmp = tempfile::tempdir().unwrap();
+        let cloud = MockCloud {
+            trashed: Mutex::new(Vec::new()),
+            restored_albums: Mutex::new(Vec::new()),
+            restored_favorites: Mutex::new(Vec::new()),
+            restored_archived: Mutex::new(Vec::new()),
+            restored_descriptions: Mutex::new(Vec::new()),
+            restored_timestamps: Mutex::new(Vec::new()),
+            trash_empty: AtomicBool::new(true),
+        };
+        let pause = Arc::new(AtomicBool::new(false));
+        let stop = Arc::new(AtomicBool::new(false));
+        let bad_et = Path::new("definitely-missing-exiftool-binary-xyz");
+        let res = run_reclaim_stage_to_trash(
+            &db,
+            &cloud,
+            Some(bad_et),
+            tmp.path(),
+            &job.id,
+            pause.clone(),
+            stop.clone(),
+            7,
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(res.status, "failed");
+        assert!(cloud.trashed.lock().unwrap().is_empty());
+
+        // Now verify staging dir is removed when a job finishes cleanly
+        let job2 = create_job_from_space_consuming(&db, "op@gmail.com", None).unwrap();
+        let s1 = run_reclaim_stage_to_trash(
+            &db,
+            &cloud,
+            None,
+            tmp.path(),
+            &job2.id,
+            pause.clone(),
+            stop.clone(),
+            7,
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(s1.status, "await_trash_purge");
+        let job_dir = tmp.path().join(&job2.id);
+        assert!(job_dir.exists());
+        let s2 = run_reclaim_finalize(
+            &db,
+            &cloud,
+            &MockUploadEngine,
+            &job2.id,
+            false,
+            &UploadOptions::default(),
+            pause,
+            stop,
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(s2.status, "done");
+        assert!(!job_dir.exists(), "empty staging dir should be cleaned up on done");
     }
 }

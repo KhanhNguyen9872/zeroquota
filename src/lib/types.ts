@@ -324,6 +324,22 @@ export interface AccountImportReport {
   failed: string[];
 }
 
+export interface ErrorDeviceInfo {
+  appVersion: string;
+  os: string;
+  arch: string;
+  timestampUtc: string;
+  logPath: string;
+  repoUrl: string;
+}
+
+export interface ErrorReportResult {
+  logPath: string;
+  issueUrl: string;
+  markdownReport: string;
+  deviceInfo: ErrorDeviceInfo;
+}
+
 export type PageId =
   | "photos"
   | "albums"

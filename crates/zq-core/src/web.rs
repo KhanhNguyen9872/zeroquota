@@ -3,7 +3,7 @@ use axum::{
         ws::{Message, WebSocket, WebSocketUpgrade},
         Path as AxumPath, Query, Request, State,
     },
-    http::{header, StatusCode},
+    http::{header, HeaderValue, Method, StatusCode},
     middleware::{self, Next},
     response::{IntoResponse, Response},
     routing::{delete, get, post},
@@ -15,7 +15,7 @@ use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
-use tower_http::cors::CorsLayer;
+use tower_http::cors::{AllowOrigin, CorsLayer};
 use tower_http::services::{ServeDir, ServeFile};
 
 use crate::config::AppSettings;
@@ -24,9 +24,16 @@ use crate::keyring_store::StoredWebSession;
 use crate::reclaimer::{
     self, LiveReclaimCloudClient, ReclaimProgressCallback,
 };
-use crate::rpc::{client::sync_library_to_db, GooglePhotosRpcClient};
+use crate::rpc::{client::sync_library_to_db_with_progress, GooglePhotosRpcClient};
 use crate::state::AppState;
 use crate::takeout::run_smart_takeout_import;
+
+pub fn is_loopback_host(host: &str) -> bool {
+    matches!(
+        host.trim().to_ascii_lowercase().as_str(),
+        "127.0.0.1" | "localhost" | "::1" | "[::1]"
+    )
+}
 
 #[derive(Debug, Serialize)]
 struct ApiError {
@@ -46,9 +53,22 @@ async fn bearer_auth(
     req: Request,
     next: Next,
 ) -> Response {
-    let token = state.settings().web_token;
-    if token.trim().is_empty() || !req.uri().path().starts_with("/api/") || req.uri().path() == "/api/health" {
+    let settings = state.settings();
+    let token = settings.web_token.trim();
+    if !req.uri().path().starts_with("/api/") || req.uri().path() == "/api/health" {
         return next.run(req).await;
+    }
+    if token.is_empty() {
+        if is_loopback_host(&settings.web_host) {
+            return next.run(req).await;
+        }
+        return (
+            StatusCode::UNAUTHORIZED,
+            Json(ApiError {
+                error: "webToken is required for non-loopback WebUI access".into(),
+            }),
+        )
+            .into_response();
     }
     let auth_header = req
         .headers()
@@ -86,10 +106,14 @@ pub fn build_router(state: Arc<AppState>, dist_dir: Option<PathBuf>) -> Router {
         .route("/photos/archive", post(api_set_archive))
         .route("/photos/description", post(api_set_description))
         .route("/photos/album", post(api_add_to_album))
+        .route("/photos/album/remove", post(api_remove_from_album))
+        .route("/photos/download/{media_key}", get(api_download_original))
         .route("/thumb/{media_key}", get(api_thumb))
         .route("/media/{media_key}", get(api_media_stream))
         .route("/albums", get(api_list_albums))
         .route("/albums/create", post(api_create_album))
+        .route("/albums/delete", post(api_delete_album))
+        .route("/diagnostics/error", post(api_report_error))
         .route("/upload", post(api_upload_paths))
         .route("/queue", get(api_get_queue))
         .route("/queue/enqueue", post(api_enqueue_queue))
@@ -115,10 +139,33 @@ pub fn build_router(state: Arc<AppState>, dist_dir: Option<PathBuf>) -> Router {
         .route("/tools/status", get(api_tools_status))
         .route("/ws", get(api_ws));
 
+    let settings_for_cors = state.settings();
+    let configured_origin = format!(
+        "http://{}:{}",
+        settings_for_cors.web_host.trim(),
+        settings_for_cors.web_port
+    );
+    let cors = CorsLayer::new()
+        .allow_origin(AllowOrigin::predicate(move |origin: &HeaderValue, _req| {
+            let Ok(s) = origin.to_str() else {
+                return false;
+            };
+            let low = s.to_ascii_lowercase();
+            low == configured_origin.to_ascii_lowercase()
+                || low.starts_with("http://localhost")
+                || low.starts_with("http://127.0.0.1")
+                || low.starts_with("http://[::1]")
+                || low.starts_with("https://localhost")
+                || low == "tauri://localhost"
+                || low == "http://tauri.localhost"
+        }))
+        .allow_methods([Method::GET, Method::POST, Method::DELETE, Method::OPTIONS])
+        .allow_headers([header::AUTHORIZATION, header::CONTENT_TYPE, header::RANGE]);
+
     let mut router = Router::new()
         .nest("/api", api)
         .layer(middleware::from_fn_with_state(state.clone(), bearer_auth))
-        .layer(CorsLayer::permissive())
+        .layer(cors)
         .with_state(state);
 
     if let Some(dist) = dist_dir {
@@ -347,11 +394,26 @@ async fn api_sync_library(State(state): State<Arc<AppState>>) -> impl IntoRespon
         Ok(e) => e,
         Err(e) => return bad_req(e).into_response(),
     };
-    let rpc = match state.rpc_client_for(&email) {
-        Ok(r) => r,
-        Err(e) => return bad_req(e).into_response(),
-    };
-    match sync_library_to_db(&state.db, &rpc, &email, 40).await {
+    let st_db = state.clone();
+    let st_ev = state.clone();
+    let email_cb = email.clone();
+    match state
+        .rpc_with_refresh(&email, move |rpc| {
+            let st_db = st_db.clone();
+            let st_ev = st_ev.clone();
+            let em = email_cb.clone();
+            async move {
+                let cb = move |p: crate::rpc::client::SyncProgress| {
+                    st_ev.emit(
+                        "library:sync_progress",
+                        serde_json::to_value(&p).unwrap_or(json!({})),
+                    );
+                };
+                sync_library_to_db_with_progress(&st_db.db, &rpc, &em, 500, Some(&cb)).await
+            }
+        })
+        .await
+    {
         Ok((items, albums, quota)) => {
             let (space_count, space_bytes) = state
                 .db
@@ -367,7 +429,7 @@ async fn api_sync_library(State(state): State<Arc<AppState>>) -> impl IntoRespon
             state.emit("library:synced", payload.clone());
             Json(payload).into_response()
         }
-        Err(e) => internal_err(e.to_string()).into_response(),
+        Err(e) => internal_err(e).into_response(),
     }
 }
 
@@ -400,13 +462,50 @@ async fn api_photo_details(
         Ok(e) => e,
         Err(e) => return bad_req(e).into_response(),
     };
-    let rpc = match state.rpc_client_for(&email) {
-        Ok(r) => r,
-        Err(e) => return bad_req(e).into_response(),
-    };
-    match rpc.get_rich_media_details(&q.media_key).await {
+    let mk = q.media_key;
+    match state
+        .rpc_with_refresh(&email, move |rpc| {
+            let mk = mk.clone();
+            async move { rpc.get_rich_media_details(&mk).await }
+        })
+        .await
+    {
         Ok(d) => Json(d).into_response(),
-        Err(e) => internal_err(e.to_string()).into_response(),
+        Err(e) => internal_err(e).into_response(),
+    }
+}
+
+async fn api_download_original(
+    State(state): State<Arc<AppState>>,
+    AxumPath(media_key): AxumPath<String>,
+) -> Response {
+    match state.fetch_original_response(&media_key).await {
+        Ok((resp, filename)) => {
+            let ct = resp
+                .headers()
+                .get(reqwest::header::CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or("application/octet-stream")
+                .to_string();
+            let safe_name: String = filename
+                .chars()
+                .map(|c| match c {
+                    '"' | '\\' | '/' | '\r' | '\n' => '_',
+                    _ => c,
+                })
+                .collect();
+            let disp = format!("attachment; filename=\"{safe_name}\"");
+            let mut b = Response::builder()
+                .status(StatusCode::OK)
+                .header(header::CONTENT_TYPE, ct)
+                .header(header::CONTENT_DISPOSITION, disp);
+            if let Some(len) = resp.content_length() {
+                b = b.header(header::CONTENT_LENGTH, len.to_string());
+            }
+            b.body(axum::body::Body::from_stream(resp.bytes_stream()))
+                .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
+        }
+        Err(e) => (StatusCode::BAD_GATEWAY, Json(ApiError { error: e })).into_response(),
     }
 }
 
@@ -484,18 +583,21 @@ async fn api_trash_photos(
         Ok(e) => e,
         Err(e) => return bad_req(e).into_response(),
     };
-    let rpc = match state.rpc_client_for(&email) {
-        Ok(r) => r,
-        Err(e) => return bad_req(e).into_response(),
-    };
-    match rpc.move_items_to_trash(&req.dedup_keys).await {
+    let dks = req.dedup_keys.clone();
+    match state
+        .rpc_with_refresh(&email, move |rpc| {
+            let dks = dks.clone();
+            async move { rpc.move_items_to_trash(&dks).await }
+        })
+        .await
+    {
         Ok(()) => {
             if let Some(mks) = req.media_keys {
                 let _ = state.db.delete_media_by_keys(&mks);
             }
             Json(json!({ "ok": true, "trashed": req.dedup_keys.len() })).into_response()
         }
-        Err(e) => internal_err(e.to_string()).into_response(),
+        Err(e) => internal_err(e).into_response(),
     }
 }
 
@@ -516,25 +618,23 @@ async fn api_set_timestamp(
         Ok(e) => e,
         Err(e) => return bad_req(e).into_response(),
     };
-    let rpc = match state.rpc_client_for(&email) {
-        Ok(r) => r,
-        Err(e) => return bad_req(e).into_response(),
-    };
-    match rpc
-        .set_items_timestamp(&[(req.dedup_key, req.timestamp_sec, req.timezone_sec)])
+    let dk = req.dedup_key;
+    let ts = req.timestamp_sec;
+    let tz = req.timezone_sec;
+    match state
+        .rpc_with_refresh(&email, move |rpc| {
+            let dk = dk.clone();
+            async move { rpc.set_items_timestamp(&[(dk, ts, tz)]).await }
+        })
         .await
     {
         Ok(()) => {
             if let Some(mk) = req.media_key.filter(|s| !s.is_empty()) {
-                let _ = state.db.update_media_timestamp(
-                    &mk,
-                    req.timestamp_sec * 1000,
-                    req.timezone_sec * 1000,
-                );
+                let _ = state.db.update_media_timestamp(&mk, ts * 1000, tz * 1000);
             }
             Json(json!({ "ok": true })).into_response()
         }
-        Err(e) => internal_err(e.to_string()).into_response(),
+        Err(e) => internal_err(e).into_response(),
     }
 }
 
@@ -554,18 +654,22 @@ async fn api_set_favorite(
         Ok(e) => e,
         Err(e) => return bad_req(e).into_response(),
     };
-    let rpc = match state.rpc_client_for(&email) {
-        Ok(r) => r,
-        Err(e) => return bad_req(e).into_response(),
-    };
-    match rpc.set_favorite(&req.dedup_keys, req.favorite).await {
+    let dks = req.dedup_keys;
+    let fav = req.favorite;
+    match state
+        .rpc_with_refresh(&email, move |rpc| {
+            let dks = dks.clone();
+            async move { rpc.set_favorite(&dks, fav).await }
+        })
+        .await
+    {
         Ok(()) => {
             if let Some(mks) = req.media_keys {
-                let _ = state.db.set_media_favorite(&mks, req.favorite);
+                let _ = state.db.set_media_favorite(&mks, fav);
             }
             Json(json!({ "ok": true })).into_response()
         }
-        Err(e) => internal_err(e.to_string()).into_response(),
+        Err(e) => internal_err(e).into_response(),
     }
 }
 
@@ -585,18 +689,22 @@ async fn api_set_archive(
         Ok(e) => e,
         Err(e) => return bad_req(e).into_response(),
     };
-    let rpc = match state.rpc_client_for(&email) {
-        Ok(r) => r,
-        Err(e) => return bad_req(e).into_response(),
-    };
-    match rpc.set_archive(&req.dedup_keys, req.archived).await {
+    let dks = req.dedup_keys;
+    let arch = req.archived;
+    match state
+        .rpc_with_refresh(&email, move |rpc| {
+            let dks = dks.clone();
+            async move { rpc.set_archive(&dks, arch).await }
+        })
+        .await
+    {
         Ok(()) => {
             if let Some(mks) = req.media_keys {
-                let _ = state.db.set_media_archived(&mks, req.archived);
+                let _ = state.db.set_media_archived(&mks, arch);
             }
             Json(json!({ "ok": true })).into_response()
         }
-        Err(e) => internal_err(e.to_string()).into_response(),
+        Err(e) => internal_err(e).into_response(),
     }
 }
 
@@ -615,13 +723,18 @@ async fn api_set_description(
         Ok(e) => e,
         Err(e) => return bad_req(e).into_response(),
     };
-    let rpc = match state.rpc_client_for(&email) {
-        Ok(r) => r,
-        Err(e) => return bad_req(e).into_response(),
-    };
-    match rpc.set_item_description(&req.dedup_key, &req.description).await {
+    let dk = req.dedup_key;
+    let desc = req.description;
+    match state
+        .rpc_with_refresh(&email, move |rpc| {
+            let dk = dk.clone();
+            let desc = desc.clone();
+            async move { rpc.set_item_description(&dk, &desc).await }
+        })
+        .await
+    {
         Ok(()) => Json(json!({ "ok": true })).into_response(),
-        Err(e) => internal_err(e.to_string()).into_response(),
+        Err(e) => internal_err(e).into_response(),
     }
 }
 
@@ -638,24 +751,31 @@ async fn api_create_album(
         Ok(e) => e,
         Err(e) => return bad_req(e).into_response(),
     };
-    let rpc = match state.rpc_client_for(&email) {
-        Ok(r) => r,
-        Err(e) => return bad_req(e).into_response(),
-    };
-    match rpc.create_album(req.name.trim()).await {
+    let name = req.name.trim().to_string();
+    if name.is_empty() {
+        return bad_req("Album name cannot be empty").into_response();
+    }
+    let name_rpc = name.clone();
+    match state
+        .rpc_with_refresh(&email, move |rpc| {
+            let n = name_rpc.clone();
+            async move { rpc.create_album(&n).await }
+        })
+        .await
+    {
         Ok(album_key) => {
             let _ = state.db.upsert_albums(
                 &email,
                 &[crate::rpc::types::Album {
                     media_key: album_key.clone(),
-                    title: Some(req.name.trim().to_string()),
+                    title: Some(name.clone()),
                     item_count: Some(0),
                     ..Default::default()
                 }],
             );
-            Json(json!({ "albumKey": album_key, "title": req.name.trim() })).into_response()
+            Json(json!({ "albumKey": album_key, "title": name })).into_response()
         }
-        Err(e) => internal_err(e.to_string()).into_response(),
+        Err(e) => internal_err(e).into_response(),
     }
 }
 
@@ -675,22 +795,150 @@ async fn api_add_to_album(
         Ok(e) => e,
         Err(e) => return bad_req(e).into_response(),
     };
-    let rpc = match state.rpc_client_for(&email) {
-        Ok(r) => r,
-        Err(e) => return bad_req(e).into_response(),
-    };
     let alb_key = match (req.album_key, req.album_name) {
         (Some(k), _) if !k.is_empty() => k,
-        (_, Some(name)) if !name.is_empty() => match rpc.create_album(&name).await {
-            Ok(k) => k,
-            Err(e) => return internal_err(e.to_string()).into_response(),
-        },
+        (_, Some(name)) if !name.trim().is_empty() => {
+            let trimmed = name.trim().to_string();
+            let n_rpc = trimmed.clone();
+            match state
+                .rpc_with_refresh(&email, move |rpc| {
+                    let n = n_rpc.clone();
+                    async move { rpc.create_album(&n).await }
+                })
+                .await
+            {
+                Ok(k) => {
+                    let _ = state.db.upsert_albums(
+                        &email,
+                        &[crate::rpc::types::Album {
+                            media_key: k.clone(),
+                            title: Some(trimmed),
+                            item_count: Some(0),
+                            ..Default::default()
+                        }],
+                    );
+                    k
+                }
+                Err(e) => return internal_err(e).into_response(),
+            }
+        }
         _ => return bad_req("Provide albumKey or albumName").into_response(),
     };
-    match rpc.add_items_to_album(&req.media_keys, &alb_key).await {
-        Ok(()) => Json(json!({ "ok": true, "albumKey": alb_key })).into_response(),
-        Err(e) => internal_err(e.to_string()).into_response(),
+    let is_shared = state.db.is_album_shared(&alb_key).unwrap_or(false);
+    let mks_rpc = req.media_keys.clone();
+    let ak_rpc = alb_key.clone();
+    match state
+        .rpc_with_refresh(&email, move |rpc| {
+            let mks = mks_rpc.clone();
+            let ak = ak_rpc.clone();
+            async move {
+                if is_shared {
+                    rpc.add_items_to_shared_album(&mks, &ak).await
+                } else {
+                    rpc.add_items_to_album(&mks, &ak).await
+                }
+            }
+        })
+        .await
+    {
+        Ok(()) => {
+            let _ = state.db.add_items_to_album_local(&alb_key, &req.media_keys);
+            Json(json!({ "ok": true, "albumKey": alb_key })).into_response()
+        }
+        Err(e) => internal_err(e).into_response(),
     }
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct DeleteAlbumReq {
+    album_key: String,
+}
+
+async fn api_delete_album(
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<DeleteAlbumReq>,
+) -> impl IntoResponse {
+    let email = match state.active_email() {
+        Ok(e) => e,
+        Err(e) => return bad_req(e).into_response(),
+    };
+    let ak_rpc = req.album_key.clone();
+    match state
+        .rpc_with_refresh(&email, move |rpc| {
+            let ak = ak_rpc.clone();
+            async move { rpc.delete_album(&ak).await }
+        })
+        .await
+    {
+        Ok(()) => {
+            let _ = state.db.delete_album_local(&req.album_key);
+            Json(json!({ "ok": true })).into_response()
+        }
+        Err(e) => internal_err(e).into_response(),
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RemoveFromAlbumReq {
+    album_key: String,
+    media_keys: Vec<String>,
+}
+
+async fn api_remove_from_album(
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<RemoveFromAlbumReq>,
+) -> impl IntoResponse {
+    let email = match state.active_email() {
+        Ok(e) => e,
+        Err(e) => return bad_req(e).into_response(),
+    };
+    let is_shared = state.db.is_album_shared(&req.album_key).unwrap_or(false);
+    let ak_rpc = req.album_key.clone();
+    let mks_rpc = req.media_keys.clone();
+    match state
+        .rpc_with_refresh(&email, move |rpc| {
+            let ak = ak_rpc.clone();
+            let mks = mks_rpc.clone();
+            async move { rpc.remove_items_from_album(&ak, &mks, is_shared).await }
+        })
+        .await
+    {
+        Ok(()) => {
+            let _ = state
+                .db
+                .remove_items_from_album_local(&req.album_key, &req.media_keys);
+            Json(json!({ "ok": true })).into_response()
+        }
+        Err(e) => internal_err(e).into_response(),
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ClientErrorReq {
+    source: String,
+    message: String,
+    stack: Option<String>,
+    context: Option<String>,
+    client_meta: Option<String>,
+}
+
+async fn api_report_error(
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<ClientErrorReq>,
+) -> impl IntoResponse {
+    let rep = crate::diagnostics::build_error_report(
+        &state.paths.logs_dir,
+        &req.source,
+        &req.message,
+        &req.message,
+        req.stack.as_deref(),
+        req.context.as_deref(),
+        req.client_meta.as_deref(),
+    );
+    Json(rep).into_response()
 }
 
 async fn api_list_albums(State(state): State<Arc<AppState>>) -> impl IntoResponse {
@@ -1111,12 +1359,23 @@ async fn api_get_settings(State(state): State<Arc<AppState>>) -> impl IntoRespon
 
 async fn api_save_settings(
     State(state): State<Arc<AppState>>,
-    Json(settings): Json<AppSettings>,
+    Json(mut settings): Json<AppSettings>,
 ) -> impl IntoResponse {
+    if settings.web_enabled
+        && !is_loopback_host(&settings.web_host)
+        && settings.web_token.trim().is_empty()
+    {
+        settings.web_token = uuid::Uuid::new_v4().simple().to_string();
+    }
     if let Err(e) = state.db.save_settings(&settings) {
         return internal_err(e.to_string()).into_response();
     }
     let _ = crate::autostart::set_auto_start(settings.auto_start_enabled);
+    if settings.auto_sync_enabled {
+        let _ = state.start_auto_sync().await;
+    } else {
+        state.sync_manager.stop().await;
+    }
     Json(settings).into_response()
 }
 
@@ -1200,5 +1459,41 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(res.status(), StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn test_non_loopback_requires_token() {
+        let tmp = tempfile::tempdir().unwrap();
+        let state = AppState::for_tests(
+            AppPaths::from_base_dir(tmp.path()),
+            Database::open_in_memory().unwrap(),
+            Arc::new(MockUploadEngine),
+        );
+        let mut s = state.settings();
+        s.web_host = "0.0.0.0".to_string();
+        s.web_token = String::new();
+        state.db.save_settings(&s).unwrap();
+
+        let app = build_router(state.clone(), None);
+        let unauth = app
+            .clone()
+            .oneshot(Request::builder().uri("/api/photos").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(unauth.status(), StatusCode::UNAUTHORIZED);
+
+        s.web_token = "secret123".to_string();
+        state.db.save_settings(&s).unwrap();
+        let ok = app
+            .oneshot(
+                Request::builder()
+                    .uri("/api/photos")
+                    .header(header::AUTHORIZATION, "Bearer secret123")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(ok.status(), StatusCode::OK);
     }
 }

@@ -3,6 +3,7 @@ import type {
   AccountRecord,
   AlbumRecord,
   AppSettings,
+  ErrorReportResult,
   PhotoFilter,
   PhotoQueryResult,
   QuotaDetails,
@@ -197,6 +198,12 @@ export const bridge = {
     return `/api/media/${encoded}${token ? `?token=${encodeURIComponent(token)}` : ""}`;
   },
 
+  originalDownloadUrl: (mediaKey: string): string => {
+    const encoded = encodeURIComponent(mediaKey);
+    const token = getWebToken();
+    return `/api/photos/download/${encoded}${token ? `?token=${encodeURIComponent(token)}` : ""}`;
+  },
+
   syncLibrary: (): Promise<{
     items: number;
     albums: number;
@@ -274,6 +281,49 @@ export const bridge = {
 
   listAlbums: (): Promise<AlbumRecord[]> =>
     isTauri() ? tauriInvoke("list_albums") : apiFetch("/api/albums"),
+
+  deleteAlbum: (albumKey: string): Promise<void> =>
+    isTauri()
+      ? tauriInvoke("delete_album", { albumKey })
+      : apiFetch("/api/albums/delete", {
+          method: "POST",
+          body: JSON.stringify({ albumKey }),
+        }),
+
+  removeFromAlbum: (albumKey: string, mediaKeys: string[]): Promise<void> =>
+    isTauri()
+      ? tauriInvoke("remove_from_album", { albumKey, mediaKeys })
+      : apiFetch("/api/photos/album/remove", {
+          method: "POST",
+          body: JSON.stringify({ albumKey, mediaKeys }),
+        }),
+
+  reportClientError: (
+    source: string,
+    message: string,
+    stack?: string,
+    context?: string,
+    clientMeta?: string
+  ): Promise<ErrorReportResult> =>
+    isTauri()
+      ? tauriInvoke("report_client_error", { source, message, stack, context, clientMeta })
+      : apiFetch("/api/diagnostics/error", {
+          method: "POST",
+          body: JSON.stringify({ source, message, stack, context, clientMeta }),
+        }),
+
+  openExternalUrl: async (url: string): Promise<void> => {
+    if (isTauri()) {
+      return tauriInvoke("open_external_url", { url });
+    }
+    window.open(url, "_blank", "noopener,noreferrer");
+  },
+
+  revealLogFile: async (path?: string): Promise<void> => {
+    if (isTauri()) {
+      return tauriInvoke("reveal_log_file", { path });
+    }
+  },
 
   uploadPaths: (paths: string[], album?: string, dateFromFilename = true): Promise<UploadSummary> =>
     isTauri()
@@ -412,6 +462,7 @@ export const bridge = {
         listen("auth:progress", (e) => onEvent("auth:progress", e.payload)),
         listen("account:switched", (e) => onEvent("account:switched", e.payload)),
         listen("library:synced", (e) => onEvent("library:synced", e.payload)),
+        listen("library:sync_progress", (e) => onEvent("library:sync_progress", e.payload)),
         listen("upload:done", (e) => onEvent("upload:done", e.payload)),
         listen("queue:updated", (e) => onEvent("queue:updated", e.payload)),
         listen("reclaim:updated", (e) => onEvent("reclaim:updated", e.payload)),

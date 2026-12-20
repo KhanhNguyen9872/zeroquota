@@ -804,6 +804,125 @@ impl Database {
         Ok(out)
     }
 
+    pub fn add_items_to_album_local(
+        &self,
+        album_key: &str,
+        media_keys: &[String],
+    ) -> Result<(), DbError> {
+        if media_keys.is_empty() {
+            return Ok(());
+        }
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction()?;
+        let mut inserted = 0i64;
+        {
+            let mut stmt = tx.prepare(
+                "INSERT OR IGNORE INTO album_items (album_key, media_key) VALUES (?1, ?2)",
+            )?;
+            for mk in media_keys {
+                if !mk.trim().is_empty() {
+                    inserted += stmt.execute(params![album_key, mk])? as i64;
+                }
+            }
+        }
+        let actual_count: i64 = tx.query_row(
+            "SELECT COUNT(*) FROM album_items WHERE album_key = ?1",
+            params![album_key],
+            |r| r.get(0),
+        )?;
+        tx.execute(
+            "UPDATE albums SET item_count = MAX(item_count + ?1, ?2) WHERE album_key = ?3",
+            params![inserted, actual_count, album_key],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn prune_missing_media_for_account(
+        &self,
+        account_email: &str,
+        seen_keys: &std::collections::HashSet<String>,
+    ) -> Result<usize, DbError> {
+        let mut conn = self.conn.lock().unwrap();
+        let existing: Vec<String> = {
+            let mut stmt = conn.prepare(
+                "SELECT media_key FROM media_items WHERE account_email = ?1",
+            )?;
+            let rows = stmt.query_map(params![account_email], |r| r.get::<_, String>(0))?;
+            rows.collect::<Result<Vec<_>, _>>()?
+        };
+        let to_remove: Vec<String> = existing
+            .into_iter()
+            .filter(|k| !seen_keys.contains(k))
+            .collect();
+        if to_remove.is_empty() {
+            return Ok(0);
+        }
+        let tx = conn.transaction()?;
+        {
+            let mut del_media = tx.prepare("DELETE FROM media_items WHERE media_key = ?1")?;
+            let mut del_album = tx.prepare("DELETE FROM album_items WHERE media_key = ?1")?;
+            for mk in &to_remove {
+                del_album.execute(params![mk])?;
+                del_media.execute(params![mk])?;
+            }
+        }
+        tx.commit()?;
+        Ok(to_remove.len())
+    }
+
+    pub fn is_album_shared(&self, album_key: &str) -> Result<bool, DbError> {
+        let conn = self.conn.lock().unwrap();
+        let val: Option<i64> = conn
+            .query_row(
+                "SELECT is_shared FROM albums WHERE album_key = ?1",
+                params![album_key],
+                |r| r.get(0),
+            )
+            .optional()?;
+        Ok(val.unwrap_or(0) != 0)
+    }
+
+    pub fn remove_items_from_album_local(
+        &self,
+        album_key: &str,
+        media_keys: &[String],
+    ) -> Result<(), DbError> {
+        if media_keys.is_empty() {
+            return Ok(());
+        }
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction()?;
+        {
+            let mut stmt = tx.prepare(
+                "DELETE FROM album_items WHERE album_key = ?1 AND media_key = ?2",
+            )?;
+            for mk in media_keys {
+                stmt.execute(params![album_key, mk])?;
+            }
+        }
+        let actual_count: i64 = tx.query_row(
+            "SELECT COUNT(*) FROM album_items WHERE album_key = ?1",
+            params![album_key],
+            |r| r.get(0),
+        )?;
+        tx.execute(
+            "UPDATE albums SET item_count = ?1 WHERE album_key = ?2",
+            params![actual_count, album_key],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn delete_album_local(&self, album_key: &str) -> Result<(), DbError> {
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction()?;
+        tx.execute("DELETE FROM album_items WHERE album_key = ?1", params![album_key])?;
+        tx.execute("DELETE FROM albums WHERE album_key = ?1", params![album_key])?;
+        tx.commit()?;
+        Ok(())
+    }
+
     pub fn has_album_memberships(&self, album_key: &str) -> Result<bool, DbError> {
         let conn = self.conn.lock().unwrap();
         let found: Option<i64> = conn
@@ -1014,6 +1133,18 @@ impl Database {
             ..Default::default()
         })?;
         Ok(res.items)
+    }
+
+    pub fn get_media_filename(&self, media_key: &str) -> Result<Option<String>, DbError> {
+        let conn = self.conn.lock().unwrap();
+        let name = conn
+            .query_row(
+                "SELECT filename FROM media_items WHERE media_key = ?1",
+                params![media_key],
+                |r| r.get::<_, String>(0),
+            )
+            .optional()?;
+        Ok(name.filter(|s| !s.trim().is_empty()))
     }
 
     pub fn get_media_thumb(&self, media_key: &str) -> Result<Option<(String, String)>, DbError> {
@@ -1880,5 +2011,53 @@ mod tests {
             .unwrap();
         assert!(db.has_sha1_for_account("acc1@gmail.com", "deadbeef").unwrap());
         assert!(!db.has_sha1_for_account("acc2@gmail.com", "deadbeef").unwrap());
+    }
+
+    #[test]
+    fn test_add_items_to_album_local_and_prune_missing() {
+        let db = Database::open_in_memory().unwrap();
+        db.upsert_account("acc@gmail.com", Some(true), Some(true), true).unwrap();
+        db.upsert_media_items(
+            "acc@gmail.com",
+            &[
+                MediaItem {
+                    media_key: "mk_keep".into(),
+                    ..Default::default()
+                },
+                MediaItem {
+                    media_key: "mk_drop".into(),
+                    ..Default::default()
+                },
+            ],
+        )
+        .unwrap();
+        db.upsert_albums(
+            "acc@gmail.com",
+            &[Album {
+                media_key: "alb1".into(),
+                title: Some("Trip".into()),
+                item_count: Some(0),
+                ..Default::default()
+            }],
+        )
+        .unwrap();
+        db.add_items_to_album_local("alb1", &["mk_keep".into(), "mk_drop".into()])
+            .unwrap();
+        let albs = db.list_albums(Some("acc@gmail.com")).unwrap();
+        assert_eq!(albs[0].item_count, 2);
+
+        let mut seen = std::collections::HashSet::new();
+        seen.insert("mk_keep".to_string());
+        let pruned = db.prune_missing_media_for_account("acc@gmail.com", &seen).unwrap();
+        assert_eq!(pruned, 1);
+        assert_eq!(db.get_albums_for_media("mk_drop").unwrap().len(), 0);
+        assert_eq!(db.get_albums_for_media("mk_keep").unwrap(), vec!["alb1".to_string()]);
+
+        db.remove_items_from_album_local("alb1", &["mk_keep".into()]).unwrap();
+        assert_eq!(db.get_albums_for_media("mk_keep").unwrap().len(), 0);
+        assert_eq!(db.list_albums(Some("acc@gmail.com")).unwrap()[0].item_count, 0);
+
+        db.delete_album_local("alb1").unwrap();
+        assert!(db.list_albums(Some("acc@gmail.com")).unwrap().is_empty());
     }
 }

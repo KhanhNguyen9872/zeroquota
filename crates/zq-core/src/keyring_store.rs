@@ -123,6 +123,11 @@ impl SecretStore {
         }
         let body = serde_json::to_string_pretty(map)?;
         std::fs::write(&self.fallback_path, body)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&self.fallback_path, std::fs::Permissions::from_mode(0o600));
+        }
         Ok(())
     }
 }

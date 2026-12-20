@@ -1,11 +1,13 @@
 use notify::{Event, EventKind, RecommendedWatcher, RecursiveMode, Watcher};
 use serde::{Deserialize, Serialize};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::sync::{mpsc, Mutex};
 use walkdir::WalkDir;
+
+pub type SyncEnqueueFn = Arc<dyn Fn(PathBuf, Option<String>, String, String) + Send + Sync>;
 
 use crate::db::{Database, SyncFolderRecord};
 use crate::dedup::sha1_file_hex;
@@ -146,8 +148,8 @@ impl SyncManager {
     pub async fn start(
         &self,
         db: Database,
-        uploader: Arc<dyn UploadEngine>,
         event_tx: tokio::sync::broadcast::Sender<SyncEvent>,
+        on_file: SyncEnqueueFn,
     ) -> Result<(), String> {
         if self.is_running() {
             return self.reload_watches(&db).await;
@@ -187,11 +189,21 @@ impl SyncManager {
 
         let running_flag = self.running.clone();
         tokio::spawn(async move {
+            let mut recent: HashMap<PathBuf, Instant> = HashMap::new();
             while running_flag.load(std::sync::atomic::Ordering::Relaxed) {
                 match tokio::time::timeout(Duration::from_millis(500), rx.recv()).await {
                     Ok(Some(path)) => {
                         if !path.is_file() || !is_supported_media(&path) {
                             continue;
+                        }
+                        let now = Instant::now();
+                        if recent.len() > 2000 {
+                            recent.retain(|_, ts| now.duration_since(*ts) < Duration::from_secs(30));
+                        }
+                        if let Some(prev) = recent.get(&path) {
+                            if now.duration_since(*prev) < Duration::from_secs(10) {
+                                continue;
+                            }
                         }
                         let folders = db.list_sync_folders(None).unwrap_or_default();
                         let matching: Vec<_> = folders
@@ -204,11 +216,25 @@ impl SyncManager {
                         if !wait_until_file_stable(&path, 1500).await {
                             continue;
                         }
+                        recent.insert(path.clone(), Instant::now());
                         for folder in matching {
                             if is_excluded(&path, &folder.exclude_globs) {
                                 continue;
                             }
-                            let _ = process_single_sync_file(&db, uploader.as_ref(), &folder, &path, &event_tx).await;
+                            let album = if folder.create_album {
+                                Path::new(&folder.folder_path)
+                                    .file_name()
+                                    .map(|n| n.to_string_lossy().to_string())
+                            } else {
+                                None
+                            };
+                            on_file(path.clone(), album, folder.id.clone(), folder.account_email.clone());
+                            let _ = event_tx.send(SyncEvent {
+                                folder_id: folder.id,
+                                path: path.to_string_lossy().to_string(),
+                                status: "queued".into(),
+                                message: "Queued for upload".into(),
+                            });
                         }
                     }
                     Ok(None) => break,

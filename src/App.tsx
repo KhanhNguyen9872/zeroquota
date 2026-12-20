@@ -1,6 +1,7 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { AlertTriangle, UploadCloud, WifiOff, X } from "lucide-react";
 import { bridge, isTauri } from "./lib/bridge";
+import { captureAppError } from "./lib/errorReporter";
 import { formatBytes } from "./lib/format";
 import type {
   AccountRecord,
@@ -13,6 +14,7 @@ import type {
 import { Sidebar } from "./components/Sidebar";
 import { TopBar } from "./components/TopBar";
 import { QuotaModal } from "./components/QuotaModal";
+import { ErrorBanner } from "./components/ErrorBanner";
 import { PhotosPage } from "./pages/PhotosPage";
 import { AlbumsPage } from "./pages/AlbumsPage";
 import { ReclaimerPage } from "./pages/ReclaimerPage";
@@ -42,6 +44,10 @@ export function App() {
     typeof navigator !== "undefined" ? navigator.onLine : true
   );
   const [syncing, setSyncing] = useState(false);
+  const [syncLabel, setSyncLabel] = useState("");
+  const [cachedTotal, setCachedTotal] = useState<number | null>(null);
+  const syncingRef = useRef(false);
+  const autoSyncedEmailsRef = useRef<Set<string>>(new Set());
   const [refreshSignal, setRefreshSignal] = useState(0);
   const [dragging, setDragging] = useState(false);
   const [takeoutPrefill, setTakeoutPrefill] = useState("");
@@ -54,17 +60,19 @@ export function App() {
 
   const refreshAll = useCallback(async () => {
     try {
-      const [accs, q, s, pq] = await Promise.all([
+      const [accs, q, s, pq, allQ] = await Promise.all([
         bridge.listAccounts(),
         bridge.getQuota(),
         bridge.getSettings(),
         bridge.queryPhotos({ mode: "space_consuming", limit: 1 }),
+        bridge.queryPhotos({ mode: "all", limit: 1 }),
       ]);
       setAccounts(accs);
       setQuota(q);
       setSettings(s);
       setSpaceCount(pq.totalSpaceConsuming);
       setSpaceBytes(pq.bytesSpaceConsuming);
+      setCachedTotal(allQ.total);
       if (accs.some((a) => a.isActive)) {
         bridge.getQuotaDetails(false).then(setQuotaDetails).catch(() => {});
       } else {
@@ -91,6 +99,20 @@ export function App() {
         if (kind === "network:status") {
           const data = payload as { online?: boolean };
           if (typeof data?.online === "boolean") setOnline(data.online);
+        } else if (kind === "library:sync_progress") {
+          const p = payload as {
+            phase?: string;
+            items?: number;
+            enriched?: number;
+            albums?: number;
+          };
+          if (p?.phase === "timeline") {
+            setSyncLabel(`Syncing ${(p.items || 0).toLocaleString()}...`);
+          } else if (p?.phase === "enriching") {
+            setSyncLabel(`Enriching ${(p.enriched || 0).toLocaleString()}...`);
+          } else if (p?.phase === "albums") {
+            setSyncLabel(`Albums ${p.albums || 0}...`);
+          }
         } else if (kind === "library:synced") {
           const data = payload as {
             spaceConsumingCount?: number;
@@ -163,8 +185,11 @@ export function App() {
 
   const activeAccount = accounts.find((a) => a.isActive) || null;
 
-  const handleSyncLibrary = async () => {
+  const handleSyncLibrary = useCallback(async () => {
+    if (syncingRef.current) return;
+    syncingRef.current = true;
     setSyncing(true);
+    setSyncLabel("Syncing...");
     try {
       const res = await bridge.syncLibrary();
       setSpaceCount(res.spaceConsumingCount || 0);
@@ -179,10 +204,27 @@ export function App() {
       }
       setRefreshSignal((n) => n + 1);
       await refreshAll();
+    } catch (err) {
+      void captureAppError(err, "sync_library", "ui:action");
+      showToast(`Sync failed: ${err instanceof Error ? err.message : String(err)}`);
     } finally {
+      syncingRef.current = false;
       setSyncing(false);
+      setSyncLabel("");
     }
-  };
+  }, [refreshAll, showToast]);
+
+  // Auto-run Sync Library once when an active account has a web session but no local cached metadata yet
+  useEffect(() => {
+    if (!activeAccount || !activeAccount.hasWebSession || !online) return;
+    if (cachedTotal !== 0) return;
+    if (syncingRef.current) return;
+    const key = activeAccount.email.toLowerCase();
+    if (autoSyncedEmailsRef.current.has(key)) return;
+    autoSyncedEmailsRef.current.add(key);
+    showToast(`Syncing library metadata for ${activeAccount.email}...`);
+    void handleSyncLibrary();
+  }, [activeAccount, online, cachedTotal, handleSyncLibrary, showToast]);
 
   const handleQuickUpload = async () => {
     const files = await bridge.pickFiles(true);
@@ -202,6 +244,19 @@ export function App() {
   return (
     <div
       className="relative flex h-screen w-screen overflow-hidden bg-zinc-950 text-zinc-100"
+      onContextMenu={(e) => {
+        const el = e.target as HTMLElement | null;
+        if (
+          el &&
+          (el.tagName === "INPUT" ||
+            el.tagName === "TEXTAREA" ||
+            el.isContentEditable ||
+            el.closest("input, textarea, [contenteditable='true']"))
+        ) {
+          return;
+        }
+        e.preventDefault();
+      }}
       onDragOver={(e) => {
         if (!isTauri()) {
           e.preventDefault();
@@ -236,6 +291,7 @@ export function App() {
           quotaDetails={quotaDetails}
           settings={settings}
           syncing={syncing}
+          syncLabel={syncLabel}
           online={online}
           onSyncLibrary={handleSyncLibrary}
           onQuickUpload={handleQuickUpload}
@@ -319,6 +375,13 @@ export function App() {
                 setRefreshSignal((n) => n + 1);
                 refreshAll();
               }}
+              onSyncAccount={async (email) => {
+                if (!activeAccount || activeAccount.email !== email) {
+                  await bridge.setActiveAccount(email);
+                  await refreshAll();
+                }
+                void handleSyncLibrary();
+              }}
             />
           )}
           {page === "settings" && (
@@ -349,6 +412,8 @@ export function App() {
           {toast}
         </div>
       )}
+
+      <ErrorBanner />
 
       <QuotaModal
         open={quotaModalOpen}

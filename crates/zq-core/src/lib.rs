@@ -3,6 +3,7 @@ pub mod autostart;
 pub mod config;
 pub mod db;
 pub mod dedup;
+pub mod diagnostics;
 pub mod exif;
 pub mod keyring_store;
 pub mod quota_details;

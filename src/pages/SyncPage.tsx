@@ -1,12 +1,14 @@
 import { useEffect, useState } from "react";
 import {
   CheckCircle2,
+  Copy,
   Film,
   FolderPlus,
   Image as ImageIcon,
   Loader2,
   Pause,
   Play,
+  RotateCw,
   Square,
   Trash2,
   UploadCloud,
@@ -16,6 +18,7 @@ import { bridge } from "../lib/bridge";
 import { formatBytes, formatDate } from "../lib/format";
 import type { SyncFolderRecord, SyncHistoryRecord, UploadQueueSnapshot } from "../lib/types";
 import { ConfirmDialog } from "../components/ConfirmDialog";
+import { ContextMenu, type ContextMenuState } from "../components/ContextMenu";
 
 interface SyncPageProps {
   refreshSignal: number;
@@ -41,6 +44,7 @@ export function SyncPage({ refreshSignal, activeAccountEmail }: SyncPageProps) {
   const [busy, setBusy] = useState(false);
   const [confirmStopQueue, setConfirmStopQueue] = useState(false);
   const [pendingRemoveFolder, setPendingRemoveFolder] = useState<SyncFolderRecord | null>(null);
+  const [menu, setMenu] = useState<ContextMenuState | null>(null);
 
   const load = async () => {
     const [f, h, q] = await Promise.all([
@@ -245,7 +249,43 @@ export function SyncPage({ refreshSignal, activeAccountEmail }: SyncPageProps) {
         ) : (
           <div className="max-h-64 overflow-auto rounded-xl border border-zinc-800 divide-y divide-zinc-800/80">
             {queue.items.map((it) => (
-              <div key={it.id} className="flex items-center justify-between gap-3 px-3 py-2 text-xs hover:bg-zinc-900/40">
+              <div
+                key={it.id}
+                onContextMenu={(e) => {
+                  e.preventDefault();
+                  e.stopPropagation();
+                  const items = [];
+                  if (it.status === "failed" || it.status === "cancelled") {
+                    items.push({
+                      id: "retry",
+                      label: "Retry Upload",
+                      icon: <RotateCw className="h-3.5 w-3.5 text-emerald-400" />,
+                      onSelect: () => {
+                        void bridge
+                          .enqueueUploads([it.path], it.album || undefined)
+                          .then(setQueue);
+                      },
+                    });
+                  }
+                  items.push(
+                    {
+                      id: "copy-path",
+                      label: "Copy File Path",
+                      icon: <Copy className="h-3.5 w-3.5" />,
+                      onSelect: () => void navigator.clipboard.writeText(it.path).catch(() => {}),
+                    },
+                    { id: "sep-q", separator: true },
+                    {
+                      id: "clear-finished",
+                      label: "Clear Finished",
+                      icon: <Trash2 className="h-3.5 w-3.5" />,
+                      onSelect: () => void bridge.clearUploadQueue().then(setQueue),
+                    }
+                  );
+                  setMenu({ x: e.clientX, y: e.clientY, header: it.filename, items });
+                }}
+                className="flex items-center justify-between gap-3 px-3 py-2 text-xs hover:bg-zinc-900/40"
+              >
                 <div className="flex items-center gap-2 min-w-0">
                   {it.status === "done" ? (
                     <CheckCircle2 className="h-4 w-4 text-emerald-400 shrink-0" />
@@ -317,6 +357,48 @@ export function SyncPage({ refreshSignal, activeAccountEmail }: SyncPageProps) {
             {folders.map((f) => (
               <div
                 key={f.id}
+                onContextMenu={(e) => {
+                  e.preventDefault();
+                  e.stopPropagation();
+                  const base = f.folderPath.split(/[/\\]/).filter(Boolean).pop() || f.folderPath;
+                  setMenu({
+                    x: e.clientX,
+                    y: e.clientY,
+                    header: base,
+                    items: [
+                      {
+                        id: "scan",
+                        label: "Scan Now",
+                        icon: <Play className="h-3.5 w-3.5 text-emerald-400" />,
+                        onSelect: () => {
+                          void bridge.scanSyncFolder(f.id).then(setQueue);
+                        },
+                      },
+                      {
+                        id: "toggle",
+                        label: f.enabled ? "Pause Watching" : "Resume Watching",
+                        icon: f.enabled ? <Pause className="h-3.5 w-3.5" /> : <Play className="h-3.5 w-3.5" />,
+                        onSelect: () => {
+                          void bridge.toggleSyncFolder(f.id, !f.enabled).then(() => load());
+                        },
+                      },
+                      {
+                        id: "copy-folder",
+                        label: "Copy Folder Path",
+                        icon: <Copy className="h-3.5 w-3.5" />,
+                        onSelect: () => void navigator.clipboard.writeText(f.folderPath).catch(() => {}),
+                      },
+                      { id: "sep-f", separator: true },
+                      {
+                        id: "remove",
+                        label: "Remove Folder",
+                        icon: <Trash2 className="h-3.5 w-3.5" />,
+                        danger: true,
+                        onSelect: () => setPendingRemoveFolder(f),
+                      },
+                    ],
+                  });
+                }}
                 className="flex items-center justify-between rounded-xl border border-zinc-800 bg-zinc-900/50 px-4 py-3 text-xs"
               >
                 <div>
@@ -398,6 +480,8 @@ export function SyncPage({ refreshSignal, activeAccountEmail }: SyncPageProps) {
           </div>
         )}
       </div>
+
+      <ContextMenu menu={menu} onClose={() => setMenu(null)} />
 
       <ConfirmDialog
         open={confirmStopQueue}

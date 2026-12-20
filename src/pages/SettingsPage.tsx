@@ -1,6 +1,7 @@
 import { useEffect, useState } from "react";
-import { Minus, Plus, Save, Wrench } from "lucide-react";
-import { bridge } from "../lib/bridge";
+import { Bug, FolderOpen, Minus, Plus, Save, Wrench } from "lucide-react";
+import { bridge, isTauri } from "../lib/bridge";
+import { buildBlankBugReportUrl } from "../lib/errorReporter";
 import type { AppSettings, ToolsStatus } from "../lib/types";
 import { ConfirmDialog } from "../components/ConfirmDialog";
 
@@ -247,12 +248,26 @@ export function SettingsPage({ settings, onSaved }: SettingsPageProps) {
           </label>
           <label className="space-y-1.5">
             <span className="text-zinc-400">Access Token</span>
-            <input
-              value={form.webToken}
-              onChange={(e) => setForm({ ...form, webToken: e.target.value })}
-              placeholder="Optional password"
-              className="w-full rounded-lg border border-zinc-800 bg-zinc-900 px-3 py-2 text-zinc-100 outline-none"
-            />
+            <div className="flex gap-1.5">
+              <input
+                value={form.webToken}
+                onChange={(e) => setForm({ ...form, webToken: e.target.value })}
+                placeholder="Required for LAN (0.0.0.0)"
+                className="min-w-0 flex-1 rounded-lg border border-zinc-800 bg-zinc-900 px-3 py-2 text-zinc-100 outline-none focus:border-emerald-500/50"
+              />
+              <button
+                type="button"
+                onClick={() => {
+                  const bytes = new Uint8Array(16);
+                  crypto.getRandomValues(bytes);
+                  const tok = Array.from(bytes, (b) => b.toString(16).padStart(2, "0")).join("");
+                  setForm({ ...form, webToken: tok });
+                }}
+                className="shrink-0 rounded-lg border border-zinc-700 bg-zinc-900 px-2.5 py-2 text-[11px] font-medium text-zinc-200 hover:bg-zinc-800 cursor-pointer"
+              >
+                Generate
+              </button>
+            </div>
           </label>
         </div>
 
@@ -268,12 +283,30 @@ export function SettingsPage({ settings, onSaved }: SettingsPageProps) {
       </div>
 
       {tools && (
-        <div className="rounded-2xl border border-zinc-800 bg-zinc-950 p-5 text-xs space-y-1.5 text-zinc-400">
+        <div className="rounded-2xl border border-zinc-800 bg-zinc-950 p-5 text-xs space-y-2 text-zinc-400">
           <div className="flex items-center gap-2 font-semibold text-zinc-200 mb-2">
             <Wrench className="h-4 w-4 text-emerald-400" /> Status
           </div>
           <div>Upload Engine: <span className="text-zinc-200">{tools.gotohpPath ? "Ready" : "Missing"}</span></div>
           <div>Metadata Tool: <span className="text-zinc-200">{tools.exiftoolVersion ? `ExifTool ${tools.exiftoolVersion}` : "Not installed"}</span></div>
+          <div className="flex flex-wrap items-center gap-2 pt-2">
+            <button
+              type="button"
+              onClick={() => void bridge.openExternalUrl(buildBlankBugReportUrl())}
+              className="flex items-center gap-1.5 rounded-lg border border-zinc-700 bg-zinc-900 px-3 py-1.5 text-[11px] font-medium text-zinc-200 hover:bg-zinc-800 cursor-pointer"
+            >
+              <Bug className="h-3.5 w-3.5 text-emerald-400" /> Report Bug on GitHub
+            </button>
+            {isTauri() && (
+              <button
+                type="button"
+                onClick={() => void bridge.revealLogFile()}
+                className="flex items-center gap-1.5 rounded-lg border border-zinc-700 bg-zinc-900 px-3 py-1.5 text-[11px] font-medium text-zinc-200 hover:bg-zinc-800 cursor-pointer"
+              >
+                <FolderOpen className="h-3.5 w-3.5 text-zinc-400" /> Open Logs Folder
+              </button>
+            )}
+          </div>
         </div>
       )}
 

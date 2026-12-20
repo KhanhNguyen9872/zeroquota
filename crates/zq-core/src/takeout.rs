@@ -130,6 +130,9 @@ fn extract_zip_to(zip_path: &Path, dest: &Path) -> Result<(), TakeoutError> {
     let mut archive = zip::ZipArchive::new(file)?;
     for i in 0..archive.len() {
         let mut entry = archive.by_index(i)?;
+        if entry.is_symlink() {
+            continue;
+        }
         let Some(rel) = entry.enclosed_name() else {
             continue;
         };

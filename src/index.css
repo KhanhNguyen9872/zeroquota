@@ -32,25 +32,52 @@ body,
   background: rgba(113, 113, 122, 0.6);
 }
 
-/* Subtle modern motion & skeleton shimmer */
+/* Subtle modern motion & high-contrast dark-mode skeleton shimmer */
 @keyframes zq-shimmer {
   0% {
-    background-position: 200% 0;
+    transform: translateX(-100%);
   }
   100% {
-    background-position: -200% 0;
+    transform: translateX(100%);
   }
 }
 
-.zq-skeleton {
-  background: linear-gradient(
-    90deg,
-    rgba(24, 24, 27, 1) 25%,
-    rgba(39, 39, 42, 0.95) 50%,
-    rgba(24, 24, 27, 1) 75%
-  );
-  background-size: 200% 100%;
-  animation: zq-shimmer 1.4s ease-in-out infinite;
+@keyframes zq-skeleton-pulse {
+  0%,
+  100% {
+    opacity: 0.55;
+  }
+  50% {
+    opacity: 0.95;
+  }
+}
+
+@layer components {
+  .zq-skeleton {
+    background-color: #1c1c21;
+    overflow: hidden;
+  }
+
+  .zq-skeleton:not(.absolute):not(.fixed) {
+    position: relative;
+  }
+
+  .zq-skeleton::after {
+    content: "";
+    position: absolute;
+    inset: 0;
+    transform: translateX(-100%);
+    background: linear-gradient(
+      105deg,
+      transparent 0%,
+      rgba(255, 255, 255, 0.04) 30%,
+      rgba(255, 255, 255, 0.14) 50%,
+      rgba(255, 255, 255, 0.04) 70%,
+      transparent 100%
+    );
+    animation: zq-shimmer 1.35s cubic-bezier(0.4, 0, 0.2, 1) infinite;
+    pointer-events: none;
+  }
 }
 
 @keyframes zq-fade-in {
@@ -107,7 +134,12 @@ button:not(:disabled):active {
 }
 
 @media (prefers-reduced-motion: reduce) {
-  .zq-skeleton,
+  .zq-skeleton::after {
+    display: none;
+  }
+  .zq-skeleton {
+    animation: zq-skeleton-pulse 2.2s ease-in-out infinite;
+  }
   .zq-animate-fade,
   .zq-animate-scale,
   .zq-animate-toast {

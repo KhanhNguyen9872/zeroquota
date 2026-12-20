@@ -31,6 +31,42 @@ pub enum RpcError {
     Db(#[from] crate::db::DbError),
 }
 
+impl RpcError {
+    /// Returns `true` when the failure looks like an expired web session / CSRF (`at`) token
+    /// so callers can silently re-mint cookies from the saved mobile credential and retry once.
+    pub fn is_auth_error(&self) -> bool {
+        match self {
+            RpcError::Bootstrap(_) => true,
+            RpcError::Api { code, message, .. } => {
+                if matches!(code, Some(400 | 401 | 403)) {
+                    return true;
+                }
+                let m = message.to_lowercase();
+                [
+                    "no wrb.fr envelope",
+                    "malformed wrb.fr",
+                    "missing payload",
+                    "http 401",
+                    "http 403",
+                ]
+                .iter()
+                .any(|k| m.contains(k))
+            }
+            _ => false,
+        }
+    }
+}
+
+#[derive(Debug, Clone, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SyncProgress {
+    pub phase: String,
+    pub pages: usize,
+    pub items: usize,
+    pub enriched: usize,
+    pub albums: usize,
+}
+
 #[derive(Clone)]
 pub struct GooglePhotosRpcClient {
     http: reqwest::Client,
@@ -265,8 +301,100 @@ impl GooglePhotosRpcClient {
             })
     }
 
+    pub async fn delete_album(&self, album_media_key: &str) -> Result<(), RpcError> {
+        match self
+            .call_rpc("nV6Qv", json!([null, null, [[album_media_key, null, 1]]]))
+            .await
+        {
+            Ok(_) => Ok(()),
+            Err(RpcError::Api {
+                retryable: false, ..
+            }) => {
+                self.call_rpc(
+                    "nV6Qv",
+                    json!([null, null, [[album_media_key, null, 0]], null, 0]),
+                )
+                .await?;
+                Ok(())
+            }
+            Err(e) => Err(e),
+        }
+    }
+
     pub async fn add_items_to_album(&self, media_keys: &[String], album_media_key: &str) -> Result<(), RpcError> {
         self.call_rpc("E1Cajb", json!([media_keys, album_media_key])).await?;
+        Ok(())
+    }
+
+    pub async fn add_items_to_shared_album(&self, media_keys: &[String], album_media_key: &str) -> Result<(), RpcError> {
+        let mapped: Vec<Value> = media_keys.iter().map(|k| json!([[k]])).collect();
+        self.call_rpc(
+            "laUYf",
+            json!([album_media_key, [2, null, mapped, null, null, null, [1]]]),
+        )
+        .await?;
+        Ok(())
+    }
+
+    pub async fn remove_items_from_album(
+        &self,
+        album_media_key: &str,
+        media_keys: &[String],
+        is_shared: bool,
+    ) -> Result<(), RpcError> {
+        if media_keys.is_empty() {
+            return Ok(());
+        }
+        if is_shared {
+            self.call_rpc(
+                "LjmOue",
+                json!([
+                    [album_media_key],
+                    [media_keys],
+                    [[null, null, null, [null, [], []], null, null, null, null, null, null, null, null, null, []]]
+                ]),
+            )
+            .await?;
+            return Ok(());
+        }
+        // Regular albums use album-scoped item keys from `snAcKc` (`ycV3Nd` names no album).
+        let wanted: std::collections::HashSet<&str> = media_keys.iter().map(|s| s.as_str()).collect();
+        let mut scoped_keys: Vec<String> = Vec::new();
+        let mut page_id: Option<String> = None;
+        let mut visited: std::collections::HashSet<String> = std::collections::HashSet::new();
+        for _ in 0..30 {
+            if let Some(ref pid) = page_id {
+                if !visited.insert(pid.clone()) {
+                    break;
+                }
+            }
+            let Ok(page) = self
+                .get_album_page(album_media_key, page_id.as_deref(), None)
+                .await
+            else {
+                break;
+            };
+            for item in page.items {
+                if wanted.contains(item.media_key.as_str())
+                    || item
+                        .dedup_key
+                        .as_deref()
+                        .is_some_and(|dk| wanted.contains(dk))
+                {
+                    scoped_keys.push(item.media_key);
+                }
+            }
+            page_id = page.next_page_id;
+            if page_id.is_none() {
+                break;
+            }
+        }
+        let keys_to_send: Vec<String> = if scoped_keys.is_empty() {
+            media_keys.to_vec()
+        } else {
+            scoped_keys
+        };
+        self.call_rpc("ycV3Nd", json!([keys_to_send])).await?;
         Ok(())
     }
 
@@ -390,15 +518,28 @@ impl GooglePhotosRpcClient {
                 })
                 .collect();
 
-            // Extract upload source/device from raw fDcn4b[0][27] (e.g. [1, [null, ["Zalo"], 1]])
+            // Extract upload source/device from raw fDcn4b[0][27] (GPTK v3.3.2 mapping)
             if let Some(root) = ext_val.get(0).and_then(|v| v.as_array()) {
                 if let Some(src_arr) = root.get(27).and_then(|v| v.as_array()) {
-                    let dev_code = src_arr.first().and_then(|v| v.as_i64()).unwrap_or(0);
-                    let dev_label = match dev_code {
+                    let src_code = src_arr.first().and_then(|v| v.as_i64()).unwrap_or(0);
+                    let src_label = match src_code {
+                        1 => "Mobile",
+                        2 => "Web",
+                        3 => "Shared",
+                        4 => "Partner Shared",
+                        7 => "Google Drive",
+                        8 => "PC",
+                        11 => "Gmail",
+                        _ => "",
+                    };
+                    let os_code = src_arr
+                        .get(1)
+                        .and_then(|v| v.get(2))
+                        .and_then(|v| v.as_i64())
+                        .unwrap_or(0);
+                    let os_label = match os_code {
                         1 => "Android",
-                        2 => "iOS",
-                        3 => "Web",
-                        4 => "Desktop",
+                        3 => "iOS",
                         _ => "",
                     };
                     let app_tag = src_arr
@@ -408,14 +549,17 @@ impl GooglePhotosRpcClient {
                         .and_then(|arr| arr.first())
                         .and_then(|v| v.as_str())
                         .unwrap_or("");
-                    let combined = match (dev_label.is_empty(), app_tag.is_empty()) {
-                        (false, false) => format!("{dev_label} · {app_tag}"),
-                        (false, true) => dev_label.to_string(),
-                        (true, false) => app_tag.to_string(),
-                        _ => String::new(),
-                    };
-                    if !combined.is_empty() {
-                        details.upload_source = Some(combined);
+                    let mut parts = Vec::new();
+                    if !src_label.is_empty() {
+                        parts.push(src_label);
+                    }
+                    if !os_label.is_empty() {
+                        parts.push(os_label);
+                    } else if !app_tag.is_empty() {
+                        parts.push(app_tag);
+                    }
+                    if !parts.is_empty() {
+                        details.upload_source = Some(parts.join(" · "));
                     }
                 }
                 // Camera EXIF block if present at fDcn4b[0][8]
@@ -433,14 +577,23 @@ impl GooglePhotosRpcClient {
                         }
                     }
                 }
-                // Location name if present at fDcn4b[0][13] or [9]
-                if let Some(loc_name) = root
+                // Location name: GPTK v3.3.2 path fDcn4b[0][13][2][0][1][0][0], fallback fDcn4b[0][13][0][0]
+                let loc_gptk = root
+                    .get(13)
+                    .and_then(|v| v.get(2))
+                    .and_then(|v| v.get(0))
+                    .and_then(|v| v.get(1))
+                    .and_then(|v| v.get(0))
+                    .and_then(|v| v.get(0))
+                    .and_then(|v| v.as_str())
+                    .filter(|s| !s.trim().is_empty());
+                let loc_fallback = root
                     .get(13)
                     .and_then(|v| v.get(0))
                     .and_then(|v| v.get(0))
                     .and_then(|v| v.as_str())
-                    .filter(|s| !s.trim().is_empty())
-                {
+                    .filter(|s| !s.trim().is_empty());
+                if let Some(loc_name) = loc_gptk.or(loc_fallback) {
                     details.location_name = Some(loc_name.to_string());
                 }
                 // Video flag check via fDcn4b[0][29] == 2
@@ -453,12 +606,64 @@ impl GooglePhotosRpcClient {
         Ok(details)
     }
 
-    pub async fn move_items_to_trash(&self, dedup_keys: &[String]) -> Result<(), RpcError> {
-        if dedup_keys.is_empty() {
+    async fn apply_batch_with_bisection<F, Fut>(
+        keys: &[String],
+        mut op: F,
+    ) -> Result<(), RpcError>
+    where
+        F: FnMut(Vec<String>) -> Fut + Send,
+        Fut: std::future::Future<Output = Result<(), RpcError>> + Send,
+    {
+        if keys.is_empty() {
             return Ok(());
         }
-        self.call_rpc("XwAOJf", json!([null, 1, dedup_keys, 3])).await?;
-        Ok(())
+        let mut stack: Vec<Vec<String>> = vec![keys.to_vec()];
+        let mut succeeded = 0usize;
+        let mut rejections = 0usize;
+        let mut last_err: Option<RpcError> = None;
+
+        while let Some(chunk) = stack.pop() {
+            match op(chunk.clone()).await {
+                Ok(()) => succeeded += chunk.len(),
+                Err(e @ RpcError::Api { retryable: false, .. }) => {
+                    if chunk.len() == 1 {
+                        rejections += 1;
+                        last_err = Some(e);
+                    } else if succeeded == 0 && rejections >= 16 {
+                        last_err = Some(e);
+                        break;
+                    } else {
+                        let mid = chunk.len() / 2;
+                        let right = chunk[mid..].to_vec();
+                        let left = chunk[..mid].to_vec();
+                        stack.push(right);
+                        stack.push(left);
+                    }
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        if succeeded > 0 {
+            Ok(())
+        } else {
+            Err(last_err.unwrap_or_else(|| RpcError::Api {
+                rpcid: "batch".into(),
+                code: None,
+                message: "batch operation rejected".into(),
+                retryable: false,
+            }))
+        }
+    }
+
+    pub async fn move_items_to_trash(&self, dedup_keys: &[String]) -> Result<(), RpcError> {
+        Self::apply_batch_with_bisection(dedup_keys, |chunk| {
+            let this = self.clone();
+            async move {
+                this.call_rpc("XwAOJf", json!([null, 1, chunk, 3])).await?;
+                Ok(())
+            }
+        })
+        .await
     }
 
     pub async fn restore_from_trash(&self, dedup_keys: &[String]) -> Result<(), RpcError> {
@@ -483,19 +688,31 @@ impl GooglePhotosRpcClient {
 
     pub async fn set_favorite(&self, dedup_keys: &[String], favorite: bool) -> Result<(), RpcError> {
         let action = if favorite { 1 } else { 2 };
-        let mapped: Vec<Value> = dedup_keys.iter().map(|k| json!([null, k])).collect();
-        self.call_rpc("Ftfh0", json!([mapped, [action]])).await?;
-        Ok(())
+        Self::apply_batch_with_bisection(dedup_keys, |chunk| {
+            let this = self.clone();
+            async move {
+                let mapped: Vec<Value> = chunk.iter().map(|k| json!([null, k])).collect();
+                this.call_rpc("Ftfh0", json!([mapped, [action]])).await?;
+                Ok(())
+            }
+        })
+        .await
     }
 
     pub async fn set_archive(&self, dedup_keys: &[String], archive: bool) -> Result<(), RpcError> {
         let action = if archive { 1 } else { 2 };
-        let mapped: Vec<Value> = dedup_keys
-            .iter()
-            .map(|k| json!([null, [action], [null, k]]))
-            .collect();
-        self.call_rpc("w7TP3c", json!([mapped, null, 1])).await?;
-        Ok(())
+        Self::apply_batch_with_bisection(dedup_keys, |chunk| {
+            let this = self.clone();
+            async move {
+                let mapped: Vec<Value> = chunk
+                    .iter()
+                    .map(|k| json!([null, [action], [null, k]]))
+                    .collect();
+                this.call_rpc("w7TP3c", json!([mapped, null, 1])).await?;
+                Ok(())
+            }
+        })
+        .await
     }
 
     pub async fn set_item_description(&self, dedup_key: &str, description: &str) -> Result<(), RpcError> {
@@ -586,6 +803,30 @@ pub async fn sync_library_to_db(
     account_email: &str,
     max_pages: usize,
 ) -> Result<(usize, usize, StorageQuota), RpcError> {
+    sync_library_to_db_with_progress(db, rpc, account_email, max_pages, None).await
+}
+
+/// Syncs quota, full library timeline (with loop guard + stale pruning when complete),
+/// batch quota enrichment (`EWgK9e`), and albums into SQLite, emitting live `SyncProgress`.
+pub async fn sync_library_to_db_with_progress(
+    db: &Database,
+    rpc: &GooglePhotosRpcClient,
+    account_email: &str,
+    max_pages: usize,
+    on_progress: Option<&(dyn Fn(SyncProgress) + Send + Sync)>,
+) -> Result<(usize, usize, StorageQuota), RpcError> {
+    let emit = |phase: &str, pages: usize, items: usize, enriched: usize, albums: usize| {
+        if let Some(cb) = on_progress {
+            cb(SyncProgress {
+                phase: phase.to_string(),
+                pages,
+                items,
+                enriched,
+                albums,
+            });
+        }
+    };
+
     let quota = rpc.get_storage_quota().await?;
     db.update_account_quota(
         account_email,
@@ -595,26 +836,49 @@ pub async fn sync_library_to_db(
     )?;
 
     let mut page_id: Option<String> = None;
+    let mut visited_pages: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut seen_keys: std::collections::HashSet<String> = std::collections::HashSet::new();
     let mut total_items = 0usize;
+    let mut pages_fetched = 0usize;
+    let mut timeline_complete = false;
+
     for _ in 0..max_pages {
+        if let Some(ref pid) = page_id {
+            if !visited_pages.insert(pid.clone()) {
+                break;
+            }
+        }
         let page = rpc
             .get_items_by_taken_date(None, "both", page_id.as_deref(), 500)
             .await?;
         if page.items.is_empty() {
+            timeline_complete = true;
             break;
+        }
+        pages_fetched += 1;
+        for it in &page.items {
+            if !it.media_key.is_empty() {
+                seen_keys.insert(it.media_key.clone());
+            }
         }
         total_items += db.upsert_media_items(account_email, &page.items)?;
+        emit("timeline", pages_fetched, total_items, 0, 0);
         page_id = page.next_page_id;
         if page_id.is_none() {
+            timeline_complete = true;
             break;
         }
+    }
+
+    if timeline_complete && !seen_keys.is_empty() {
+        let _ = db.prune_missing_media_for_account(account_email, &seen_keys);
     }
 
     // Batch-enrich quota flags (`takesUpSpace`, `spaceTaken`, `fileName`, `size`)
     let mut enriched = 0usize;
     loop {
         let pending = db.list_keys_needing_enrichment(account_email, 100)?;
-        if pending.is_empty() || enriched >= 25_000 {
+        if pending.is_empty() || enriched >= 250_000 {
             break;
         }
         let info_list = rpc.get_batch_media_info(&pending).await?;
@@ -623,6 +887,7 @@ pub async fn sync_library_to_db(
         }
         db.update_media_enrichment_batch(&info_list)?;
         enriched += info_list.len();
+        emit("enriching", pages_fetched, total_items, enriched, 0);
         if info_list.len() < pending.len() {
             break;
         }
@@ -636,13 +901,20 @@ pub async fn sync_library_to_db(
         .map(|a| (a.album_key, a.item_count))
         .collect();
     let mut alb_page: Option<String> = None;
+    let mut visited_alb_pages: std::collections::HashSet<String> = std::collections::HashSet::new();
     let mut total_albums = 0usize;
-    for _ in 0..20 {
+    for _ in 0..200 {
+        if let Some(ref pid) = alb_page {
+            if !visited_alb_pages.insert(pid.clone()) {
+                break;
+            }
+        }
         let page = rpc.get_albums(alb_page.as_deref(), 100).await?;
         if page.items.is_empty() {
             break;
         }
         total_albums += db.upsert_albums(account_email, &page.items)?;
+        emit("albums", pages_fetched, total_items, enriched, total_albums);
         for alb in &page.items {
             let new_count = alb.item_count.unwrap_or(0);
             if let Some(&old_count) = existing_albums.get(&alb.media_key) {
@@ -652,7 +924,13 @@ pub async fn sync_library_to_db(
             }
             let mut mkeys = Vec::new();
             let mut ap: Option<String> = None;
-            for _ in 0..10 {
+            let mut visited_ap: std::collections::HashSet<String> = std::collections::HashSet::new();
+            for _ in 0..50 {
+                if let Some(ref pid) = ap {
+                    if !visited_ap.insert(pid.clone()) {
+                        break;
+                    }
+                }
                 if let Ok(items_page) = rpc
                     .get_album_page(&alb.media_key, ap.as_deref(), alb.auth_key.as_deref())
                     .await

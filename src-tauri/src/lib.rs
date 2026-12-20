@@ -17,7 +17,7 @@ use zq_core::db::{
 use zq_core::keyring_store::StoredWebSession;
 use zq_core::quota_details::QuotaDetails;
 use zq_core::reclaimer::{self, LiveReclaimCloudClient, ReclaimProgressCallback};
-use zq_core::rpc::{client::sync_library_to_db, types::RichMediaDetails, GooglePhotosRpcClient};
+use zq_core::rpc::{client::sync_library_to_db_with_progress, types::RichMediaDetails, GooglePhotosRpcClient};
 use zq_core::sync_engine::UploadQueueSnapshot;
 use zq_core::takeout::{run_smart_takeout_import, TakeoutReport};
 use zq_core::uploader::UploadSummary;
@@ -215,10 +215,12 @@ async fn get_photo_details(
     media_key: String,
 ) -> CmdResult<RichMediaDetails> {
     let email = state.active_email()?;
-    let rpc = state.rpc_client_for(&email)?;
-    rpc.get_rich_media_details(&media_key)
+    state
+        .rpc_with_refresh(&email, move |rpc| {
+            let mk = media_key.clone();
+            async move { rpc.get_rich_media_details(&mk).await }
+        })
         .await
-        .map_err(|e| e.to_string())
 }
 
 #[tauri::command]
@@ -232,10 +234,25 @@ fn query_photos(state: State<'_, Arc<AppState>>, mut filter: PhotoFilter) -> Cmd
 #[tauri::command]
 async fn sync_library(state: State<'_, Arc<AppState>>) -> CmdResult<serde_json::Value> {
     let email = state.active_email()?;
-    let rpc = state.rpc_client_for(&email)?;
-    let (items, albums, quota) = sync_library_to_db(&state.db, &rpc, &email, 40)
-        .await
-        .map_err(|e| e.to_string())?;
+    let st_db = state.inner().clone();
+    let st_ev = state.inner().clone();
+    let email_cb = email.clone();
+    let (items, albums, quota) = state
+        .rpc_with_refresh(&email, move |rpc| {
+            let st_db = st_db.clone();
+            let st_ev = st_ev.clone();
+            let em = email_cb.clone();
+            async move {
+                let cb = move |p: zq_core::rpc::client::SyncProgress| {
+                    st_ev.emit(
+                        "library:sync_progress",
+                        serde_json::to_value(&p).unwrap_or(json!({})),
+                    );
+                };
+                sync_library_to_db_with_progress(&st_db.db, &rpc, &em, 500, Some(&cb)).await
+            }
+        })
+        .await?;
     let (space_count, space_bytes) = state
         .db
         .get_space_consuming_stats(Some(&email))
@@ -258,14 +275,17 @@ async fn trash_photos(
     media_keys: Option<Vec<String>>,
 ) -> CmdResult<usize> {
     let email = state.active_email()?;
-    let rpc = state.rpc_client_for(&email)?;
-    rpc.move_items_to_trash(&dedup_keys)
-        .await
-        .map_err(|e| e.to_string())?;
+    let count = dedup_keys.len();
+    state
+        .rpc_with_refresh(&email, move |rpc| {
+            let dks = dedup_keys.clone();
+            async move { rpc.move_items_to_trash(&dks).await }
+        })
+        .await?;
     if let Some(mks) = media_keys {
         let _ = state.db.delete_media_by_keys(&mks);
     }
-    Ok(dedup_keys.len())
+    Ok(count)
 }
 
 #[tauri::command]
@@ -277,10 +297,12 @@ async fn set_photo_timestamp(
     timezone_sec: i64,
 ) -> CmdResult<()> {
     let email = state.active_email()?;
-    let rpc = state.rpc_client_for(&email)?;
-    rpc.set_items_timestamp(&[(dedup_key, timestamp_sec, timezone_sec)])
-        .await
-        .map_err(|e| e.to_string())?;
+    state
+        .rpc_with_refresh(&email, move |rpc| {
+            let dk = dedup_key.clone();
+            async move { rpc.set_items_timestamp(&[(dk, timestamp_sec, timezone_sec)]).await }
+        })
+        .await?;
     if let Some(mk) = media_key.filter(|s| !s.is_empty()) {
         let _ = state
             .db
@@ -297,10 +319,12 @@ async fn set_photo_favorite(
     favorite: bool,
 ) -> CmdResult<()> {
     let email = state.active_email()?;
-    let rpc = state.rpc_client_for(&email)?;
-    rpc.set_favorite(&dedup_keys, favorite)
-        .await
-        .map_err(|e| e.to_string())?;
+    state
+        .rpc_with_refresh(&email, move |rpc| {
+            let dks = dedup_keys.clone();
+            async move { rpc.set_favorite(&dks, favorite).await }
+        })
+        .await?;
     if let Some(mks) = media_keys {
         let _ = state.db.set_media_favorite(&mks, favorite);
     }
@@ -315,10 +339,12 @@ async fn set_photo_archive(
     archived: bool,
 ) -> CmdResult<()> {
     let email = state.active_email()?;
-    let rpc = state.rpc_client_for(&email)?;
-    rpc.set_archive(&dedup_keys, archived)
-        .await
-        .map_err(|e| e.to_string())?;
+    state
+        .rpc_with_refresh(&email, move |rpc| {
+            let dks = dedup_keys.clone();
+            async move { rpc.set_archive(&dks, archived).await }
+        })
+        .await?;
     if let Some(mks) = media_keys {
         let _ = state.db.set_media_archived(&mks, archived);
     }
@@ -332,26 +358,34 @@ async fn set_photo_description(
     description: String,
 ) -> CmdResult<()> {
     let email = state.active_email()?;
-    let rpc = state.rpc_client_for(&email)?;
-    rpc.set_item_description(&dedup_key, &description)
+    state
+        .rpc_with_refresh(&email, move |rpc| {
+            let dk = dedup_key.clone();
+            let desc = description.clone();
+            async move { rpc.set_item_description(&dk, &desc).await }
+        })
         .await
-        .map_err(|e| e.to_string())
 }
 
 #[tauri::command]
 async fn create_album(state: State<'_, Arc<AppState>>, name: String) -> CmdResult<String> {
-    let trimmed = name.trim();
+    let trimmed = name.trim().to_string();
     if trimmed.is_empty() {
         return Err("Album name cannot be empty".into());
     }
     let email = state.active_email()?;
-    let rpc = state.rpc_client_for(&email)?;
-    let album_key = rpc.create_album(trimmed).await.map_err(|e| e.to_string())?;
+    let n_rpc = trimmed.clone();
+    let album_key = state
+        .rpc_with_refresh(&email, move |rpc| {
+            let n = n_rpc.clone();
+            async move { rpc.create_album(&n).await }
+        })
+        .await?;
     let _ = state.db.upsert_albums(
         &email,
         &[zq_core::rpc::types::Album {
             media_key: album_key.clone(),
-            title: Some(trimmed.to_string()),
+            title: Some(trimmed),
             item_count: Some(0),
             ..Default::default()
         }],
@@ -365,19 +399,9 @@ async fn download_photo_original(
     media_key: String,
     dest_path: String,
 ) -> CmdResult<u64> {
-    let email = state.active_email()?;
-    let rpc = state.rpc_client_for(&email)?;
-    let info = rpc
-        .get_item_info(&media_key, None, None)
+    state
+        .download_original_to_path(&media_key, std::path::Path::new(&dest_path))
         .await
-        .map_err(|e| e.to_string())?;
-    let url = info
-        .download_original_url
-        .or(info.download_url)
-        .ok_or_else(|| "No download URL available for this item".to_string())?;
-    rpc.download_original(&url, std::path::Path::new(&dest_path))
-        .await
-        .map_err(|e| e.to_string())
 }
 
 #[tauri::command]
@@ -388,16 +412,199 @@ async fn add_to_album(
     album_name: Option<String>,
 ) -> CmdResult<String> {
     let email = state.active_email()?;
-    let rpc = state.rpc_client_for(&email)?;
     let target = match (album_key, album_name) {
         (Some(k), _) if !k.is_empty() => k,
-        (_, Some(n)) if !n.is_empty() => rpc.create_album(&n).await.map_err(|e| e.to_string())?,
+        (_, Some(n)) if !n.trim().is_empty() => {
+            let trimmed = n.trim().to_string();
+            let n_rpc = trimmed.clone();
+            let k = state
+                .rpc_with_refresh(&email, move |rpc| {
+                    let n = n_rpc.clone();
+                    async move { rpc.create_album(&n).await }
+                })
+                .await?;
+            let _ = state.db.upsert_albums(
+                &email,
+                &[zq_core::rpc::types::Album {
+                    media_key: k.clone(),
+                    title: Some(trimmed),
+                    item_count: Some(0),
+                    ..Default::default()
+                }],
+            );
+            k
+        }
         _ => return Err("Provide albumKey or albumName".into()),
     };
-    rpc.add_items_to_album(&media_keys, &target)
-        .await
-        .map_err(|e| e.to_string())?;
+    let is_shared = state.db.is_album_shared(&target).unwrap_or(false);
+    let mks_rpc = media_keys.clone();
+    let ak_rpc = target.clone();
+    state
+        .rpc_with_refresh(&email, move |rpc| {
+            let mks = mks_rpc.clone();
+            let ak = ak_rpc.clone();
+            async move {
+                if is_shared {
+                    rpc.add_items_to_shared_album(&mks, &ak).await
+                } else {
+                    rpc.add_items_to_album(&mks, &ak).await
+                }
+            }
+        })
+        .await?;
+    let _ = state.db.add_items_to_album_local(&target, &media_keys);
     Ok(target)
+}
+
+#[tauri::command]
+async fn delete_album(state: State<'_, Arc<AppState>>, album_key: String) -> CmdResult<()> {
+    let email = state.active_email()?;
+    let ak_rpc = album_key.clone();
+    state
+        .rpc_with_refresh(&email, move |rpc| {
+            let ak = ak_rpc.clone();
+            async move { rpc.delete_album(&ak).await }
+        })
+        .await?;
+    let _ = state.db.delete_album_local(&album_key);
+    Ok(())
+}
+
+#[tauri::command]
+async fn remove_from_album(
+    state: State<'_, Arc<AppState>>,
+    album_key: String,
+    media_keys: Vec<String>,
+) -> CmdResult<()> {
+    let email = state.active_email()?;
+    let is_shared = state.db.is_album_shared(&album_key).unwrap_or(false);
+    let ak_rpc = album_key.clone();
+    let mks_rpc = media_keys.clone();
+    state
+        .rpc_with_refresh(&email, move |rpc| {
+            let ak = ak_rpc.clone();
+            let mks = mks_rpc.clone();
+            async move { rpc.remove_items_from_album(&ak, &mks, is_shared).await }
+        })
+        .await?;
+    let _ = state.db.remove_items_from_album_local(&album_key, &media_keys);
+    Ok(())
+}
+
+#[tauri::command]
+fn report_client_error(
+    state: State<'_, Arc<AppState>>,
+    source: String,
+    message: String,
+    stack: Option<String>,
+    context: Option<String>,
+    client_meta: Option<String>,
+) -> CmdResult<zq_core::diagnostics::ErrorReportResult> {
+    Ok(zq_core::diagnostics::build_error_report(
+        &state.paths.logs_dir,
+        &source,
+        &message,
+        &message,
+        stack.as_deref(),
+        context.as_deref(),
+        client_meta.as_deref(),
+    ))
+}
+
+#[tauri::command]
+fn open_external_url(app: AppHandle, url: String) -> CmdResult<()> {
+    let trimmed = url.trim();
+    if !trimmed.starts_with("https://") && !trimmed.starts_with("http://") {
+        return Err("Only http/https URLs are allowed".into());
+    }
+    #[allow(deprecated)]
+    if tauri_plugin_shell::ShellExt::shell(&app)
+        .open(trimmed, None)
+        .is_ok()
+    {
+        return Ok(());
+    }
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        std::process::Command::new("rundll32")
+            .args(["url.dll,FileProtocolHandler", trimmed])
+            .creation_flags(0x0800_0000)
+            .spawn()
+            .map_err(|e| e.to_string())?;
+        return Ok(());
+    }
+    #[cfg(target_os = "macos")]
+    {
+        std::process::Command::new("open")
+            .arg(trimmed)
+            .spawn()
+            .map_err(|e| e.to_string())?;
+        return Ok(());
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        std::process::Command::new("xdg-open")
+            .arg(trimmed)
+            .spawn()
+            .map_err(|e| e.to_string())?;
+        return Ok(());
+    }
+}
+
+#[tauri::command]
+fn reveal_log_file(state: State<'_, Arc<AppState>>, path: Option<String>) -> CmdResult<()> {
+    let target = path
+        .filter(|s| !s.trim().is_empty())
+        .map(PathBuf::from)
+        .filter(|p| p.exists())
+        .unwrap_or_else(|| {
+            let err_log = state.paths.logs_dir.join("errors.log");
+            if err_log.is_file() {
+                err_log
+            } else {
+                let _ = std::fs::create_dir_all(&state.paths.logs_dir);
+                state.paths.logs_dir.clone()
+            }
+        });
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        let mut cmd = std::process::Command::new("explorer");
+        if target.is_file() {
+            cmd.arg(format!("/select,{}", target.to_string_lossy()));
+        } else {
+            cmd.arg(&target);
+        }
+        cmd.creation_flags(0x0800_0000)
+            .spawn()
+            .map_err(|e| e.to_string())?;
+        return Ok(());
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let mut cmd = std::process::Command::new("open");
+        if target.is_file() {
+            cmd.arg("-R").arg(&target);
+        } else {
+            cmd.arg(&target);
+        }
+        cmd.spawn().map_err(|e| e.to_string())?;
+        return Ok(());
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        let dir = if target.is_file() {
+            target.parent().unwrap_or(&state.paths.logs_dir).to_path_buf()
+        } else {
+            target
+        };
+        std::process::Command::new("xdg-open")
+            .arg(dir)
+            .spawn()
+            .map_err(|e| e.to_string())?;
+        return Ok(());
+    }
 }
 
 #[tauri::command]
@@ -728,7 +935,13 @@ fn get_settings(state: State<'_, Arc<AppState>>) -> CmdResult<AppSettings> {
 }
 
 #[tauri::command]
-async fn save_settings(state: State<'_, Arc<AppState>>, settings: AppSettings) -> CmdResult<AppSettings> {
+async fn save_settings(state: State<'_, Arc<AppState>>, mut settings: AppSettings) -> CmdResult<AppSettings> {
+    if settings.web_enabled
+        && !web::is_loopback_host(&settings.web_host)
+        && settings.web_token.trim().is_empty()
+    {
+        settings.web_token = uuid::Uuid::new_v4().simple().to_string();
+    }
     state.db.save_settings(&settings).map_err(|e| e.to_string())?;
     let _ = zq_core::autostart::set_auto_start(settings.auto_start_enabled);
     if settings.web_enabled {
@@ -737,10 +950,7 @@ async fn save_settings(state: State<'_, Arc<AppState>>, settings: AppSettings) -
         web::stop_web_server(&state).await;
     }
     if settings.auto_sync_enabled {
-        let _ = state
-            .sync_manager
-            .start(state.db.clone(), state.uploader.clone(), state.sync_tx.clone())
-            .await;
+        let _ = state.inner().start_auto_sync().await;
     } else {
         state.sync_manager.stop().await;
     }
@@ -777,11 +987,35 @@ pub fn run() {
         .try_init();
 
     let state = AppState::init_default().expect("failed initializing ZeroQuota AppState");
+    let panic_logs_dir = state.paths.logs_dir.clone();
+    let prev_hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        let msg = info
+            .payload()
+            .downcast_ref::<&str>()
+            .map(|s| (*s).to_string())
+            .or_else(|| info.payload().downcast_ref::<String>().cloned())
+            .unwrap_or_else(|| "panic".to_string());
+        let loc = info
+            .location()
+            .map(|l| format!("{}:{}:{}", l.file(), l.line(), l.column()));
+        let _ = zq_core::diagnostics::append_error_log(
+            &panic_logs_dir,
+            "rust:panic",
+            &msg,
+            loc.as_deref(),
+            None,
+        );
+        prev_hook(info);
+    }));
     let boot_state = state.clone();
     let thumb_state = state.clone();
     let media_state = state.clone();
 
     tauri::Builder::default()
+        .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
+            restore_main_window(app);
+        }))
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_shell::init())
         .register_asynchronous_uri_scheme_protocol("zqthumb", move |_ctx, request, responder| {
@@ -924,10 +1158,7 @@ pub fn run() {
             tauri::async_runtime::spawn(async move {
                 let _ = st_sync.purge_corrupt_thumb_cache();
                 if settings.auto_sync_enabled {
-                    let _ = st_sync
-                        .sync_manager
-                        .start(st_sync.db.clone(), st_sync.uploader.clone(), st_sync.sync_tx.clone())
-                        .await;
+                    let _ = st_sync.start_auto_sync().await;
                 }
                 if settings.web_enabled {
                     let _ = web::start_web_server(st_sync.clone(), &settings.web_host, settings.web_port).await;
@@ -964,9 +1195,14 @@ pub fn run() {
             set_photo_archive,
             set_photo_description,
             create_album,
+            delete_album,
+            remove_from_album,
             download_photo_original,
             add_to_album,
             list_albums,
+            report_client_error,
+            open_external_url,
+            reveal_log_file,
             upload_paths,
             enqueue_uploads,
             get_upload_queue,

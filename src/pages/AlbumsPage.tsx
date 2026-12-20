@@ -1,7 +1,19 @@
-import { useEffect, useState } from "react";
-import { Folder, Plus, Search, Users } from "lucide-react";
+import { useEffect, useState, type MouseEvent } from "react";
+import {
+  Copy,
+  ExternalLink,
+  Folder,
+  FolderOpen,
+  MoreVertical,
+  Plus,
+  Search,
+  Trash2,
+  Users,
+} from "lucide-react";
 import { bridge } from "../lib/bridge";
 import type { AlbumRecord } from "../lib/types";
+import { ConfirmDialog } from "../components/ConfirmDialog";
+import { ContextMenu, type ContextMenuState } from "../components/ContextMenu";
 
 interface AlbumsPageProps {
   refreshSignal: number;
@@ -12,17 +24,28 @@ interface AlbumsPageProps {
 function AlbumCard({
   album,
   onClick,
+  onContextMenu,
 }: {
   album: AlbumRecord;
   onClick: () => void;
+  onContextMenu: (e: MouseEvent, album: AlbumRecord) => void;
 }) {
   const [loaded, setLoaded] = useState(false);
   const [errored, setErrored] = useState(false);
 
   return (
-    <button
+    <div
+      role="button"
+      tabIndex={0}
       onClick={onClick}
-      className="group flex flex-col overflow-hidden rounded-2xl border border-zinc-800 bg-zinc-950 text-left transition hover:border-zinc-600 cursor-pointer"
+      onKeyDown={(e) => {
+        if (e.key === "Enter" || e.key === " ") {
+          e.preventDefault();
+          onClick();
+        }
+      }}
+      onContextMenu={(e) => onContextMenu(e, album)}
+      className="group relative flex flex-col overflow-hidden rounded-2xl border border-zinc-800 bg-zinc-950 text-left transition hover:border-zinc-600 cursor-pointer"
     >
       <div className="relative aspect-square w-full overflow-hidden bg-zinc-900">
         {album.thumbUrl && !errored ? (
@@ -46,10 +69,21 @@ function AlbumCard({
           </div>
         )}
         {album.isShared && (
-          <span className="absolute right-2 top-2 flex items-center gap-1 rounded-full bg-black/70 px-2 py-0.5 text-[10px] font-medium text-sky-300 backdrop-blur">
+          <span className="absolute left-2 top-2 flex items-center gap-1 rounded-full bg-black/70 px-2 py-0.5 text-[10px] font-medium text-sky-300 backdrop-blur">
             <Users className="h-2.5 w-2.5" /> Shared
           </span>
         )}
+        <button
+          type="button"
+          title="Album options"
+          onClick={(e) => {
+            e.stopPropagation();
+            onContextMenu(e, album);
+          }}
+          className="absolute right-2 top-2 flex h-7 w-7 items-center justify-center rounded-full bg-black/65 text-zinc-200 opacity-0 backdrop-blur transition hover:bg-black/85 group-hover:opacity-100 cursor-pointer"
+        >
+          <MoreVertical className="h-3.5 w-3.5" />
+        </button>
       </div>
       <div className="p-3">
         <div className="truncate text-sm font-medium text-zinc-100">{album.title}</div>
@@ -57,7 +91,7 @@ function AlbumCard({
           {album.itemCount} {album.itemCount === 1 ? "item" : "items"}
         </div>
       </div>
-    </button>
+    </div>
   );
 }
 
@@ -67,6 +101,8 @@ export function AlbumsPage({ refreshSignal, onOpenAlbum, onToast }: AlbumsPagePr
   const [newTitle, setNewTitle] = useState("");
   const [creating, setCreating] = useState(false);
   const [loading, setLoading] = useState(true);
+  const [menu, setMenu] = useState<ContextMenuState | null>(null);
+  const [pendingDelete, setPendingDelete] = useState<AlbumRecord | null>(null);
 
   const load = async () => {
     setLoading(true);
@@ -98,6 +134,54 @@ export function AlbumsPage({ refreshSignal, onOpenAlbum, onToast }: AlbumsPagePr
     }
   };
 
+  const openAlbumMenu = (e: MouseEvent, album: AlbumRecord) => {
+    e.preventDefault();
+    e.stopPropagation();
+    const rect = (e.currentTarget as HTMLElement).getBoundingClientRect();
+    const x = e.clientX || rect.right;
+    const y = e.clientY || rect.bottom;
+    setMenu({
+      x,
+      y,
+      header: album.title,
+      items: [
+        {
+          id: "open",
+          label: "Open Album",
+          icon: <FolderOpen className="h-3.5 w-3.5" />,
+          onSelect: () => onOpenAlbum(album.albumKey),
+        },
+        {
+          id: "copy-name",
+          label: "Copy Album Name",
+          icon: <Copy className="h-3.5 w-3.5" />,
+          onSelect: () => {
+            void navigator.clipboard.writeText(album.title).catch(() => {});
+            onToast?.("Copied album name");
+          },
+        },
+        {
+          id: "open-web",
+          label: "Open in Google Photos",
+          icon: <ExternalLink className="h-3.5 w-3.5" />,
+          onSelect: () => {
+            void bridge.openExternalUrl(
+              `https://photos.google.com/album/${encodeURIComponent(album.albumKey)}`
+            );
+          },
+        },
+        { id: "sep-1", separator: true },
+        {
+          id: "delete",
+          label: "Delete Album",
+          icon: <Trash2 className="h-3.5 w-3.5" />,
+          danger: true,
+          onSelect: () => setPendingDelete(album),
+        },
+      ],
+    });
+  };
+
   const filtered = albums.filter((a) =>
     a.title.toLowerCase().includes(search.trim().toLowerCase())
   );
@@ -107,7 +191,9 @@ export function AlbumsPage({ refreshSignal, onOpenAlbum, onToast }: AlbumsPagePr
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div>
           <h2 className="text-base font-semibold text-zinc-100">Albums</h2>
-          <p className="text-xs text-zinc-500">{albums.length} cached albums</p>
+          <p className="text-xs text-zinc-500">
+            {albums.length} cached albums · Right-click an album for options
+          </p>
         </div>
 
         <div className="flex flex-wrap items-center gap-2">
@@ -159,10 +245,35 @@ export function AlbumsPage({ refreshSignal, onOpenAlbum, onToast }: AlbumsPagePr
               key={alb.albumKey}
               album={alb}
               onClick={() => onOpenAlbum(alb.albumKey)}
+              onContextMenu={openAlbumMenu}
             />
           ))}
         </div>
       )}
+
+      <ContextMenu menu={menu} onClose={() => setMenu(null)} />
+
+      <ConfirmDialog
+        open={pendingDelete !== null}
+        title={`Delete album "${pendingDelete?.title || ""}"?`}
+        description="Only the album is deleted. All photos and videos inside it stay safely in your Google Photos library."
+        confirmLabel="Yes, Delete Album"
+        cancelLabel="No"
+        danger
+        onCancel={() => setPendingDelete(null)}
+        onConfirm={async () => {
+          const alb = pendingDelete;
+          setPendingDelete(null);
+          if (!alb) return;
+          try {
+            await bridge.deleteAlbum(alb.albumKey);
+            onToast?.(`Deleted album "${alb.title}"`);
+            await load();
+          } catch (e) {
+            onToast?.(`Delete album failed: ${String(e)}`);
+          }
+        }}
+      />
     </div>
   );
 }

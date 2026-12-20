@@ -7,6 +7,7 @@ import {
   CheckCircle2,
   ChevronLeft,
   ChevronRight,
+  Copy,
   Download,
   Film,
   Folder,
@@ -32,6 +33,7 @@ import { formatBytes, formatDate, formatDuration } from "../lib/format";
 import type { PhotoRecord, RichMediaDetails } from "../lib/types";
 import { ConfirmDialog } from "./ConfirmDialog";
 import { AddToAlbumModal } from "./AddToAlbumModal";
+import { ContextMenu, type ContextMenuState } from "./ContextMenu";
 
 interface LightboxProps {
   photos: PhotoRecord[];
@@ -68,6 +70,7 @@ export function Lightbox({
   const [playingVideo, setPlayingVideo] = useState(false);
   const [showInfo, setShowInfo] = useState(true);
   const [confirmKind, setConfirmKind] = useState<null | "trash" | "reclaim">(null);
+  const [menu, setMenu] = useState<ContextMenuState | null>(null);
   const [albumModalOpen, setAlbumModalOpen] = useState(false);
   const [downloading, setDownloading] = useState(false);
 
@@ -223,7 +226,7 @@ export function Lightbox({
 
   const handleDownload = async () => {
     if (!isTauri()) {
-      window.open(isVideo ? videoUrl : fullUrl, "_blank", "noopener,noreferrer");
+      window.open(bridge.originalDownloadUrl(photo.mediaKey), "_blank", "noopener,noreferrer");
       return;
     }
     const dest = await bridge.saveFile(filename);
@@ -318,6 +321,92 @@ export function Lightbox({
       <div
         className="relative flex flex-1 min-h-0 items-center justify-center p-4 sm:p-8 overflow-hidden select-none"
         onClick={(e) => e.stopPropagation()}
+        onContextMenu={(e) => {
+          e.preventDefault();
+          e.stopPropagation();
+          const itemsList = [];
+          if (!isVideo) {
+            itemsList.push(
+              {
+                id: "zoom-in",
+                label: "Zoom In",
+                shortcut: "+",
+                icon: <ZoomIn className="h-3.5 w-3.5" />,
+                disabled: zoom >= 5,
+                onSelect: () => changeZoom(zoom + 0.5),
+              },
+              {
+                id: "zoom-out",
+                label: "Zoom Out",
+                shortcut: "-",
+                icon: <ZoomOut className="h-3.5 w-3.5" />,
+                disabled: zoom <= 1,
+                onSelect: () => changeZoom(zoom - 0.5),
+              },
+              {
+                id: "zoom-fit",
+                label: "Reset Zoom (100%)",
+                shortcut: "0",
+                icon: <Maximize2 className="h-3.5 w-3.5" />,
+                disabled: zoom <= 1,
+                onSelect: resetZoom,
+              },
+              { id: "sep-zoom", separator: true }
+            );
+          }
+          itemsList.push(
+            {
+              id: "fav",
+              label: isFav ? "Unfavorite" : "Favorite",
+              shortcut: "F",
+              icon: <Heart className={`h-3.5 w-3.5 ${isFav ? "fill-rose-400 text-rose-400" : ""}`} />,
+              onSelect: () => void toggleFavorite(),
+            },
+            {
+              id: "arch",
+              label: isArch ? "Unarchive" : "Archive",
+              icon: <Archive className="h-3.5 w-3.5" />,
+              onSelect: () => void toggleArchive(),
+            },
+            {
+              id: "album",
+              label: "Add to Album...",
+              icon: <FolderPlus className="h-3.5 w-3.5" />,
+              onSelect: () => setAlbumModalOpen(true),
+            },
+            {
+              id: "dl",
+              label: "Download Original",
+              icon: <Download className="h-3.5 w-3.5" />,
+              onSelect: () => void handleDownload(),
+            },
+            {
+              id: "info",
+              label: showInfo ? "Hide Info Panel" : "Show Info Panel",
+              shortcut: "I",
+              icon: <Info className="h-3.5 w-3.5" />,
+              onSelect: () => setShowInfo((s) => !s),
+            },
+            {
+              id: "copy-name",
+              label: "Copy Filename",
+              icon: <Copy className="h-3.5 w-3.5" />,
+              onSelect: () => {
+                void navigator.clipboard.writeText(filename).catch(() => {});
+                onToast?.("Copied filename");
+              },
+            },
+            { id: "sep-trash", separator: true },
+            {
+              id: "trash",
+              label: "Move to Trash",
+              icon: <Trash2 className="h-3.5 w-3.5" />,
+              danger: true,
+              onSelect: () => setConfirmKind("trash"),
+            }
+          );
+          setMenu({ x: e.clientX, y: e.clientY, header: filename, items: itemsList });
+        }}
         onWheel={onWheelViewport}
         onMouseMove={onMouseMoveViewport}
         onMouseUp={stopDragging}
@@ -767,6 +856,8 @@ export function Lightbox({
           </div>
         </div>
       )}
+
+      <ContextMenu menu={menu} onClose={() => setMenu(null)} />
 
       <AddToAlbumModal
         open={albumModalOpen}
