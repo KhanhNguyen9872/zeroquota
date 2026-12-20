@@ -1,4 +1,5 @@
 use serde_json::json;
+use std::collections::BTreeMap;
 use std::sync::Arc;
 use tauri::{AppHandle, Emitter, Manager, WebviewUrl, WebviewWindowBuilder};
 use zq_core::keyring_store::StoredWebSession;
@@ -6,21 +7,30 @@ use zq_core::rpc::GooglePhotosRpcClient;
 use zq_core::AppState;
 
 const EMBEDDED_SETUP_URL: &str = "https://accounts.google.com/EmbeddedSetup";
-const PHOTOS_HOME_URL: &str = "https://photos.google.com/";
+const SERVICE_LOGIN_PHOTOS_URL: &str =
+    "https://accounts.google.com/ServiceLogin?service=lh2&continue=https%3A%2F%2Fphotos.google.com%2F";
 const PHOTOS_TRASH_URL: &str = "https://photos.google.com/trash";
 
-/// Opens a mini embedded WebView window pointed at Google's mobile EmbeddedSetup flow.
-/// On Windows, polls WebView2 `ICoreWebView2CookieManager` to auto-capture the `HttpOnly`
-/// `oauth_token` cookie AND `photos.google.com` session cookies in a single login.
-pub async fn open_mobile_login_window(app: AppHandle, state: Arc<AppState>) -> Result<(), String> {
+/// Opens a mini embedded WebView window pointed at Google's mobile sign-in flow.
+/// On Windows, reads WebView2 cookies to auto-capture `oauth_token` (persisting the mobile
+/// account immediately), then continues through ServiceLogin into `photos.google.com` to
+/// harvest and verify the web session before closing the window automatically.
+pub async fn open_mobile_login_window(
+    app: AppHandle,
+    state: Arc<AppState>,
+    web_only: bool,
+) -> Result<(), String> {
     if let Some(existing) = app.get_webview_window("google-login") {
         let _ = existing.set_focus();
         return Ok(());
     }
 
-    let url: tauri::Url = EMBEDDED_SETUP_URL
-        .parse()
-        .map_err(|e| format!("invalid url: {e}"))?;
+    let start_url = if web_only {
+        SERVICE_LOGIN_PHOTOS_URL
+    } else {
+        EMBEDDED_SETUP_URL
+    };
+    let url: tauri::Url = start_url.parse().map_err(|e| format!("invalid url: {e}"))?;
     let win = WebviewWindowBuilder::new(&app, "google-login", WebviewUrl::External(url))
         .title("Sign in to Google — ZeroQuota")
         .inner_size(460.0, 680.0)
@@ -31,11 +41,11 @@ pub async fn open_mobile_login_window(app: AppHandle, state: Arc<AppState>) -> R
 
     #[cfg(windows)]
     {
-        spawn_windows_cookie_watcher(app, win, state);
+        spawn_windows_cookie_watcher(app, win, state, web_only);
     }
     #[cfg(not(windows))]
     {
-        let _ = (win, state);
+        let _ = (win, state, web_only);
     }
 
     Ok(())
@@ -59,84 +69,152 @@ pub async fn open_trash_window(app: AppHandle) -> Result<(), String> {
 }
 
 #[cfg(windows)]
-fn spawn_windows_cookie_watcher(app: AppHandle, win: tauri::WebviewWindow, state: Arc<AppState>) {
+fn spawn_windows_cookie_watcher(
+    app: AppHandle,
+    win: tauri::WebviewWindow,
+    state: Arc<AppState>,
+    web_only: bool,
+) {
     tokio::spawn(async move {
-        let mut oauth_token: Option<String> = None;
-        let mut navigated_to_photos = false;
+        let mut oauth_handled = web_only;
+        let mut captured_email = String::new();
 
-        for _ in 0..300 {
+        for _ in 0..450 {
             if app.get_webview_window("google-login").is_none() {
                 break;
             }
-            tokio::time::sleep(std::time::Duration::from_millis(1200)).await;
+            tokio::time::sleep(std::time::Duration::from_millis(1000)).await;
 
-            if oauth_token.is_none() {
+            let settings = state.settings();
+            let proxy = (!settings.proxy_url.trim().is_empty()).then_some(settings.proxy_url.as_str());
+
+            if !oauth_handled {
                 if let Ok(cookies) = get_cookies_for_url(&win, "https://accounts.google.com").await {
-                    if let Some((_, val)) = cookies.iter().find(|(k, v)| k == "oauth_token" && !v.is_empty()) {
-                        oauth_token = Some(val.clone());
+                    if let Some((_, tok)) = cookies
+                        .iter()
+                        .find(|(k, v)| k == "oauth_token" && !v.trim().is_empty())
+                    {
+                        oauth_handled = true;
                         let _ = app.emit(
                             "auth:progress",
-                            json!({ "stage": "oauth_captured", "message": "Captured mobile oauth_token! Harvesting web session..." }),
+                            json!({
+                                "stage": "mobile_connecting",
+                                "message": "Finishing Google sign-in..."
+                            }),
                         );
-                        if !navigated_to_photos {
-                            navigated_to_photos = true;
-                            if let Ok(u) = PHOTOS_HOME_URL.parse() {
-                                let _ = win.navigate(u);
+                        match state.uploader.creds_add_stdin(tok.trim(), proxy).await {
+                            Ok(em) => {
+                                captured_email = em.clone();
+                                if !em.is_empty() {
+                                    let _ = state.db.upsert_account(&em, Some(true), None, true);
+                                    state.emit("auth:progress", json!({ "stage": "mobile_connected", "email": em }));
+                                    let _ = app.emit(
+                                        "auth:progress",
+                                        json!({
+                                            "stage": "mobile_connected",
+                                            "email": em,
+                                            "message": format!("Connected {em} — linking Photos library...")
+                                        }),
+                                    );
+                                }
                             }
-                            tokio::time::sleep(std::time::Duration::from_millis(2500)).await;
-                        }
-                    }
-                }
-            } else {
-                // Capture photos.google.com cookies
-                if let Ok(cookies) = get_cookies_for_url(&win, "https://photos.google.com").await {
-                    let has_sapisid = cookies.iter().any(|(k, _)| k == "SAPISID" || k == "__Secure-1PSID");
-                    if has_sapisid {
-                        let cookie_header = cookies
-                            .iter()
-                            .map(|(k, v)| format!("{k}={v}"))
-                            .collect::<Vec<_>>()
-                            .join("; ");
-                        let tok = oauth_token.clone().unwrap_or_default();
-                        let settings = state.settings();
-                        let proxy = (!settings.proxy_url.trim().is_empty()).then_some(settings.proxy_url.as_str());
-
-                        let mut email = String::new();
-                        let mut has_mobile = None;
-                        let mut has_web = None;
-
-                        if !tok.is_empty() {
-                            if let Ok(em) = state.uploader.creds_add_stdin(&tok, proxy).await {
-                                email = em;
-                                has_mobile = Some(true);
-                            }
-                        }
-
-                        if let Ok(client) = GooglePhotosRpcClient::bootstrap_from_cookies(&cookie_header, proxy).await {
-                            if email.is_empty() {
-                                email = client.wiz.account.clone();
-                            }
-                            if !email.is_empty() {
-                                let _ = state.secrets.save_web_session(
-                                    &email,
-                                    &StoredWebSession {
-                                        cookie_header,
-                                        wiz: client.wiz,
-                                    },
+                            Err(e) => {
+                                let _ = app.emit(
+                                    "auth:progress",
+                                    json!({
+                                        "stage": "mobile_error",
+                                        "message": format!("Sign-in exchange failed: {e}")
+                                    }),
                                 );
-                                has_web = Some(true);
                             }
                         }
-
-                        if !email.is_empty() {
-                            let _ = state.db.upsert_account(&email, has_mobile, has_web, true);
-                            state.emit("auth:complete", json!({ "email": email }));
-                            let _ = app.emit("auth:complete", json!({ "email": email }));
-                            let _ = win.close();
-                            break;
+                        if let Ok(u) = SERVICE_LOGIN_PHOTOS_URL.parse() {
+                            let _ = win.navigate(u);
                         }
+                        tokio::time::sleep(std::time::Duration::from_millis(2000)).await;
+                        continue;
                     }
                 }
+                continue;
+            }
+
+            // Only harvest Photos session once the window is actually on photos.google.com
+            let current_host = win
+                .url()
+                .ok()
+                .and_then(|u| u.host_str().map(|h| h.to_lowercase()))
+                .unwrap_or_default();
+            if current_host != "photos.google.com" {
+                continue;
+            }
+
+            let mut merged: BTreeMap<String, String> = BTreeMap::new();
+            if let Ok(www_cookies) = get_cookies_for_url(&win, "https://www.google.com").await {
+                for (k, v) in www_cookies {
+                    merged.insert(k, v);
+                }
+            }
+            if let Ok(photos_cookies) = get_cookies_for_url(&win, "https://photos.google.com").await {
+                for (k, v) in photos_cookies {
+                    merged.insert(k, v);
+                }
+            }
+
+            let has_session_cookie = merged.contains_key("SAPISID")
+                || merged.contains_key("__Secure-1PSID")
+                || merged.contains_key("__Secure-3PSID");
+            if !has_session_cookie {
+                continue;
+            }
+
+            let cookie_header = merged
+                .iter()
+                .map(|(k, v)| format!("{k}={v}"))
+                .collect::<Vec<_>>()
+                .join("; ");
+
+            if let Ok(client) =
+                GooglePhotosRpcClient::bootstrap_from_cookies(&cookie_header, proxy).await
+            {
+                let wiz_email = client.wiz.account.trim().to_string();
+                if wiz_email.is_empty() && captured_email.is_empty() {
+                    continue;
+                }
+                let final_email = if !captured_email.is_empty() {
+                    captured_email.clone()
+                } else {
+                    wiz_email
+                };
+                let _ = state.secrets.save_web_session(
+                    &final_email,
+                    &StoredWebSession {
+                        cookie_header,
+                        wiz: client.wiz.clone(),
+                    },
+                );
+                let _ = state.db.upsert_account(
+                    &final_email,
+                    if web_only { None } else { Some(true) },
+                    Some(true),
+                    true,
+                );
+                if let Ok(q) = client.get_storage_quota().await {
+                    let _ = state.db.update_account_quota(
+                        &final_email,
+                        q.total_used,
+                        q.total_available,
+                        q.used_by_gphotos,
+                    );
+                }
+                let done_payload = json!({
+                    "email": final_email,
+                    "hasMobileAuth": !web_only,
+                    "hasWebSession": true
+                });
+                state.emit("auth:complete", done_payload.clone());
+                let _ = app.emit("auth:complete", done_payload);
+                let _ = win.close();
+                break;
             }
         }
     });
@@ -148,10 +226,10 @@ async fn get_cookies_for_url(
     target_url: &str,
 ) -> Result<Vec<(String, String)>, String> {
     use tokio::sync::oneshot;
+    use webview2_com::GetCookiesCompletedHandler;
     use webview2_com::Microsoft::Web::WebView2::Win32::{
         ICoreWebView2CookieList, ICoreWebView2_2,
     };
-    use webview2_com::GetCookiesCompletedHandler;
     use windows_core::{Interface, HSTRING};
 
     let (tx, rx) = oneshot::channel::<Result<Vec<(String, String)>, String>>();

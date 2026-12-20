@@ -21,7 +21,6 @@ use tower_http::services::{ServeDir, ServeFile};
 use crate::config::AppSettings;
 use crate::db::{PhotoFilter, SyncFolderRecord};
 use crate::dedup::find_duplicates_in_db;
-use crate::exif;
 use crate::keyring_store::StoredWebSession;
 use crate::reclaimer::{
     self, LiveReclaimCloudClient,
@@ -744,8 +743,7 @@ async fn api_save_settings(
 }
 
 async fn api_tools_status(State(state): State<Arc<AppState>>) -> impl IntoResponse {
-    let et_path = state.exiftool_path();
-    let et_ver = et_path.as_ref().and_then(|p| exif::exiftool_version(p).ok());
+    let (et_path, et_ver) = state.cached_exiftool_version();
     let gotohp_path = crate::uploader::detect_gotohp_binary();
     Json(json!({
         "exiftoolPath": et_path.map(|p| p.to_string_lossy().to_string()),

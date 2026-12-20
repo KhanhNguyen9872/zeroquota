@@ -28,6 +28,7 @@ pub struct AppState {
     pub events_tx: broadcast::Sender<AppEvent>,
     pub reclaim_pause: Arc<AtomicBool>,
     pub web_shutdown: Mutex<Option<tokio::sync::oneshot::Sender<()>>>,
+    exiftool_ver_cache: std::sync::Mutex<Option<(String, Option<String>)>>,
 }
 
 impl AppState {
@@ -57,6 +58,7 @@ impl AppState {
             events_tx,
             reclaim_pause: Arc::new(AtomicBool::new(false)),
             web_shutdown: Mutex::new(None),
+            exiftool_ver_cache: std::sync::Mutex::new(None),
         });
         Ok(state)
     }
@@ -76,6 +78,7 @@ impl AppState {
             events_tx,
             reclaim_pause: Arc::new(AtomicBool::new(false)),
             web_shutdown: Mutex::new(None),
+            exiftool_ver_cache: std::sync::Mutex::new(None),
         })
     }
 
@@ -118,5 +121,25 @@ impl AppState {
             }
         }
         crate::exif::detect_exiftool_path()
+    }
+
+    pub fn cached_exiftool_version(&self) -> (Option<PathBuf>, Option<String>) {
+        let et_path = self.exiftool_path();
+        let Some(ref p) = et_path else {
+            return (None, None);
+        };
+        let key = p.to_string_lossy().to_string();
+        if let Ok(guard) = self.exiftool_ver_cache.lock() {
+            if let Some((cached_key, cached_ver)) = guard.as_ref() {
+                if cached_key == &key {
+                    return (Some(p.clone()), cached_ver.clone());
+                }
+            }
+        }
+        let ver = crate::exif::exiftool_version(p).ok();
+        if let Ok(mut guard) = self.exiftool_ver_cache.lock() {
+            *guard = Some((key, ver.clone()));
+        }
+        (Some(p.clone()), ver)
     }
 }

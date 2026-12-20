@@ -15,7 +15,6 @@ use zq_core::db::{
     SyncFolderRecord, SyncHistoryRecord, TakeoutRunRecord,
 };
 use zq_core::dedup::{find_duplicates_in_db, DuplicateGroup};
-use zq_core::exif;
 use zq_core::keyring_store::StoredWebSession;
 use zq_core::reclaimer::{self, LiveReclaimCloudClient};
 use zq_core::rpc::{client::sync_library_to_db, GooglePhotosRpcClient};
@@ -28,8 +27,13 @@ use zq_core::AppState;
 type CmdResult<T> = Result<T, String>;
 
 #[tauri::command]
-async fn open_mobile_login(app: AppHandle, state: State<'_, Arc<AppState>>) -> CmdResult<()> {
-    auth_webview::open_mobile_login_window(app, state.inner().clone()).await
+async fn open_mobile_login(
+    app: AppHandle,
+    state: State<'_, Arc<AppState>>,
+    web_only: Option<bool>,
+) -> CmdResult<()> {
+    auth_webview::open_mobile_login_window(app, state.inner().clone(), web_only.unwrap_or(false))
+        .await
 }
 
 #[tauri::command]
@@ -482,8 +486,7 @@ async fn save_settings(state: State<'_, Arc<AppState>>, settings: AppSettings) -
 
 #[tauri::command]
 fn tools_status(state: State<'_, Arc<AppState>>) -> CmdResult<serde_json::Value> {
-    let et_path = state.exiftool_path();
-    let et_ver = et_path.as_ref().and_then(|p| exif::exiftool_version(p).ok());
+    let (et_path, et_ver) = state.cached_exiftool_version();
     let gotohp_path = zq_core::uploader::detect_gotohp_binary();
     Ok(json!({
         "exiftoolPath": et_path.map(|p| p.to_string_lossy().to_string()),

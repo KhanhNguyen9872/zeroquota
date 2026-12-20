@@ -66,9 +66,9 @@ export function SyncPage({ refreshSignal }: SyncPageProps) {
               <UploadCloud className="h-6 w-6" />
             </div>
             <div>
-              <h2 className="text-sm font-semibold text-zinc-100">Unlimited Drag & Drop Upload</h2>
+              <h2 className="text-sm font-semibold text-zinc-100">Drag & Drop Upload</h2>
               <p className="text-xs text-zinc-400">
-                Drop files/folders anywhere in ZeroQuota or pick below. Automatically uses Pixel 1 profile (--use-quota=false).
+                Drop photos or videos anywhere to back up unlimited.
               </p>
             </div>
           </div>
@@ -76,21 +76,21 @@ export function SyncPage({ refreshSignal }: SyncPageProps) {
             <input
               value={albumName}
               onChange={(e) => setAlbumName(e.target.value)}
-              placeholder="Optional album name"
-              className="w-44 rounded-lg border border-zinc-700 bg-zinc-900 px-3 py-2 text-xs text-zinc-200 placeholder-zinc-500 outline-none"
+              placeholder="Album (optional)"
+              className="w-40 rounded-lg border border-zinc-700 bg-zinc-900 px-3 py-2 text-xs text-zinc-200 placeholder-zinc-500 outline-none"
             />
             <button
               onClick={handleManualUpload}
               disabled={busy}
               className="rounded-xl bg-emerald-500 px-4 py-2 text-xs font-semibold text-zinc-950 hover:bg-emerald-400 disabled:opacity-50 cursor-pointer"
             >
-              {busy ? "Uploading..." : "Pick & Upload"}
+              {busy ? "Uploading..." : "Choose Files"}
             </button>
           </div>
         </div>
         {uploadResult && (
           <div className="mt-4 rounded-xl border border-zinc-800 bg-zinc-950 p-3 text-xs text-zinc-300">
-            Uploaded <strong>{uploadResult.succeeded}</strong> / {uploadResult.total} · Skipped (dedup):{" "}
+            Uploaded <strong>{uploadResult.succeeded}</strong> / {uploadResult.total} · Skipped:{" "}
             <strong>{uploadResult.skipped}</strong> · Failed: <strong>{uploadResult.failed}</strong>
           </div>
         )}
@@ -98,13 +98,16 @@ export function SyncPage({ refreshSignal }: SyncPageProps) {
 
       <div className="rounded-2xl border border-zinc-800 bg-zinc-950 p-5 space-y-4">
         <div className="flex flex-wrap items-center justify-between gap-3">
-          <h3 className="text-sm font-semibold text-zinc-100">Watched Auto-Sync Folders</h3>
+          <div>
+            <h3 className="text-sm font-semibold text-zinc-100">Watched Folders</h3>
+            <p className="text-xs text-zinc-500">New media in these folders backs up automatically.</p>
+          </div>
           <div className="flex items-center gap-2">
             <input
               value={manualPath}
               onChange={(e) => setManualPath(e.target.value)}
-              placeholder="Folder path (WebUI mode)"
-              className="w-60 rounded-lg border border-zinc-800 bg-zinc-900 px-3 py-1.5 text-xs text-zinc-200 placeholder-zinc-500 outline-none"
+              placeholder="Folder path"
+              className="w-56 rounded-lg border border-zinc-800 bg-zinc-900 px-3 py-1.5 text-xs text-zinc-200 placeholder-zinc-500 outline-none"
             />
             <button
               onClick={handleAddFolder}
@@ -116,9 +119,7 @@ export function SyncPage({ refreshSignal }: SyncPageProps) {
         </div>
 
         {folders.length === 0 ? (
-          <p className="text-xs text-zinc-500">
-            No watch folders configured. Auto-Sync skips active downloads (.part, .mdm.part, .crdownload) and verifies file size stability before hashing.
-          </p>
+          <p className="text-xs text-zinc-500">No folders added yet.</p>
         ) : (
           <div className="space-y-2">
             {folders.map((f) => (
@@ -129,7 +130,7 @@ export function SyncPage({ refreshSignal }: SyncPageProps) {
                 <div>
                   <div className="font-medium text-zinc-100">{f.folderPath}</div>
                   <div className="text-[11px] text-zinc-500">
-                    Account: {f.accountEmail} · Last scan: {f.lastScanAt ? formatDate(f.lastScanAt) : "Never"}
+                    {f.accountEmail} · {f.lastScanAt ? formatDate(f.lastScanAt) : "Not scanned"}
                   </div>
                 </div>
                 <div className="flex items-center gap-2">
@@ -140,7 +141,7 @@ export function SyncPage({ refreshSignal }: SyncPageProps) {
                     }}
                     className="flex items-center gap-1 rounded-lg border border-zinc-700 bg-zinc-900 px-2.5 py-1 text-zinc-200 hover:bg-zinc-800 cursor-pointer"
                   >
-                    <Play className="h-3 w-3" /> Scan Now
+                    <Play className="h-3 w-3" /> Sync
                   </button>
                   <button
                     onClick={async () => {
@@ -148,12 +149,10 @@ export function SyncPage({ refreshSignal }: SyncPageProps) {
                       load();
                     }}
                     className={`rounded-lg px-2.5 py-1 font-medium cursor-pointer ${
-                      f.enabled
-                        ? "bg-emerald-500/20 text-emerald-300"
-                        : "bg-zinc-800 text-zinc-400"
+                      f.enabled ? "bg-emerald-500/20 text-emerald-300" : "bg-zinc-800 text-zinc-400"
                     }`}
                   >
-                    {f.enabled ? "Enabled" : "Paused"}
+                    {f.enabled ? "On" : "Off"}
                   </button>
                   <button
                     onClick={async () => {
@@ -172,9 +171,9 @@ export function SyncPage({ refreshSignal }: SyncPageProps) {
       </div>
 
       <div className="rounded-2xl border border-zinc-800 bg-zinc-950 p-5">
-        <h3 className="mb-3 text-sm font-semibold text-zinc-100">Recent Sync History</h3>
+        <h3 className="mb-3 text-sm font-semibold text-zinc-100">Recent Activity</h3>
         {history.length === 0 ? (
-          <p className="text-xs text-zinc-500">No uploads logged yet.</p>
+          <p className="text-xs text-zinc-500">Nothing uploaded yet.</p>
         ) : (
           <div className="max-h-72 overflow-auto rounded-xl border border-zinc-800">
             <table className="w-full text-left text-xs">

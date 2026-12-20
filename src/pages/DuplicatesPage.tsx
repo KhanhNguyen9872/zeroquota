@@ -27,8 +27,8 @@ export function DuplicatesPage() {
         <div className="flex items-center gap-3">
           <Copy className="h-5 w-5 text-emerald-400" />
           <div>
-            <h2 className="text-base font-semibold text-zinc-100">Duplicate Finder</h2>
-            <p className="text-xs text-zinc-400">Exact SHA-1 duplicates & perceptual 64-bit dHash clusters (Hamming ≤ 5).</p>
+            <h2 className="text-base font-semibold text-zinc-100">Duplicates</h2>
+            <p className="text-xs text-zinc-400">Find exact and visually similar copies in your library.</p>
           </div>
         </div>
         <button
@@ -42,17 +42,16 @@ export function DuplicatesPage() {
 
       {groups.length === 0 ? (
         <div className="rounded-2xl border border-zinc-800 bg-zinc-950 p-10 text-center text-xs text-zinc-500">
-          No duplicate clusters found in cached library hashes.
+          No duplicates found.
         </div>
       ) : (
         <div className="space-y-4">
           {groups.map((g) => (
             <div key={`${g.kind}-${g.signature}`} className="rounded-2xl border border-zinc-800 bg-zinc-950 p-4">
               <div className="mb-3 flex items-center justify-between text-xs">
-                <span className="font-semibold uppercase text-emerald-400">
-                  {g.kind} · {g.items.length} copies
+                <span className="font-semibold text-emerald-400">
+                  {g.kind === "sha1" ? "Exact match" : "Similar"} · {g.items.length} copies
                 </span>
-                <span className="font-mono text-[10px] text-zinc-500">{g.signature}</span>
               </div>
               <div className="grid gap-3 sm:grid-cols-2 md:grid-cols-4">
                 {g.items.map((item) => (

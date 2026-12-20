@@ -5,6 +5,14 @@ use std::process::Stdio;
 use tokio::io::AsyncWriteExt;
 use tokio::process::Command;
 
+fn no_window_tokio(cmd: &mut Command) -> &mut Command {
+    #[cfg(windows)]
+    {
+        cmd.creation_flags(0x0800_0000);
+    }
+    cmd
+}
+
 #[derive(Debug, thiserror::Error)]
 pub enum UploadError {
     #[error("gotohp-cli sidecar binary not found")]
@@ -161,7 +169,7 @@ impl UploadEngine for GotohpSidecarEngine {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
 
-        let mut child = cmd.spawn()?;
+        let mut child = no_window_tokio(&mut cmd).spawn()?;
         if let Some(mut stdin) = child.stdin.take() {
             stdin.write_all(secret.trim().as_bytes()).await?;
             stdin.write_all(b"\n").await?;
@@ -183,12 +191,11 @@ impl UploadEngine for GotohpSidecarEngine {
     }
 
     async fn creds_list(&self) -> Result<Vec<(String, bool)>, UploadError> {
-        let out = Command::new(&self.binary_path)
-            .arg("--config")
+        let mut cmd = Command::new(&self.binary_path);
+        cmd.arg("--config")
             .arg(&self.config_path)
-            .args(["creds", "list"])
-            .output()
-            .await?;
+            .args(["creds", "list"]);
+        let out = no_window_tokio(&mut cmd).output().await?;
         let stdout = String::from_utf8_lossy(&out.stdout);
         let mut res = Vec::new();
         for line in stdout.lines() {
@@ -203,12 +210,11 @@ impl UploadEngine for GotohpSidecarEngine {
     }
 
     async fn creds_set(&self, email: &str) -> Result<(), UploadError> {
-        let out = Command::new(&self.binary_path)
-            .arg("--config")
+        let mut cmd = Command::new(&self.binary_path);
+        cmd.arg("--config")
             .arg(&self.config_path)
-            .args(["creds", "set", email])
-            .output()
-            .await?;
+            .args(["creds", "set", email]);
+        let out = no_window_tokio(&mut cmd).output().await?;
         if !out.status.success() {
             return Err(UploadError::Command(
                 String::from_utf8_lossy(&out.stderr).trim().to_string(),
@@ -218,12 +224,11 @@ impl UploadEngine for GotohpSidecarEngine {
     }
 
     async fn creds_remove(&self, email: &str) -> Result<(), UploadError> {
-        let out = Command::new(&self.binary_path)
-            .arg("--config")
+        let mut cmd = Command::new(&self.binary_path);
+        cmd.arg("--config")
             .arg(&self.config_path)
-            .args(["creds", "remove", email])
-            .output()
-            .await?;
+            .args(["creds", "remove", email]);
+        let out = no_window_tokio(&mut cmd).output().await?;
         if !out.status.success() {
             return Err(UploadError::Command(
                 String::from_utf8_lossy(&out.stderr).trim().to_string(),
@@ -267,7 +272,7 @@ impl UploadEngine for GotohpSidecarEngine {
         cmd.args(["--no-tui", "--log-level", "info"]);
         cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
 
-        let out = cmd.output().await?;
+        let out = no_window_tokio(&mut cmd).output().await?;
         let stdout = String::from_utf8_lossy(&out.stdout);
         let stderr = String::from_utf8_lossy(&out.stderr);
 

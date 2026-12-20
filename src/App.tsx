@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useState } from "react";
 import { UploadCloud } from "lucide-react";
-import { bridge } from "./lib/bridge";
+import { bridge, isTauri } from "./lib/bridge";
 import type {
   AccountRecord,
   AppSettings,
@@ -33,20 +33,25 @@ export function App() {
   const [syncing, setSyncing] = useState(false);
   const [refreshSignal, setRefreshSignal] = useState(0);
   const [dragging, setDragging] = useState(false);
+  const [takeoutPrefill, setTakeoutPrefill] = useState("");
+  const [toast, setToast] = useState("");
+
+  const showToast = useCallback((msg: string) => {
+    setToast(msg);
+    setTimeout(() => setToast(""), 3500);
+  }, []);
 
   const refreshAll = useCallback(async () => {
     try {
-      const [accs, q, s, t, pq] = await Promise.all([
+      const [accs, q, s, pq] = await Promise.all([
         bridge.listAccounts(),
         bridge.getQuota(),
         bridge.getSettings(),
-        bridge.toolsStatus(),
         bridge.queryPhotos({ mode: "space_consuming", limit: 1 }),
       ]);
       setAccounts(accs);
       setQuota(q);
       setSettings(s);
-      setTools(t);
       setSpaceCount(pq.totalSpaceConsuming);
       setSpaceBytes(pq.bytesSpaceConsuming);
     } catch {
@@ -56,19 +61,57 @@ export function App() {
 
   useEffect(() => {
     refreshAll();
-    let cleanup: (() => void) | undefined;
+    bridge.toolsStatus().then(setTools).catch(() => {});
+
+    let cleanupEvents: (() => void) | undefined;
     bridge
       .subscribeEvents(() => {
         setRefreshSignal((n) => n + 1);
         refreshAll();
       })
       .then((fn) => {
-        cleanup = fn;
+        cleanupEvents = fn;
       });
+
+    let cleanupDrop: (() => void) | undefined;
+    if (isTauri()) {
+      import("@tauri-apps/api/webview").then(({ getCurrentWebview }) => {
+        getCurrentWebview()
+          .onDragDropEvent(async (event) => {
+            if (event.payload.type === "enter" || event.payload.type === "over") {
+              setDragging(true);
+            } else if (event.payload.type === "leave") {
+              setDragging(false);
+            } else if (event.payload.type === "drop") {
+              setDragging(false);
+              const paths = event.payload.paths || [];
+              if (paths.length === 0) return;
+              if (paths.length === 1 && paths[0].toLowerCase().endsWith(".zip")) {
+                setTakeoutPrefill(paths[0]);
+                setPage("takeout");
+                return;
+              }
+              showToast(`Uploading ${paths.length} item(s)...`);
+              try {
+                const res = await bridge.uploadPaths(paths, undefined, true);
+                showToast(`Uploaded ${res.succeeded}/${res.total} (skipped ${res.skipped})`);
+                setRefreshSignal((n) => n + 1);
+              } catch (e) {
+                showToast(`Upload failed: ${String(e)}`);
+              }
+            }
+          })
+          .then((unlisten) => {
+            cleanupDrop = unlisten;
+          });
+      });
+    }
+
     return () => {
-      if (cleanup) cleanup();
+      if (cleanupEvents) cleanupEvents();
+      if (cleanupDrop) cleanupDrop();
     };
-  }, [refreshAll]);
+  }, [refreshAll, showToast]);
 
   const activeAccount = accounts.find((a) => a.isActive) || null;
 
@@ -89,7 +132,9 @@ export function App() {
       setPage("sync");
       return;
     }
-    await bridge.uploadPaths(files, undefined, true);
+    showToast(`Uploading ${files.length} file(s)...`);
+    const res = await bridge.uploadPaths(files, undefined, true);
+    showToast(`Uploaded ${res.succeeded}/${res.total}`);
     setRefreshSignal((n) => n + 1);
   };
 
@@ -97,16 +142,20 @@ export function App() {
     <div
       className="relative flex h-screen w-screen overflow-hidden bg-zinc-950 text-zinc-100"
       onDragOver={(e) => {
-        e.preventDefault();
-        setDragging(true);
+        if (!isTauri()) {
+          e.preventDefault();
+          setDragging(true);
+        }
       }}
       onDragLeave={(e) => {
-        if (e.currentTarget === e.target) setDragging(false);
+        if (!isTauri() && e.currentTarget === e.target) setDragging(false);
       }}
       onDrop={(e) => {
-        e.preventDefault();
-        setDragging(false);
-        setPage("sync");
+        if (!isTauri()) {
+          e.preventDefault();
+          setDragging(false);
+          setPage("sync");
+        }
       }}
     >
       <Sidebar
@@ -140,13 +189,19 @@ export function App() {
             />
           )}
           {page === "sync" && <SyncPage refreshSignal={refreshSignal} />}
-          {page === "takeout" && <TakeoutPage />}
+          {page === "takeout" && <TakeoutPage initialPath={takeoutPrefill} />}
           {page === "duplicates" && <DuplicatesPage />}
           {page === "accounts" && (
             <AccountsPage accounts={accounts} onChanged={refreshAll} />
           )}
           {page === "settings" && (
-            <SettingsPage settings={settings} onSaved={setSettings} />
+            <SettingsPage
+              settings={settings}
+              onSaved={(s) => {
+                setSettings(s);
+                bridge.toolsStatus().then(setTools).catch(() => {});
+              }}
+            />
           )}
         </main>
       </div>
@@ -156,9 +211,15 @@ export function App() {
           <div className="flex flex-col items-center gap-3 rounded-3xl border-2 border-dashed border-emerald-400 bg-emerald-500/10 px-16 py-12">
             <UploadCloud className="h-12 w-12 text-emerald-400" />
             <div className="text-lg font-semibold text-emerald-200">
-              Drop files or Takeout ZIP to upload Unlimited
+              Drop files or ZIP to upload
             </div>
           </div>
+        </div>
+      )}
+
+      {toast && (
+        <div className="fixed bottom-5 right-5 z-50 rounded-xl border border-emerald-500/40 bg-zinc-900 px-4 py-2.5 text-xs font-medium text-emerald-200 shadow-2xl">
+          {toast}
         </div>
       )}
     </div>

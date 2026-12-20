@@ -56,9 +56,9 @@ async function apiFetch<T>(path: string, init?: RequestInit): Promise<T> {
 }
 
 export const bridge = {
-  openMobileLogin: async (): Promise<void> => {
-    if (isTauri()) return tauriInvoke("open_mobile_login");
-    throw new Error("Mini-window mobile login is available in the Desktop app. Use manual oauth_token / cookies in WebUI mode.");
+  openMobileLogin: async (webOnly = false): Promise<void> => {
+    if (isTauri()) return tauriInvoke("open_mobile_login", { webOnly });
+    throw new Error("Mini-window sign-in is only available in the Desktop app.");
   },
 
   openTrashWindow: async (): Promise<void> => {

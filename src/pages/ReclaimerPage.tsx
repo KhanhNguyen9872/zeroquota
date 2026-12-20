@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import { CheckCircle2, ExternalLink, Pause, Play, Sparkles, ShieldCheck } from "lucide-react";
+import { CheckCircle2, ExternalLink, Pause, Play, Sparkles } from "lucide-react";
 import { bridge } from "../lib/bridge";
 import { formatBytes, formatDate } from "../lib/format";
 import type { ReclaimItemRecord, ReclaimJobRecord } from "../lib/types";
@@ -74,16 +74,16 @@ export function ReclaimerPage({
     <div className="h-full overflow-auto p-6 space-y-6">
       <div className="flex flex-wrap items-center justify-between gap-4 rounded-2xl border border-zinc-800 bg-zinc-900/60 p-5">
         <div>
-          <h2 className="text-lg font-semibold text-zinc-100">Quota → Unlimited Reclaimer</h2>
-          <p className="mt-1 text-xs text-zinc-400">
-            Safe state machine: Snapshot Albums → Download Original → Verify Magic Header & SHA-1 → Fix EXIF (+07:00) → Trash → Reupload Unlimited → Restore Albums.
+          <h2 className="text-lg font-semibold text-zinc-100">Quota Reclaimer</h2>
+          <p className="mt-0.5 text-xs text-zinc-400">
+            Move storage-counting items to unlimited while keeping dates and albums.
           </p>
         </div>
 
         <div className="flex items-center gap-4">
           <div className="text-right">
             <div className="text-xl font-bold text-amber-300">{formatBytes(spaceConsumingBytes)}</div>
-            <div className="text-[11px] text-zinc-400">{spaceConsumingCount} space-consuming items</div>
+            <div className="text-[11px] text-zinc-400">{spaceConsumingCount} items</div>
           </div>
           <button
             onClick={start}
@@ -91,16 +91,9 @@ export function ReclaimerPage({
             className="flex items-center gap-2 rounded-xl bg-emerald-500 px-4 py-2.5 text-sm font-semibold text-zinc-950 hover:bg-emerald-400 disabled:opacity-50 cursor-pointer"
           >
             <Sparkles className="h-4 w-4" />
-            Start Reclaim
+            Start
           </button>
         </div>
-      </div>
-
-      <div className="flex items-center gap-2 rounded-xl border border-emerald-500/20 bg-emerald-500/5 px-4 py-2.5 text-xs text-emerald-300">
-        <ShieldCheck className="h-4 w-4 shrink-0" />
-        <span>
-          Hard Safety Gate active: cloud originals are <strong>never</strong> moved to Trash until the local download passes integrity validation and SHA-1 hashing.
-        </span>
       </div>
 
       {error && (
@@ -112,7 +105,7 @@ export function ReclaimerPage({
       <div className="grid gap-5 lg:grid-cols-3">
         <div className="rounded-2xl border border-zinc-800 bg-zinc-950 p-4 space-y-2">
           <h3 className="mb-2 text-xs font-semibold uppercase tracking-wider text-zinc-500">
-            Reclaim Jobs
+            Jobs
           </h3>
           {jobs.length === 0 ? (
             <p className="text-xs text-zinc-500">No jobs yet.</p>
@@ -134,7 +127,7 @@ export function ReclaimerPage({
                   </span>
                 </div>
                 <div className="mt-1 flex items-center justify-between text-[11px] text-zinc-400">
-                  <span>{formatBytes(j.bytesReclaimed)} reclaimed</span>
+                  <span>{formatBytes(j.bytesReclaimed)} freed</span>
                   <span>{formatDate(j.createdAt)}</span>
                 </div>
               </button>
@@ -144,14 +137,14 @@ export function ReclaimerPage({
 
         <div className="lg:col-span-2 rounded-2xl border border-zinc-800 bg-zinc-950 p-4 space-y-4">
           {!activeJob ? (
-            <p className="text-xs text-zinc-500">Select or start a reclaim job to inspect pipeline state.</p>
+            <p className="text-xs text-zinc-500">Select a job to view progress.</p>
           ) : (
             <>
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <div>
-                  <div className="text-sm font-semibold text-zinc-100">Job Status: {activeJob.status}</div>
+                  <div className="text-sm font-semibold text-zinc-100">{activeJob.status}</div>
                   <div className="text-xs text-zinc-400">
-                    Completed {activeJob.completedItems} · Failed {activeJob.failedItems} · Total {activeJob.totalItems}
+                    {activeJob.completedItems} done · {activeJob.failedItems} failed · {activeJob.totalItems} total
                   </div>
                 </div>
                 <div className="flex items-center gap-2">
@@ -177,14 +170,14 @@ export function ReclaimerPage({
                         onClick={() => bridge.openTrashWindow()}
                         className="flex items-center gap-1.5 rounded-lg border border-amber-500/40 bg-amber-500/15 px-3 py-1.5 text-xs font-medium text-amber-200 hover:bg-amber-500/25 cursor-pointer"
                       >
-                        <ExternalLink className="h-3.5 w-3.5" /> Open Trash
+                        <ExternalLink className="h-3.5 w-3.5" /> Empty Trash
                       </button>
                       <button
                         onClick={() => finalize(activeJob.id, false)}
                         disabled={busy}
                         className="flex items-center gap-1.5 rounded-lg bg-emerald-500 px-3 py-1.5 text-xs font-semibold text-zinc-950 hover:bg-emerald-400 cursor-pointer"
                       >
-                        <CheckCircle2 className="h-3.5 w-3.5" /> Verify Empty & Reupload
+                        <CheckCircle2 className="h-3.5 w-3.5" /> Continue
                       </button>
                     </>
                   )}
@@ -197,18 +190,16 @@ export function ReclaimerPage({
                     <tr>
                       <th className="px-3 py-2">File</th>
                       <th className="px-3 py-2">Size</th>
-                      <th className="px-3 py-2">Albums</th>
-                      <th className="px-3 py-2">State</th>
+                      <th className="px-3 py-2">Status</th>
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-zinc-800/80">
                     {items.map((it) => (
                       <tr key={it.id} className="hover:bg-zinc-900/40">
-                        <td className="px-3 py-2 text-zinc-200 truncate max-w-[220px]">
+                        <td className="px-3 py-2 text-zinc-200 truncate max-w-[260px]">
                           {it.filename || it.mediaKey}
                         </td>
                         <td className="px-3 py-2 text-zinc-400">{formatBytes(it.sizeBytes)}</td>
-                        <td className="px-3 py-2 text-zinc-400">{it.albumKeys.length}</td>
                         <td className="px-3 py-2">
                           <span className="rounded-md bg-zinc-800 px-2 py-0.5 text-[10px] font-medium text-zinc-200">
                             {it.state}

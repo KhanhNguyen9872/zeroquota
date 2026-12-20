@@ -49,14 +49,17 @@ pub struct ExifWriteReport {
     pub errors: Vec<String>,
 }
 
-pub fn detect_exiftool_path() -> Option<PathBuf> {
-    for name in ["exiftool", "exiftool.exe", "ExifTool.exe"] {
-        if let Ok(out) = Command::new(name).arg("-ver").output() {
-            if out.status.success() {
-                return Some(PathBuf::from(name));
-            }
-        }
+fn no_window(cmd: &mut Command) -> &mut Command {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000);
     }
+    cmd
+}
+
+pub fn detect_exiftool_path() -> Option<PathBuf> {
+    // Check well-known file paths FIRST (zero process spawn on Windows)
     let mut candidates = Vec::new();
     if let Some(local) = std::env::var_os("LOCALAPPDATA") {
         candidates.push(PathBuf::from(local).join("Programs").join("ExifTool").join("ExifTool.exe"));
@@ -65,11 +68,26 @@ pub fn detect_exiftool_path() -> Option<PathBuf> {
     candidates.push(PathBuf::from(r"C:\Program Files (x86)\ExifTool\ExifTool.exe"));
     candidates.push(PathBuf::from("/usr/bin/exiftool"));
     candidates.push(PathBuf::from("/opt/homebrew/bin/exiftool"));
-    candidates.into_iter().find(|p| p.is_file())
+    if let Some(found) = candidates.into_iter().find(|p| p.is_file()) {
+        return Some(found);
+    }
+
+    for name in ["exiftool", "exiftool.exe", "ExifTool.exe"] {
+        let mut cmd = Command::new(name);
+        cmd.arg("-ver");
+        if let Ok(out) = no_window(&mut cmd).output() {
+            if out.status.success() {
+                return Some(PathBuf::from(name));
+            }
+        }
+    }
+    None
 }
 
 pub fn exiftool_version(exiftool: &Path) -> Result<String, ExifError> {
-    let out = Command::new(exiftool).arg("-ver").output()?;
+    let mut cmd = Command::new(exiftool);
+    cmd.arg("-ver");
+    let out = no_window(&mut cmd).output()?;
     if !out.status.success() {
         return Err(ExifError::Exec(String::from_utf8_lossy(&out.stderr).trim().to_string()));
     }
@@ -225,22 +243,22 @@ pub fn scan_metadata_batch(exiftool: &Path, paths: &[PathBuf]) -> Result<HashMap
         }
     }
 
-    let output = Command::new(exiftool)
-        .args([
-            "-json",
-            "-q",
-            "-q",
-            "-charset",
-            "filename=utf8",
-            "-DateTimeOriginal",
-            "-CreateDate",
-            "-MediaCreateDate",
-            "-TrackCreateDate",
-            "-FileType",
-            "-@",
-        ])
-        .arg(&tmp)
-        .output();
+    let mut cmd = Command::new(exiftool);
+    cmd.args([
+        "-json",
+        "-q",
+        "-q",
+        "-charset",
+        "filename=utf8",
+        "-DateTimeOriginal",
+        "-CreateDate",
+        "-MediaCreateDate",
+        "-TrackCreateDate",
+        "-FileType",
+        "-@",
+    ])
+    .arg(&tmp);
+    let output = no_window(&mut cmd).output();
     let _ = std::fs::remove_file(&tmp);
 
     let out = output?;
@@ -361,10 +379,10 @@ pub fn write_dates_batch(exiftool: &Path, items: &[ExifWriteItem]) -> Result<Exi
         });
     }
 
-    let output = Command::new(exiftool)
-        .args(["-charset", "filename=utf8", "-stay_open", "True", "-@"])
-        .arg(&argfile)
-        .output();
+    let mut cmd = Command::new(exiftool);
+    cmd.args(["-charset", "filename=utf8", "-stay_open", "True", "-@"])
+        .arg(&argfile);
+    let output = no_window(&mut cmd).output();
     let _ = std::fs::remove_file(&argfile);
 
     // Always restore temporarily renamed filenames
