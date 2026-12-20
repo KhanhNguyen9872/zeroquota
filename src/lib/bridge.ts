@@ -1,0 +1,274 @@
+import type {
+  AccountRecord,
+  AlbumRecord,
+  AppSettings,
+  DuplicateGroup,
+  PhotoFilter,
+  PhotoQueryResult,
+  ReclaimItemRecord,
+  ReclaimJobRecord,
+  StorageQuota,
+  SyncFolderRecord,
+  SyncHistoryRecord,
+  TakeoutReport,
+  TakeoutRunRecord,
+  ToolsStatus,
+  UploadSummary,
+} from "./types";
+
+declare global {
+  interface Window {
+    __TAURI_INTERNALS__?: unknown;
+  }
+}
+
+export const isTauri = (): boolean =>
+  typeof window !== "undefined" && Boolean(window.__TAURI_INTERNALS__);
+
+async function tauriInvoke<T>(cmd: string, args?: Record<string, unknown>): Promise<T> {
+  const { invoke } = await import("@tauri-apps/api/core");
+  return invoke<T>(cmd, args);
+}
+
+function getWebToken(): string {
+  try {
+    return localStorage.getItem("zq_web_token") || "";
+  } catch {
+    return "";
+  }
+}
+
+async function apiFetch<T>(path: string, init?: RequestInit): Promise<T> {
+  const token = getWebToken();
+  const headers: Record<string, string> = {
+    "Content-Type": "application/json",
+    ...(init?.headers as Record<string, string> | undefined),
+  };
+  if (token) {
+    headers.Authorization = `Bearer ${token}`;
+  }
+  const res = await fetch(path, { ...init, headers });
+  if (!res.ok) {
+    const err = await res.json().catch(() => ({ error: res.statusText }));
+    throw new Error(err.error || `HTTP ${res.status}`);
+  }
+  return res.json() as Promise<T>;
+}
+
+export const bridge = {
+  openMobileLogin: async (): Promise<void> => {
+    if (isTauri()) return tauriInvoke("open_mobile_login");
+    throw new Error("Mini-window mobile login is available in the Desktop app. Use manual oauth_token / cookies in WebUI mode.");
+  },
+
+  openTrashWindow: async (): Promise<void> => {
+    if (isTauri()) return tauriInvoke("open_trash_window");
+    window.open("https://photos.google.com/trash", "_blank", "noopener,noreferrer");
+  },
+
+  pickFolder: async (): Promise<string | null> => {
+    if (!isTauri()) return null;
+    const { open } = await import("@tauri-apps/plugin-dialog");
+    const res = await open({ directory: true, multiple: false });
+    return typeof res === "string" ? res : null;
+  },
+
+  pickFiles: async (multiple = true, filters?: Array<{ name: string; extensions: string[] }>): Promise<string[]> => {
+    if (!isTauri()) return [];
+    const { open } = await import("@tauri-apps/plugin-dialog");
+    const res = await open({ directory: false, multiple, filters });
+    if (Array.isArray(res)) return res;
+    if (typeof res === "string") return [res];
+    return [];
+  },
+
+  listAccounts: (): Promise<AccountRecord[]> =>
+    isTauri() ? tauriInvoke("list_accounts") : apiFetch("/api/accounts"),
+
+  addAccountManual: (oauthToken?: string, webCookies?: string): Promise<{ email: string }> =>
+    isTauri()
+      ? tauriInvoke("add_account_manual", { oauthToken, webCookies })
+      : apiFetch("/api/accounts", {
+          method: "POST",
+          body: JSON.stringify({ oauthToken, webCookies }),
+        }),
+
+  setActiveAccount: (email: string): Promise<void> =>
+    isTauri()
+      ? tauriInvoke("set_active_account", { email })
+      : apiFetch("/api/accounts/active", { method: "POST", body: JSON.stringify({ email }) }),
+
+  removeAccount: (email: string): Promise<void> =>
+    isTauri()
+      ? tauriInvoke("remove_account", { email })
+      : apiFetch(`/api/accounts/remove?email=${encodeURIComponent(email)}`, { method: "DELETE" }),
+
+  getQuota: (): Promise<StorageQuota> =>
+    isTauri() ? tauriInvoke("get_quota") : apiFetch("/api/quota"),
+
+  queryPhotos: (filter: PhotoFilter): Promise<PhotoQueryResult> => {
+    if (isTauri()) return tauriInvoke("query_photos", { filter });
+    const qs = new URLSearchParams();
+    Object.entries(filter).forEach(([k, v]) => {
+      if (v !== undefined && v !== null && v !== "") qs.set(k, String(v));
+    });
+    return apiFetch(`/api/photos?${qs.toString()}`);
+  },
+
+  syncLibrary: (): Promise<{ items: number; albums: number; quota: StorageQuota }> =>
+    isTauri()
+      ? tauriInvoke("sync_library")
+      : apiFetch("/api/photos/sync", { method: "POST" }),
+
+  trashPhotos: (dedupKeys: string[], mediaKeys: string[]): Promise<unknown> =>
+    isTauri()
+      ? tauriInvoke("trash_photos", { dedupKeys, mediaKeys })
+      : apiFetch("/api/photos/trash", {
+          method: "POST",
+          body: JSON.stringify({ dedupKeys, mediaKeys }),
+        }),
+
+  setPhotoTimestamp: (dedupKey: string, timestampSec: number, timezoneSec: number): Promise<void> =>
+    isTauri()
+      ? tauriInvoke("set_photo_timestamp", { dedupKey, timestampSec, timezoneSec })
+      : apiFetch("/api/photos/timestamp", {
+          method: "POST",
+          body: JSON.stringify({ dedupKey, timestampSec, timezoneSec }),
+        }),
+
+  addToAlbum: (mediaKeys: string[], albumKey?: string, albumName?: string): Promise<unknown> =>
+    isTauri()
+      ? tauriInvoke("add_to_album", { mediaKeys, albumKey, albumName })
+      : apiFetch("/api/photos/album", {
+          method: "POST",
+          body: JSON.stringify({ mediaKeys, albumKey, albumName }),
+        }),
+
+  listAlbums: (): Promise<AlbumRecord[]> =>
+    isTauri() ? tauriInvoke("list_albums") : apiFetch("/api/albums"),
+
+  uploadPaths: (paths: string[], album?: string, dateFromFilename = true): Promise<UploadSummary> =>
+    isTauri()
+      ? tauriInvoke("upload_paths", { paths, album, dateFromFilename })
+      : apiFetch("/api/upload", {
+          method: "POST",
+          body: JSON.stringify({ paths, album, dateFromFilename }),
+        }),
+
+  listReclaimJobs: (): Promise<ReclaimJobRecord[]> =>
+    isTauri() ? tauriInvoke("list_reclaim_jobs") : apiFetch("/api/reclaimer/jobs"),
+
+  listReclaimItems: (jobId: string): Promise<ReclaimItemRecord[]> =>
+    isTauri()
+      ? tauriInvoke("list_reclaim_items", { jobId })
+      : apiFetch(`/api/reclaimer/items?jobId=${encodeURIComponent(jobId)}`),
+
+  startReclaim: (mediaKeys?: string[]): Promise<ReclaimJobRecord> =>
+    isTauri()
+      ? tauriInvoke("start_reclaim", { mediaKeys })
+      : apiFetch("/api/reclaimer/start", {
+          method: "POST",
+          body: JSON.stringify({ mediaKeys }),
+        }),
+
+  pauseReclaim: (): Promise<void> =>
+    isTauri()
+      ? tauriInvoke("pause_reclaim")
+      : apiFetch("/api/reclaimer/pause", { method: "POST" }),
+
+  resumeReclaim: (jobId: string): Promise<void> =>
+    isTauri()
+      ? tauriInvoke("resume_reclaim", { jobId })
+      : apiFetch("/api/reclaimer/resume", { method: "POST", body: JSON.stringify({ jobId }) }),
+
+  finalizeReclaim: (jobId: string, skipTrashCheck = false): Promise<ReclaimJobRecord> =>
+    isTauri()
+      ? tauriInvoke("finalize_reclaim", { jobId, skipTrashCheck })
+      : apiFetch("/api/reclaimer/finalize", {
+          method: "POST",
+          body: JSON.stringify({ jobId, skipTrashCheck }),
+        }),
+
+  listSyncFolders: (): Promise<SyncFolderRecord[]> =>
+    isTauri() ? tauriInvoke("list_sync_folders") : apiFetch("/api/sync/folders"),
+
+  addSyncFolder: (record: SyncFolderRecord): Promise<SyncFolderRecord> =>
+    isTauri()
+      ? tauriInvoke("add_sync_folder", { record })
+      : apiFetch("/api/sync/folders", { method: "POST", body: JSON.stringify(record) }),
+
+  toggleSyncFolder: (id: string, enabled: boolean): Promise<void> =>
+    isTauri()
+      ? tauriInvoke("toggle_sync_folder", { id, enabled })
+      : apiFetch("/api/sync/folders/toggle", {
+          method: "POST",
+          body: JSON.stringify({ id, enabled }),
+        }),
+
+  removeSyncFolder: (id: string): Promise<void> =>
+    isTauri()
+      ? tauriInvoke("remove_sync_folder", { id })
+      : apiFetch(`/api/sync/folders/remove?id=${encodeURIComponent(id)}`, { method: "DELETE" }),
+
+  scanSyncFolder: (id: string): Promise<{ uploaded: number; skipped: number; failed: number }> =>
+    isTauri()
+      ? tauriInvoke("scan_sync_folder", { id })
+      : apiFetch("/api/sync/scan", { method: "POST", body: JSON.stringify({ id }) }),
+
+  listSyncHistory: (): Promise<SyncHistoryRecord[]> =>
+    isTauri() ? tauriInvoke("list_sync_history") : apiFetch("/api/sync/history"),
+
+  listTakeoutRuns: (): Promise<TakeoutRunRecord[]> =>
+    isTauri() ? tauriInvoke("list_takeout_runs") : apiFetch("/api/takeout/runs"),
+
+  importTakeout: (sourcePath: string, dryRun = false): Promise<TakeoutReport> =>
+    isTauri()
+      ? tauriInvoke("import_takeout", { sourcePath, dryRun })
+      : apiFetch("/api/takeout/import", {
+          method: "POST",
+          body: JSON.stringify({ sourcePath, dryRun }),
+        }),
+
+  findDuplicates: (): Promise<DuplicateGroup[]> =>
+    isTauri() ? tauriInvoke("find_duplicates") : apiFetch("/api/duplicates"),
+
+  getSettings: (): Promise<AppSettings> =>
+    isTauri() ? tauriInvoke("get_settings") : apiFetch("/api/settings"),
+
+  saveSettings: (settings: AppSettings): Promise<AppSettings> =>
+    isTauri()
+      ? tauriInvoke("save_settings", { settings })
+      : apiFetch("/api/settings", { method: "POST", body: JSON.stringify(settings) }),
+
+  toolsStatus: (): Promise<ToolsStatus> =>
+    isTauri() ? tauriInvoke("tools_status") : apiFetch("/api/tools/status"),
+
+  subscribeEvents: async (onEvent: (kind: string, payload: unknown) => void): Promise<() => void> => {
+    if (isTauri()) {
+      const { listen } = await import("@tauri-apps/api/event");
+      const unsubs = await Promise.all([
+        listen("auth:complete", (e) => onEvent("auth:complete", e.payload)),
+        listen("auth:progress", (e) => onEvent("auth:progress", e.payload)),
+        listen("library:synced", (e) => onEvent("library:synced", e.payload)),
+        listen("upload:done", (e) => onEvent("upload:done", e.payload)),
+        listen("reclaim:updated", (e) => onEvent("reclaim:updated", e.payload)),
+        listen("takeout:done", (e) => onEvent("takeout:done", e.payload)),
+      ]);
+      return () => unsubs.forEach((u) => u());
+    }
+    const proto = window.location.protocol === "https:" ? "wss" : "ws";
+    const token = getWebToken();
+    const ws = new WebSocket(
+      `${proto}://${window.location.host}/api/ws${token ? `?token=${encodeURIComponent(token)}` : ""}`
+    );
+    ws.onmessage = (ev) => {
+      try {
+        const msg = JSON.parse(ev.data) as { kind: string; payload: unknown };
+        onEvent(msg.kind, msg.payload);
+      } catch {
+        // ignore malformed frames
+      }
+    };
+    return () => ws.close();
+  },
+};

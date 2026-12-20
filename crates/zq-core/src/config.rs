@@ -1,0 +1,117 @@
+use serde::{Deserialize, Serialize};
+use std::path::{Path, PathBuf};
+
+#[derive(Debug, Clone)]
+pub struct AppPaths {
+    pub data_dir: PathBuf,
+    pub db_path: PathBuf,
+    pub gotohp_config_path: PathBuf,
+    pub reclaim_staging_dir: PathBuf,
+    pub takeout_staging_dir: PathBuf,
+    pub logs_dir: PathBuf,
+    pub fallback_secrets_path: PathBuf,
+}
+
+impl AppPaths {
+    pub fn default_os() -> Self {
+        let base = if cfg!(windows) {
+            std::env::var_os("APPDATA")
+                .map(PathBuf::from)
+                .unwrap_or_else(|| PathBuf::from("."))
+                .join("ZeroQuota")
+        } else if cfg!(target_os = "macos") {
+            std::env::var_os("HOME")
+                .map(PathBuf::from)
+                .unwrap_or_else(|| PathBuf::from("."))
+                .join("Library")
+                .join("Application Support")
+                .join("ZeroQuota")
+        } else {
+            std::env::var_os("XDG_CONFIG_HOME")
+                .map(PathBuf::from)
+                .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config")))
+                .unwrap_or_else(|| PathBuf::from("."))
+                .join("zeroquota")
+        };
+        Self::from_base_dir(base)
+    }
+
+    pub fn from_base_dir(data_dir: impl AsRef<Path>) -> Self {
+        let data_dir = data_dir.as_ref().to_path_buf();
+        Self {
+            db_path: data_dir.join("zeroquota.db"),
+            gotohp_config_path: data_dir.join("gotohp.config"),
+            reclaim_staging_dir: data_dir.join("reclaim_staging"),
+            takeout_staging_dir: data_dir.join("takeout_staging"),
+            logs_dir: data_dir.join("logs"),
+            fallback_secrets_path: data_dir.join("secrets.fallback.json"),
+            data_dir,
+        }
+    }
+
+    pub fn ensure_dirs(&self) -> std::io::Result<()> {
+        std::fs::create_dir_all(&self.data_dir)?;
+        std::fs::create_dir_all(&self.reclaim_staging_dir)?;
+        std::fs::create_dir_all(&self.takeout_staging_dir)?;
+        std::fs::create_dir_all(&self.logs_dir)?;
+        Ok(())
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AppSettings {
+    pub upload_threads: u32,
+    pub proxy_url: String,
+    pub exiftool_path: String,
+    pub use_quota: bool,
+    pub storage_saver: bool,
+    pub default_timezone_offset_hours: i32,
+    pub web_enabled: bool,
+    pub web_host: String,
+    pub web_port: u16,
+    pub web_token: String,
+    pub auto_sync_enabled: bool,
+    pub frontend_dist_dir: String,
+}
+
+impl Default for AppSettings {
+    fn default() -> Self {
+        Self {
+            upload_threads: 4,
+            proxy_url: String::new(),
+            exiftool_path: crate::exif::detect_exiftool_path()
+                .map(|p| p.to_string_lossy().to_string())
+                .unwrap_or_default(),
+            use_quota: false,
+            storage_saver: false,
+            default_timezone_offset_hours: 7,
+            web_enabled: false,
+            web_host: "127.0.0.1".to_string(),
+            web_port: 47821,
+            web_token: String::new(),
+            auto_sync_enabled: true,
+            frontend_dist_dir: detect_frontend_dist()
+                .map(|p| p.to_string_lossy().to_string())
+                .unwrap_or_default(),
+        }
+    }
+}
+
+pub fn detect_frontend_dist() -> Option<PathBuf> {
+    let mut candidates = Vec::new();
+    if let Ok(cwd) = std::env::current_dir() {
+        candidates.push(cwd.join("dist"));
+        if let Some(parent) = cwd.parent() {
+            candidates.push(parent.join("dist"));
+        }
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            candidates.push(dir.join("dist"));
+            candidates.push(dir.join("..").join("dist"));
+            candidates.push(dir.join("..").join("..").join("dist"));
+        }
+    }
+    candidates.into_iter().find(|p| p.join("index.html").is_file())
+}

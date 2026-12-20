@@ -1,0 +1,122 @@
+use serde::{Deserialize, Serialize};
+use std::path::PathBuf;
+use std::sync::atomic::AtomicBool;
+use std::sync::Arc;
+use tokio::sync::{broadcast, Mutex};
+
+use crate::config::{AppPaths, AppSettings};
+use crate::db::Database;
+use crate::keyring_store::SecretStore;
+use crate::rpc::GooglePhotosRpcClient;
+use crate::sync_engine::{SyncEvent, SyncManager};
+use crate::uploader::{GotohpSidecarEngine, UploadEngine};
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AppEvent {
+    pub kind: String,
+    pub payload: serde_json::Value,
+}
+
+pub struct AppState {
+    pub paths: AppPaths,
+    pub db: Database,
+    pub secrets: SecretStore,
+    pub uploader: Arc<dyn UploadEngine>,
+    pub sync_manager: SyncManager,
+    pub sync_tx: broadcast::Sender<SyncEvent>,
+    pub events_tx: broadcast::Sender<AppEvent>,
+    pub reclaim_pause: Arc<AtomicBool>,
+    pub web_shutdown: Mutex<Option<tokio::sync::oneshot::Sender<()>>>,
+}
+
+impl AppState {
+    pub fn init_default() -> Result<Arc<Self>, Box<dyn std::error::Error + Send + Sync>> {
+        let paths = AppPaths::default_os();
+        paths.ensure_dirs()?;
+        let db = Database::open(&paths.db_path)?;
+        let secrets = SecretStore::new(paths.fallback_secrets_path.clone());
+        let sidecar = GotohpSidecarEngine::detect(paths.gotohp_config_path.clone())
+            .unwrap_or_else(|| {
+                GotohpSidecarEngine::new(
+                    PathBuf::from("gotohp-cli"),
+                    paths.gotohp_config_path.clone(),
+                )
+            });
+        let uploader: Arc<dyn UploadEngine> = Arc::new(sidecar);
+        let (sync_tx, _) = broadcast::channel(128);
+        let (events_tx, _) = broadcast::channel(256);
+
+        let state = Arc::new(Self {
+            paths,
+            db,
+            secrets,
+            uploader,
+            sync_manager: SyncManager::new(),
+            sync_tx,
+            events_tx,
+            reclaim_pause: Arc::new(AtomicBool::new(false)),
+            web_shutdown: Mutex::new(None),
+        });
+        Ok(state)
+    }
+
+    pub fn for_tests(paths: AppPaths, db: Database, uploader: Arc<dyn UploadEngine>) -> Arc<Self> {
+        let _ = paths.ensure_dirs();
+        let secrets = SecretStore::file_only_for_tests(paths.fallback_secrets_path.clone());
+        let (sync_tx, _) = broadcast::channel(64);
+        let (events_tx, _) = broadcast::channel(64);
+        Arc::new(Self {
+            paths,
+            db,
+            secrets,
+            uploader,
+            sync_manager: SyncManager::new(),
+            sync_tx,
+            events_tx,
+            reclaim_pause: Arc::new(AtomicBool::new(false)),
+            web_shutdown: Mutex::new(None),
+        })
+    }
+
+    pub fn emit(&self, kind: &str, payload: serde_json::Value) {
+        let _ = self.events_tx.send(AppEvent {
+            kind: kind.to_string(),
+            payload,
+        });
+    }
+
+    pub fn settings(&self) -> AppSettings {
+        self.db.get_settings().unwrap_or_default()
+    }
+
+    pub fn rpc_client_for(&self, email: &str) -> Result<GooglePhotosRpcClient, String> {
+        let stored = self
+            .secrets
+            .load_web_session(email)
+            .map_err(|e| e.to_string())?
+            .ok_or_else(|| format!("No web session saved for {email}. Sign in via Mobile Mini-Window first."))?;
+        let settings = self.settings();
+        let proxy = (!settings.proxy_url.trim().is_empty()).then_some(settings.proxy_url.as_str());
+        GooglePhotosRpcClient::new(stored.cookie_header, stored.wiz, proxy).map_err(|e| e.to_string())
+    }
+
+    pub fn active_email(&self) -> Result<String, String> {
+        self.db
+            .active_account()
+            .map_err(|e| e.to_string())?
+            .map(|a| a.email)
+            .ok_or_else(|| "No active account configured".to_string())
+    }
+
+    pub fn exiftool_path(&self) -> Option<PathBuf> {
+        let cfg = self.settings().exiftool_path;
+        if !cfg.trim().is_empty() {
+            let p = PathBuf::from(cfg.trim());
+            if p.is_file() || cfg.to_lowercase().contains("exiftool") {
+                return Some(p);
+            }
+        }
+        crate::exif::detect_exiftool_path()
+    }
+}

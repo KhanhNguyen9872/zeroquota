@@ -1,0 +1,207 @@
+export interface AccountRecord {
+  email: string;
+  hasMobileAuth: boolean;
+  hasWebSession: boolean;
+  isActive: boolean;
+  totalUsed: number;
+  totalAvailable: number;
+  usedByGphotos: number;
+  lastSyncedAt: number | null;
+}
+
+export interface StorageQuota {
+  totalUsed: number;
+  totalAvailable: number;
+  usedByGphotos: number;
+}
+
+export interface PhotoRecord {
+  accountEmail: string;
+  mediaKey: string;
+  dedupKey: string;
+  filename: string;
+  thumbUrl: string;
+  resWidth: number;
+  resHeight: number;
+  timestampMs: number;
+  timezoneOffsetMs: number;
+  creationTimestampMs: number;
+  sizeBytes: number;
+  takesUpSpace: boolean | null;
+  spaceTaken: number;
+  isOriginalQuality: boolean | null;
+  isArchived: boolean;
+  isFavorite: boolean;
+  isVideo: boolean;
+  durationMs: number;
+  isLivePhoto: boolean;
+  isOwned: boolean;
+  sha1Hex: string | null;
+  dhashHex: string | null;
+  albums: string[];
+}
+
+export interface PhotoFilter {
+  accountEmail?: string;
+  mode?: "all" | "space_consuming" | "free" | "videos" | "favorites" | "archived" | "missing_exif";
+  minSizeBytes?: number;
+  search?: string;
+  albumKey?: string;
+  dateFromMs?: number;
+  dateToMs?: number;
+  offset?: number;
+  limit?: number;
+}
+
+export interface PhotoQueryResult {
+  items: PhotoRecord[];
+  total: number;
+  totalSpaceConsuming: number;
+  bytesSpaceConsuming: number;
+}
+
+export interface AlbumRecord {
+  accountEmail: string;
+  albumKey: string;
+  title: string;
+  thumbUrl: string;
+  itemCount: number;
+  isShared: boolean;
+}
+
+export interface UploadSummary {
+  total: number;
+  succeeded: number;
+  failed: number;
+  skipped: number;
+  results: Array<{
+    path: string;
+    success: boolean;
+    skipped: boolean;
+    mediaKey?: string;
+    error?: string;
+  }>;
+}
+
+export interface ReclaimJobRecord {
+  id: string;
+  accountEmail: string;
+  status: string;
+  totalItems: number;
+  completedItems: number;
+  failedItems: number;
+  bytesReclaimed: number;
+  createdAt: number;
+  updatedAt: number;
+}
+
+export interface ReclaimItemRecord {
+  id: number;
+  jobId: string;
+  mediaKey: string;
+  dedupKey: string;
+  filename: string;
+  timestampMs: number;
+  timezoneOffsetMs: number;
+  sizeBytes: number;
+  albumKeys: string[];
+  localPath: string | null;
+  localSha1: string | null;
+  state: string;
+  newMediaKey: string | null;
+  error: string | null;
+  updatedAt: number;
+}
+
+export interface SyncFolderRecord {
+  id: string;
+  accountEmail: string;
+  folderPath: string;
+  enabled: boolean;
+  recursive: boolean;
+  createAlbum: boolean;
+  deleteAfterUpload: boolean;
+  excludeGlobs: string;
+  lastScanAt: number | null;
+}
+
+export interface SyncHistoryRecord {
+  id: number;
+  folderId: string;
+  filePath: string;
+  sha1Hex: string;
+  status: string;
+  mediaKey: string | null;
+  error: string | null;
+  uploadedAt: number;
+}
+
+export interface TakeoutRunRecord {
+  id: string;
+  accountEmail: string;
+  sourcePath: string;
+  status: string;
+  totalMedia: number;
+  mpSkipped: number;
+  dupesSkipped: number;
+  keptOriginalExif: number;
+  exifInjected: number;
+  uploaded: number;
+  failed: number;
+  createdAt: number;
+}
+
+export interface TakeoutReport {
+  runId: string;
+  totalMedia: number;
+  mpSidecarsSkipped: number;
+  intraArchiveDupes: number;
+  crossDbDupes: number;
+  stagedCount: number;
+  keptOriginalExif: number;
+  exifInjectedFromJson: number;
+  exifInjectedFromFilename: number;
+  exifErrors: number;
+  uploaded: number;
+  skippedCloud: number;
+  failed: number;
+  stagingDir: string;
+}
+
+export interface DuplicateGroup {
+  kind: string;
+  signature: string;
+  items: PhotoRecord[];
+}
+
+export interface AppSettings {
+  uploadThreads: number;
+  proxyUrl: string;
+  exiftoolPath: string;
+  useQuota: boolean;
+  storageSaver: boolean;
+  defaultTimezoneOffsetHours: number;
+  webEnabled: boolean;
+  webHost: string;
+  webPort: number;
+  webToken: string;
+  autoSyncEnabled: boolean;
+  frontendDistDir: string;
+}
+
+export interface ToolsStatus {
+  exiftoolPath: string | null;
+  exiftoolVersion: string | null;
+  gotohpPath: string | null;
+  syncRunning: boolean;
+  dataDir: string;
+}
+
+export type PageId =
+  | "photos"
+  | "reclaimer"
+  | "sync"
+  | "takeout"
+  | "duplicates"
+  | "accounts"
+  | "settings";

@@ -1,0 +1,828 @@
+use axum::{
+    extract::{
+        ws::{Message, WebSocket, WebSocketUpgrade},
+        Query, Request, State,
+    },
+    http::{header, StatusCode},
+    middleware::{self, Next},
+    response::{IntoResponse, Response},
+    routing::{delete, get, post},
+    Json, Router,
+};
+use serde::{Deserialize, Serialize};
+use serde_json::json;
+use std::net::SocketAddr;
+use std::path::PathBuf;
+use std::sync::atomic::Ordering;
+use std::sync::Arc;
+use tower_http::cors::CorsLayer;
+use tower_http::services::{ServeDir, ServeFile};
+
+use crate::config::AppSettings;
+use crate::db::{PhotoFilter, SyncFolderRecord};
+use crate::dedup::find_duplicates_in_db;
+use crate::exif;
+use crate::keyring_store::StoredWebSession;
+use crate::reclaimer::{
+    self, LiveReclaimCloudClient,
+};
+use crate::rpc::{client::sync_library_to_db, GooglePhotosRpcClient};
+use crate::state::AppState;
+use crate::sync_engine::scan_folder_now;
+use crate::takeout::run_smart_takeout_import;
+use crate::uploader::UploadOptions;
+
+#[derive(Debug, Serialize)]
+struct ApiError {
+    error: String,
+}
+
+fn bad_req(msg: impl Into<String>) -> (StatusCode, Json<ApiError>) {
+    (StatusCode::BAD_REQUEST, Json(ApiError { error: msg.into() }))
+}
+
+fn internal_err(msg: impl Into<String>) -> (StatusCode, Json<ApiError>) {
+    (StatusCode::INTERNAL_SERVER_ERROR, Json(ApiError { error: msg.into() }))
+}
+
+async fn bearer_auth(
+    State(state): State<Arc<AppState>>,
+    req: Request,
+    next: Next,
+) -> Response {
+    let token = state.settings().web_token;
+    if token.trim().is_empty() || !req.uri().path().starts_with("/api/") || req.uri().path() == "/api/health" {
+        return next.run(req).await;
+    }
+    let auth_header = req
+        .headers()
+        .get(header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    let query_token = req
+        .uri()
+        .query()
+        .and_then(|q| q.split('&').find_map(|kv| kv.strip_prefix("token=")))
+        .unwrap_or("");
+    if auth_header == format!("Bearer {token}") || query_token == token {
+        return next.run(req).await;
+    }
+    (StatusCode::UNAUTHORIZED, Json(ApiError { error: "unauthorized".into() })).into_response()
+}
+
+pub fn build_router(state: Arc<AppState>, dist_dir: Option<PathBuf>) -> Router {
+    let api = Router::new()
+        .route("/health", get(api_health))
+        .route("/accounts", get(api_list_accounts).post(api_add_account_manual))
+        .route("/accounts/active", post(api_set_active_account))
+        .route("/accounts/remove", delete(api_remove_account))
+        .route("/quota", get(api_get_quota))
+        .route("/photos", get(api_query_photos))
+        .route("/photos/sync", post(api_sync_library))
+        .route("/photos/trash", post(api_trash_photos))
+        .route("/photos/timestamp", post(api_set_timestamp))
+        .route("/photos/album", post(api_add_to_album))
+        .route("/albums", get(api_list_albums))
+        .route("/upload", post(api_upload_paths))
+        .route("/reclaimer/jobs", get(api_list_reclaim_jobs))
+        .route("/reclaimer/start", post(api_reclaim_start))
+        .route("/reclaimer/pause", post(api_reclaim_pause))
+        .route("/reclaimer/resume", post(api_reclaim_resume))
+        .route("/reclaimer/finalize", post(api_reclaim_finalize))
+        .route("/reclaimer/items", get(api_list_reclaim_items))
+        .route("/sync/folders", get(api_list_sync_folders).post(api_add_sync_folder))
+        .route("/sync/folders/toggle", post(api_toggle_sync_folder))
+        .route("/sync/folders/remove", delete(api_remove_sync_folder))
+        .route("/sync/scan", post(api_scan_sync_folder))
+        .route("/sync/history", get(api_sync_history))
+        .route("/takeout/runs", get(api_takeout_runs))
+        .route("/takeout/import", post(api_takeout_import))
+        .route("/duplicates", get(api_duplicates))
+        .route("/settings", get(api_get_settings).post(api_save_settings))
+        .route("/tools/status", get(api_tools_status))
+        .route("/ws", get(api_ws));
+
+    let mut router = Router::new()
+        .nest("/api", api)
+        .layer(middleware::from_fn_with_state(state.clone(), bearer_auth))
+        .layer(CorsLayer::permissive())
+        .with_state(state);
+
+    if let Some(dist) = dist_dir {
+        if dist.join("index.html").is_file() {
+            let serve = ServeDir::new(&dist).not_found_service(ServeFile::new(dist.join("index.html")));
+            router = router.fallback_service(serve);
+        }
+    }
+    router
+}
+
+pub async fn start_web_server(state: Arc<AppState>, host: &str, port: u16) -> Result<SocketAddr, String> {
+    stop_web_server(&state).await;
+    let addr: SocketAddr = format!("{host}:{port}")
+        .parse()
+        .map_err(|e| format!("invalid web bind address {host}:{port}: {e}"))?;
+    let listener = tokio::net::TcpListener::bind(addr)
+        .await
+        .map_err(|e| format!("failed binding WebUI on {addr}: {e}"))?;
+    let bound = listener.local_addr().map_err(|e| e.to_string())?;
+
+    let settings = state.settings();
+    let dist_dir = if !settings.frontend_dist_dir.trim().is_empty() {
+        Some(PathBuf::from(settings.frontend_dist_dir))
+    } else {
+        crate::config::detect_frontend_dist()
+    };
+
+    let router = build_router(state.clone(), dist_dir);
+    let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+    *state.web_shutdown.lock().await = Some(tx);
+
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, router)
+            .with_graceful_shutdown(async move {
+                let _ = rx.await;
+            })
+            .await;
+    });
+
+    Ok(bound)
+}
+
+pub async fn stop_web_server(state: &AppState) {
+    if let Some(tx) = state.web_shutdown.lock().await.take() {
+        let _ = tx.send(());
+    }
+}
+
+async fn api_health() -> impl IntoResponse {
+    Json(json!({ "ok": true, "service": "zeroquota", "version": env!("CARGO_PKG_VERSION") }))
+}
+
+async fn api_list_accounts(State(state): State<Arc<AppState>>) -> impl IntoResponse {
+    match state.db.list_accounts() {
+        Ok(list) => Json(list).into_response(),
+        Err(e) => internal_err(e.to_string()).into_response(),
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ManualAccountReq {
+    oauth_token: Option<String>,
+    web_cookies: Option<String>,
+}
+
+async fn api_add_account_manual(
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<ManualAccountReq>,
+) -> impl IntoResponse {
+    let settings = state.settings();
+    let proxy = (!settings.proxy_url.trim().is_empty()).then_some(settings.proxy_url.as_str());
+    let mut email = String::new();
+    let mut has_mobile = None;
+    let mut has_web = None;
+
+    if let Some(tok) = req.oauth_token.as_deref().filter(|s| !s.trim().is_empty()) {
+        match state.uploader.creds_add_stdin(tok.trim(), proxy).await {
+            Ok(em) => {
+                email = em;
+                has_mobile = Some(true);
+            }
+            Err(e) => return bad_req(format!("oauth_token exchange failed: {e}")).into_response(),
+        }
+    }
+
+    if let Some(cookies) = req.web_cookies.as_deref().filter(|s| !s.trim().is_empty()) {
+        match GooglePhotosRpcClient::bootstrap_from_cookies(cookies.trim(), proxy).await {
+            Ok(client) => {
+                if email.is_empty() {
+                    email = client.wiz.account.clone();
+                }
+                if !email.is_empty() {
+                    let stored = StoredWebSession {
+                        cookie_header: cookies.trim().to_string(),
+                        wiz: client.wiz,
+                    };
+                    if let Err(e) = state.secrets.save_web_session(&email, &stored) {
+                        return internal_err(e.to_string()).into_response();
+                    }
+                    has_web = Some(true);
+                }
+            }
+            Err(e) => return bad_req(format!("web cookie bootstrap failed: {e}")).into_response(),
+        }
+    }
+
+    if email.is_empty() {
+        return bad_req("Provide oauthToken or webCookies to sign in").into_response();
+    }
+    let _ = state.db.upsert_account(&email, has_mobile, has_web, true);
+    state.emit("auth:complete", json!({ "email": email }));
+    Json(json!({ "email": email, "hasMobileAuth": has_mobile.unwrap_or(false), "hasWebSession": has_web.unwrap_or(false) })).into_response()
+}
+
+#[derive(Deserialize)]
+struct EmailReq {
+    email: String,
+}
+
+async fn api_set_active_account(
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<EmailReq>,
+) -> impl IntoResponse {
+    let _ = state.uploader.creds_set(&req.email).await;
+    match state.db.set_active_account(&req.email) {
+        Ok(()) => Json(json!({ "ok": true })).into_response(),
+        Err(e) => internal_err(e.to_string()).into_response(),
+    }
+}
+
+async fn api_remove_account(
+    State(state): State<Arc<AppState>>,
+    Query(req): Query<EmailReq>,
+) -> impl IntoResponse {
+    let _ = state.uploader.creds_remove(&req.email).await;
+    let _ = state.secrets.delete_web_session(&req.email);
+    match state.db.remove_account(&req.email) {
+        Ok(()) => Json(json!({ "ok": true })).into_response(),
+        Err(e) => internal_err(e.to_string()).into_response(),
+    }
+}
+
+async fn api_get_quota(State(state): State<Arc<AppState>>) -> impl IntoResponse {
+    let email = match state.active_email() {
+        Ok(e) => e,
+        Err(_) => return Json(json!({ "totalUsed": 0, "totalAvailable": 0, "usedByGphotos": 0 })).into_response(),
+    };
+    if let Ok(rpc) = state.rpc_client_for(&email) {
+        if let Ok(q) = rpc.get_storage_quota().await {
+            let _ = state.db.update_account_quota(&email, q.total_used, q.total_available, q.used_by_gphotos);
+            return Json(q).into_response();
+        }
+    }
+    match state.db.active_account() {
+        Ok(Some(a)) => Json(json!({
+            "totalUsed": a.total_used,
+            "totalAvailable": a.total_available,
+            "usedByGphotos": a.used_by_gphotos,
+        }))
+        .into_response(),
+        _ => Json(json!({ "totalUsed": 0, "totalAvailable": 0, "usedByGphotos": 0 })).into_response(),
+    }
+}
+
+async fn api_query_photos(
+    State(state): State<Arc<AppState>>,
+    Query(mut filter): Query<PhotoFilter>,
+) -> impl IntoResponse {
+    if filter.account_email.is_none() {
+        filter.account_email = state.active_email().ok();
+    }
+    match state.db.query_photos(&filter) {
+        Ok(res) => Json(res).into_response(),
+        Err(e) => internal_err(e.to_string()).into_response(),
+    }
+}
+
+async fn api_sync_library(State(state): State<Arc<AppState>>) -> impl IntoResponse {
+    let email = match state.active_email() {
+        Ok(e) => e,
+        Err(e) => return bad_req(e).into_response(),
+    };
+    let rpc = match state.rpc_client_for(&email) {
+        Ok(r) => r,
+        Err(e) => return bad_req(e).into_response(),
+    };
+    match sync_library_to_db(&state.db, &rpc, &email, 40).await {
+        Ok((items, albums, quota)) => {
+            state.emit("library:synced", json!({ "items": items, "albums": albums }));
+            Json(json!({ "items": items, "albums": albums, "quota": quota })).into_response()
+        }
+        Err(e) => internal_err(e.to_string()).into_response(),
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct KeysReq {
+    dedup_keys: Vec<String>,
+    media_keys: Option<Vec<String>>,
+}
+
+async fn api_trash_photos(
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<KeysReq>,
+) -> impl IntoResponse {
+    let email = match state.active_email() {
+        Ok(e) => e,
+        Err(e) => return bad_req(e).into_response(),
+    };
+    let rpc = match state.rpc_client_for(&email) {
+        Ok(r) => r,
+        Err(e) => return bad_req(e).into_response(),
+    };
+    match rpc.move_items_to_trash(&req.dedup_keys).await {
+        Ok(()) => {
+            if let Some(mks) = req.media_keys {
+                let _ = state.db.delete_media_by_keys(&mks);
+            }
+            Json(json!({ "ok": true, "trashed": req.dedup_keys.len() })).into_response()
+        }
+        Err(e) => internal_err(e.to_string()).into_response(),
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct TimestampReq {
+    dedup_key: String,
+    timestamp_sec: i64,
+    timezone_sec: i64,
+}
+
+async fn api_set_timestamp(
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<TimestampReq>,
+) -> impl IntoResponse {
+    let email = match state.active_email() {
+        Ok(e) => e,
+        Err(e) => return bad_req(e).into_response(),
+    };
+    let rpc = match state.rpc_client_for(&email) {
+        Ok(r) => r,
+        Err(e) => return bad_req(e).into_response(),
+    };
+    match rpc
+        .set_items_timestamp(&[(req.dedup_key, req.timestamp_sec, req.timezone_sec)])
+        .await
+    {
+        Ok(()) => Json(json!({ "ok": true })).into_response(),
+        Err(e) => internal_err(e.to_string()).into_response(),
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct AddAlbumReq {
+    media_keys: Vec<String>,
+    album_key: Option<String>,
+    album_name: Option<String>,
+}
+
+async fn api_add_to_album(
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<AddAlbumReq>,
+) -> impl IntoResponse {
+    let email = match state.active_email() {
+        Ok(e) => e,
+        Err(e) => return bad_req(e).into_response(),
+    };
+    let rpc = match state.rpc_client_for(&email) {
+        Ok(r) => r,
+        Err(e) => return bad_req(e).into_response(),
+    };
+    let alb_key = match (req.album_key, req.album_name) {
+        (Some(k), _) if !k.is_empty() => k,
+        (_, Some(name)) if !name.is_empty() => match rpc.create_album(&name).await {
+            Ok(k) => k,
+            Err(e) => return internal_err(e.to_string()).into_response(),
+        },
+        _ => return bad_req("Provide albumKey or albumName").into_response(),
+    };
+    match rpc.add_items_to_album(&req.media_keys, &alb_key).await {
+        Ok(()) => Json(json!({ "ok": true, "albumKey": alb_key })).into_response(),
+        Err(e) => internal_err(e.to_string()).into_response(),
+    }
+}
+
+async fn api_list_albums(State(state): State<Arc<AppState>>) -> impl IntoResponse {
+    let email = state.active_email().ok();
+    match state.db.list_albums(email.as_deref()) {
+        Ok(list) => Json(list).into_response(),
+        Err(e) => internal_err(e.to_string()).into_response(),
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct UploadReq {
+    paths: Vec<String>,
+    album: Option<String>,
+    date_from_filename: Option<bool>,
+}
+
+async fn api_upload_paths(
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<UploadReq>,
+) -> impl IntoResponse {
+    let settings = state.settings();
+    let opts = UploadOptions {
+        account: state.active_email().ok(),
+        proxy: (!settings.proxy_url.trim().is_empty()).then_some(settings.proxy_url),
+        use_quota: settings.use_quota,
+        saver: settings.storage_saver,
+        recursive: true,
+        threads: settings.upload_threads,
+        force: false,
+        delete_from_host: false,
+        date_from_filename: req.date_from_filename.unwrap_or(true),
+        album: req.album,
+    };
+    let paths: Vec<PathBuf> = req.paths.into_iter().map(PathBuf::from).collect();
+    match state.uploader.upload_paths(&paths, &opts).await {
+        Ok(summary) => {
+            state.emit("upload:done", serde_json::to_value(&summary).unwrap_or(json!({})));
+            Json(summary).into_response()
+        }
+        Err(e) => internal_err(e.to_string()).into_response(),
+    }
+}
+
+async fn api_list_reclaim_jobs(State(state): State<Arc<AppState>>) -> impl IntoResponse {
+    match state.db.list_reclaim_jobs() {
+        Ok(j) => Json(j).into_response(),
+        Err(e) => internal_err(e.to_string()).into_response(),
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct JobIdReq {
+    job_id: String,
+    skip_trash_check: Option<bool>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ReclaimStartReq {
+    media_keys: Option<Vec<String>>,
+}
+
+async fn api_reclaim_start(
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<ReclaimStartReq>,
+) -> impl IntoResponse {
+    let email = match state.active_email() {
+        Ok(e) => e,
+        Err(e) => return bad_req(e).into_response(),
+    };
+    let rpc = match state.rpc_client_for(&email) {
+        Ok(r) => r,
+        Err(e) => return bad_req(e).into_response(),
+    };
+    let job = match reclaimer::create_job_from_space_consuming(&state.db, &email, req.media_keys.as_deref()) {
+        Ok(j) => j,
+        Err(e) => return internal_err(e.to_string()).into_response(),
+    };
+    state.reclaim_pause.store(false, Ordering::Relaxed);
+    let st = state.clone();
+    let jid = job.id.clone();
+    tokio::spawn(async move {
+        let cloud = LiveReclaimCloudClient::new(rpc);
+        let et = st.exiftool_path();
+        let tz = st.settings().default_timezone_offset_hours;
+        let res = reclaimer::run_reclaim_stage_to_trash(
+            &st.db,
+            &cloud,
+            et.as_deref(),
+            &st.paths.reclaim_staging_dir,
+            &jid,
+            st.reclaim_pause.clone(),
+            tz,
+        )
+        .await;
+        st.emit("reclaim:updated", json!({ "jobId": jid, "ok": res.is_ok() }));
+    });
+    Json(job).into_response()
+}
+
+async fn api_reclaim_pause(State(state): State<Arc<AppState>>) -> impl IntoResponse {
+    state.reclaim_pause.store(true, Ordering::Relaxed);
+    Json(json!({ "ok": true }))
+}
+
+async fn api_reclaim_resume(
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<JobIdReq>,
+) -> impl IntoResponse {
+    let email = match state.active_email() {
+        Ok(e) => e,
+        Err(e) => return bad_req(e).into_response(),
+    };
+    let rpc = match state.rpc_client_for(&email) {
+        Ok(r) => r,
+        Err(e) => return bad_req(e).into_response(),
+    };
+    state.reclaim_pause.store(false, Ordering::Relaxed);
+    let st = state.clone();
+    let jid = req.job_id.clone();
+    tokio::spawn(async move {
+        let cloud = LiveReclaimCloudClient::new(rpc);
+        let et = st.exiftool_path();
+        let tz = st.settings().default_timezone_offset_hours;
+        let _ = reclaimer::run_reclaim_stage_to_trash(
+            &st.db,
+            &cloud,
+            et.as_deref(),
+            &st.paths.reclaim_staging_dir,
+            &jid,
+            st.reclaim_pause.clone(),
+            tz,
+        )
+        .await;
+        st.emit("reclaim:updated", json!({ "jobId": jid }));
+    });
+    Json(json!({ "ok": true })).into_response()
+}
+
+async fn api_reclaim_finalize(
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<JobIdReq>,
+) -> impl IntoResponse {
+    let email = match state.active_email() {
+        Ok(e) => e,
+        Err(e) => return bad_req(e).into_response(),
+    };
+    let rpc = match state.rpc_client_for(&email) {
+        Ok(r) => r,
+        Err(e) => return bad_req(e).into_response(),
+    };
+    let cloud = LiveReclaimCloudClient::new(rpc);
+    let settings = state.settings();
+    let opts = UploadOptions {
+        account: Some(email),
+        proxy: (!settings.proxy_url.trim().is_empty()).then_some(settings.proxy_url),
+        use_quota: false,
+        saver: false,
+        recursive: false,
+        threads: settings.upload_threads,
+        force: false,
+        delete_from_host: false,
+        date_from_filename: true,
+        album: None,
+    };
+    match reclaimer::run_reclaim_finalize(
+        &state.db,
+        &cloud,
+        state.uploader.as_ref(),
+        &req.job_id,
+        req.skip_trash_check.unwrap_or(false),
+        &opts,
+    )
+    .await
+    {
+        Ok(job) => Json(job).into_response(),
+        Err(e) => internal_err(e.to_string()).into_response(),
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct JobQuery {
+    job_id: String,
+}
+
+async fn api_list_reclaim_items(
+    State(state): State<Arc<AppState>>,
+    Query(q): Query<JobQuery>,
+) -> impl IntoResponse {
+    match state.db.list_reclaim_items(&q.job_id) {
+        Ok(items) => Json(items).into_response(),
+        Err(e) => internal_err(e.to_string()).into_response(),
+    }
+}
+
+async fn api_list_sync_folders(State(state): State<Arc<AppState>>) -> impl IntoResponse {
+    match state.db.list_sync_folders() {
+        Ok(list) => Json(list).into_response(),
+        Err(e) => internal_err(e.to_string()).into_response(),
+    }
+}
+
+async fn api_add_sync_folder(
+    State(state): State<Arc<AppState>>,
+    Json(mut rec): Json<SyncFolderRecord>,
+) -> impl IntoResponse {
+    if rec.id.is_empty() {
+        rec.id = uuid::Uuid::new_v4().to_string();
+    }
+    if rec.account_email.is_empty() {
+        rec.account_email = state.active_email().unwrap_or_default();
+    }
+    if let Err(e) = state.db.add_sync_folder(&rec) {
+        return internal_err(e.to_string()).into_response();
+    }
+    let _ = state.sync_manager.reload_watches(&state.db).await;
+    Json(rec).into_response()
+}
+
+#[derive(Deserialize)]
+struct ToggleReq {
+    id: String,
+    enabled: bool,
+}
+
+async fn api_toggle_sync_folder(
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<ToggleReq>,
+) -> impl IntoResponse {
+    let _ = state.db.set_sync_folder_enabled(&req.id, req.enabled);
+    let _ = state.sync_manager.reload_watches(&state.db).await;
+    Json(json!({ "ok": true }))
+}
+
+#[derive(Deserialize)]
+struct IdQuery {
+    id: String,
+}
+
+async fn api_remove_sync_folder(
+    State(state): State<Arc<AppState>>,
+    Query(q): Query<IdQuery>,
+) -> impl IntoResponse {
+    let _ = state.db.remove_sync_folder(&q.id);
+    let _ = state.sync_manager.reload_watches(&state.db).await;
+    Json(json!({ "ok": true }))
+}
+
+async fn api_scan_sync_folder(
+    State(state): State<Arc<AppState>>,
+    Json(q): Json<IdQuery>,
+) -> impl IntoResponse {
+    let folders = state.db.list_sync_folders().unwrap_or_default();
+    let Some(folder) = folders.into_iter().find(|f| f.id == q.id) else {
+        return bad_req("Sync folder not found").into_response();
+    };
+    let (up, sk, fa) = scan_folder_now(&state.db, state.uploader.as_ref(), &folder, &state.sync_tx).await;
+    Json(json!({ "uploaded": up, "skipped": sk, "failed": fa })).into_response()
+}
+
+async fn api_sync_history(State(state): State<Arc<AppState>>) -> impl IntoResponse {
+    match state.db.list_sync_history(100) {
+        Ok(list) => Json(list).into_response(),
+        Err(e) => internal_err(e.to_string()).into_response(),
+    }
+}
+
+async fn api_takeout_runs(State(state): State<Arc<AppState>>) -> impl IntoResponse {
+    match state.db.list_takeout_runs() {
+        Ok(list) => Json(list).into_response(),
+        Err(e) => internal_err(e.to_string()).into_response(),
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct TakeoutReq {
+    source_path: String,
+    dry_run: Option<bool>,
+}
+
+async fn api_takeout_import(
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<TakeoutReq>,
+) -> impl IntoResponse {
+    let email = match state.active_email() {
+        Ok(e) => e,
+        Err(e) => return bad_req(e).into_response(),
+    };
+    let settings = state.settings();
+    let opts = UploadOptions {
+        account: Some(email.clone()),
+        proxy: (!settings.proxy_url.trim().is_empty()).then_some(settings.proxy_url),
+        use_quota: settings.use_quota,
+        saver: settings.storage_saver,
+        recursive: true,
+        threads: settings.upload_threads,
+        force: false,
+        delete_from_host: false,
+        date_from_filename: true,
+        album: None,
+    };
+    let et = state.exiftool_path();
+    match run_smart_takeout_import(
+        &state.db,
+        state.uploader.as_ref(),
+        et.as_deref(),
+        &state.paths.takeout_staging_dir,
+        &PathBuf::from(req.source_path),
+        &email,
+        settings.default_timezone_offset_hours,
+        &opts,
+        req.dry_run.unwrap_or(false),
+    )
+    .await
+    {
+        Ok(rep) => {
+            state.emit("takeout:done", serde_json::to_value(&rep).unwrap_or(json!({})));
+            Json(rep).into_response()
+        }
+        Err(e) => internal_err(e.to_string()).into_response(),
+    }
+}
+
+async fn api_duplicates(State(state): State<Arc<AppState>>) -> impl IntoResponse {
+    match find_duplicates_in_db(&state.db, 5) {
+        Ok(groups) => Json(groups).into_response(),
+        Err(e) => internal_err(e.to_string()).into_response(),
+    }
+}
+
+async fn api_get_settings(State(state): State<Arc<AppState>>) -> impl IntoResponse {
+    Json(state.settings())
+}
+
+async fn api_save_settings(
+    State(state): State<Arc<AppState>>,
+    Json(settings): Json<AppSettings>,
+) -> impl IntoResponse {
+    if let Err(e) = state.db.save_settings(&settings) {
+        return internal_err(e.to_string()).into_response();
+    }
+    Json(settings).into_response()
+}
+
+async fn api_tools_status(State(state): State<Arc<AppState>>) -> impl IntoResponse {
+    let et_path = state.exiftool_path();
+    let et_ver = et_path.as_ref().and_then(|p| exif::exiftool_version(p).ok());
+    let gotohp_path = crate::uploader::detect_gotohp_binary();
+    Json(json!({
+        "exiftoolPath": et_path.map(|p| p.to_string_lossy().to_string()),
+        "exiftoolVersion": et_ver,
+        "gotohpPath": gotohp_path.map(|p| p.to_string_lossy().to_string()),
+        "syncRunning": state.sync_manager.is_running(),
+        "dataDir": state.paths.data_dir.to_string_lossy().to_string(),
+    }))
+}
+
+async fn api_ws(State(state): State<Arc<AppState>>, ws: WebSocketUpgrade) -> impl IntoResponse {
+    ws.on_upgrade(move |socket| handle_ws(state, socket))
+}
+
+async fn handle_ws(state: Arc<AppState>, mut socket: WebSocket) {
+    let mut rx = state.events_tx.subscribe();
+    let mut sync_rx = state.sync_tx.subscribe();
+    loop {
+        tokio::select! {
+            Ok(ev) = rx.recv() => {
+                if let Ok(txt) = serde_json::to_string(&ev) {
+                    if socket.send(Message::Text(txt.into())).await.is_err() {
+                        break;
+                    }
+                }
+            }
+            Ok(sev) = sync_rx.recv() => {
+                let txt = json!({ "kind": "sync:event", "payload": sev }).to_string();
+                if socket.send(Message::Text(txt.into())).await.is_err() {
+                    break;
+                }
+            }
+            msg = socket.recv() => {
+                if msg.is_none() {
+                    break;
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::AppPaths;
+    use crate::db::Database;
+    use crate::uploader::MockUploadEngine;
+    use axum::body::Body;
+    use axum::http::Request;
+    use http_body_util::BodyExt;
+    use tower::ServiceExt;
+
+    #[tokio::test]
+    async fn test_web_api_health_and_photos() {
+        let tmp = tempfile::tempdir().unwrap();
+        let state = AppState::for_tests(
+            AppPaths::from_base_dir(tmp.path()),
+            Database::open_in_memory().unwrap(),
+            Arc::new(MockUploadEngine),
+        );
+        let app = build_router(state, None);
+
+        let res = app
+            .clone()
+            .oneshot(Request::builder().uri("/api/health").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        let bytes = res.into_body().collect().await.unwrap().to_bytes();
+        let json: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(json["ok"], true);
+        assert_eq!(json["service"], "zeroquota");
+
+        let res = app
+            .oneshot(Request::builder().uri("/api/photos").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+    }
+}

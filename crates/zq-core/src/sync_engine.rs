@@ -1,0 +1,327 @@
+use notify::{Event, EventKind, RecommendedWatcher, RecursiveMode, Watcher};
+use serde::{Deserialize, Serialize};
+use std::collections::HashSet;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::Duration;
+use tokio::sync::{mpsc, Mutex};
+use walkdir::WalkDir;
+
+use crate::db::{Database, SyncFolderRecord};
+use crate::dedup::sha1_file_hex;
+use crate::uploader::{UploadEngine, UploadOptions};
+
+const MEDIA_EXTS: &[&str] = &[
+    "jpg", "jpeg", "png", "webp", "gif", "heic", "heif", "avif", "dng", "mp4", "mov", "mkv",
+    "webm", "avi", "m4v", "3gp",
+];
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SyncEvent {
+    pub folder_id: String,
+    pub path: String,
+    pub status: String,
+    pub message: String,
+}
+
+pub fn is_supported_media(path: &Path) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| MEDIA_EXTS.contains(&e.to_lowercase().as_str()))
+}
+
+pub fn is_excluded(path: &Path, exclude_globs: &str) -> bool {
+    let name = path
+        .file_name()
+        .map(|n| n.to_string_lossy().to_lowercase())
+        .unwrap_or_default();
+    if name.starts_with("~$") || name.ends_with(".part") || name.ends_with(".crdownload") || name.ends_with(".tmp") {
+        return true;
+    }
+    for pat in exclude_globs.split(',').map(|s| s.trim().to_lowercase()).filter(|s| !s.is_empty()) {
+        if name.contains(&pat) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Checks file size stability across two readings and ensures file is readable (not exclusively locked).
+pub async fn wait_until_file_stable(path: &Path, wait_ms: u64) -> bool {
+    let Ok(m1) = std::fs::metadata(path) else {
+        return false;
+    };
+    if m1.len() == 0 {
+        return false;
+    }
+    tokio::time::sleep(Duration::from_millis(wait_ms)).await;
+    let Ok(m2) = std::fs::metadata(path) else {
+        return false;
+    };
+    if m1.len() != m2.len() {
+        return false;
+    }
+    std::fs::File::open(path).is_ok()
+}
+
+pub struct SyncManager {
+    watcher: Mutex<Option<RecommendedWatcher>>,
+    running: Arc<std::sync::atomic::AtomicBool>,
+    watched_paths: Mutex<HashSet<PathBuf>>,
+}
+
+impl Default for SyncManager {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl SyncManager {
+    pub fn new() -> Self {
+        Self {
+            watcher: Mutex::new(None),
+            running: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            watched_paths: Mutex::new(HashSet::new()),
+        }
+    }
+
+    pub fn is_running(&self) -> bool {
+        self.running.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    pub async fn start(
+        &self,
+        db: Database,
+        uploader: Arc<dyn UploadEngine>,
+        event_tx: tokio::sync::broadcast::Sender<SyncEvent>,
+    ) -> Result<(), String> {
+        if self.is_running() {
+            return self.reload_watches(&db).await;
+        }
+
+        let (tx, mut rx) = mpsc::channel::<PathBuf>(512);
+        let mut watcher = notify::recommended_watcher(move |res: Result<Event, notify::Error>| {
+            if let Ok(event) = res {
+                if matches!(event.kind, EventKind::Create(_) | EventKind::Modify(_)) {
+                    for p in event.paths {
+                        let _ = tx.try_send(p);
+                    }
+                }
+            }
+        })
+        .map_err(|e| format!("failed creating fs watcher: {e}"))?;
+
+        let folders = db.list_sync_folders().map_err(|e| e.to_string())?;
+        let mut set = self.watched_paths.lock().await;
+        for f in folders.into_iter().filter(|f| f.enabled) {
+            let p = PathBuf::from(&f.folder_path);
+            if p.is_dir() {
+                let mode = if f.recursive {
+                    RecursiveMode::Recursive
+                } else {
+                    RecursiveMode::NonRecursive
+                };
+                if watcher.watch(&p, mode).is_ok() {
+                    set.insert(p);
+                }
+            }
+        }
+        drop(set);
+
+        *self.watcher.lock().await = Some(watcher);
+        self.running.store(true, std::sync::atomic::Ordering::Relaxed);
+
+        let running_flag = self.running.clone();
+        tokio::spawn(async move {
+            while running_flag.load(std::sync::atomic::Ordering::Relaxed) {
+                match tokio::time::timeout(Duration::from_millis(500), rx.recv()).await {
+                    Ok(Some(path)) => {
+                        if !path.is_file() || !is_supported_media(&path) {
+                            continue;
+                        }
+                        let folders = db.list_sync_folders().unwrap_or_default();
+                        let Some(folder) = folders.into_iter().find(|f| {
+                            f.enabled && path.starts_with(Path::new(&f.folder_path))
+                        }) else {
+                            continue;
+                        };
+                        if is_excluded(&path, &folder.exclude_globs) {
+                            continue;
+                        }
+                        if !wait_until_file_stable(&path, 1500).await {
+                            continue;
+                        }
+                        let _ = process_single_sync_file(&db, uploader.as_ref(), &folder, &path, &event_tx).await;
+                    }
+                    Ok(None) => break,
+                    Err(_) => continue,
+                }
+            }
+        });
+
+        Ok(())
+    }
+
+    pub async fn stop(&self) {
+        self.running.store(false, std::sync::atomic::Ordering::Relaxed);
+        *self.watcher.lock().await = None;
+        self.watched_paths.lock().await.clear();
+    }
+
+    pub async fn reload_watches(&self, db: &Database) -> Result<(), String> {
+        let mut guard = self.watcher.lock().await;
+        let Some(ref mut watcher) = *guard else {
+            return Ok(());
+        };
+        let mut watched = self.watched_paths.lock().await;
+        for old in watched.drain() {
+            let _ = watcher.unwatch(&old);
+        }
+        let folders = db.list_sync_folders().map_err(|e| e.to_string())?;
+        for f in folders.into_iter().filter(|f| f.enabled) {
+            let p = PathBuf::from(&f.folder_path);
+            if p.is_dir() {
+                let mode = if f.recursive {
+                    RecursiveMode::Recursive
+                } else {
+                    RecursiveMode::NonRecursive
+                };
+                if watcher.watch(&p, mode).is_ok() {
+                    watched.insert(p);
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+pub async fn scan_folder_now(
+    db: &Database,
+    uploader: &dyn UploadEngine,
+    folder: &SyncFolderRecord,
+    event_tx: &tokio::sync::broadcast::Sender<SyncEvent>,
+) -> (usize, usize, usize) {
+    let root = Path::new(&folder.folder_path);
+    if !root.is_dir() {
+        return (0, 0, 0);
+    }
+    let max_depth = if folder.recursive { usize::MAX } else { 1 };
+    let mut uploaded = 0usize;
+    let mut skipped = 0usize;
+    let mut failed = 0usize;
+
+    let candidates: Vec<PathBuf> = WalkDir::new(root)
+        .max_depth(max_depth)
+        .into_iter()
+        .filter_map(|e| e.ok())
+        .filter(|e| e.file_type().is_file())
+        .map(|e| e.path().to_path_buf())
+        .filter(|p| is_supported_media(p) && !is_excluded(p, &folder.exclude_globs))
+        .collect();
+
+    for path in candidates {
+        match process_single_sync_file(db, uploader, folder, &path, event_tx).await {
+            Ok("uploaded") => uploaded += 1,
+            Ok("skipped") => skipped += 1,
+            _ => failed += 1,
+        }
+    }
+    (uploaded, skipped, failed)
+}
+
+async fn process_single_sync_file(
+    db: &Database,
+    uploader: &dyn UploadEngine,
+    folder: &SyncFolderRecord,
+    path: &Path,
+    event_tx: &tokio::sync::broadcast::Sender<SyncEvent>,
+) -> Result<&'static str, String> {
+    let sha1 = sha1_file_hex(path).map_err(|e| e.to_string())?;
+    if db.has_sha1(&sha1).unwrap_or(false) {
+        return Ok("skipped");
+    }
+
+    let settings = db.get_settings().unwrap_or_default();
+    let album = if folder.create_album {
+        Path::new(&folder.folder_path)
+            .file_name()
+            .map(|n| n.to_string_lossy().to_string())
+    } else {
+        None
+    };
+    let opts = UploadOptions {
+        account: Some(folder.account_email.clone()),
+        proxy: (!settings.proxy_url.is_empty()).then_some(settings.proxy_url.clone()),
+        use_quota: settings.use_quota,
+        saver: settings.storage_saver,
+        recursive: false,
+        threads: 1,
+        force: false,
+        delete_from_host: folder.delete_after_upload,
+        date_from_filename: true,
+        album,
+    };
+
+    let summary = uploader
+        .upload_paths(&[path.to_path_buf()], &opts)
+        .await
+        .map_err(|e| e.to_string())?;
+    let fname = path
+        .file_name()
+        .unwrap_or_default()
+        .to_string_lossy()
+        .to_string();
+
+    if summary.succeeded > 0 {
+        let mk = summary.results.first().and_then(|r| r.media_key.clone());
+        let _ = db.insert_sha1(&sha1, &folder.account_email, mk.as_deref(), &fname, "autosync");
+        let _ = db.record_sync_history(
+            &folder.id,
+            &path.to_string_lossy(),
+            &sha1,
+            "uploaded",
+            mk.as_deref(),
+            None,
+        );
+        let _ = event_tx.send(SyncEvent {
+            folder_id: folder.id.clone(),
+            path: path.to_string_lossy().to_string(),
+            status: "uploaded".into(),
+            message: format!("Uploaded {fname}"),
+        });
+        Ok("uploaded")
+    } else if summary.skipped > 0 {
+        let _ = db.insert_sha1(&sha1, &folder.account_email, None, &fname, "autosync_skip");
+        let _ = db.record_sync_history(
+            &folder.id,
+            &path.to_string_lossy(),
+            &sha1,
+            "skipped",
+            None,
+            None,
+        );
+        Ok("skipped")
+    } else {
+        let err = summary
+            .results
+            .first()
+            .and_then(|r| r.error.clone())
+            .unwrap_or_else(|| "upload failed".into());
+        let _ = db.record_sync_history(
+            &folder.id,
+            &path.to_string_lossy(),
+            &sha1,
+            "failed",
+            None,
+            Some(&err),
+        );
+        let _ = event_tx.send(SyncEvent {
+            folder_id: folder.id.clone(),
+            path: path.to_string_lossy().to_string(),
+            status: "failed".into(),
+            message: err.clone(),
+        });
+        Err(err)
+    }
+}

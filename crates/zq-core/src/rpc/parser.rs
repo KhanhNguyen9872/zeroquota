@@ -1,0 +1,381 @@
+//! Faithful Rust port of Google-Photos-Toolkit (MIT, xob0t) v3.3.2 `src/api/parser.ts`.
+
+use serde_json::Value;
+
+use super::types::*;
+
+fn get_str(v: Option<&Value>) -> Option<String> {
+    v.and_then(|x| x.as_str()).map(|s| s.to_string())
+}
+
+fn get_i64(v: Option<&Value>) -> Option<i64> {
+    match v {
+        Some(Value::Number(n)) => n.as_i64().or_else(|| n.as_f64().map(|f| f as i64)),
+        Some(Value::String(s)) => s.parse::<i64>().ok(),
+        _ => None,
+    }
+}
+
+fn get_bool(v: Option<&Value>) -> Option<bool> {
+    match v {
+        Some(Value::Bool(b)) => Some(*b),
+        Some(Value::Number(n)) => Some(n.as_i64().unwrap_or(0) != 0),
+        _ => None,
+    }
+}
+
+fn idx(v: &Value, i: usize) -> Option<&Value> {
+    v.as_array().and_then(|a| a.get(i))
+}
+
+fn last_obj(v: &Value) -> Option<&serde_json::Map<String, Value>> {
+    v.as_array().and_then(|a| a.last()).and_then(|x| x.as_object())
+}
+
+fn is_owned(item: &Value) -> bool {
+    let Some(arr) = idx(item, 7).and_then(|v| v.as_array()) else {
+        return true;
+    };
+    !arr.iter().any(|sub| {
+        sub.as_array()
+            .is_some_and(|s| s.iter().any(|n| n.as_i64() == Some(27)))
+    })
+}
+
+pub fn parse_library_item(item: &Value) -> MediaItem {
+    let ext = last_obj(item);
+    let duration = ext
+        .and_then(|o| o.get("76647426"))
+        .and_then(|v| idx(v, 0))
+        .and_then(|v| get_i64(Some(v)));
+    let is_fav = ext
+        .and_then(|o| o.get("163238866"))
+        .and_then(|v| idx(v, 0))
+        .and_then(|v| get_bool(Some(v)));
+    let is_live = ext.is_some_and(|o| o.contains_key("146008172"));
+
+    let media_info = idx(item, 1);
+    MediaItem {
+        media_key: get_str(idx(item, 0)).unwrap_or_default(),
+        thumb: media_info.and_then(|m| get_str(idx(m, 0))),
+        res_width: media_info.and_then(|m| get_i64(idx(m, 1))),
+        res_height: media_info.and_then(|m| get_i64(idx(m, 2))),
+        timestamp: get_i64(idx(item, 2)),
+        dedup_key: get_str(idx(item, 3)),
+        timezone_offset: get_i64(idx(item, 4)),
+        creation_timestamp: get_i64(idx(item, 5)),
+        is_archived: get_bool(idx(item, 13)),
+        is_favorite: is_fav,
+        duration,
+        is_live_photo: Some(is_live),
+        is_owned: Some(is_owned(item)),
+    }
+}
+
+pub fn parse_timeline_page(data: &Value) -> LibraryTimelinePage {
+    let items = idx(data, 0)
+        .and_then(|v| v.as_array())
+        .map(|arr| arr.iter().map(parse_library_item).collect())
+        .unwrap_or_default();
+    LibraryTimelinePage {
+        items,
+        next_page_id: get_str(idx(data, 1)),
+        last_item_timestamp: get_i64(idx(data, 2)),
+    }
+}
+
+pub fn parse_generic_page(data: &Value) -> LibraryGenericPage {
+    let items = idx(data, 0)
+        .and_then(|v| v.as_array())
+        .map(|arr| arr.iter().map(parse_library_item).collect())
+        .unwrap_or_default();
+    LibraryGenericPage {
+        items,
+        next_page_id: get_str(idx(data, 1)),
+    }
+}
+
+pub fn parse_album(item: &Value) -> Album {
+    let ext = last_obj(item).and_then(|o| o.get("72930366"));
+    Album {
+        media_key: get_str(idx(item, 0)).unwrap_or_default(),
+        thumb: idx(item, 1).and_then(|m| get_str(idx(m, 0))),
+        title: ext.and_then(|e| get_str(idx(e, 1))),
+        item_count: ext.and_then(|e| get_i64(idx(e, 3))),
+        is_shared: ext.and_then(|e| get_bool(idx(e, 4))),
+        auth_key: ext.and_then(|e| get_str(idx(e, 5))),
+    }
+}
+
+pub fn parse_albums_page(data: &Value) -> AlbumsPage {
+    let items = idx(data, 0)
+        .and_then(|v| v.as_array())
+        .map(|arr| arr.iter().map(parse_album).collect())
+        .unwrap_or_default();
+    AlbumsPage {
+        items,
+        next_page_id: get_str(idx(data, 1)),
+    }
+}
+
+pub fn parse_album_items_page(data: &Value) -> AlbumItemsPage {
+    let items = idx(data, 1)
+        .and_then(|v| v.as_array())
+        .map(|arr| arr.iter().map(parse_library_item).collect())
+        .unwrap_or_default();
+    let header = idx(data, 3);
+    AlbumItemsPage {
+        items,
+        next_page_id: get_str(idx(data, 2)),
+        media_key: header.and_then(|h| get_str(idx(h, 0))),
+        title: header.and_then(|h| get_str(idx(h, 1))),
+        item_count: header.and_then(|h| get_i64(idx(h, 21))),
+    }
+}
+
+pub fn parse_trash_page(data: &Value) -> TrashPage {
+    let items = idx(data, 0)
+        .and_then(|v| v.as_array())
+        .map(|arr| arr.iter().map(parse_library_item).collect())
+        .unwrap_or_default();
+    TrashPage {
+        items,
+        next_page_id: get_str(idx(data, 1)),
+    }
+}
+
+pub fn parse_bulk_media_info(data: &Value) -> Vec<BulkMediaInfo> {
+    let Some(arr) = data.as_array() else {
+        return Vec::new();
+    };
+    arr.iter()
+        .map(|item| {
+            let inner = idx(item, 1);
+            let quota_arr = inner.and_then(|v| v.as_array()).and_then(|a| a.last());
+            let takes_up_code = quota_arr.and_then(|q| get_i64(idx(q, 0)));
+            let quality_code = quota_arr.and_then(|q| get_i64(idx(q, 2)));
+            BulkMediaInfo {
+                media_key: get_str(idx(item, 0)).unwrap_or_default(),
+                description_full: inner.and_then(|v| get_str(idx(v, 2))),
+                file_name: inner.and_then(|v| get_str(idx(v, 3))),
+                timestamp: inner.and_then(|v| get_i64(idx(v, 6))),
+                timezone_offset: inner.and_then(|v| get_i64(idx(v, 7))),
+                creation_timestamp: inner.and_then(|v| get_i64(idx(v, 8))),
+                size: inner.and_then(|v| get_i64(idx(v, 9))),
+                takes_up_space: takes_up_code.map(|c| c == 1),
+                space_taken: quota_arr.and_then(|q| get_i64(idx(q, 1))),
+                is_original_quality: quality_code.map(|c| c == 2),
+            }
+        })
+        .collect()
+}
+
+pub fn parse_item_info(data: &Value) -> ItemInfo {
+    let known_keys = [
+        "15",
+        "76647426",
+        "146008172",
+        "163238866",
+        "225032867",
+        "318563170",
+        "525000000",
+    ];
+    let item = idx(data, 0);
+    let ext_obj = item.and_then(|v| v.as_array()).and_then(|arr| {
+        arr.iter().find_map(|elem| {
+            elem.as_object()
+                .filter(|obj| known_keys.iter().any(|k| obj.contains_key(*k)))
+        })
+    });
+
+    let q_inner = ext_obj
+        .and_then(|o| o.get("318563170"))
+        .and_then(|v| idx(v, 0));
+    let takes_up = q_inner
+        .and_then(|q| get_i64(idx(q, 0)))
+        .map(|c| c == 1);
+    let space_taken = q_inner.and_then(|q| get_i64(idx(q, 1)));
+    let is_orig = q_inner
+        .and_then(|q| get_i64(idx(q, 2)))
+        .map(|c| c == 2);
+
+    let media_info = item.and_then(|i| idx(i, 1));
+    ItemInfo {
+        media_key: item.and_then(|i| get_str(idx(i, 0))).unwrap_or_default(),
+        dedup_key: item.and_then(|i| get_str(idx(i, 3))),
+        res_width: media_info.and_then(|m| get_i64(idx(m, 1))),
+        res_height: media_info.and_then(|m| get_i64(idx(m, 2))),
+        timestamp: item.and_then(|i| get_i64(idx(i, 2))),
+        timezone_offset: item.and_then(|i| get_i64(idx(i, 4))),
+        creation_timestamp: item.and_then(|i| get_i64(idx(i, 5))),
+        download_url: get_str(idx(data, 1)),
+        download_original_url: get_str(idx(data, 7)),
+        takes_up_space: takes_up,
+        space_taken,
+        is_original_quality: is_orig,
+        is_archived: item.and_then(|i| get_bool(idx(i, 13))),
+        is_favorite: ext_obj
+            .and_then(|o| o.get("163238866"))
+            .and_then(|v| idx(v, 0))
+            .and_then(|v| get_bool(Some(v))),
+        duration: ext_obj
+            .and_then(|o| o.get("76647426"))
+            .and_then(|v| idx(v, 0))
+            .and_then(|v| get_i64(Some(v))),
+        is_live_photo: Some(ext_obj.is_some_and(|o| o.contains_key("146008172"))),
+        live_photo_video_download_url: ext_obj
+            .and_then(|o| o.get("146008172"))
+            .and_then(|v| get_str(idx(v, 3))),
+        description_full: get_str(idx(data, 10)),
+        thumb: get_str(idx(data, 12)),
+    }
+}
+
+pub fn parse_item_info_ext(data: &Value) -> ItemInfoExt {
+    let item = idx(data, 0);
+    let albums = item
+        .and_then(|i| idx(i, 19))
+        .and_then(|v| v.as_array())
+        .map(|arr| arr.iter().map(parse_album).collect())
+        .unwrap_or_default();
+    let quota = item.and_then(|i| idx(i, 30));
+    ItemInfoExt {
+        media_key: item.and_then(|i| get_str(idx(i, 0))).unwrap_or_default(),
+        description_full: item.and_then(|i| get_str(idx(i, 1))),
+        file_name: item.and_then(|i| get_str(idx(i, 2))),
+        timestamp: item.and_then(|i| get_i64(idx(i, 3))),
+        timezone_offset: item.and_then(|i| get_i64(idx(i, 4))),
+        size: item.and_then(|i| get_i64(idx(i, 5))),
+        res_width: item.and_then(|i| get_i64(idx(i, 6))),
+        res_height: item.and_then(|i| get_i64(idx(i, 7))),
+        dedup_key: item.and_then(|i| get_str(idx(i, 11))),
+        albums,
+        takes_up_space: quota.and_then(|q| get_i64(idx(q, 0))).map(|c| c == 1),
+        space_taken: quota.and_then(|q| get_i64(idx(q, 1))),
+        is_original_quality: quota.and_then(|q| get_i64(idx(q, 2))).map(|c| c == 2),
+    }
+}
+
+pub fn parse_storage_quota(data: &Value) -> StorageQuota {
+    let q = idx(data, 6);
+    StorageQuota {
+        total_used: q.and_then(|v| get_i64(idx(v, 0))).unwrap_or(0),
+        total_available: q.and_then(|v| get_i64(idx(v, 1))).unwrap_or(0),
+        used_by_gphotos: q.and_then(|v| get_i64(idx(v, 3))).unwrap_or(0),
+    }
+}
+
+pub fn parse_remote_matches(data: &Value) -> Vec<RemoteMatch> {
+    idx(data, 0)
+        .and_then(|v| v.as_array())
+        .map(|arr| {
+            arr.iter()
+                .map(|m| {
+                    let info = idx(m, 1);
+                    RemoteMatch {
+                        hash: get_str(idx(m, 0)).unwrap_or_default(),
+                        media_key: info.and_then(|i| get_str(idx(i, 0))),
+                        timestamp: info.and_then(|i| get_i64(idx(i, 2))),
+                        dedup_key: info.and_then(|i| get_str(idx(i, 3))),
+                    }
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// Extracts inner JSON payload from a Google `batchexecute` `wrb.fr` response body.
+pub fn extract_wrb_payload(body: &str, rpcid: &str) -> Result<Value, (String, Option<i64>, bool)> {
+    let line = body
+        .lines()
+        .find(|l| l.contains("wrb.fr"))
+        .ok_or_else(|| (format!("No wrb.fr envelope found for {rpcid}"), None, true))?;
+    let outer: Value = serde_json::from_str(line)
+        .map_err(|e| (format!("Malformed wrb.fr JSON for {rpcid}: {e}"), None, true))?;
+    let env = idx(&outer, 0)
+        .ok_or_else(|| (format!("Missing envelope[0] for {rpcid}"), None, true))?;
+    let payload_val = idx(env, 2);
+    match payload_val {
+        Some(Value::String(s)) if !s.is_empty() => serde_json::from_str(s)
+            .map_err(|e| (format!("Malformed inner payload JSON for {rpcid}: {e}"), None, true)),
+        _ => {
+            let status = idx(env, 5);
+            let code = status
+                .and_then(|v| v.as_array().and_then(|a| a.first()).or(Some(v)))
+                .and_then(|v| v.as_i64());
+            if let Some(c) = code {
+                Err((format!("Google API error {c} for {rpcid}"), Some(c), false))
+            } else {
+                Err((format!("Missing payload in response for {rpcid}"), None, true))
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn test_extract_wrb_payload_and_quota() {
+        let inner = serde_json::to_string(&json!([null, null, null, null, null, null, [1500000000, 15000000000_i64, null, 1200000000]])).unwrap();
+        let body = format!(")]}}'\n123\n{}", serde_json::to_string(&json!([["wrb.fr", "EzwWhf", inner, null, null, null, "generic"]])).unwrap());
+        let val = extract_wrb_payload(&body, "EzwWhf").unwrap();
+        let q = parse_storage_quota(&val);
+        assert_eq!(q.total_used, 1_500_000_000);
+        assert_eq!(q.total_available, 15_000_000_000);
+        assert_eq!(q.used_by_gphotos, 1_200_000_000);
+    }
+
+    #[test]
+    fn test_extract_wrb_error_non_retryable() {
+        let body = r#"[["wrb.fr","w7TP3c",null,null,null,[3],"generic"]]"#;
+        let err = extract_wrb_payload(body, "w7TP3c").unwrap_err();
+        assert_eq!(err.1, Some(3));
+        assert!(!err.2);
+    }
+
+    #[test]
+    fn test_parse_timeline_and_bulk_info() {
+        let page = json!([
+            [[
+                "AF1QipABC",
+                ["https://lh3.googleusercontent.com/abc", 4000, 3000],
+                1700000000000_i64,
+                "DEDUP123",
+                25200000,
+                1700000001000_i64,
+                null,
+                [],
+                null,
+                null,
+                null,
+                null,
+                null,
+                false,
+                {"163238866": [true], "76647426": [5000]}
+            ]],
+            "NEXT_PAGE",
+            1699999999000_i64
+        ]);
+        let parsed = parse_timeline_page(&page);
+        assert_eq!(parsed.items.len(), 1);
+        assert_eq!(parsed.items[0].media_key, "AF1QipABC");
+        assert_eq!(parsed.items[0].dedup_key.as_deref(), Some("DEDUP123"));
+        assert_eq!(parsed.items[0].is_favorite, Some(true));
+        assert_eq!(parsed.items[0].duration, Some(5000));
+        assert_eq!(parsed.next_page_id.as_deref(), Some("NEXT_PAGE"));
+
+        let bulk = json!([[
+            "AF1QipABC",
+            [null, null, "desc", "IMG_2023.jpg", null, null, 1700000000000_i64, 25200000, 1700000001000_i64, 4200000, [1, 4200000, 2]]
+        ]]);
+        let b = parse_bulk_media_info(&bulk);
+        assert_eq!(b.len(), 1);
+        assert_eq!(b[0].file_name.as_deref(), Some("IMG_2023.jpg"));
+        assert_eq!(b[0].takes_up_space, Some(true));
+        assert_eq!(b[0].space_taken, Some(4200000));
+        assert_eq!(b[0].is_original_quality, Some(true));
+    }
+}

@@ -1,0 +1,1361 @@
+use rusqlite::{params, Connection, OptionalExtension};
+use serde::{Deserialize, Serialize};
+use std::path::Path;
+use std::sync::{Arc, Mutex};
+
+use crate::config::AppSettings;
+use crate::rpc::types::{Album, MediaItem};
+
+#[derive(Debug, thiserror::Error)]
+pub enum DbError {
+    #[error("sqlite error: {0}")]
+    Sqlite(#[from] rusqlite::Error),
+    #[error("json error: {0}")]
+    Json(#[from] serde_json::Error),
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AccountRecord {
+    pub email: String,
+    pub has_mobile_auth: bool,
+    pub has_web_session: bool,
+    pub is_active: bool,
+    pub total_used: i64,
+    pub total_available: i64,
+    pub used_by_gphotos: i64,
+    pub last_synced_at: Option<i64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PhotoRecord {
+    pub account_email: String,
+    pub media_key: String,
+    pub dedup_key: String,
+    pub filename: String,
+    pub thumb_url: String,
+    pub res_width: i64,
+    pub res_height: i64,
+    pub timestamp_ms: i64,
+    pub timezone_offset_ms: i64,
+    pub creation_timestamp_ms: i64,
+    pub size_bytes: i64,
+    pub takes_up_space: Option<bool>,
+    pub space_taken: i64,
+    pub is_original_quality: Option<bool>,
+    pub is_archived: bool,
+    pub is_favorite: bool,
+    pub is_video: bool,
+    pub duration_ms: i64,
+    pub is_live_photo: bool,
+    pub is_owned: bool,
+    pub sha1_hex: Option<String>,
+    pub dhash_hex: Option<String>,
+    pub albums: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct PhotoFilter {
+    pub account_email: Option<String>,
+    /// all | space_consuming | free | videos | favorites | archived | missing_exif
+    pub mode: Option<String>,
+    pub min_size_bytes: Option<i64>,
+    pub search: Option<String>,
+    pub album_key: Option<String>,
+    pub date_from_ms: Option<i64>,
+    pub date_to_ms: Option<i64>,
+    pub offset: Option<i64>,
+    pub limit: Option<i64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PhotoQueryResult {
+    pub items: Vec<PhotoRecord>,
+    pub total: i64,
+    pub total_space_consuming: i64,
+    pub bytes_space_consuming: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AlbumRecord {
+    pub account_email: String,
+    pub album_key: String,
+    pub title: String,
+    pub thumb_url: String,
+    pub item_count: i64,
+    pub is_shared: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SyncFolderRecord {
+    pub id: String,
+    pub account_email: String,
+    pub folder_path: String,
+    pub enabled: bool,
+    pub recursive: bool,
+    pub create_album: bool,
+    pub delete_after_upload: bool,
+    pub exclude_globs: String,
+    pub last_scan_at: Option<i64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SyncHistoryRecord {
+    pub id: i64,
+    pub folder_id: String,
+    pub file_path: String,
+    pub sha1_hex: String,
+    pub status: String,
+    pub media_key: Option<String>,
+    pub error: Option<String>,
+    pub uploaded_at: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ReclaimJobRecord {
+    pub id: String,
+    pub account_email: String,
+    pub status: String,
+    pub total_items: i64,
+    pub completed_items: i64,
+    pub failed_items: i64,
+    pub bytes_reclaimed: i64,
+    pub created_at: i64,
+    pub updated_at: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ReclaimItemRecord {
+    pub id: i64,
+    pub job_id: String,
+    pub media_key: String,
+    pub dedup_key: String,
+    pub filename: String,
+    pub timestamp_ms: i64,
+    pub timezone_offset_ms: i64,
+    pub size_bytes: i64,
+    pub album_keys: Vec<String>,
+    pub local_path: Option<String>,
+    pub local_sha1: Option<String>,
+    pub state: String,
+    pub new_media_key: Option<String>,
+    pub error: Option<String>,
+    pub updated_at: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TakeoutRunRecord {
+    pub id: String,
+    pub account_email: String,
+    pub source_path: String,
+    pub status: String,
+    pub total_media: i64,
+    pub mp_skipped: i64,
+    pub dupes_skipped: i64,
+    pub kept_original_exif: i64,
+    pub exif_injected: i64,
+    pub uploaded: i64,
+    pub failed: i64,
+    pub created_at: i64,
+}
+
+#[derive(Clone)]
+pub struct Database {
+    conn: Arc<Mutex<Connection>>,
+}
+
+impl Database {
+    pub fn open(path: &Path) -> Result<Self, DbError> {
+        if let Some(parent) = path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let conn = Connection::open(path)?;
+        let db = Self {
+            conn: Arc::new(Mutex::new(conn)),
+        };
+        db.init()?;
+        Ok(db)
+    }
+
+    pub fn open_in_memory() -> Result<Self, DbError> {
+        let conn = Connection::open_in_memory()?;
+        let db = Self {
+            conn: Arc::new(Mutex::new(conn)),
+        };
+        db.init()?;
+        Ok(db)
+    }
+
+    fn init(&self) -> Result<(), DbError> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute_batch(
+            "
+            PRAGMA journal_mode = WAL;
+            PRAGMA synchronous = NORMAL;
+            PRAGMA foreign_keys = ON;
+
+            CREATE TABLE IF NOT EXISTS accounts (
+                email TEXT PRIMARY KEY,
+                has_mobile_auth INTEGER NOT NULL DEFAULT 0,
+                has_web_session INTEGER NOT NULL DEFAULT 0,
+                is_active INTEGER NOT NULL DEFAULT 0,
+                total_used INTEGER NOT NULL DEFAULT 0,
+                total_available INTEGER NOT NULL DEFAULT 0,
+                used_by_gphotos INTEGER NOT NULL DEFAULT 0,
+                last_synced_at INTEGER
+            );
+
+            CREATE TABLE IF NOT EXISTS media_items (
+                account_email TEXT NOT NULL,
+                media_key TEXT PRIMARY KEY,
+                dedup_key TEXT NOT NULL DEFAULT '',
+                filename TEXT NOT NULL DEFAULT '',
+                thumb_url TEXT NOT NULL DEFAULT '',
+                res_width INTEGER NOT NULL DEFAULT 0,
+                res_height INTEGER NOT NULL DEFAULT 0,
+                timestamp_ms INTEGER NOT NULL DEFAULT 0,
+                timezone_offset_ms INTEGER NOT NULL DEFAULT 25200000,
+                creation_timestamp_ms INTEGER NOT NULL DEFAULT 0,
+                size_bytes INTEGER NOT NULL DEFAULT 0,
+                takes_up_space INTEGER,
+                space_taken INTEGER NOT NULL DEFAULT 0,
+                is_original_quality INTEGER,
+                is_archived INTEGER NOT NULL DEFAULT 0,
+                is_favorite INTEGER NOT NULL DEFAULT 0,
+                is_video INTEGER NOT NULL DEFAULT 0,
+                duration_ms INTEGER NOT NULL DEFAULT 0,
+                is_live_photo INTEGER NOT NULL DEFAULT 0,
+                is_owned INTEGER NOT NULL DEFAULT 1,
+                sha1_hex TEXT,
+                dhash_hex TEXT,
+                updated_at INTEGER NOT NULL
+            );
+
+            CREATE INDEX IF NOT EXISTS idx_media_account_ts ON media_items(account_email, timestamp_ms DESC);
+            CREATE INDEX IF NOT EXISTS idx_media_space ON media_items(account_email, takes_up_space);
+            CREATE INDEX IF NOT EXISTS idx_media_sha1 ON media_items(sha1_hex);
+
+            CREATE TABLE IF NOT EXISTS albums (
+                account_email TEXT NOT NULL,
+                album_key TEXT PRIMARY KEY,
+                title TEXT NOT NULL,
+                thumb_url TEXT NOT NULL DEFAULT '',
+                item_count INTEGER NOT NULL DEFAULT 0,
+                is_shared INTEGER NOT NULL DEFAULT 0
+            );
+
+            CREATE TABLE IF NOT EXISTS album_items (
+                album_key TEXT NOT NULL,
+                media_key TEXT NOT NULL,
+                PRIMARY KEY (album_key, media_key)
+            );
+
+            CREATE TABLE IF NOT EXISTS sha1_index (
+                sha1_hex TEXT PRIMARY KEY,
+                account_email TEXT NOT NULL,
+                media_key TEXT,
+                filename TEXT NOT NULL,
+                source_label TEXT NOT NULL,
+                indexed_at INTEGER NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS sync_folders (
+                id TEXT PRIMARY KEY,
+                account_email TEXT NOT NULL,
+                folder_path TEXT NOT NULL UNIQUE,
+                enabled INTEGER NOT NULL DEFAULT 1,
+                recursive INTEGER NOT NULL DEFAULT 1,
+                create_album INTEGER NOT NULL DEFAULT 0,
+                delete_after_upload INTEGER NOT NULL DEFAULT 0,
+                exclude_globs TEXT NOT NULL DEFAULT '.part,.mdm.part,.crdownload,.tmp,~$',
+                last_scan_at INTEGER
+            );
+
+            CREATE TABLE IF NOT EXISTS sync_history (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                folder_id TEXT NOT NULL,
+                file_path TEXT NOT NULL,
+                sha1_hex TEXT NOT NULL,
+                status TEXT NOT NULL,
+                media_key TEXT,
+                error TEXT,
+                uploaded_at INTEGER NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS reclaim_jobs (
+                id TEXT PRIMARY KEY,
+                account_email TEXT NOT NULL,
+                status TEXT NOT NULL,
+                total_items INTEGER NOT NULL DEFAULT 0,
+                completed_items INTEGER NOT NULL DEFAULT 0,
+                failed_items INTEGER NOT NULL DEFAULT 0,
+                bytes_reclaimed INTEGER NOT NULL DEFAULT 0,
+                created_at INTEGER NOT NULL,
+                updated_at INTEGER NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS reclaim_items (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                job_id TEXT NOT NULL,
+                media_key TEXT NOT NULL,
+                dedup_key TEXT NOT NULL,
+                filename TEXT NOT NULL,
+                timestamp_ms INTEGER NOT NULL,
+                timezone_offset_ms INTEGER NOT NULL,
+                size_bytes INTEGER NOT NULL DEFAULT 0,
+                album_keys_json TEXT NOT NULL DEFAULT '[]',
+                local_path TEXT,
+                local_sha1 TEXT,
+                state TEXT NOT NULL,
+                new_media_key TEXT,
+                error TEXT,
+                updated_at INTEGER NOT NULL
+            );
+
+            CREATE INDEX IF NOT EXISTS idx_reclaim_items_job ON reclaim_items(job_id, state);
+
+            CREATE TABLE IF NOT EXISTS takeout_runs (
+                id TEXT PRIMARY KEY,
+                account_email TEXT NOT NULL,
+                source_path TEXT NOT NULL,
+                status TEXT NOT NULL,
+                total_media INTEGER NOT NULL DEFAULT 0,
+                mp_skipped INTEGER NOT NULL DEFAULT 0,
+                dupes_skipped INTEGER NOT NULL DEFAULT 0,
+                kept_original_exif INTEGER NOT NULL DEFAULT 0,
+                exif_injected INTEGER NOT NULL DEFAULT 0,
+                uploaded INTEGER NOT NULL DEFAULT 0,
+                failed INTEGER NOT NULL DEFAULT 0,
+                created_at INTEGER NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS settings (
+                key TEXT PRIMARY KEY,
+                value_json TEXT NOT NULL
+            );
+            ",
+        )?;
+        Ok(())
+    }
+
+    pub fn now_ms() -> i64 {
+        chrono::Utc::now().timestamp_millis()
+    }
+
+    // ---------------- Settings ----------------
+
+    pub fn get_settings(&self) -> Result<AppSettings, DbError> {
+        let conn = self.conn.lock().unwrap();
+        let raw: Option<String> = conn
+            .query_row("SELECT value_json FROM settings WHERE key = 'app'", [], |r| r.get(0))
+            .optional()?;
+        match raw {
+            Some(s) => Ok(serde_json::from_str(&s)?),
+            None => Ok(AppSettings::default()),
+        }
+    }
+
+    pub fn save_settings(&self, settings: &AppSettings) -> Result<(), DbError> {
+        let conn = self.conn.lock().unwrap();
+        let json = serde_json::to_string(settings)?;
+        conn.execute(
+            "INSERT INTO settings (key, value_json) VALUES ('app', ?1)
+             ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json",
+            params![json],
+        )?;
+        Ok(())
+    }
+
+    // ---------------- Accounts ----------------
+
+    pub fn upsert_account(
+        &self,
+        email: &str,
+        has_mobile_auth: Option<bool>,
+        has_web_session: Option<bool>,
+        set_active: bool,
+    ) -> Result<(), DbError> {
+        let conn = self.conn.lock().unwrap();
+        if set_active {
+            conn.execute("UPDATE accounts SET is_active = 0", [])?;
+        }
+        conn.execute(
+            "INSERT INTO accounts (email, has_mobile_auth, has_web_session, is_active)
+             VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT(email) DO UPDATE SET
+               has_mobile_auth = COALESCE(?5, accounts.has_mobile_auth),
+               has_web_session = COALESCE(?6, accounts.has_web_session),
+               is_active = CASE WHEN ?4 = 1 THEN 1 ELSE accounts.is_active END",
+            params![
+                email,
+                has_mobile_auth.unwrap_or(false) as i64,
+                has_web_session.unwrap_or(false) as i64,
+                set_active as i64,
+                has_mobile_auth.map(|b| b as i64),
+                has_web_session.map(|b| b as i64),
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn update_account_quota(
+        &self,
+        email: &str,
+        total_used: i64,
+        total_available: i64,
+        used_by_gphotos: i64,
+    ) -> Result<(), DbError> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "UPDATE accounts SET total_used = ?2, total_available = ?3, used_by_gphotos = ?4, last_synced_at = ?5 WHERE email = ?1",
+            params![email, total_used, total_available, used_by_gphotos, Self::now_ms()],
+        )?;
+        Ok(())
+    }
+
+    pub fn set_active_account(&self, email: &str) -> Result<(), DbError> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute("UPDATE accounts SET is_active = 0", [])?;
+        conn.execute("UPDATE accounts SET is_active = 1 WHERE email = ?1", params![email])?;
+        Ok(())
+    }
+
+    pub fn remove_account(&self, email: &str) -> Result<(), DbError> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute("DELETE FROM accounts WHERE email = ?1", params![email])?;
+        Ok(())
+    }
+
+    pub fn list_accounts(&self) -> Result<Vec<AccountRecord>, DbError> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT email, has_mobile_auth, has_web_session, is_active, total_used, total_available, used_by_gphotos, last_synced_at
+             FROM accounts ORDER BY is_active DESC, email ASC",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            Ok(AccountRecord {
+                email: r.get(0)?,
+                has_mobile_auth: r.get::<_, i64>(1)? != 0,
+                has_web_session: r.get::<_, i64>(2)? != 0,
+                is_active: r.get::<_, i64>(3)? != 0,
+                total_used: r.get(4)?,
+                total_available: r.get(5)?,
+                used_by_gphotos: r.get(6)?,
+                last_synced_at: r.get(7)?,
+            })
+        })?;
+        Ok(rows.collect::<Result<Vec<_>, _>>()?)
+    }
+
+    pub fn active_account(&self) -> Result<Option<AccountRecord>, DbError> {
+        let list = self.list_accounts()?;
+        Ok(list.into_iter().find(|a| a.is_active))
+    }
+
+    // ---------------- Media Items & Albums ----------------
+
+    pub fn upsert_media_items(&self, account_email: &str, items: &[MediaItem]) -> Result<usize, DbError> {
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction()?;
+        let now = Self::now_ms();
+        let mut count = 0;
+        {
+            let mut stmt = tx.prepare(
+                "INSERT INTO media_items (
+                    account_email, media_key, dedup_key, thumb_url, res_width, res_height,
+                    timestamp_ms, timezone_offset_ms, creation_timestamp_ms,
+                    is_archived, is_favorite, is_video, duration_ms, is_live_photo, is_owned, updated_at
+                ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16)
+                ON CONFLICT(media_key) DO UPDATE SET
+                    dedup_key = CASE WHEN excluded.dedup_key != '' THEN excluded.dedup_key ELSE media_items.dedup_key END,
+                    thumb_url = CASE WHEN excluded.thumb_url != '' THEN excluded.thumb_url ELSE media_items.thumb_url END,
+                    res_width = CASE WHEN excluded.res_width > 0 THEN excluded.res_width ELSE media_items.res_width END,
+                    res_height = CASE WHEN excluded.res_height > 0 THEN excluded.res_height ELSE media_items.res_height END,
+                    timestamp_ms = CASE WHEN excluded.timestamp_ms > 0 THEN excluded.timestamp_ms ELSE media_items.timestamp_ms END,
+                    timezone_offset_ms = excluded.timezone_offset_ms,
+                    creation_timestamp_ms = CASE WHEN excluded.creation_timestamp_ms > 0 THEN excluded.creation_timestamp_ms ELSE media_items.creation_timestamp_ms END,
+                    is_archived = excluded.is_archived,
+                    is_favorite = excluded.is_favorite,
+                    is_video = excluded.is_video,
+                    duration_ms = excluded.duration_ms,
+                    is_live_photo = excluded.is_live_photo,
+                    is_owned = excluded.is_owned,
+                    updated_at = excluded.updated_at",
+            )?;
+            for item in items {
+                if item.media_key.is_empty() {
+                    continue;
+                }
+                let dur = item.duration.unwrap_or(0);
+                stmt.execute(params![
+                    account_email,
+                    item.media_key,
+                    item.dedup_key.as_deref().unwrap_or(""),
+                    item.thumb.as_deref().unwrap_or(""),
+                    item.res_width.unwrap_or(0),
+                    item.res_height.unwrap_or(0),
+                    item.timestamp.unwrap_or(0),
+                    item.timezone_offset.unwrap_or(25_200_000),
+                    item.creation_timestamp.unwrap_or(0),
+                    item.is_archived.unwrap_or(false) as i64,
+                    item.is_favorite.unwrap_or(false) as i64,
+                    (dur > 0) as i64,
+                    dur,
+                    item.is_live_photo.unwrap_or(false) as i64,
+                    item.is_owned.unwrap_or(true) as i64,
+                    now,
+                ])?;
+                count += 1;
+            }
+        }
+        tx.commit()?;
+        Ok(count)
+    }
+
+    pub fn update_media_enrichment(
+        &self,
+        media_key: &str,
+        filename: Option<&str>,
+        size_bytes: Option<i64>,
+        takes_up_space: Option<bool>,
+        space_taken: Option<i64>,
+        is_original_quality: Option<bool>,
+    ) -> Result<(), DbError> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "UPDATE media_items SET
+                filename = COALESCE(?2, filename),
+                size_bytes = COALESCE(?3, size_bytes),
+                takes_up_space = COALESCE(?4, takes_up_space),
+                space_taken = COALESCE(?5, space_taken),
+                is_original_quality = COALESCE(?6, is_original_quality),
+                updated_at = ?7
+             WHERE media_key = ?1",
+            params![
+                media_key,
+                filename,
+                size_bytes,
+                takes_up_space.map(|b| b as i64),
+                space_taken,
+                is_original_quality.map(|b| b as i64),
+                Self::now_ms(),
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn update_media_hashes(
+        &self,
+        media_key: &str,
+        sha1_hex: Option<&str>,
+        dhash_hex: Option<&str>,
+    ) -> Result<(), DbError> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "UPDATE media_items SET
+                sha1_hex = COALESCE(?2, sha1_hex),
+                dhash_hex = COALESCE(?3, dhash_hex)
+             WHERE media_key = ?1",
+            params![media_key, sha1_hex, dhash_hex],
+        )?;
+        Ok(())
+    }
+
+    pub fn delete_media_by_keys(&self, media_keys: &[String]) -> Result<(), DbError> {
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction()?;
+        for k in media_keys {
+            tx.execute("DELETE FROM album_items WHERE media_key = ?1", params![k])?;
+            tx.execute("DELETE FROM media_items WHERE media_key = ?1", params![k])?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn upsert_albums(&self, account_email: &str, albums: &[Album]) -> Result<usize, DbError> {
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction()?;
+        let mut count = 0;
+        {
+            let mut stmt = tx.prepare(
+                "INSERT INTO albums (account_email, album_key, title, thumb_url, item_count, is_shared)
+                 VALUES (?1,?2,?3,?4,?5,?6)
+                 ON CONFLICT(album_key) DO UPDATE SET
+                    title = excluded.title,
+                    thumb_url = excluded.thumb_url,
+                    item_count = excluded.item_count,
+                    is_shared = excluded.is_shared",
+            )?;
+            for a in albums {
+                if a.media_key.is_empty() {
+                    continue;
+                }
+                stmt.execute(params![
+                    account_email,
+                    a.media_key,
+                    a.title.as_deref().unwrap_or("Untitled"),
+                    a.thumb.as_deref().unwrap_or(""),
+                    a.item_count.unwrap_or(0),
+                    a.is_shared.unwrap_or(false) as i64,
+                ])?;
+                count += 1;
+            }
+        }
+        tx.commit()?;
+        Ok(count)
+    }
+
+    pub fn set_album_membership(&self, album_key: &str, media_keys: &[String]) -> Result<(), DbError> {
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction()?;
+        tx.execute("DELETE FROM album_items WHERE album_key = ?1", params![album_key])?;
+        {
+            let mut stmt = tx.prepare(
+                "INSERT OR IGNORE INTO album_items (album_key, media_key) VALUES (?1, ?2)",
+            )?;
+            for mk in media_keys {
+                stmt.execute(params![album_key, mk])?;
+            }
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn list_albums(&self, account_email: Option<&str>) -> Result<Vec<AlbumRecord>, DbError> {
+        let conn = self.conn.lock().unwrap();
+        let mut out = Vec::new();
+        if let Some(email) = account_email {
+            let mut stmt = conn.prepare(
+                "SELECT account_email, album_key, title, thumb_url, item_count, is_shared
+                 FROM albums WHERE account_email = ?1 ORDER BY title ASC",
+            )?;
+            let rows = stmt.query_map(params![email], |r| {
+                Ok(AlbumRecord {
+                    account_email: r.get(0)?,
+                    album_key: r.get(1)?,
+                    title: r.get(2)?,
+                    thumb_url: r.get(3)?,
+                    item_count: r.get(4)?,
+                    is_shared: r.get::<_, i64>(5)? != 0,
+                })
+            })?;
+            for row in rows {
+                out.push(row?);
+            }
+        } else {
+            let mut stmt = conn.prepare(
+                "SELECT account_email, album_key, title, thumb_url, item_count, is_shared
+                 FROM albums ORDER BY title ASC",
+            )?;
+            let rows = stmt.query_map([], |r| {
+                Ok(AlbumRecord {
+                    account_email: r.get(0)?,
+                    album_key: r.get(1)?,
+                    title: r.get(2)?,
+                    thumb_url: r.get(3)?,
+                    item_count: r.get(4)?,
+                    is_shared: r.get::<_, i64>(5)? != 0,
+                })
+            })?;
+            for row in rows {
+                out.push(row?);
+            }
+        }
+        Ok(out)
+    }
+
+    pub fn get_albums_for_media(&self, media_key: &str) -> Result<Vec<String>, DbError> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare("SELECT album_key FROM album_items WHERE media_key = ?1")?;
+        let rows = stmt.query_map(params![media_key], |r| r.get::<_, String>(0))?;
+        Ok(rows.collect::<Result<Vec<_>, _>>()?)
+    }
+
+    pub fn query_photos(&self, filter: &PhotoFilter) -> Result<PhotoQueryResult, DbError> {
+        let conn = self.conn.lock().unwrap();
+        let mut clauses: Vec<String> = vec!["1=1".to_string()];
+        let mut bind_values: Vec<rusqlite::types::Value> = Vec::new();
+
+        if let Some(email) = &filter.account_email {
+            if !email.trim().is_empty() {
+                clauses.push(format!("m.account_email = ?{}", bind_values.len() + 1));
+                bind_values.push(rusqlite::types::Value::Text(email.clone()));
+            }
+        }
+
+        if let Some(mode) = &filter.mode {
+            match mode.as_str() {
+                "space_consuming" => clauses.push("m.takes_up_space = 1".to_string()),
+                "free" => clauses.push("(m.takes_up_space = 0 OR m.takes_up_space IS NULL)".to_string()),
+                "videos" => clauses.push("m.is_video = 1".to_string()),
+                "favorites" => clauses.push("m.is_favorite = 1".to_string()),
+                "archived" => clauses.push("m.is_archived = 1".to_string()),
+                "missing_exif" => clauses.push("(m.timestamp_ms <= 0 OR m.timestamp_ms = m.creation_timestamp_ms)".to_string()),
+                _ => {}
+            }
+        }
+
+        if let Some(min_sz) = filter.min_size_bytes {
+            if min_sz > 0 {
+                clauses.push(format!("m.size_bytes >= ?{}", bind_values.len() + 1));
+                bind_values.push(rusqlite::types::Value::Integer(min_sz));
+            }
+        }
+
+        if let Some(search) = &filter.search {
+            let trimmed = search.trim();
+            if !trimmed.is_empty() {
+                clauses.push(format!("LOWER(m.filename) LIKE ?{}", bind_values.len() + 1));
+                bind_values.push(rusqlite::types::Value::Text(format!("%{}%", trimmed.to_lowercase())));
+            }
+        }
+
+        if let Some(album_key) = &filter.album_key {
+            if !album_key.trim().is_empty() {
+                clauses.push(format!(
+                    "EXISTS (SELECT 1 FROM album_items ai WHERE ai.media_key = m.media_key AND ai.album_key = ?{})",
+                    bind_values.len() + 1
+                ));
+                bind_values.push(rusqlite::types::Value::Text(album_key.clone()));
+            }
+        }
+
+        if let Some(from_ms) = filter.date_from_ms {
+            clauses.push(format!("m.timestamp_ms >= ?{}", bind_values.len() + 1));
+            bind_values.push(rusqlite::types::Value::Integer(from_ms));
+        }
+
+        if let Some(to_ms) = filter.date_to_ms {
+            clauses.push(format!("m.timestamp_ms <= ?{}", bind_values.len() + 1));
+            bind_values.push(rusqlite::types::Value::Integer(to_ms));
+        }
+
+        let where_sql = clauses.join(" AND ");
+        let count_sql = format!("SELECT COUNT(*) FROM media_items m WHERE {where_sql}");
+        let total: i64 = conn.query_row(
+            &count_sql,
+            rusqlite::params_from_iter(bind_values.iter()),
+            |r| r.get(0),
+        )?;
+
+        let (total_space_consuming, bytes_space_consuming): (i64, i64) = if let Some(email) = &filter.account_email {
+            if !email.is_empty() {
+                conn.query_row(
+                    "SELECT COUNT(*), COALESCE(SUM(CASE WHEN space_taken > 0 THEN space_taken ELSE size_bytes END), 0)
+                     FROM media_items WHERE account_email = ?1 AND takes_up_space = 1",
+                    params![email],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )?
+            } else {
+                conn.query_row(
+                    "SELECT COUNT(*), COALESCE(SUM(CASE WHEN space_taken > 0 THEN space_taken ELSE size_bytes END), 0)
+                     FROM media_items WHERE takes_up_space = 1",
+                    [],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )?
+            }
+        } else {
+            conn.query_row(
+                "SELECT COUNT(*), COALESCE(SUM(CASE WHEN space_taken > 0 THEN space_taken ELSE size_bytes END), 0)
+                 FROM media_items WHERE takes_up_space = 1",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )?
+        };
+
+        let limit = filter.limit.unwrap_or(200).clamp(1, 2000);
+        let offset = filter.offset.unwrap_or(0).max(0);
+        let mut query_vals = bind_values;
+        let limit_idx = query_vals.len() + 1;
+        let offset_idx = query_vals.len() + 2;
+        query_vals.push(rusqlite::types::Value::Integer(limit));
+        query_vals.push(rusqlite::types::Value::Integer(offset));
+
+        let data_sql = format!(
+            "SELECT m.account_email, m.media_key, m.dedup_key, m.filename, m.thumb_url,
+                    m.res_width, m.res_height, m.timestamp_ms, m.timezone_offset_ms,
+                    m.creation_timestamp_ms, m.size_bytes, m.takes_up_space, m.space_taken,
+                    m.is_original_quality, m.is_archived, m.is_favorite, m.is_video,
+                    m.duration_ms, m.is_live_photo, m.is_owned, m.sha1_hex, m.dhash_hex
+             FROM media_items m
+             WHERE {where_sql}
+             ORDER BY m.timestamp_ms DESC, m.media_key ASC
+             LIMIT ?{limit_idx} OFFSET ?{offset_idx}"
+        );
+
+        let mut stmt = conn.prepare(&data_sql)?;
+        let mut items: Vec<PhotoRecord> = stmt
+            .query_map(rusqlite::params_from_iter(query_vals.iter()), |r| {
+                Ok(PhotoRecord {
+                    account_email: r.get(0)?,
+                    media_key: r.get(1)?,
+                    dedup_key: r.get(2)?,
+                    filename: r.get(3)?,
+                    thumb_url: r.get(4)?,
+                    res_width: r.get(5)?,
+                    res_height: r.get(6)?,
+                    timestamp_ms: r.get(7)?,
+                    timezone_offset_ms: r.get(8)?,
+                    creation_timestamp_ms: r.get(9)?,
+                    size_bytes: r.get(10)?,
+                    takes_up_space: r.get::<_, Option<i64>>(11)?.map(|v| v != 0),
+                    space_taken: r.get(12)?,
+                    is_original_quality: r.get::<_, Option<i64>>(13)?.map(|v| v != 0),
+                    is_archived: r.get::<_, i64>(14)? != 0,
+                    is_favorite: r.get::<_, i64>(15)? != 0,
+                    is_video: r.get::<_, i64>(16)? != 0,
+                    duration_ms: r.get(17)?,
+                    is_live_photo: r.get::<_, i64>(18)? != 0,
+                    is_owned: r.get::<_, i64>(19)? != 0,
+                    sha1_hex: r.get(20)?,
+                    dhash_hex: r.get(21)?,
+                    albums: Vec::new(),
+                })
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+
+        drop(stmt);
+        let mut album_stmt = conn.prepare("SELECT album_key FROM album_items WHERE media_key = ?1")?;
+        for item in &mut items {
+            let keys = album_stmt
+                .query_map(params![&item.media_key], |r| r.get::<_, String>(0))?
+                .collect::<Result<Vec<_>, _>>()?;
+            item.albums = keys;
+        }
+
+        Ok(PhotoQueryResult {
+            items,
+            total,
+            total_space_consuming,
+            bytes_space_consuming,
+        })
+    }
+
+    pub fn list_space_consuming_keys(&self, account_email: &str) -> Result<Vec<PhotoRecord>, DbError> {
+        let res = self.query_photos(&PhotoFilter {
+            account_email: Some(account_email.to_string()),
+            mode: Some("space_consuming".to_string()),
+            limit: Some(2000),
+            ..Default::default()
+        })?;
+        Ok(res.items)
+    }
+
+    pub fn list_keys_needing_enrichment(&self, account_email: &str, limit: i64) -> Result<Vec<String>, DbError> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT media_key FROM media_items
+             WHERE account_email = ?1 AND takes_up_space IS NULL
+             ORDER BY timestamp_ms DESC LIMIT ?2",
+        )?;
+        let rows = stmt.query_map(params![account_email, limit], |r| r.get::<_, String>(0))?;
+        Ok(rows.collect::<Result<Vec<_>, _>>()?)
+    }
+
+    // ---------------- SHA-1 Index ----------------
+
+    pub fn has_sha1(&self, sha1_hex: &str) -> Result<bool, DbError> {
+        let conn = self.conn.lock().unwrap();
+        let found: Option<i64> = conn
+            .query_row("SELECT 1 FROM sha1_index WHERE sha1_hex = ?1", params![sha1_hex], |r| r.get(0))
+            .optional()?;
+        Ok(found.is_some())
+    }
+
+    pub fn insert_sha1(
+        &self,
+        sha1_hex: &str,
+        account_email: &str,
+        media_key: Option<&str>,
+        filename: &str,
+        source_label: &str,
+    ) -> Result<(), DbError> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "INSERT OR IGNORE INTO sha1_index (sha1_hex, account_email, media_key, filename, source_label, indexed_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            params![sha1_hex, account_email, media_key, filename, source_label, Self::now_ms()],
+        )?;
+        Ok(())
+    }
+
+    pub fn list_sha1_duplicates(&self) -> Result<Vec<(String, Vec<PhotoRecord>)>, DbError> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT sha1_hex FROM media_items
+             WHERE sha1_hex IS NOT NULL AND sha1_hex != ''
+             GROUP BY sha1_hex HAVING COUNT(*) > 1",
+        )?;
+        let hashes: Vec<String> = stmt
+            .query_map([], |r| r.get(0))?
+            .collect::<Result<Vec<_>, _>>()?;
+        drop(stmt);
+
+        let mut groups = Vec::new();
+        let mut item_stmt = conn.prepare(
+            "SELECT account_email, media_key, dedup_key, filename, thumb_url,
+                    res_width, res_height, timestamp_ms, timezone_offset_ms,
+                    creation_timestamp_ms, size_bytes, takes_up_space, space_taken,
+                    is_original_quality, is_archived, is_favorite, is_video,
+                    duration_ms, is_live_photo, is_owned, sha1_hex, dhash_hex
+             FROM media_items WHERE sha1_hex = ?1 ORDER BY timestamp_ms ASC",
+        )?;
+        for h in hashes {
+            let items = item_stmt
+                .query_map(params![&h], |r| {
+                    Ok(PhotoRecord {
+                        account_email: r.get(0)?,
+                        media_key: r.get(1)?,
+                        dedup_key: r.get(2)?,
+                        filename: r.get(3)?,
+                        thumb_url: r.get(4)?,
+                        res_width: r.get(5)?,
+                        res_height: r.get(6)?,
+                        timestamp_ms: r.get(7)?,
+                        timezone_offset_ms: r.get(8)?,
+                        creation_timestamp_ms: r.get(9)?,
+                        size_bytes: r.get(10)?,
+                        takes_up_space: r.get::<_, Option<i64>>(11)?.map(|v| v != 0),
+                        space_taken: r.get(12)?,
+                        is_original_quality: r.get::<_, Option<i64>>(13)?.map(|v| v != 0),
+                        is_archived: r.get::<_, i64>(14)? != 0,
+                        is_favorite: r.get::<_, i64>(15)? != 0,
+                        is_video: r.get::<_, i64>(16)? != 0,
+                        duration_ms: r.get(17)?,
+                        is_live_photo: r.get::<_, i64>(18)? != 0,
+                        is_owned: r.get::<_, i64>(19)? != 0,
+                        sha1_hex: r.get(20)?,
+                        dhash_hex: r.get(21)?,
+                        albums: Vec::new(),
+                    })
+                })?
+                .collect::<Result<Vec<_>, _>>()?;
+            groups.push((h, items));
+        }
+        Ok(groups)
+    }
+
+    // ---------------- Sync Folders ----------------
+
+    pub fn add_sync_folder(&self, rec: &SyncFolderRecord) -> Result<(), DbError> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "INSERT INTO sync_folders (id, account_email, folder_path, enabled, recursive, create_album, delete_after_upload, exclude_globs, last_scan_at)
+             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9)
+             ON CONFLICT(folder_path) DO UPDATE SET
+                account_email = excluded.account_email,
+                enabled = excluded.enabled,
+                recursive = excluded.recursive,
+                create_album = excluded.create_album,
+                delete_after_upload = excluded.delete_after_upload,
+                exclude_globs = excluded.exclude_globs",
+            params![
+                rec.id,
+                rec.account_email,
+                rec.folder_path,
+                rec.enabled as i64,
+                rec.recursive as i64,
+                rec.create_album as i64,
+                rec.delete_after_upload as i64,
+                rec.exclude_globs,
+                rec.last_scan_at,
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn list_sync_folders(&self) -> Result<Vec<SyncFolderRecord>, DbError> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT id, account_email, folder_path, enabled, recursive, create_album, delete_after_upload, exclude_globs, last_scan_at
+             FROM sync_folders ORDER BY folder_path ASC",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            Ok(SyncFolderRecord {
+                id: r.get(0)?,
+                account_email: r.get(1)?,
+                folder_path: r.get(2)?,
+                enabled: r.get::<_, i64>(3)? != 0,
+                recursive: r.get::<_, i64>(4)? != 0,
+                create_album: r.get::<_, i64>(5)? != 0,
+                delete_after_upload: r.get::<_, i64>(6)? != 0,
+                exclude_globs: r.get(7)?,
+                last_scan_at: r.get(8)?,
+            })
+        })?;
+        Ok(rows.collect::<Result<Vec<_>, _>>()?)
+    }
+
+    pub fn set_sync_folder_enabled(&self, id: &str, enabled: bool) -> Result<(), DbError> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute("UPDATE sync_folders SET enabled = ?2 WHERE id = ?1", params![id, enabled as i64])?;
+        Ok(())
+    }
+
+    pub fn remove_sync_folder(&self, id: &str) -> Result<(), DbError> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute("DELETE FROM sync_folders WHERE id = ?1", params![id])?;
+        Ok(())
+    }
+
+    pub fn record_sync_history(
+        &self,
+        folder_id: &str,
+        file_path: &str,
+        sha1_hex: &str,
+        status: &str,
+        media_key: Option<&str>,
+        error: Option<&str>,
+    ) -> Result<(), DbError> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "INSERT INTO sync_history (folder_id, file_path, sha1_hex, status, media_key, error, uploaded_at)
+             VALUES (?1,?2,?3,?4,?5,?6,?7)",
+            params![folder_id, file_path, sha1_hex, status, media_key, error, Self::now_ms()],
+        )?;
+        conn.execute(
+            "UPDATE sync_folders SET last_scan_at = ?2 WHERE id = ?1",
+            params![folder_id, Self::now_ms()],
+        )?;
+        Ok(())
+    }
+
+    pub fn list_sync_history(&self, limit: i64) -> Result<Vec<SyncHistoryRecord>, DbError> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT id, folder_id, file_path, sha1_hex, status, media_key, error, uploaded_at
+             FROM sync_history ORDER BY id DESC LIMIT ?1",
+        )?;
+        let rows = stmt.query_map(params![limit], |r| {
+            Ok(SyncHistoryRecord {
+                id: r.get(0)?,
+                folder_id: r.get(1)?,
+                file_path: r.get(2)?,
+                sha1_hex: r.get(3)?,
+                status: r.get(4)?,
+                media_key: r.get(5)?,
+                error: r.get(6)?,
+                uploaded_at: r.get(7)?,
+            })
+        })?;
+        Ok(rows.collect::<Result<Vec<_>, _>>()?)
+    }
+
+    // ---------------- Reclaimer ----------------
+
+    pub fn create_reclaim_job(&self, account_email: &str, items: &[PhotoRecord]) -> Result<ReclaimJobRecord, DbError> {
+        let id = uuid::Uuid::new_v4().to_string();
+        let now = Self::now_ms();
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction()?;
+        tx.execute(
+            "INSERT INTO reclaim_jobs (id, account_email, status, total_items, completed_items, failed_items, bytes_reclaimed, created_at, updated_at)
+             VALUES (?1, ?2, 'pending', ?3, 0, 0, 0, ?4, ?4)",
+            params![id, account_email, items.len() as i64, now],
+        )?;
+        {
+            let mut stmt = tx.prepare(
+                "INSERT INTO reclaim_items (
+                    job_id, media_key, dedup_key, filename, timestamp_ms, timezone_offset_ms,
+                    size_bytes, album_keys_json, state, updated_at
+                ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,'pending',?9)",
+            )?;
+            for item in items {
+                let albums_json = serde_json::to_string(&item.albums)?;
+                stmt.execute(params![
+                    id,
+                    item.media_key,
+                    item.dedup_key,
+                    item.filename,
+                    item.timestamp_ms,
+                    item.timezone_offset_ms,
+                    if item.space_taken > 0 { item.space_taken } else { item.size_bytes },
+                    albums_json,
+                    now,
+                ])?;
+            }
+        }
+        tx.commit()?;
+        Ok(ReclaimJobRecord {
+            id,
+            account_email: account_email.to_string(),
+            status: "pending".to_string(),
+            total_items: items.len() as i64,
+            completed_items: 0,
+            failed_items: 0,
+            bytes_reclaimed: 0,
+            created_at: now,
+            updated_at: now,
+        })
+    }
+
+    pub fn update_reclaim_job_status(&self, job_id: &str, status: &str) -> Result<(), DbError> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "UPDATE reclaim_jobs SET
+                status = ?2,
+                completed_items = (SELECT COUNT(*) FROM reclaim_items WHERE job_id = ?1 AND state = 'done'),
+                failed_items = (SELECT COUNT(*) FROM reclaim_items WHERE job_id = ?1 AND state = 'failed'),
+                bytes_reclaimed = COALESCE((SELECT SUM(size_bytes) FROM reclaim_items WHERE job_id = ?1 AND state = 'done'), 0),
+                updated_at = ?3
+             WHERE id = ?1",
+            params![job_id, status, Self::now_ms()],
+        )?;
+        Ok(())
+    }
+
+    pub fn get_reclaim_job(&self, job_id: &str) -> Result<Option<ReclaimJobRecord>, DbError> {
+        let conn = self.conn.lock().unwrap();
+        let rec = conn
+            .query_row(
+                "SELECT id, account_email, status, total_items, completed_items, failed_items, bytes_reclaimed, created_at, updated_at
+                 FROM reclaim_jobs WHERE id = ?1",
+                params![job_id],
+                |r| {
+                    Ok(ReclaimJobRecord {
+                        id: r.get(0)?,
+                        account_email: r.get(1)?,
+                        status: r.get(2)?,
+                        total_items: r.get(3)?,
+                        completed_items: r.get(4)?,
+                        failed_items: r.get(5)?,
+                        bytes_reclaimed: r.get(6)?,
+                        created_at: r.get(7)?,
+                        updated_at: r.get(8)?,
+                    })
+                },
+            )
+            .optional()?;
+        Ok(rec)
+    }
+
+    pub fn list_reclaim_jobs(&self) -> Result<Vec<ReclaimJobRecord>, DbError> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT id, account_email, status, total_items, completed_items, failed_items, bytes_reclaimed, created_at, updated_at
+             FROM reclaim_jobs ORDER BY created_at DESC LIMIT 25",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            Ok(ReclaimJobRecord {
+                id: r.get(0)?,
+                account_email: r.get(1)?,
+                status: r.get(2)?,
+                total_items: r.get(3)?,
+                completed_items: r.get(4)?,
+                failed_items: r.get(5)?,
+                bytes_reclaimed: r.get(6)?,
+                created_at: r.get(7)?,
+                updated_at: r.get(8)?,
+            })
+        })?;
+        Ok(rows.collect::<Result<Vec<_>, _>>()?)
+    }
+
+    pub fn list_reclaim_items(&self, job_id: &str) -> Result<Vec<ReclaimItemRecord>, DbError> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT id, job_id, media_key, dedup_key, filename, timestamp_ms, timezone_offset_ms,
+                    size_bytes, album_keys_json, local_path, local_sha1, state, new_media_key, error, updated_at
+             FROM reclaim_items WHERE job_id = ?1 ORDER BY id ASC",
+        )?;
+        let rows = stmt.query_map(params![job_id], |r| {
+            let albums_raw: String = r.get(8)?;
+            let album_keys: Vec<String> = serde_json::from_str(&albums_raw).unwrap_or_default();
+            Ok(ReclaimItemRecord {
+                id: r.get(0)?,
+                job_id: r.get(1)?,
+                media_key: r.get(2)?,
+                dedup_key: r.get(3)?,
+                filename: r.get(4)?,
+                timestamp_ms: r.get(5)?,
+                timezone_offset_ms: r.get(6)?,
+                size_bytes: r.get(7)?,
+                album_keys,
+                local_path: r.get(9)?,
+                local_sha1: r.get(10)?,
+                state: r.get(11)?,
+                new_media_key: r.get(12)?,
+                error: r.get(13)?,
+                updated_at: r.get(14)?,
+            })
+        })?;
+        Ok(rows.collect::<Result<Vec<_>, _>>()?)
+    }
+
+    pub fn update_reclaim_item(
+        &self,
+        item_id: i64,
+        state: &str,
+        local_path: Option<&str>,
+        local_sha1: Option<&str>,
+        new_media_key: Option<&str>,
+        error: Option<&str>,
+    ) -> Result<(), DbError> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "UPDATE reclaim_items SET
+                state = ?2,
+                local_path = COALESCE(?3, local_path),
+                local_sha1 = COALESCE(?4, local_sha1),
+                new_media_key = COALESCE(?5, new_media_key),
+                error = ?6,
+                updated_at = ?7
+             WHERE id = ?1",
+            params![item_id, state, local_path, local_sha1, new_media_key, error, Self::now_ms()],
+        )?;
+        Ok(())
+    }
+
+    // ---------------- Takeout Runs ----------------
+
+    pub fn record_takeout_run(&self, run: &TakeoutRunRecord) -> Result<(), DbError> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "INSERT INTO takeout_runs (
+                id, account_email, source_path, status, total_media, mp_skipped,
+                dupes_skipped, kept_original_exif, exif_injected, uploaded, failed, created_at
+            ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12)
+            ON CONFLICT(id) DO UPDATE SET
+                status = excluded.status,
+                total_media = excluded.total_media,
+                mp_skipped = excluded.mp_skipped,
+                dupes_skipped = excluded.dupes_skipped,
+                kept_original_exif = excluded.kept_original_exif,
+                exif_injected = excluded.exif_injected,
+                uploaded = excluded.uploaded,
+                failed = excluded.failed",
+            params![
+                run.id,
+                run.account_email,
+                run.source_path,
+                run.status,
+                run.total_media,
+                run.mp_skipped,
+                run.dupes_skipped,
+                run.kept_original_exif,
+                run.exif_injected,
+                run.uploaded,
+                run.failed,
+                run.created_at,
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn list_takeout_runs(&self) -> Result<Vec<TakeoutRunRecord>, DbError> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT id, account_email, source_path, status, total_media, mp_skipped,
+                    dupes_skipped, kept_original_exif, exif_injected, uploaded, failed, created_at
+             FROM takeout_runs ORDER BY created_at DESC LIMIT 25",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            Ok(TakeoutRunRecord {
+                id: r.get(0)?,
+                account_email: r.get(1)?,
+                source_path: r.get(2)?,
+                status: r.get(3)?,
+                total_media: r.get(4)?,
+                mp_skipped: r.get(5)?,
+                dupes_skipped: r.get(6)?,
+                kept_original_exif: r.get(7)?,
+                exif_injected: r.get(8)?,
+                uploaded: r.get(9)?,
+                failed: r.get(10)?,
+                created_at: r.get(11)?,
+            })
+        })?;
+        Ok(rows.collect::<Result<Vec<_>, _>>()?)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_db_media_filters_and_albums() {
+        let db = Database::open_in_memory().unwrap();
+        db.upsert_account("user@gmail.com", Some(true), Some(true), true).unwrap();
+
+        let items = vec![
+            MediaItem {
+                media_key: "mk1".into(),
+                dedup_key: Some("dk1".into()),
+                thumb: Some("https://lh3/1".into()),
+                res_width: Some(1920),
+                res_height: Some(1080),
+                timestamp: Some(1_700_000_000_000),
+                timezone_offset: Some(25_200_000),
+                creation_timestamp: Some(1_700_000_000_000),
+                is_archived: Some(false),
+                is_favorite: Some(true),
+                duration: None,
+                is_live_photo: Some(false),
+                is_owned: Some(true),
+            },
+            MediaItem {
+                media_key: "mk2".into(),
+                dedup_key: Some("dk2".into()),
+                thumb: Some("https://lh3/2".into()),
+                res_width: Some(3840),
+                res_height: Some(2160),
+                timestamp: Some(1_710_000_000_000),
+                timezone_offset: Some(25_200_000),
+                creation_timestamp: Some(1_720_000_000_000),
+                is_archived: Some(false),
+                is_favorite: Some(false),
+                duration: Some(12_000),
+                is_live_photo: Some(false),
+                is_owned: Some(true),
+            },
+        ];
+        db.upsert_media_items("user@gmail.com", &items).unwrap();
+        db.update_media_enrichment("mk1", Some("a.jpg"), Some(1_000_000), Some(true), Some(1_000_000), Some(true)).unwrap();
+        db.update_media_enrichment("mk2", Some("b.mp4"), Some(50_000_000), Some(false), Some(0), Some(true)).unwrap();
+        db.upsert_albums(
+            "user@gmail.com",
+            &[Album {
+                media_key: "alb1".into(),
+                title: Some("Trip".into()),
+                thumb: None,
+                item_count: Some(1),
+                is_shared: Some(false),
+                auth_key: None,
+            }],
+        )
+        .unwrap();
+        db.set_album_membership("alb1", &["mk1".into()]).unwrap();
+
+        let space = db
+            .query_photos(&PhotoFilter {
+                account_email: Some("user@gmail.com".into()),
+                mode: Some("space_consuming".into()),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(space.total, 1);
+        assert_eq!(space.items[0].media_key, "mk1");
+        assert_eq!(space.items[0].albums, vec!["alb1".to_string()]);
+        assert_eq!(space.bytes_space_consuming, 1_000_000);
+
+        let vids = db
+            .query_photos(&PhotoFilter {
+                account_email: Some("user@gmail.com".into()),
+                mode: Some("videos".into()),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(vids.total, 1);
+        assert_eq!(vids.items[0].media_key, "mk2");
+    }
+}
