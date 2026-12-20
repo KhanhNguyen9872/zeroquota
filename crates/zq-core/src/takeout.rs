@@ -245,7 +245,7 @@ pub async fn run_smart_takeout_import(
             intra_archive_dupes += 1;
             continue;
         }
-        if db.has_sha1(&sha1)? {
+        if db.has_sha1_for_account(account_email, &sha1)? {
             cross_db_dupes += 1;
             continue;
         }

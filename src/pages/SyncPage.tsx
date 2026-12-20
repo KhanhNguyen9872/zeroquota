@@ -19,6 +19,7 @@ import { ConfirmDialog } from "../components/ConfirmDialog";
 
 interface SyncPageProps {
   refreshSignal: number;
+  activeAccountEmail?: string;
 }
 
 const EMPTY_QUEUE: UploadQueueSnapshot = {
@@ -31,7 +32,7 @@ const EMPTY_QUEUE: UploadQueueSnapshot = {
   items: [],
 };
 
-export function SyncPage({ refreshSignal }: SyncPageProps) {
+export function SyncPage({ refreshSignal, activeAccountEmail }: SyncPageProps) {
   const [folders, setFolders] = useState<SyncFolderRecord[]>([]);
   const [history, setHistory] = useState<SyncHistoryRecord[]>([]);
   const [queue, setQueue] = useState<UploadQueueSnapshot>(EMPTY_QUEUE);
@@ -61,9 +62,10 @@ export function SyncPage({ refreshSignal }: SyncPageProps) {
     bridge
       .subscribeEvents((kind, payload) => {
         if (kind === "queue:updated") {
-          setQueue(payload as UploadQueueSnapshot);
-        } else if (kind === "upload:done") {
-          bridge.listSyncHistory().then(setHistory).catch(() => {});
+          void payload;
+          bridge.getUploadQueue().then(setQueue).catch(() => {});
+        } else if (kind === "upload:done" || kind === "account:switched") {
+          load();
         }
       })
       .then((fn) => {
@@ -118,9 +120,16 @@ export function SyncPage({ refreshSignal }: SyncPageProps) {
               <UploadCloud className="h-6 w-6" />
             </div>
             <div>
-              <h2 className="text-sm font-semibold text-zinc-100">Drag & Drop Upload</h2>
+              <div className="flex flex-wrap items-center gap-2">
+                <h2 className="text-sm font-semibold text-zinc-100">Drag &amp; Drop Upload</h2>
+                {activeAccountEmail && (
+                  <span className="rounded-full border border-emerald-500/30 bg-emerald-500/10 px-2 py-0.5 text-[10px] font-medium text-emerald-300">
+                    {activeAccountEmail}
+                  </span>
+                )}
+              </div>
               <p className="text-xs text-zinc-400">
-                Drop photos, videos, or folders anywhere to queue zero-quota backup.
+                Drop photos, videos, or folders anywhere to queue zero-quota backup for this account.
               </p>
             </div>
           </div>

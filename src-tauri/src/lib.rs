@@ -121,7 +121,48 @@ async fn add_account_manual(
 #[tauri::command]
 async fn set_active_account(state: State<'_, Arc<AppState>>, email: String) -> CmdResult<()> {
     let _ = state.uploader.creds_set(&email).await;
-    state.db.set_active_account(&email).map_err(|e| e.to_string())
+    state.db.set_active_account(&email).map_err(|e| e.to_string())?;
+    state.emit("account:switched", json!({ "email": email }));
+    Ok(())
+}
+
+#[tauri::command]
+fn export_accounts_json(state: State<'_, Arc<AppState>>, email: Option<String>) -> CmdResult<String> {
+    let bundle = zq_core::account_io::build_export_bundle(&state, email.as_deref())?;
+    serde_json::to_string_pretty(&bundle).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn export_accounts_to_file(
+    state: State<'_, Arc<AppState>>,
+    path: String,
+    email: Option<String>,
+) -> CmdResult<usize> {
+    let bundle = zq_core::account_io::build_export_bundle(&state, email.as_deref())?;
+    let count = bundle.accounts.len();
+    let json_text = serde_json::to_string_pretty(&bundle).map_err(|e| e.to_string())?;
+    if let Some(parent) = std::path::Path::new(&path).parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    std::fs::write(&path, json_text).map_err(|e| e.to_string())?;
+    Ok(count)
+}
+
+#[tauri::command]
+async fn import_accounts_json(
+    state: State<'_, Arc<AppState>>,
+    json_text: String,
+) -> CmdResult<zq_core::account_io::AccountImportReport> {
+    zq_core::account_io::import_accounts_from_json(&state, &json_text).await
+}
+
+#[tauri::command]
+async fn import_accounts_from_file(
+    state: State<'_, Arc<AppState>>,
+    path: String,
+) -> CmdResult<zq_core::account_io::AccountImportReport> {
+    let raw = std::fs::read_to_string(&path).map_err(|e| format!("failed reading file: {e}"))?;
+    zq_core::account_io::import_accounts_from_json(&state, &raw).await
 }
 
 #[tauri::command]
@@ -296,12 +337,14 @@ fn enqueue_uploads(
     album: Option<String>,
 ) -> CmdResult<UploadQueueSnapshot> {
     let pb: Vec<PathBuf> = paths.into_iter().map(PathBuf::from).collect();
-    Ok(state.inner().enqueue_upload_paths(pb, album, "manual", None))
+    let email = state.active_email().ok();
+    Ok(state.inner().enqueue_upload_paths(pb, album, "manual", None, email))
 }
 
 #[tauri::command]
 fn get_upload_queue(state: State<'_, Arc<AppState>>) -> CmdResult<UploadQueueSnapshot> {
-    Ok(state.queue_snapshot())
+    let email = state.active_email().ok();
+    Ok(state.queue_snapshot_for(email.as_deref()))
 }
 
 #[tauri::command]
@@ -321,12 +364,14 @@ fn stop_upload_queue(state: State<'_, Arc<AppState>>) -> CmdResult<UploadQueueSn
 
 #[tauri::command]
 fn clear_upload_queue(state: State<'_, Arc<AppState>>) -> CmdResult<UploadQueueSnapshot> {
-    Ok(state.clear_queue())
+    let email = state.active_email().ok();
+    Ok(state.clear_queue(email.as_deref()))
 }
 
 #[tauri::command]
 fn list_reclaim_jobs(state: State<'_, Arc<AppState>>) -> CmdResult<Vec<ReclaimJobRecord>> {
-    state.db.list_reclaim_jobs().map_err(|e| e.to_string())
+    let email = state.active_email().ok();
+    state.db.list_reclaim_jobs(email.as_deref()).map_err(|e| e.to_string())
 }
 
 #[tauri::command]
@@ -477,7 +522,8 @@ async fn finalize_reclaim(
 
 #[tauri::command]
 fn list_sync_folders(state: State<'_, Arc<AppState>>) -> CmdResult<Vec<SyncFolderRecord>> {
-    state.db.list_sync_folders().map_err(|e| e.to_string())
+    let email = state.active_email().ok();
+    state.db.list_sync_folders(email.as_deref()).map_err(|e| e.to_string())
 }
 
 #[tauri::command]
@@ -515,7 +561,7 @@ async fn remove_sync_folder(state: State<'_, Arc<AppState>>, id: String) -> CmdR
 
 #[tauri::command]
 async fn scan_sync_folder(state: State<'_, Arc<AppState>>, id: String) -> CmdResult<UploadQueueSnapshot> {
-    let folders = state.db.list_sync_folders().map_err(|e| e.to_string())?;
+    let folders = state.db.list_sync_folders(None).map_err(|e| e.to_string())?;
     let folder = folders
         .into_iter()
         .find(|f| f.id == id)
@@ -532,17 +578,20 @@ async fn scan_sync_folder(state: State<'_, Arc<AppState>>, id: String) -> CmdRes
         album,
         "autosync",
         Some(folder.id),
+        Some(folder.account_email),
     ))
 }
 
 #[tauri::command]
 fn list_sync_history(state: State<'_, Arc<AppState>>) -> CmdResult<Vec<SyncHistoryRecord>> {
-    state.db.list_sync_history(100).map_err(|e| e.to_string())
+    let email = state.active_email().ok();
+    state.db.list_sync_history(email.as_deref(), 100).map_err(|e| e.to_string())
 }
 
 #[tauri::command]
 fn list_takeout_runs(state: State<'_, Arc<AppState>>) -> CmdResult<Vec<TakeoutRunRecord>> {
-    state.db.list_takeout_runs().map_err(|e| e.to_string())
+    let email = state.active_email().ok();
+    state.db.list_takeout_runs(email.as_deref()).map_err(|e| e.to_string())
 }
 
 #[tauri::command]
@@ -801,6 +850,10 @@ pub fn run() {
             add_account_manual,
             set_active_account,
             remove_account,
+            export_accounts_json,
+            export_accounts_to_file,
+            import_accounts_json,
+            import_accounts_from_file,
             get_network_status,
             get_quota,
             get_quota_details,

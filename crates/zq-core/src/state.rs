@@ -652,8 +652,23 @@ impl AppState {
             .unwrap_or_default()
     }
 
+    pub fn queue_snapshot_for(&self, account_email: Option<&str>) -> UploadQueueSnapshot {
+        let mut snap = self.queue_snapshot();
+        if let Some(email) = account_email.filter(|s| !s.trim().is_empty()) {
+            let target = email.trim().to_lowercase();
+            snap.items
+                .retain(|i| i.account_email.is_empty() || i.account_email.to_lowercase() == target);
+            recompute_queue_stats(&mut snap);
+            if !snap.items.iter().any(|i| i.id == snap.current_id.as_deref().unwrap_or("")) {
+                snap.current_id = None;
+            }
+        }
+        snap
+    }
+
     fn emit_queue(&self) {
-        let snap = self.queue_snapshot();
+        let active = self.active_email().ok();
+        let snap = self.queue_snapshot_for(active.as_deref());
         self.emit("queue:updated", serde_json::to_value(&snap).unwrap_or(json!({})));
     }
 
@@ -663,7 +678,12 @@ impl AppState {
         album: Option<String>,
         source: &str,
         folder_id: Option<String>,
+        account_email: Option<String>,
     ) -> UploadQueueSnapshot {
+        let target_email = account_email
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| self.active_email().ok())
+            .unwrap_or_default();
         let settings = self.settings();
         let max_depth = if settings.recursive_upload { usize::MAX } else { 1 };
         let mut expanded = Vec::new();
@@ -693,10 +713,11 @@ impl AppState {
             if let Ok(mut guard) = self.queue_state.lock() {
                 for fp in expanded {
                     let fp_str = fp.to_string_lossy().to_string();
-                    let already = guard
-                        .items
-                        .iter()
-                        .any(|i| i.path == fp_str && matches!(i.status.as_str(), "queued" | "uploading"));
+                    let already = guard.items.iter().any(|i| {
+                        i.path == fp_str
+                            && i.account_email.eq_ignore_ascii_case(&target_email)
+                            && matches!(i.status.as_str(), "queued" | "uploading")
+                    });
                     if already {
                         continue;
                     }
@@ -707,6 +728,7 @@ impl AppState {
                         .unwrap_or_else(|| fp_str.clone());
                     let item = UploadQueueItem {
                         id: uuid::Uuid::new_v4().to_string(),
+                        account_email: target_email.clone(),
                         path: fp_str,
                         filename,
                         is_video: is_video_path(&fp),
@@ -737,7 +759,7 @@ impl AppState {
                 });
             }
         }
-        self.queue_snapshot()
+        self.queue_snapshot_for((!target_email.is_empty()).then_some(target_email.as_str()))
     }
 
     pub fn pause_queue(&self) -> UploadQueueSnapshot {
@@ -794,20 +816,26 @@ impl AppState {
         self.queue_snapshot()
     }
 
-    pub fn clear_queue(&self) -> UploadQueueSnapshot {
+    pub fn clear_queue(&self, account_email: Option<&str>) -> UploadQueueSnapshot {
         if let Ok(mut guard) = self.queue_state.lock() {
-            guard
-                .items
-                .retain(|i| matches!(i.status.as_str(), "queued" | "uploading"));
+            guard.items.retain(|i| {
+                let is_active_status = matches!(i.status.as_str(), "queued" | "uploading");
+                if let Some(email) = account_email.filter(|s| !s.trim().is_empty()) {
+                    if !i.account_email.eq_ignore_ascii_case(email) {
+                        return true;
+                    }
+                }
+                is_active_status
+            });
             recompute_queue_stats(&mut guard);
             if guard.items.is_empty() {
                 guard.status = "idle".to_string();
                 guard.current_id = None;
             }
         }
-        let _ = self.db.clear_finished_queue_items();
+        let _ = self.db.clear_finished_queue_items(account_email);
         self.emit_queue();
-        self.queue_snapshot()
+        self.queue_snapshot_for(account_email)
     }
 
     /// Silently mints and stores a multi-domain web session (`photos.google.com`,
@@ -933,8 +961,15 @@ async fn run_queue_worker(state: Arc<AppState>) {
 
         let path = Path::new(&item.path);
         let settings = state.settings();
-        let active_email = state.active_email().ok();
-        let mut opts = settings.to_upload_options(active_email.clone(), item.album.clone());
+        let item_email = if !item.account_email.trim().is_empty() {
+            item.account_email.clone()
+        } else {
+            state.active_email().unwrap_or_default()
+        };
+        let mut opts = settings.to_upload_options(
+            (!item_email.is_empty()).then_some(item_email.clone()),
+            item.album.clone(),
+        );
         opts.recursive = false;
         opts.threads = 1;
 
@@ -945,23 +980,23 @@ async fn run_queue_worker(state: Arc<AppState>) {
         };
 
         let (new_status, err_msg) = if let (Some(ref sha1), Some(ref _fid)) = (&sha1_opt, &item.folder_id) {
-            if state.db.has_sha1(sha1).unwrap_or(false) && !settings.force_upload {
+            if state.db.has_sha1_for_account(&item_email, sha1).unwrap_or(false) && !settings.force_upload {
                 ("skipped".to_string(), None)
             } else {
                 match state.uploader.upload_paths(&[path.to_path_buf()], &opts).await {
                     Ok(summary) if summary.succeeded > 0 => {
                         let mk = summary.results.first().and_then(|r| r.media_key.clone());
-                        if let Some(em) = active_email.as_deref() {
-                            let _ = state.db.insert_sha1(sha1, em, mk.as_deref(), &item.filename, "queue");
+                        if !item_email.is_empty() {
+                            let _ = state.db.insert_sha1(sha1, &item_email, mk.as_deref(), &item.filename, "queue");
                         }
                         if let Some(fid) = item.folder_id.as_deref() {
-                            let _ = state.db.record_sync_history(fid, &item.path, sha1, "uploaded", mk.as_deref(), None);
+                            let _ = state.db.record_sync_history(&item_email, fid, &item.path, sha1, "uploaded", mk.as_deref(), None);
                         }
                         ("done".to_string(), None)
                     }
                     Ok(summary) if summary.skipped > 0 => {
                         if let Some(fid) = item.folder_id.as_deref() {
-                            let _ = state.db.record_sync_history(fid, &item.path, sha1, "skipped", None, None);
+                            let _ = state.db.record_sync_history(&item_email, fid, &item.path, sha1, "skipped", None, None);
                         }
                         ("skipped".to_string(), None)
                     }
@@ -972,14 +1007,14 @@ async fn run_queue_worker(state: Arc<AppState>) {
                             .and_then(|r| r.error.clone())
                             .unwrap_or_else(|| "upload failed".into());
                         if let Some(fid) = item.folder_id.as_deref() {
-                            let _ = state.db.record_sync_history(fid, &item.path, sha1, "failed", None, Some(&e));
+                            let _ = state.db.record_sync_history(&item_email, fid, &item.path, sha1, "failed", None, Some(&e));
                         }
                         ("failed".to_string(), Some(e))
                     }
                     Err(e) => {
                         let es = e.to_string();
                         if let Some(fid) = item.folder_id.as_deref() {
-                            let _ = state.db.record_sync_history(fid, &item.path, sha1, "failed", None, Some(&es));
+                            let _ = state.db.record_sync_history(&item_email, fid, &item.path, sha1, "failed", None, Some(&es));
                         }
                         ("failed".to_string(), Some(es))
                     }

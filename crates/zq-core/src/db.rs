@@ -108,6 +108,7 @@ pub struct SyncFolderRecord {
 #[serde(rename_all = "camelCase")]
 pub struct SyncHistoryRecord {
     pub id: i64,
+    pub account_email: String,
     pub folder_id: String,
     pub file_path: String,
     pub sha1_hex: String,
@@ -266,8 +267,19 @@ impl Database {
             );
             CREATE INDEX IF NOT EXISTS idx_album_items_media ON album_items(media_key);
 
+            CREATE TABLE IF NOT EXISTS account_sha1_index (
+                account_email TEXT NOT NULL,
+                sha1_hex TEXT NOT NULL,
+                media_key TEXT,
+                filename TEXT NOT NULL,
+                source_label TEXT NOT NULL,
+                indexed_at INTEGER NOT NULL,
+                PRIMARY KEY (account_email, sha1_hex)
+            );
+
             CREATE TABLE IF NOT EXISTS upload_queue (
                 id TEXT PRIMARY KEY,
+                account_email TEXT NOT NULL DEFAULT '',
                 path TEXT NOT NULL,
                 filename TEXT NOT NULL,
                 is_video INTEGER NOT NULL DEFAULT 0,
@@ -293,17 +305,19 @@ impl Database {
             CREATE TABLE IF NOT EXISTS sync_folders (
                 id TEXT PRIMARY KEY,
                 account_email TEXT NOT NULL,
-                folder_path TEXT NOT NULL UNIQUE,
+                folder_path TEXT NOT NULL,
                 enabled INTEGER NOT NULL DEFAULT 1,
                 recursive INTEGER NOT NULL DEFAULT 1,
                 create_album INTEGER NOT NULL DEFAULT 0,
                 delete_after_upload INTEGER NOT NULL DEFAULT 0,
                 exclude_globs TEXT NOT NULL DEFAULT '.part,.mdm.part,.crdownload,.tmp,~$',
-                last_scan_at INTEGER
+                last_scan_at INTEGER,
+                UNIQUE(account_email, folder_path)
             );
 
             CREATE TABLE IF NOT EXISTS sync_history (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
+                account_email TEXT NOT NULL DEFAULT '',
                 folder_id TEXT NOT NULL,
                 file_path TEXT NOT NULL,
                 sha1_hex TEXT NOT NULL,
@@ -376,8 +390,53 @@ impl Database {
             "ALTER TABLE reclaim_items ADD COLUMN is_favorite INTEGER NOT NULL DEFAULT 0",
             "ALTER TABLE reclaim_items ADD COLUMN is_archived INTEGER NOT NULL DEFAULT 0",
             "ALTER TABLE reclaim_items ADD COLUMN description TEXT NOT NULL DEFAULT ''",
+            "ALTER TABLE sync_history ADD COLUMN account_email TEXT NOT NULL DEFAULT ''",
+            "ALTER TABLE upload_queue ADD COLUMN account_email TEXT NOT NULL DEFAULT ''",
         ] {
             let _ = conn.execute(sql, []);
+        }
+        // Migrate legacy sha1_index -> account_sha1_index
+        let _ = conn.execute(
+            "INSERT OR IGNORE INTO account_sha1_index (account_email, sha1_hex, media_key, filename, source_label, indexed_at)
+             SELECT account_email, sha1_hex, media_key, filename, source_label, indexed_at FROM sha1_index",
+            [],
+        );
+        // Backfill account_email on legacy sync_history rows
+        let _ = conn.execute(
+            "UPDATE sync_history SET account_email = COALESCE(
+                (SELECT account_email FROM sync_folders WHERE sync_folders.id = sync_history.folder_id),
+                ''
+            ) WHERE account_email = ''",
+            [],
+        );
+        // Migrate legacy sync_folders UNIQUE(folder_path) -> UNIQUE(account_email, folder_path)
+        let ddl: String = conn
+            .query_row(
+                "SELECT sql FROM sqlite_master WHERE type='table' AND name='sync_folders'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap_or_default();
+        if ddl.contains("folder_path TEXT NOT NULL UNIQUE") {
+            let _ = conn.execute_batch(
+                "BEGIN TRANSACTION;
+                 CREATE TABLE sync_folders_new (
+                     id TEXT PRIMARY KEY,
+                     account_email TEXT NOT NULL,
+                     folder_path TEXT NOT NULL,
+                     enabled INTEGER NOT NULL DEFAULT 1,
+                     recursive INTEGER NOT NULL DEFAULT 1,
+                     create_album INTEGER NOT NULL DEFAULT 0,
+                     delete_after_upload INTEGER NOT NULL DEFAULT 0,
+                     exclude_globs TEXT NOT NULL DEFAULT '.part,.mdm.part,.crdownload,.tmp,~$',
+                     last_scan_at INTEGER,
+                     UNIQUE(account_email, folder_path)
+                 );
+                 INSERT OR IGNORE INTO sync_folders_new SELECT * FROM sync_folders;
+                 DROP TABLE sync_folders;
+                 ALTER TABLE sync_folders_new RENAME TO sync_folders;
+                 COMMIT;",
+            );
         }
         Ok(())
     }
@@ -1000,12 +1059,28 @@ impl Database {
         Ok(rows.collect::<Result<Vec<_>, _>>()?)
     }
 
-    // ---------------- SHA-1 Index ----------------
+    // ---------------- Per-Account SHA-1 Index ----------------
+
+    pub fn has_sha1_for_account(&self, account_email: &str, sha1_hex: &str) -> Result<bool, DbError> {
+        let conn = self.conn.lock().unwrap();
+        let found: Option<i64> = conn
+            .query_row(
+                "SELECT 1 FROM account_sha1_index WHERE account_email = ?1 AND sha1_hex = ?2",
+                params![account_email, sha1_hex],
+                |r| r.get(0),
+            )
+            .optional()?;
+        Ok(found.is_some())
+    }
 
     pub fn has_sha1(&self, sha1_hex: &str) -> Result<bool, DbError> {
         let conn = self.conn.lock().unwrap();
         let found: Option<i64> = conn
-            .query_row("SELECT 1 FROM sha1_index WHERE sha1_hex = ?1", params![sha1_hex], |r| r.get(0))
+            .query_row(
+                "SELECT 1 FROM account_sha1_index WHERE sha1_hex = ?1",
+                params![sha1_hex],
+                |r| r.get(0),
+            )
             .optional()?;
         Ok(found.is_some())
     }
@@ -1019,11 +1094,17 @@ impl Database {
         source_label: &str,
     ) -> Result<(), DbError> {
         let conn = self.conn.lock().unwrap();
+        let now = Self::now_ms();
         conn.execute(
+            "INSERT OR IGNORE INTO account_sha1_index (account_email, sha1_hex, media_key, filename, source_label, indexed_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            params![account_email, sha1_hex, media_key, filename, source_label, now],
+        )?;
+        let _ = conn.execute(
             "INSERT OR IGNORE INTO sha1_index (sha1_hex, account_email, media_key, filename, source_label, indexed_at)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-            params![sha1_hex, account_email, media_key, filename, source_label, Self::now_ms()],
-        )?;
+            params![sha1_hex, account_email, media_key, filename, source_label, now],
+        );
         Ok(())
     }
 
@@ -1034,8 +1115,7 @@ impl Database {
         conn.execute(
             "INSERT INTO sync_folders (id, account_email, folder_path, enabled, recursive, create_album, delete_after_upload, exclude_globs, last_scan_at)
              VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9)
-             ON CONFLICT(folder_path) DO UPDATE SET
-                account_email = excluded.account_email,
+             ON CONFLICT(account_email, folder_path) DO UPDATE SET
                 enabled = excluded.enabled,
                 recursive = excluded.recursive,
                 create_album = excluded.create_album,
@@ -1056,26 +1136,53 @@ impl Database {
         Ok(())
     }
 
-    pub fn list_sync_folders(&self) -> Result<Vec<SyncFolderRecord>, DbError> {
+    pub fn list_sync_folders(&self, account_email: Option<&str>) -> Result<Vec<SyncFolderRecord>, DbError> {
         let conn = self.conn.lock().unwrap();
-        let mut stmt = conn.prepare(
-            "SELECT id, account_email, folder_path, enabled, recursive, create_album, delete_after_upload, exclude_globs, last_scan_at
-             FROM sync_folders ORDER BY folder_path ASC",
-        )?;
-        let rows = stmt.query_map([], |r| {
-            Ok(SyncFolderRecord {
-                id: r.get(0)?,
-                account_email: r.get(1)?,
-                folder_path: r.get(2)?,
-                enabled: r.get::<_, i64>(3)? != 0,
-                recursive: r.get::<_, i64>(4)? != 0,
-                create_album: r.get::<_, i64>(5)? != 0,
-                delete_after_upload: r.get::<_, i64>(6)? != 0,
-                exclude_globs: r.get(7)?,
-                last_scan_at: r.get(8)?,
-            })
-        })?;
-        Ok(rows.collect::<Result<Vec<_>, _>>()?)
+        let mut out = Vec::new();
+        if let Some(email) = account_email.filter(|s| !s.trim().is_empty()) {
+            let mut stmt = conn.prepare(
+                "SELECT id, account_email, folder_path, enabled, recursive, create_album, delete_after_upload, exclude_globs, last_scan_at
+                 FROM sync_folders WHERE account_email = ?1 ORDER BY folder_path ASC",
+            )?;
+            let rows = stmt.query_map(params![email], |r| {
+                Ok(SyncFolderRecord {
+                    id: r.get(0)?,
+                    account_email: r.get(1)?,
+                    folder_path: r.get(2)?,
+                    enabled: r.get::<_, i64>(3)? != 0,
+                    recursive: r.get::<_, i64>(4)? != 0,
+                    create_album: r.get::<_, i64>(5)? != 0,
+                    delete_after_upload: r.get::<_, i64>(6)? != 0,
+                    exclude_globs: r.get(7)?,
+                    last_scan_at: r.get(8)?,
+                })
+            })?;
+            for row in rows {
+                out.push(row?);
+            }
+        } else {
+            let mut stmt = conn.prepare(
+                "SELECT id, account_email, folder_path, enabled, recursive, create_album, delete_after_upload, exclude_globs, last_scan_at
+                 FROM sync_folders ORDER BY account_email ASC, folder_path ASC",
+            )?;
+            let rows = stmt.query_map([], |r| {
+                Ok(SyncFolderRecord {
+                    id: r.get(0)?,
+                    account_email: r.get(1)?,
+                    folder_path: r.get(2)?,
+                    enabled: r.get::<_, i64>(3)? != 0,
+                    recursive: r.get::<_, i64>(4)? != 0,
+                    create_album: r.get::<_, i64>(5)? != 0,
+                    delete_after_upload: r.get::<_, i64>(6)? != 0,
+                    exclude_globs: r.get(7)?,
+                    last_scan_at: r.get(8)?,
+                })
+            })?;
+            for row in rows {
+                out.push(row?);
+            }
+        }
+        Ok(out)
     }
 
     pub fn set_sync_folder_enabled(&self, id: &str, enabled: bool) -> Result<(), DbError> {
@@ -1090,8 +1197,10 @@ impl Database {
         Ok(())
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn record_sync_history(
         &self,
+        account_email: &str,
         folder_id: &str,
         file_path: &str,
         sha1_hex: &str,
@@ -1101,9 +1210,9 @@ impl Database {
     ) -> Result<(), DbError> {
         let conn = self.conn.lock().unwrap();
         conn.execute(
-            "INSERT INTO sync_history (folder_id, file_path, sha1_hex, status, media_key, error, uploaded_at)
-             VALUES (?1,?2,?3,?4,?5,?6,?7)",
-            params![folder_id, file_path, sha1_hex, status, media_key, error, Self::now_ms()],
+            "INSERT INTO sync_history (account_email, folder_id, file_path, sha1_hex, status, media_key, error, uploaded_at)
+             VALUES (?1,?2,?3,?4,?5,?6,?7,?8)",
+            params![account_email, folder_id, file_path, sha1_hex, status, media_key, error, Self::now_ms()],
         )?;
         conn.execute(
             "UPDATE sync_folders SET last_scan_at = ?2 WHERE id = ?1",
@@ -1112,25 +1221,53 @@ impl Database {
         Ok(())
     }
 
-    pub fn list_sync_history(&self, limit: i64) -> Result<Vec<SyncHistoryRecord>, DbError> {
+    pub fn list_sync_history(&self, account_email: Option<&str>, limit: i64) -> Result<Vec<SyncHistoryRecord>, DbError> {
         let conn = self.conn.lock().unwrap();
-        let mut stmt = conn.prepare(
-            "SELECT id, folder_id, file_path, sha1_hex, status, media_key, error, uploaded_at
-             FROM sync_history ORDER BY id DESC LIMIT ?1",
-        )?;
-        let rows = stmt.query_map(params![limit], |r| {
-            Ok(SyncHistoryRecord {
-                id: r.get(0)?,
-                folder_id: r.get(1)?,
-                file_path: r.get(2)?,
-                sha1_hex: r.get(3)?,
-                status: r.get(4)?,
-                media_key: r.get(5)?,
-                error: r.get(6)?,
-                uploaded_at: r.get(7)?,
-            })
-        })?;
-        Ok(rows.collect::<Result<Vec<_>, _>>()?)
+        let mut out = Vec::new();
+        if let Some(email) = account_email.filter(|s| !s.trim().is_empty()) {
+            let mut stmt = conn.prepare(
+                "SELECT id, account_email, folder_id, file_path, sha1_hex, status, media_key, error, uploaded_at
+                 FROM sync_history WHERE account_email = ?1 ORDER BY id DESC LIMIT ?2",
+            )?;
+            let rows = stmt.query_map(params![email, limit], |r| {
+                Ok(SyncHistoryRecord {
+                    id: r.get(0)?,
+                    account_email: r.get(1)?,
+                    folder_id: r.get(2)?,
+                    file_path: r.get(3)?,
+                    sha1_hex: r.get(4)?,
+                    status: r.get(5)?,
+                    media_key: r.get(6)?,
+                    error: r.get(7)?,
+                    uploaded_at: r.get(8)?,
+                })
+            })?;
+            for row in rows {
+                out.push(row?);
+            }
+        } else {
+            let mut stmt = conn.prepare(
+                "SELECT id, account_email, folder_id, file_path, sha1_hex, status, media_key, error, uploaded_at
+                 FROM sync_history ORDER BY id DESC LIMIT ?1",
+            )?;
+            let rows = stmt.query_map(params![limit], |r| {
+                Ok(SyncHistoryRecord {
+                    id: r.get(0)?,
+                    account_email: r.get(1)?,
+                    folder_id: r.get(2)?,
+                    file_path: r.get(3)?,
+                    sha1_hex: r.get(4)?,
+                    status: r.get(5)?,
+                    media_key: r.get(6)?,
+                    error: r.get(7)?,
+                    uploaded_at: r.get(8)?,
+                })
+            })?;
+            for row in rows {
+                out.push(row?);
+            }
+        }
+        Ok(out)
     }
 
     // ---------------- Reclaimer ----------------
@@ -1225,26 +1362,53 @@ impl Database {
         Ok(rec)
     }
 
-    pub fn list_reclaim_jobs(&self) -> Result<Vec<ReclaimJobRecord>, DbError> {
+    pub fn list_reclaim_jobs(&self, account_email: Option<&str>) -> Result<Vec<ReclaimJobRecord>, DbError> {
         let conn = self.conn.lock().unwrap();
-        let mut stmt = conn.prepare(
-            "SELECT id, account_email, status, total_items, completed_items, failed_items, bytes_reclaimed, created_at, updated_at
-             FROM reclaim_jobs ORDER BY created_at DESC LIMIT 25",
-        )?;
-        let rows = stmt.query_map([], |r| {
-            Ok(ReclaimJobRecord {
-                id: r.get(0)?,
-                account_email: r.get(1)?,
-                status: r.get(2)?,
-                total_items: r.get(3)?,
-                completed_items: r.get(4)?,
-                failed_items: r.get(5)?,
-                bytes_reclaimed: r.get(6)?,
-                created_at: r.get(7)?,
-                updated_at: r.get(8)?,
-            })
-        })?;
-        Ok(rows.collect::<Result<Vec<_>, _>>()?)
+        let mut out = Vec::new();
+        if let Some(email) = account_email.filter(|s| !s.trim().is_empty()) {
+            let mut stmt = conn.prepare(
+                "SELECT id, account_email, status, total_items, completed_items, failed_items, bytes_reclaimed, created_at, updated_at
+                 FROM reclaim_jobs WHERE account_email = ?1 ORDER BY created_at DESC LIMIT 25",
+            )?;
+            let rows = stmt.query_map(params![email], |r| {
+                Ok(ReclaimJobRecord {
+                    id: r.get(0)?,
+                    account_email: r.get(1)?,
+                    status: r.get(2)?,
+                    total_items: r.get(3)?,
+                    completed_items: r.get(4)?,
+                    failed_items: r.get(5)?,
+                    bytes_reclaimed: r.get(6)?,
+                    created_at: r.get(7)?,
+                    updated_at: r.get(8)?,
+                })
+            })?;
+            for row in rows {
+                out.push(row?);
+            }
+        } else {
+            let mut stmt = conn.prepare(
+                "SELECT id, account_email, status, total_items, completed_items, failed_items, bytes_reclaimed, created_at, updated_at
+                 FROM reclaim_jobs ORDER BY created_at DESC LIMIT 25",
+            )?;
+            let rows = stmt.query_map([], |r| {
+                Ok(ReclaimJobRecord {
+                    id: r.get(0)?,
+                    account_email: r.get(1)?,
+                    status: r.get(2)?,
+                    total_items: r.get(3)?,
+                    completed_items: r.get(4)?,
+                    failed_items: r.get(5)?,
+                    bytes_reclaimed: r.get(6)?,
+                    created_at: r.get(7)?,
+                    updated_at: r.get(8)?,
+                })
+            })?;
+            for row in rows {
+                out.push(row?);
+            }
+        }
+        Ok(out)
     }
 
     pub fn list_reclaim_items(&self, job_id: &str) -> Result<Vec<ReclaimItemRecord>, DbError> {
@@ -1332,16 +1496,18 @@ impl Database {
         let conn = self.conn.lock().unwrap();
         conn.execute(
             "INSERT INTO upload_queue (
-                id, path, filename, is_video, size_bytes, source, album, folder_id,
+                id, account_email, path, filename, is_video, size_bytes, source, album, folder_id,
                 status, progress_pct, error, updated_at
-            ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12)
+            ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13)
             ON CONFLICT(id) DO UPDATE SET
+                account_email = excluded.account_email,
                 status = excluded.status,
                 progress_pct = excluded.progress_pct,
                 error = excluded.error,
                 updated_at = excluded.updated_at",
             params![
                 item.id,
+                item.account_email,
                 item.path,
                 item.filename,
                 item.is_video as i64,
@@ -1361,35 +1527,43 @@ impl Database {
     pub fn load_queue_items(&self) -> Result<Vec<crate::sync_engine::UploadQueueItem>, DbError> {
         let conn = self.conn.lock().unwrap();
         let mut stmt = conn.prepare(
-            "SELECT id, path, filename, is_video, size_bytes, source, album, folder_id,
+            "SELECT id, account_email, path, filename, is_video, size_bytes, source, album, folder_id,
                     status, progress_pct, error, updated_at
              FROM upload_queue ORDER BY updated_at ASC, id ASC",
         )?;
         let rows = stmt.query_map([], |r| {
             Ok(crate::sync_engine::UploadQueueItem {
                 id: r.get(0)?,
-                path: r.get(1)?,
-                filename: r.get(2)?,
-                is_video: r.get::<_, i64>(3)? != 0,
-                size_bytes: r.get::<_, i64>(4)?.max(0) as u64,
-                source: r.get(5)?,
-                album: r.get(6)?,
-                folder_id: r.get(7)?,
-                status: r.get(8)?,
-                progress_pct: r.get::<_, i64>(9)?.clamp(0, 100) as u8,
-                error: r.get(10)?,
-                updated_at: r.get(11)?,
+                account_email: r.get::<_, Option<String>>(1)?.unwrap_or_default(),
+                path: r.get(2)?,
+                filename: r.get(3)?,
+                is_video: r.get::<_, i64>(4)? != 0,
+                size_bytes: r.get::<_, i64>(5)?.max(0) as u64,
+                source: r.get(6)?,
+                album: r.get(7)?,
+                folder_id: r.get(8)?,
+                status: r.get(9)?,
+                progress_pct: r.get::<_, i64>(10)?.clamp(0, 100) as u8,
+                error: r.get(11)?,
+                updated_at: r.get(12)?,
             })
         })?;
         Ok(rows.collect::<Result<Vec<_>, _>>()?)
     }
 
-    pub fn clear_finished_queue_items(&self) -> Result<(), DbError> {
+    pub fn clear_finished_queue_items(&self, account_email: Option<&str>) -> Result<(), DbError> {
         let conn = self.conn.lock().unwrap();
-        conn.execute(
-            "DELETE FROM upload_queue WHERE status NOT IN ('queued', 'uploading')",
-            [],
-        )?;
+        if let Some(email) = account_email.filter(|s| !s.trim().is_empty()) {
+            conn.execute(
+                "DELETE FROM upload_queue WHERE account_email = ?1 AND status NOT IN ('queued', 'uploading')",
+                params![email],
+            )?;
+        } else {
+            conn.execute(
+                "DELETE FROM upload_queue WHERE status NOT IN ('queued', 'uploading')",
+                [],
+            )?;
+        }
         Ok(())
     }
 
@@ -1452,30 +1626,61 @@ impl Database {
         Ok(())
     }
 
-    pub fn list_takeout_runs(&self) -> Result<Vec<TakeoutRunRecord>, DbError> {
+    pub fn list_takeout_runs(&self, account_email: Option<&str>) -> Result<Vec<TakeoutRunRecord>, DbError> {
         let conn = self.conn.lock().unwrap();
-        let mut stmt = conn.prepare(
-            "SELECT id, account_email, source_path, status, total_media, mp_skipped,
-                    dupes_skipped, kept_original_exif, exif_injected, uploaded, failed, created_at
-             FROM takeout_runs ORDER BY created_at DESC LIMIT 25",
-        )?;
-        let rows = stmt.query_map([], |r| {
-            Ok(TakeoutRunRecord {
-                id: r.get(0)?,
-                account_email: r.get(1)?,
-                source_path: r.get(2)?,
-                status: r.get(3)?,
-                total_media: r.get(4)?,
-                mp_skipped: r.get(5)?,
-                dupes_skipped: r.get(6)?,
-                kept_original_exif: r.get(7)?,
-                exif_injected: r.get(8)?,
-                uploaded: r.get(9)?,
-                failed: r.get(10)?,
-                created_at: r.get(11)?,
-            })
-        })?;
-        Ok(rows.collect::<Result<Vec<_>, _>>()?)
+        let mut out = Vec::new();
+        if let Some(email) = account_email.filter(|s| !s.trim().is_empty()) {
+            let mut stmt = conn.prepare(
+                "SELECT id, account_email, source_path, status, total_media, mp_skipped,
+                        dupes_skipped, kept_original_exif, exif_injected, uploaded, failed, created_at
+                 FROM takeout_runs WHERE account_email = ?1 ORDER BY created_at DESC LIMIT 25",
+            )?;
+            let rows = stmt.query_map(params![email], |r| {
+                Ok(TakeoutRunRecord {
+                    id: r.get(0)?,
+                    account_email: r.get(1)?,
+                    source_path: r.get(2)?,
+                    status: r.get(3)?,
+                    total_media: r.get(4)?,
+                    mp_skipped: r.get(5)?,
+                    dupes_skipped: r.get(6)?,
+                    kept_original_exif: r.get(7)?,
+                    exif_injected: r.get(8)?,
+                    uploaded: r.get(9)?,
+                    failed: r.get(10)?,
+                    created_at: r.get(11)?,
+                })
+            })?;
+            for row in rows {
+                out.push(row?);
+            }
+        } else {
+            let mut stmt = conn.prepare(
+                "SELECT id, account_email, source_path, status, total_media, mp_skipped,
+                        dupes_skipped, kept_original_exif, exif_injected, uploaded, failed, created_at
+                 FROM takeout_runs ORDER BY created_at DESC LIMIT 25",
+            )?;
+            let rows = stmt.query_map([], |r| {
+                Ok(TakeoutRunRecord {
+                    id: r.get(0)?,
+                    account_email: r.get(1)?,
+                    source_path: r.get(2)?,
+                    status: r.get(3)?,
+                    total_media: r.get(4)?,
+                    mp_skipped: r.get(5)?,
+                    dupes_skipped: r.get(6)?,
+                    kept_original_exif: r.get(7)?,
+                    exif_injected: r.get(8)?,
+                    uploaded: r.get(9)?,
+                    failed: r.get(10)?,
+                    created_at: r.get(11)?,
+                })
+            })?;
+            for row in rows {
+                out.push(row?);
+            }
+        }
+        Ok(out)
     }
 }
 
@@ -1565,6 +1770,7 @@ mod tests {
         let db = Database::open_in_memory().unwrap();
         let item = crate::sync_engine::UploadQueueItem {
             id: "q1".into(),
+            account_email: "acc1@gmail.com".into(),
             path: "/tmp/a.jpg".into(),
             filename: "a.jpg".into(),
             is_video: false,
@@ -1584,7 +1790,44 @@ mod tests {
         assert_eq!(loaded.len(), 1);
         assert_eq!(loaded[0].status, "queued");
         assert_eq!(loaded[0].progress_pct, 0);
-        db.clear_finished_queue_items().unwrap();
+        db.clear_finished_queue_items(Some("acc1@gmail.com")).unwrap();
         assert_eq!(db.load_queue_items().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn test_per_account_sync_and_sha1_isolation() {
+        let db = Database::open_in_memory().unwrap();
+        db.add_sync_folder(&SyncFolderRecord {
+            id: "f1".into(),
+            account_email: "acc1@gmail.com".into(),
+            folder_path: "C:/SharedPhotos".into(),
+            enabled: true,
+            recursive: true,
+            create_album: false,
+            delete_after_upload: false,
+            exclude_globs: String::new(),
+            last_scan_at: None,
+        })
+        .unwrap();
+        db.add_sync_folder(&SyncFolderRecord {
+            id: "f2".into(),
+            account_email: "acc2@gmail.com".into(),
+            folder_path: "C:/SharedPhotos".into(),
+            enabled: true,
+            recursive: true,
+            create_album: false,
+            delete_after_upload: false,
+            exclude_globs: String::new(),
+            last_scan_at: None,
+        })
+        .unwrap();
+        assert_eq!(db.list_sync_folders(Some("acc1@gmail.com")).unwrap().len(), 1);
+        assert_eq!(db.list_sync_folders(Some("acc2@gmail.com")).unwrap().len(), 1);
+        assert_eq!(db.list_sync_folders(None).unwrap().len(), 2);
+
+        db.insert_sha1("deadbeef", "acc1@gmail.com", None, "a.jpg", "sync")
+            .unwrap();
+        assert!(db.has_sha1_for_account("acc1@gmail.com", "deadbeef").unwrap());
+        assert!(!db.has_sha1_for_account("acc2@gmail.com", "deadbeef").unwrap());
     }
 }

@@ -16,6 +16,37 @@ const GMS_SIG: &str = "38918a453d07199354f8b19af05ec6562ced5788";
 const WEBLOGIN_SERVICE: &str = "weblogin:continue=https%3A%2F%2Fphotos.google.com%2F";
 const CHROME_UA: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
 
+/// Returns the exact raw URL-encoded credential string (`Email=...&Token=...&androidId=...`)
+/// stored in `gotohp.config` for the requested email (case-insensitive).
+pub fn find_raw_gotohp_auth_string_for_email(config_path: &Path, email: &str) -> Option<String> {
+    let text = std::fs::read_to_string(config_path).ok()?;
+    let target = email.trim().to_lowercase();
+    for raw_line in text.lines() {
+        let mut line = raw_line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        if let Some(rest) = line.strip_prefix('-') {
+            line = rest.trim();
+        }
+        line = line.trim_matches(|c| c == '"' || c == '\'');
+        if !line.contains("Email=") || !line.contains("Token=") || !line.contains("androidId=") {
+            continue;
+        }
+        let mut em = String::new();
+        for (k, v) in url::form_urlencoded::parse(line.as_bytes()) {
+            if k.eq_ignore_ascii_case("email") {
+                em = v.into_owned();
+                break;
+            }
+        }
+        if !em.is_empty() && (target.is_empty() || em.to_lowercase() == target) {
+            return Some(line.to_string());
+        }
+    }
+    None
+}
+
 /// Extracts `(email, master_token, android_id)` from `gotohp.config` for the requested email
 /// (case-insensitive). If `email` is empty, returns the first valid credential found.
 pub fn parse_gotohp_credential_for_email(

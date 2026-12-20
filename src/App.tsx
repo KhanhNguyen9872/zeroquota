@@ -96,7 +96,13 @@ export function App() {
           }
           setRefreshSignal((n) => n + 1);
           refreshAll();
-        } else if (kind === "auth:complete" || kind === "reclaim:updated" || kind === "takeout:done" || kind === "upload:done") {
+        } else if (
+          kind === "auth:complete" ||
+          kind === "account:switched" ||
+          kind === "reclaim:updated" ||
+          kind === "takeout:done" ||
+          kind === "upload:done"
+        ) {
           setRefreshSignal((n) => n + 1);
           refreshAll();
         }
@@ -274,10 +280,21 @@ export function App() {
               onChanged={refreshAll}
             />
           )}
-          {page === "sync" && <SyncPage refreshSignal={refreshSignal} />}
+          {page === "sync" && (
+            <SyncPage
+              refreshSignal={refreshSignal}
+              activeAccountEmail={activeAccount?.email}
+            />
+          )}
           {page === "takeout" && <TakeoutPage initialPath={takeoutPrefill} />}
           {page === "accounts" && (
-            <AccountsPage accounts={accounts} onChanged={refreshAll} />
+            <AccountsPage
+              accounts={accounts}
+              onChanged={() => {
+                setRefreshSignal((n) => n + 1);
+                refreshAll();
+              }}
+            />
           )}
           {page === "settings" && (
             <SettingsPage

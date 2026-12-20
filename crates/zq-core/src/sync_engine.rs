@@ -22,6 +22,8 @@ const VIDEO_EXTS: &[&str] = &["mp4", "mov", "mkv", "webm", "avi", "m4v", "3gp"];
 #[serde(rename_all = "camelCase")]
 pub struct UploadQueueItem {
     pub id: String,
+    #[serde(default)]
+    pub account_email: String,
     pub path: String,
     pub filename: String,
     pub is_video: bool,
@@ -163,7 +165,7 @@ impl SyncManager {
         })
         .map_err(|e| format!("failed creating fs watcher: {e}"))?;
 
-        let folders = db.list_sync_folders().map_err(|e| e.to_string())?;
+        let folders = db.list_sync_folders(None).map_err(|e| e.to_string())?;
         let mut set = self.watched_paths.lock().await;
         for f in folders.into_iter().filter(|f| f.enabled) {
             let p = PathBuf::from(&f.folder_path);
@@ -191,19 +193,23 @@ impl SyncManager {
                         if !path.is_file() || !is_supported_media(&path) {
                             continue;
                         }
-                        let folders = db.list_sync_folders().unwrap_or_default();
-                        let Some(folder) = folders.into_iter().find(|f| {
-                            f.enabled && path.starts_with(Path::new(&f.folder_path))
-                        }) else {
-                            continue;
-                        };
-                        if is_excluded(&path, &folder.exclude_globs) {
+                        let folders = db.list_sync_folders(None).unwrap_or_default();
+                        let matching: Vec<_> = folders
+                            .into_iter()
+                            .filter(|f| f.enabled && path.starts_with(Path::new(&f.folder_path)))
+                            .collect();
+                        if matching.is_empty() {
                             continue;
                         }
                         if !wait_until_file_stable(&path, 1500).await {
                             continue;
                         }
-                        let _ = process_single_sync_file(&db, uploader.as_ref(), &folder, &path, &event_tx).await;
+                        for folder in matching {
+                            if is_excluded(&path, &folder.exclude_globs) {
+                                continue;
+                            }
+                            let _ = process_single_sync_file(&db, uploader.as_ref(), &folder, &path, &event_tx).await;
+                        }
                     }
                     Ok(None) => break,
                     Err(_) => continue,
@@ -229,7 +235,7 @@ impl SyncManager {
         for old in watched.drain() {
             let _ = watcher.unwatch(&old);
         }
-        let folders = db.list_sync_folders().map_err(|e| e.to_string())?;
+        let folders = db.list_sync_folders(None).map_err(|e| e.to_string())?;
         for f in folders.into_iter().filter(|f| f.enabled) {
             let p = PathBuf::from(&f.folder_path);
             if p.is_dir() {
@@ -289,7 +295,7 @@ async fn process_single_sync_file(
     event_tx: &tokio::sync::broadcast::Sender<SyncEvent>,
 ) -> Result<&'static str, String> {
     let sha1 = sha1_file_hex(path).map_err(|e| e.to_string())?;
-    if db.has_sha1(&sha1).unwrap_or(false) {
+    if db.has_sha1_for_account(&folder.account_email, &sha1).unwrap_or(false) {
         return Ok("skipped");
     }
 
@@ -320,6 +326,7 @@ async fn process_single_sync_file(
         let mk = summary.results.first().and_then(|r| r.media_key.clone());
         let _ = db.insert_sha1(&sha1, &folder.account_email, mk.as_deref(), &fname, "autosync");
         let _ = db.record_sync_history(
+            &folder.account_email,
             &folder.id,
             &path.to_string_lossy(),
             &sha1,
@@ -337,6 +344,7 @@ async fn process_single_sync_file(
     } else if summary.skipped > 0 {
         let _ = db.insert_sha1(&sha1, &folder.account_email, None, &fname, "autosync_skip");
         let _ = db.record_sync_history(
+            &folder.account_email,
             &folder.id,
             &path.to_string_lossy(),
             &sha1,
@@ -352,6 +360,7 @@ async fn process_single_sync_file(
             .and_then(|r| r.error.clone())
             .unwrap_or_else(|| "upload failed".into());
         let _ = db.record_sync_history(
+            &folder.account_email,
             &folder.id,
             &path.to_string_lossy(),
             &sha1,

@@ -203,6 +203,7 @@ export interface SyncFolderRecord {
 
 export interface SyncHistoryRecord {
   id: number;
+  accountEmail: string;
   folderId: string;
   filePath: string;
   sha1Hex: string;
@@ -262,6 +263,7 @@ export interface ReclaimProgressEvent {
 
 export interface UploadQueueItem {
   id: string;
+  accountEmail: string;
   path: string;
   filename: string;
   isVideo: boolean;
@@ -315,6 +317,11 @@ export interface ToolsStatus {
   gotohpPath: string | null;
   syncRunning: boolean;
   dataDir: string;
+}
+
+export interface AccountImportReport {
+  imported: string[];
+  failed: string[];
 }
 
 export type PageId =

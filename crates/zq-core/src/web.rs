@@ -73,6 +73,8 @@ pub fn build_router(state: Arc<AppState>, dist_dir: Option<PathBuf>) -> Router {
         .route("/accounts", get(api_list_accounts).post(api_add_account_manual))
         .route("/accounts/active", post(api_set_active_account))
         .route("/accounts/remove", delete(api_remove_account))
+        .route("/accounts/export", get(api_export_accounts))
+        .route("/accounts/import", post(api_import_accounts))
         .route("/quota", get(api_get_quota))
         .route("/quota/details", get(api_get_quota_details))
         .route("/photos", get(api_query_photos))
@@ -251,8 +253,41 @@ async fn api_set_active_account(
 ) -> impl IntoResponse {
     let _ = state.uploader.creds_set(&req.email).await;
     match state.db.set_active_account(&req.email) {
-        Ok(()) => Json(json!({ "ok": true })).into_response(),
+        Ok(()) => {
+            state.emit("account:switched", json!({ "email": req.email }));
+            Json(json!({ "ok": true })).into_response()
+        }
         Err(e) => internal_err(e.to_string()).into_response(),
+    }
+}
+
+#[derive(Deserialize)]
+struct OptionalEmailQuery {
+    email: Option<String>,
+}
+
+async fn api_export_accounts(
+    State(state): State<Arc<AppState>>,
+    Query(q): Query<OptionalEmailQuery>,
+) -> impl IntoResponse {
+    match crate::account_io::build_export_bundle(&state, q.email.as_deref()) {
+        Ok(bundle) => Json(bundle).into_response(),
+        Err(e) => bad_req(e).into_response(),
+    }
+}
+
+#[derive(Deserialize)]
+struct ImportJsonReq {
+    json: String,
+}
+
+async fn api_import_accounts(
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<ImportJsonReq>,
+) -> impl IntoResponse {
+    match crate::account_io::import_accounts_from_json(&state, &req.json).await {
+        Ok(rep) => Json(rep).into_response(),
+        Err(e) => bad_req(e).into_response(),
     }
 }
 
@@ -559,7 +594,8 @@ async fn api_upload_paths(
 }
 
 async fn api_get_queue(State(state): State<Arc<AppState>>) -> impl IntoResponse {
-    Json(state.queue_snapshot())
+    let email = state.active_email().ok();
+    Json(state.queue_snapshot_for(email.as_deref()))
 }
 
 #[derive(Deserialize)]
@@ -574,7 +610,8 @@ async fn api_enqueue_queue(
     Json(req): Json<EnqueueReq>,
 ) -> impl IntoResponse {
     let paths: Vec<PathBuf> = req.paths.into_iter().map(PathBuf::from).collect();
-    Json(state.enqueue_upload_paths(paths, req.album, "manual", None))
+    let email = state.active_email().ok();
+    Json(state.enqueue_upload_paths(paths, req.album, "manual", None, email))
 }
 
 async fn api_pause_queue(State(state): State<Arc<AppState>>) -> impl IntoResponse {
@@ -590,11 +627,13 @@ async fn api_stop_queue(State(state): State<Arc<AppState>>) -> impl IntoResponse
 }
 
 async fn api_clear_queue(State(state): State<Arc<AppState>>) -> impl IntoResponse {
-    Json(state.clear_queue())
+    let email = state.active_email().ok();
+    Json(state.clear_queue(email.as_deref()))
 }
 
 async fn api_list_reclaim_jobs(State(state): State<Arc<AppState>>) -> impl IntoResponse {
-    match state.db.list_reclaim_jobs() {
+    let email = state.active_email().ok();
+    match state.db.list_reclaim_jobs(email.as_deref()) {
         Ok(j) => Json(j).into_response(),
         Err(e) => internal_err(e.to_string()).into_response(),
     }
@@ -795,7 +834,8 @@ async fn api_list_reclaim_items(
 }
 
 async fn api_list_sync_folders(State(state): State<Arc<AppState>>) -> impl IntoResponse {
-    match state.db.list_sync_folders() {
+    let email = state.active_email().ok();
+    match state.db.list_sync_folders(email.as_deref()) {
         Ok(list) => Json(list).into_response(),
         Err(e) => internal_err(e.to_string()).into_response(),
     }
@@ -851,7 +891,7 @@ async fn api_scan_sync_folder(
     State(state): State<Arc<AppState>>,
     Json(q): Json<IdQuery>,
 ) -> impl IntoResponse {
-    let folders = state.db.list_sync_folders().unwrap_or_default();
+    let folders = state.db.list_sync_folders(None).unwrap_or_default();
     let Some(folder) = folders.into_iter().find(|f| f.id == q.id) else {
         return bad_req("Sync folder not found").into_response();
     };
@@ -867,19 +907,22 @@ async fn api_scan_sync_folder(
         album,
         "autosync",
         Some(folder.id),
+        Some(folder.account_email),
     );
     Json(snap).into_response()
 }
 
 async fn api_sync_history(State(state): State<Arc<AppState>>) -> impl IntoResponse {
-    match state.db.list_sync_history(100) {
+    let email = state.active_email().ok();
+    match state.db.list_sync_history(email.as_deref(), 100) {
         Ok(list) => Json(list).into_response(),
         Err(e) => internal_err(e.to_string()).into_response(),
     }
 }
 
 async fn api_takeout_runs(State(state): State<Arc<AppState>>) -> impl IntoResponse {
-    match state.db.list_takeout_runs() {
+    let email = state.active_email().ok();
+    match state.db.list_takeout_runs(email.as_deref()) {
         Ok(list) => Json(list).into_response(),
         Err(e) => internal_err(e.to_string()).into_response(),
     }

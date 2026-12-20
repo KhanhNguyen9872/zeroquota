@@ -1,5 +1,18 @@
-import { useEffect, useState } from "react";
-import { CheckCircle2, ChevronDown, Globe, KeyRound, Plus, Trash2 } from "lucide-react";
+import { useEffect, useRef, useState } from "react";
+import {
+  Check,
+  CheckCircle2,
+  ClipboardPaste,
+  Copy,
+  Download,
+  FileJson,
+  Globe,
+  KeyRound,
+  Plus,
+  Trash2,
+  Upload,
+  X,
+} from "lucide-react";
 import { bridge, isTauri } from "../lib/bridge";
 import { formatBytes } from "../lib/format";
 import type { AccountRecord } from "../lib/types";
@@ -10,13 +23,28 @@ interface AccountsPageProps {
   onChanged: () => void;
 }
 
+type AddMode = "oauth" | "file" | "paste";
+
 export function AccountsPage({ accounts, onChanged }: AccountsPageProps) {
-  const [oauthToken, setOauthToken] = useState("");
-  const [webCookies, setWebCookies] = useState("");
-  const [busy, setBusy] = useState(false);
   const [msg, setMsg] = useState("");
   const [error, setError] = useState("");
   const [pendingRemoveEmail, setPendingRemoveEmail] = useState<string | null>(null);
+
+  // Add Account modal
+  const [addOpen, setAddOpen] = useState(false);
+  const [addMode, setAddMode] = useState<AddMode>("oauth");
+  const [oauthToken, setOauthToken] = useState("");
+  const [webCookies, setWebCookies] = useState("");
+  const [pasteJson, setPasteJson] = useState("");
+  const [busy, setBusy] = useState(false);
+  const webFileInputRef = useRef<HTMLInputElement>(null);
+
+  // Export Account modal
+  const [exportOpen, setExportOpen] = useState(false);
+  const [exportEmail, setExportEmail] = useState<string | undefined>(undefined);
+  const [exportJson, setExportJson] = useState("");
+  const [exportLoading, setExportLoading] = useState(false);
+  const [copied, setCopied] = useState(false);
 
   useEffect(() => {
     let cleanup: (() => void) | undefined;
@@ -36,6 +64,7 @@ export function AccountsPage({ accounts, onChanged }: AccountsPageProps) {
           const data = payload as { email?: string };
           setMsg(data?.email ? `Signed in as ${data.email}.` : "Account connected.");
           setError("");
+          setAddOpen(false);
           onChanged();
         }
       })
@@ -49,9 +78,14 @@ export function AccountsPage({ accounts, onChanged }: AccountsPageProps) {
 
   const openSignIn = async (webOnly = false) => {
     setError("");
-    setMsg(webOnly ? "Complete sign-in to link your Photos library." : "Sign in in the popup window.");
+    setMsg(
+      webOnly
+        ? "Complete sign-in to link your Photos library."
+        : "Sign in in the popup window."
+    );
     try {
       await bridge.openMobileLogin(webOnly);
+      if (!webOnly) setAddOpen(false);
     } catch (e) {
       setError(String(e));
     }
@@ -62,10 +96,14 @@ export function AccountsPage({ accounts, onChanged }: AccountsPageProps) {
     setError("");
     setMsg("");
     try {
-      const res = await bridge.addAccountManual(oauthToken || undefined, webCookies || undefined);
+      const res = await bridge.addAccountManual(
+        oauthToken || undefined,
+        webCookies || undefined
+      );
       setMsg(`Connected ${res.email}.`);
       setOauthToken("");
       setWebCookies("");
+      setAddOpen(false);
       onChanged();
     } catch (e) {
       setError(String(e));
@@ -74,23 +112,157 @@ export function AccountsPage({ accounts, onChanged }: AccountsPageProps) {
     }
   };
 
+  const finishImportReport = (rep: { imported: string[]; failed: string[] }) => {
+    if (rep.imported.length > 0) {
+      setMsg(
+        `Imported ${rep.imported.length} account(s): ${rep.imported.join(", ")}.`
+      );
+      setError(rep.failed.length > 0 ? `Failed: ${rep.failed.join(" | ")}` : "");
+      setPasteJson("");
+      setAddOpen(false);
+      onChanged();
+    } else {
+      setError(rep.failed.join(" | ") || "No accounts imported.");
+    }
+  };
+
+  const handleImportFile = async () => {
+    setError("");
+    if (isTauri()) {
+      const files = await bridge.pickFiles(false, [
+        { name: "JSON Account File", extensions: ["json"] },
+      ]);
+      if (!files[0]) return;
+      setBusy(true);
+      try {
+        const rep = await bridge.importAccountsFromFile(files[0]);
+        finishImportReport(rep);
+      } catch (e) {
+        setError(String(e));
+      } finally {
+        setBusy(false);
+      }
+    } else {
+      webFileInputRef.current?.click();
+    }
+  };
+
+  const handleWebFileSelected = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    setBusy(true);
+    setError("");
+    try {
+      const text = await file.text();
+      const rep = await bridge.importAccountsJson(text);
+      finishImportReport(rep);
+    } catch (err) {
+      setError(String(err));
+    } finally {
+      setBusy(false);
+      e.target.value = "";
+    }
+  };
+
+  const handleImportPaste = async () => {
+    if (!pasteJson.trim()) return;
+    setBusy(true);
+    setError("");
+    try {
+      const rep = await bridge.importAccountsJson(pasteJson.trim());
+      finishImportReport(rep);
+    } catch (e) {
+      setError(String(e));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const openExportModal = async (email?: string) => {
+    setExportEmail(email);
+    setExportJson("");
+    setCopied(false);
+    setExportOpen(true);
+    setExportLoading(true);
+    setError("");
+    try {
+      const jsonText = await bridge.exportAccountsJson(email);
+      setExportJson(jsonText);
+    } catch (e) {
+      setError(String(e));
+      setExportOpen(false);
+    } finally {
+      setExportLoading(false);
+    }
+  };
+
+  const handleCopyExport = async () => {
+    if (!exportJson) return;
+    await navigator.clipboard.writeText(exportJson);
+    setCopied(true);
+    setTimeout(() => setCopied(false), 2000);
+  };
+
+  const handleSaveExportFile = async () => {
+    const safeName = exportEmail
+      ? `zeroquota-${exportEmail.replace(/[^a-zA-Z0-9._-]/g, "_")}.json`
+      : "zeroquota-accounts.json";
+    if (isTauri()) {
+      const path = await bridge.saveFile(safeName, [
+        { name: "JSON File", extensions: ["json"] },
+      ]);
+      if (!path) return;
+      try {
+        const count = await bridge.exportAccountsToFile(path, exportEmail);
+        setMsg(`Exported ${count} account(s) to ${path}.`);
+        setExportOpen(false);
+      } catch (e) {
+        setError(String(e));
+      }
+    } else {
+      const blob = new Blob([exportJson], { type: "application/json" });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement("a");
+      a.href = url;
+      a.download = safeName;
+      a.click();
+      URL.revokeObjectURL(url);
+      setMsg(`Downloaded ${safeName}.`);
+      setExportOpen(false);
+    }
+  };
+
   return (
-    <div className="h-full overflow-auto p-6 space-y-6">
+    <div className="h-full overflow-auto p-4 sm:p-6 space-y-6">
       <div className="flex flex-wrap items-center justify-between gap-4 rounded-2xl border border-zinc-800 bg-zinc-900/60 p-5">
         <div>
           <h2 className="text-base font-semibold text-zinc-100">Google Accounts</h2>
           <p className="mt-0.5 text-xs text-zinc-400">
-            Sign in once to enable zero-quota backup and library sync.
+            Each account has isolated library cache, watched folders, sync queue, and history.
           </p>
         </div>
-        <button
-          onClick={() => openSignIn(false)}
-          disabled={!isTauri()}
-          className="flex items-center gap-2 rounded-xl bg-emerald-500 px-4 py-2.5 text-xs font-semibold text-zinc-950 hover:bg-emerald-400 disabled:opacity-50 cursor-pointer"
-        >
-          <Plus className="h-4 w-4" />
-          {isTauri() ? "Sign in with Google" : "Desktop App Only"}
-        </button>
+        <div className="flex flex-wrap items-center gap-2">
+          {accounts.length > 0 && (
+            <button
+              onClick={() => openExportModal(undefined)}
+              className="flex items-center gap-2 rounded-xl border border-zinc-700 bg-zinc-900 px-3.5 py-2.5 text-xs font-medium text-zinc-200 hover:bg-zinc-800 cursor-pointer"
+            >
+              <Download className="h-4 w-4" />
+              Export All
+            </button>
+          )}
+          <button
+            onClick={() => {
+              setAddMode("oauth");
+              setError("");
+              setAddOpen(true);
+            }}
+            className="flex items-center gap-2 rounded-xl bg-emerald-500 px-4 py-2.5 text-xs font-semibold text-zinc-950 hover:bg-emerald-400 cursor-pointer"
+          >
+            <Plus className="h-4 w-4" />
+            Add Account
+          </button>
+        </div>
       </div>
 
       {msg && (
@@ -107,7 +279,7 @@ export function AccountsPage({ accounts, onChanged }: AccountsPageProps) {
       <div className="rounded-2xl border border-zinc-800 bg-zinc-950 p-5 space-y-3">
         <h3 className="text-sm font-semibold text-zinc-100">Connected</h3>
         {accounts.length === 0 ? (
-          <p className="text-xs text-zinc-500">No accounts yet.</p>
+          <p className="text-xs text-zinc-500">No accounts yet. Click Add Account to sign in or import JSON.</p>
         ) : (
           <div className="space-y-2">
             {accounts.map((a) => (
@@ -119,16 +291,16 @@ export function AccountsPage({ accounts, onChanged }: AccountsPageProps) {
                     : "border-zinc-800 bg-zinc-900/50"
                 }`}
               >
-                <div>
-                  <div className="flex items-center gap-2 font-semibold text-zinc-100">
-                    {a.email}
+                <div className="min-w-0">
+                  <div className="flex flex-wrap items-center gap-2 font-semibold text-zinc-100">
+                    <span className="truncate">{a.email}</span>
                     {a.isActive && (
                       <span className="inline-flex items-center gap-1 rounded-full bg-emerald-500/20 px-2 py-0.5 text-[10px] text-emerald-300">
                         <CheckCircle2 className="h-3 w-3" /> Active
                       </span>
                     )}
                   </div>
-                  <div className="mt-1 flex items-center gap-3 text-[11px] text-zinc-400">
+                  <div className="mt-1 flex flex-wrap items-center gap-3 text-[11px] text-zinc-400">
                     <span>Uploads: {a.hasMobileAuth ? "Ready" : "Not linked"}</span>
                     <span>Library: {a.hasWebSession ? "Ready" : "Not linked"}</span>
                     <span>
@@ -136,7 +308,13 @@ export function AccountsPage({ accounts, onChanged }: AccountsPageProps) {
                     </span>
                   </div>
                 </div>
-                <div className="flex items-center gap-2">
+                <div className="flex flex-wrap items-center gap-2">
+                  <button
+                    onClick={() => openExportModal(a.email)}
+                    className="flex items-center gap-1.5 rounded-lg border border-zinc-700 bg-zinc-900 px-3 py-1.5 font-medium text-zinc-200 hover:bg-zinc-800 cursor-pointer"
+                  >
+                    <Download className="h-3.5 w-3.5" /> Export
+                  </button>
                   {!a.hasWebSession && isTauri() && (
                     <button
                       onClick={() => openSignIn(true)}
@@ -151,7 +329,7 @@ export function AccountsPage({ accounts, onChanged }: AccountsPageProps) {
                         await bridge.setActiveAccount(a.email);
                         onChanged();
                       }}
-                      className="rounded-lg border border-zinc-700 bg-zinc-900 px-3 py-1.5 font-medium text-zinc-200 hover:bg-zinc-800 cursor-pointer"
+                      className="rounded-lg bg-zinc-100 px-3 py-1.5 font-semibold text-zinc-950 hover:bg-white cursor-pointer"
                     >
                       Use
                     </button>
@@ -159,6 +337,7 @@ export function AccountsPage({ accounts, onChanged }: AccountsPageProps) {
                   <button
                     onClick={() => setPendingRemoveEmail(a.email)}
                     className="rounded-lg p-1.5 text-zinc-500 hover:bg-zinc-800 hover:text-rose-400 cursor-pointer"
+                    title="Remove account"
                   >
                     <Trash2 className="h-4 w-4" />
                   </button>
@@ -169,36 +348,204 @@ export function AccountsPage({ accounts, onChanged }: AccountsPageProps) {
         )}
       </div>
 
-      <details className="rounded-2xl border border-zinc-800 bg-zinc-950 p-5">
-        <summary className="flex cursor-pointer list-none items-center justify-between text-xs font-medium text-zinc-400 hover:text-zinc-200">
-          <span className="flex items-center gap-2">
-            <KeyRound className="h-3.5 w-3.5" /> Advanced: Manual Sign-in
-          </span>
-          <ChevronDown className="h-4 w-4" />
-        </summary>
-        <div className="mt-4 space-y-3">
-          <input
-            value={oauthToken}
-            onChange={(e) => setOauthToken(e.target.value)}
-            placeholder="Token (optional)"
-            className="w-full rounded-xl border border-zinc-800 bg-zinc-900 px-3 py-2 text-xs text-zinc-200 placeholder-zinc-500 outline-none focus:border-emerald-500/50"
-          />
-          <textarea
-            value={webCookies}
-            onChange={(e) => setWebCookies(e.target.value)}
-            placeholder="Browser cookie header (optional)"
-            rows={3}
-            className="w-full rounded-xl border border-zinc-800 bg-zinc-900 px-3 py-2 text-xs text-zinc-200 placeholder-zinc-500 outline-none focus:border-emerald-500/50"
-          />
-          <button
-            onClick={addManual}
-            disabled={busy || (!oauthToken.trim() && !webCookies.trim())}
-            className="rounded-xl bg-zinc-100 px-4 py-2 text-xs font-semibold text-zinc-950 hover:bg-white disabled:opacity-50 cursor-pointer"
+      {/* Add Account Modal (3 options: OAuth / JSON File / Paste JSON) */}
+      {addOpen && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 p-4 backdrop-blur-sm"
+          onClick={() => setAddOpen(false)}
+        >
+          <div
+            className="w-full max-w-lg rounded-2xl border border-zinc-800 bg-zinc-950 p-5 shadow-2xl space-y-4"
+            onClick={(e) => e.stopPropagation()}
           >
-            {busy ? "Connecting..." : "Connect"}
-          </button>
+            <div className="flex items-center justify-between">
+              <h3 className="text-sm font-semibold text-zinc-100">Add Google Account</h3>
+              <button
+                onClick={() => setAddOpen(false)}
+                className="rounded-lg p-1 text-zinc-400 hover:bg-zinc-800 hover:text-zinc-100 cursor-pointer"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+
+            <div className="grid grid-cols-3 gap-2">
+              {[
+                { id: "oauth" as const, label: "OAuth", icon: KeyRound },
+                { id: "file" as const, label: "JSON File", icon: FileJson },
+                { id: "paste" as const, label: "Paste JSON", icon: ClipboardPaste },
+              ].map(({ id, label, icon: Icon }) => (
+                <button
+                  key={id}
+                  onClick={() => setAddMode(id)}
+                  className={`flex items-center justify-center gap-1.5 rounded-xl border px-3 py-2 text-xs font-medium transition cursor-pointer ${
+                    addMode === id
+                      ? "border-emerald-500/50 bg-emerald-500/15 text-emerald-300"
+                      : "border-zinc-800 bg-zinc-900 text-zinc-400 hover:text-zinc-200"
+                  }`}
+                >
+                  <Icon className="h-3.5 w-3.5" />
+                  {label}
+                </button>
+              ))}
+            </div>
+
+            {addMode === "oauth" && (
+              <div className="space-y-4">
+                <button
+                  onClick={() => openSignIn(false)}
+                  disabled={!isTauri()}
+                  className="flex w-full items-center justify-center gap-2 rounded-xl bg-emerald-500 px-4 py-3 text-xs font-semibold text-zinc-950 hover:bg-emerald-400 disabled:opacity-50 cursor-pointer"
+                >
+                  <Plus className="h-4 w-4" />
+                  {isTauri() ? "Sign in with Google" : "OAuth Mini-Window (Desktop App Only)"}
+                </button>
+
+                <div className="space-y-2.5 border-t border-zinc-800 pt-3">
+                  <div className="text-[11px] font-medium text-zinc-500">
+                    Or paste raw OAuth token / cookies
+                  </div>
+                  <input
+                    value={oauthToken}
+                    onChange={(e) => setOauthToken(e.target.value)}
+                    placeholder="oauth_token or auth string (optional)"
+                    className="w-full rounded-xl border border-zinc-800 bg-zinc-900 px-3 py-2 text-xs text-zinc-200 placeholder-zinc-500 outline-none focus:border-emerald-500/50"
+                  />
+                  <textarea
+                    value={webCookies}
+                    onChange={(e) => setWebCookies(e.target.value)}
+                    placeholder="photos.google.com cookie header (optional)"
+                    rows={2}
+                    className="w-full rounded-xl border border-zinc-800 bg-zinc-900 px-3 py-2 text-xs text-zinc-200 placeholder-zinc-500 outline-none focus:border-emerald-500/50"
+                  />
+                  <button
+                    onClick={addManual}
+                    disabled={busy || (!oauthToken.trim() && !webCookies.trim())}
+                    className="rounded-xl bg-zinc-100 px-4 py-2 text-xs font-semibold text-zinc-950 hover:bg-white disabled:opacity-50 cursor-pointer"
+                  >
+                    {busy ? "Connecting..." : "Connect Manual"}
+                  </button>
+                </div>
+              </div>
+            )}
+
+            {addMode === "file" && (
+              <div className="space-y-3 py-4 text-center">
+                <FileJson className="mx-auto h-10 w-10 text-emerald-400" />
+                <p className="text-xs text-zinc-400">
+                  Select a ZeroQuota exported <code className="text-zinc-200">.json</code> file to import one or multiple accounts and their sync folders.
+                </p>
+                <input
+                  ref={webFileInputRef}
+                  type="file"
+                  accept=".json,application/json"
+                  className="hidden"
+                  onChange={handleWebFileSelected}
+                />
+                <button
+                  onClick={handleImportFile}
+                  disabled={busy}
+                  className="inline-flex items-center gap-2 rounded-xl bg-emerald-500 px-5 py-2.5 text-xs font-semibold text-zinc-950 hover:bg-emerald-400 disabled:opacity-50 cursor-pointer"
+                >
+                  <Upload className="h-4 w-4" />
+                  {busy ? "Importing..." : "Choose JSON File"}
+                </button>
+              </div>
+            )}
+
+            {addMode === "paste" && (
+              <div className="space-y-3">
+                <textarea
+                  value={pasteJson}
+                  onChange={(e) => setPasteJson(e.target.value)}
+                  placeholder='{"format":"zeroquota-accounts-v1","accounts":[...]}'
+                  rows={8}
+                  className="w-full rounded-xl border border-zinc-800 bg-zinc-900 p-3 font-mono text-[11px] text-zinc-200 placeholder-zinc-600 outline-none focus:border-emerald-500/50"
+                />
+                <div className="flex justify-end">
+                  <button
+                    onClick={handleImportPaste}
+                    disabled={busy || !pasteJson.trim()}
+                    className="inline-flex items-center gap-2 rounded-xl bg-emerald-500 px-4 py-2 text-xs font-semibold text-zinc-950 hover:bg-emerald-400 disabled:opacity-50 cursor-pointer"
+                  >
+                    <Upload className="h-3.5 w-3.5" />
+                    {busy ? "Importing..." : "Import JSON"}
+                  </button>
+                </div>
+              </div>
+            )}
+          </div>
         </div>
-      </details>
+      )}
+
+      {/* Export Account Modal (2 options: Copy Clipboard / Save JSON File) */}
+      {exportOpen && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 p-4 backdrop-blur-sm"
+          onClick={() => setExportOpen(false)}
+        >
+          <div
+            className="w-full max-w-lg rounded-2xl border border-zinc-800 bg-zinc-950 p-5 shadow-2xl space-y-4"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="flex items-center justify-between">
+              <h3 className="text-sm font-semibold text-zinc-100">
+                Export {exportEmail ? exportEmail : "All Accounts"}
+              </h3>
+              <button
+                onClick={() => setExportOpen(false)}
+                className="rounded-lg p-1 text-zinc-400 hover:bg-zinc-800 hover:text-zinc-100 cursor-pointer"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+
+            <div className="rounded-xl border border-amber-500/30 bg-amber-500/10 p-3 text-[11px] text-amber-200">
+              This JSON contains active login credentials and sync folder settings. Keep it private and never share it publicly.
+            </div>
+
+            {exportLoading ? (
+              <div className="py-8 text-center text-xs text-zinc-500">Generating export JSON...</div>
+            ) : (
+              <>
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                  <button
+                    onClick={handleCopyExport}
+                    className="flex items-center justify-center gap-2 rounded-xl border border-zinc-700 bg-zinc-900 px-4 py-3 text-xs font-semibold text-zinc-100 hover:bg-zinc-800 cursor-pointer"
+                  >
+                    {copied ? (
+                      <>
+                        <Check className="h-4 w-4 text-emerald-400" />
+                        <span className="text-emerald-300">Copied!</span>
+                      </>
+                    ) : (
+                      <>
+                        <Copy className="h-4 w-4" />
+                        Copy to Clipboard
+                      </>
+                    )}
+                  </button>
+                  <button
+                    onClick={handleSaveExportFile}
+                    className="flex items-center justify-center gap-2 rounded-xl bg-emerald-500 px-4 py-3 text-xs font-semibold text-zinc-950 hover:bg-emerald-400 cursor-pointer"
+                  >
+                    <Download className="h-4 w-4" />
+                    Export JSON File
+                  </button>
+                </div>
+
+                <details className="rounded-xl border border-zinc-800 bg-zinc-900/50 p-3">
+                  <summary className="cursor-pointer text-[11px] font-medium text-zinc-400 hover:text-zinc-200">
+                    Preview JSON
+                  </summary>
+                  <pre className="mt-2 max-h-48 overflow-auto font-mono text-[10px] text-zinc-400 whitespace-pre-wrap break-all">
+                    {exportJson}
+                  </pre>
+                </details>
+              </>
+            )}
+          </div>
+        </div>
+      )}
 
       <ConfirmDialog
         open={pendingRemoveEmail !== null}

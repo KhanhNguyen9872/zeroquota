@@ -1,3 +1,4 @@
+pub mod account_io;
 pub mod autostart;
 pub mod config;
 pub mod db;

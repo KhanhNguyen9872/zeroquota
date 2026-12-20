@@ -1,4 +1,5 @@
 import type {
+  AccountImportReport,
   AccountRecord,
   AlbumRecord,
   AppSettings,
@@ -84,6 +85,16 @@ export const bridge = {
     return [];
   },
 
+  saveFile: async (
+    defaultPath: string,
+    filters?: Array<{ name: string; extensions: string[] }>
+  ): Promise<string | null> => {
+    if (!isTauri()) return null;
+    const { save } = await import("@tauri-apps/plugin-dialog");
+    const res = await save({ defaultPath, filters });
+    return typeof res === "string" ? res : null;
+  },
+
   listAccounts: (): Promise<AccountRecord[]> =>
     isTauri() ? tauriInvoke("list_accounts") : apiFetch("/api/accounts"),
 
@@ -104,6 +115,27 @@ export const bridge = {
     isTauri()
       ? tauriInvoke("remove_account", { email })
       : apiFetch(`/api/accounts/remove?email=${encodeURIComponent(email)}`, { method: "DELETE" }),
+
+  exportAccountsJson: async (email?: string): Promise<string> => {
+    if (isTauri()) return tauriInvoke("export_accounts_json", { email });
+    const q = email ? `?email=${encodeURIComponent(email)}` : "";
+    const bundle = await apiFetch<unknown>(`/api/accounts/export${q}`);
+    return JSON.stringify(bundle, null, 2);
+  },
+
+  exportAccountsToFile: (path: string, email?: string): Promise<number> =>
+    tauriInvoke("export_accounts_to_file", { path, email }),
+
+  importAccountsJson: (jsonText: string): Promise<AccountImportReport> =>
+    isTauri()
+      ? tauriInvoke("import_accounts_json", { jsonText })
+      : apiFetch("/api/accounts/import", {
+          method: "POST",
+          body: JSON.stringify({ json: jsonText }),
+        }),
+
+  importAccountsFromFile: (path: string): Promise<AccountImportReport> =>
+    tauriInvoke("import_accounts_from_file", { path }),
 
   getNetworkStatus: (): Promise<boolean> =>
     isTauri()
@@ -338,6 +370,7 @@ export const bridge = {
       const unsubs = await Promise.all([
         listen("auth:complete", (e) => onEvent("auth:complete", e.payload)),
         listen("auth:progress", (e) => onEvent("auth:progress", e.payload)),
+        listen("account:switched", (e) => onEvent("account:switched", e.payload)),
         listen("library:synced", (e) => onEvent("library:synced", e.payload)),
         listen("upload:done", (e) => onEvent("upload:done", e.payload)),
         listen("queue:updated", (e) => onEvent("queue:updated", e.payload)),
