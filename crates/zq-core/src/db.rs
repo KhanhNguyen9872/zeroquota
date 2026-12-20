@@ -483,6 +483,11 @@ impl Database {
                 [],
             )?;
         }
+        // Clean up legacy 0-item ghost reclaim jobs created before empty-list validation.
+        let _ = conn.execute(
+            "DELETE FROM reclaim_jobs WHERE total_items = 0 AND id NOT IN (SELECT DISTINCT job_id FROM reclaim_items)",
+            [],
+        );
         Ok(())
     }
 
@@ -2504,5 +2509,31 @@ mod tests {
             let db = Database::open(&db_path).unwrap();
             assert!(db.list_keys_needing_enrichment("op@gmail.com", 100).unwrap().is_empty());
         }
+    }
+
+    #[test]
+    fn test_cleanup_empty_reclaim_jobs() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("ghost_jobs.db");
+        {
+            let db = Database::open(&db_path).unwrap();
+            let conn = db.conn.lock().unwrap();
+            conn.execute(
+                "INSERT INTO reclaim_jobs (id, account_email, status, total_items, completed_items, failed_items, bytes_reclaimed, created_at, updated_at)
+                 VALUES ('ghost-1', 'op@gmail.com', 'done', 0, 0, 0, 0, 1000, 1000)",
+                [],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO reclaim_jobs (id, account_email, status, total_items, completed_items, failed_items, bytes_reclaimed, created_at, updated_at)
+                 VALUES ('real-1', 'op@gmail.com', 'done', 2, 2, 0, 500, 2000, 2000)",
+                [],
+            )
+            .unwrap();
+        }
+        let db = Database::open(&db_path).unwrap();
+        let jobs = db.list_reclaim_jobs(Some("op@gmail.com")).unwrap();
+        assert_eq!(jobs.len(), 1);
+        assert_eq!(jobs[0].id, "real-1");
     }
 }

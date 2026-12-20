@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import {
   AlertTriangle,
   CheckCircle2,
@@ -9,6 +9,7 @@ import {
   Pause,
   Play,
   RefreshCw,
+  Search,
   Sparkles,
   Square,
 } from "lucide-react";
@@ -16,6 +17,8 @@ import { bridge } from "../lib/bridge";
 import { formatBytes, formatDate } from "../lib/format";
 import { useI18n, type TranslationKey } from "../lib/i18n";
 import type {
+  PhotoFilter,
+  PhotoRecord,
   ReclaimItemRecord,
   ReclaimJobRecord,
   ReclaimProgressEvent,
@@ -77,9 +80,56 @@ export function ReclaimerPage({
   const [error, setError] = useState("");
   const [confirmKind, setConfirmKind] = useState<null | "start" | "stop" | "force">(null);
 
+  const [tab, setTab] = useState<"detected" | "jobs">("detected");
+  const hasAutoSelectedTab = useRef(false);
+  const [detectedItems, setDetectedItems] = useState<PhotoRecord[]>([]);
+  const [detectedTotal, setDetectedTotal] = useState(0);
+  const [loadingDetected, setLoadingDetected] = useState(false);
+  const [searchInput, setSearchInput] = useState("");
+  const [debouncedSearch, setDebouncedSearch] = useState("");
+  const [sortBy, setSortBy] = useState<NonNullable<PhotoFilter["sortBy"]>>("largest");
+  const [selectedKeys, setSelectedKeys] = useState<Set<string>>(new Set());
+  const [brokenThumbs, setBrokenThumbs] = useState<Set<string>>(new Set());
+
+  const DETECTED_PAGE_SIZE = 200;
+
+  useEffect(() => {
+    const timer = setTimeout(() => setDebouncedSearch(searchInput.trim()), 250);
+    return () => clearTimeout(timer);
+  }, [searchInput]);
+
+  const loadDetected = async (offset = 0, append = false) => {
+    setLoadingDetected(true);
+    try {
+      const res = await bridge.queryPhotos({
+        mode: "space_consuming",
+        sortBy,
+        search: debouncedSearch || undefined,
+        limit: DETECTED_PAGE_SIZE,
+        offset,
+      });
+      setDetectedTotal(res.total);
+      setDetectedItems((prev) => (append ? [...prev, ...res.items] : res.items));
+    } catch (e) {
+      setError(String(e));
+    } finally {
+      setLoadingDetected(false);
+    }
+  };
+
+  useEffect(() => {
+    void loadDetected(0, false);
+  }, [refreshSignal, spaceConsumingCount, sortBy, debouncedSearch]);
+
   const loadJobs = async () => {
     const list = await bridge.listReclaimJobs();
     setJobs(list);
+    if (!hasAutoSelectedTab.current) {
+      hasAutoSelectedTab.current = true;
+      if (list.some((j) => ["running", "reuploading", "await_trash_purge"].includes(j.status))) {
+        setTab("jobs");
+      }
+    }
     if (list.length === 0) {
       setActiveJobId(null);
       setItems([]);
@@ -148,13 +198,43 @@ export function ReclaimerPage({
     return () => clearInterval(timer);
   }, [activeJob?.id, activeJob?.status]);
 
+  const selectedStats = useMemo(() => {
+    let bytes = 0;
+    for (const it of detectedItems) {
+      if (selectedKeys.has(it.mediaKey)) {
+        bytes += it.spaceTaken > 0 ? it.spaceTaken : it.sizeBytes;
+      }
+    }
+    return { count: selectedKeys.size, bytes };
+  }, [detectedItems, selectedKeys]);
+
+  const toggleSelect = (mediaKey: string) => {
+    setSelectedKeys((prev) => {
+      const next = new Set(prev);
+      if (next.has(mediaKey)) next.delete(mediaKey);
+      else next.add(mediaKey);
+      return next;
+    });
+  };
+
+  const selectAllLoaded = () => {
+    setSelectedKeys(new Set(detectedItems.map((it) => it.mediaKey)));
+  };
+
+  const clearSelection = () => {
+    setSelectedKeys(new Set());
+  };
+
   const start = async () => {
     setBusy(true);
     setError("");
     setLiveProgress(null);
     try {
-      const job = await bridge.startReclaim();
+      const keys = selectedKeys.size > 0 ? Array.from(selectedKeys) : undefined;
+      const job = await bridge.startReclaim(keys);
       setActiveJobId(job.id);
+      setSelectedKeys(new Set());
+      setTab("jobs");
       await loadJobs();
       onChanged();
     } catch (e) {
@@ -244,7 +324,9 @@ export function ReclaimerPage({
             className="flex items-center gap-2 rounded-xl bg-emerald-500 px-4 py-2.5 text-sm font-semibold text-zinc-950 hover:bg-emerald-400 disabled:opacity-50 cursor-pointer"
           >
             <Sparkles className="h-4 w-4" />
-            {t("reclaim.start")}
+            {selectedStats.count > 0
+              ? t("reclaim.startSelected", { count: selectedStats.count })
+              : t("reclaim.start")}
           </button>
         </div>
       </div>
@@ -279,7 +361,222 @@ export function ReclaimerPage({
         </div>
       )}
 
-      <div className="grid gap-5 lg:grid-cols-3">
+      <div className="flex items-center gap-2 border-b border-zinc-800">
+        <button
+          onClick={() => setTab("detected")}
+          className={`flex items-center gap-2 border-b-2 px-3.5 py-2 text-xs font-semibold transition cursor-pointer ${
+            tab === "detected"
+              ? "border-emerald-400 text-emerald-300"
+              : "border-transparent text-zinc-400 hover:text-zinc-200"
+          }`}
+        >
+          <span>{t("reclaim.tabDetected")}</span>
+          <span className="rounded-full bg-amber-500/20 px-2 py-0.5 text-[10px] font-bold text-amber-300">
+            {spaceConsumingCount}
+          </span>
+        </button>
+        <button
+          onClick={() => setTab("jobs")}
+          className={`flex items-center gap-2 border-b-2 px-3.5 py-2 text-xs font-semibold transition cursor-pointer ${
+            tab === "jobs"
+              ? "border-emerald-400 text-emerald-300"
+              : "border-transparent text-zinc-400 hover:text-zinc-200"
+          }`}
+        >
+          <span>{t("reclaim.tabJobs")}</span>
+          <span className="rounded-full bg-zinc-800 px-2 py-0.5 text-[10px] font-bold text-zinc-300">
+            {jobs.length}
+          </span>
+        </button>
+      </div>
+
+      {tab === "detected" ? (
+        <div className="rounded-2xl border border-zinc-800 bg-zinc-950 p-4 space-y-3">
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <div className="flex flex-wrap items-center gap-2 flex-1 min-w-[220px]">
+              <div className="relative flex-1 min-w-[180px] max-w-xs">
+                <Search className="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-zinc-500" />
+                <input
+                  value={searchInput}
+                  onChange={(e) => setSearchInput(e.target.value)}
+                  placeholder={t("reclaim.searchPlaceholder")}
+                  className="w-full rounded-lg border border-zinc-800 bg-zinc-900 py-1.5 pl-8 pr-3 text-xs text-zinc-100 placeholder:text-zinc-500 focus:border-emerald-500/50 focus:outline-none"
+                />
+              </div>
+              <select
+                value={sortBy}
+                onChange={(e) => setSortBy(e.target.value as NonNullable<PhotoFilter["sortBy"]>)}
+                className="rounded-lg border border-zinc-800 bg-zinc-900 px-2.5 py-1.5 text-xs text-zinc-200 focus:border-emerald-500/50 focus:outline-none cursor-pointer"
+              >
+                <option value="largest">{t("reclaim.sortLargest")}</option>
+                <option value="newest">{t("reclaim.sortNewest")}</option>
+                <option value="oldest">{t("reclaim.sortOldest")}</option>
+                <option value="name_asc">{t("reclaim.sortName")}</option>
+              </select>
+            </div>
+            <div className="flex flex-wrap items-center gap-2 text-xs">
+              {selectedStats.count > 0 && (
+                <span className="rounded-lg bg-emerald-500/15 px-2.5 py-1 font-medium text-emerald-300">
+                  {t("reclaim.selectedSummary", {
+                    count: selectedStats.count,
+                    size: formatBytes(selectedStats.bytes),
+                  })}
+                </span>
+              )}
+              <button
+                onClick={selectAllLoaded}
+                disabled={detectedItems.length === 0}
+                className="rounded-lg border border-zinc-700 bg-zinc-900 px-2.5 py-1 text-zinc-200 hover:bg-zinc-800 disabled:opacity-40 cursor-pointer"
+              >
+                {t("reclaim.selectAll")}
+              </button>
+              <button
+                onClick={clearSelection}
+                disabled={selectedStats.count === 0}
+                className="rounded-lg border border-zinc-700 bg-zinc-900 px-2.5 py-1 text-zinc-400 hover:bg-zinc-800 hover:text-zinc-200 disabled:opacity-40 cursor-pointer"
+              >
+                {t("reclaim.clearSelection")}
+              </button>
+            </div>
+          </div>
+
+          {loadingDetected && detectedItems.length === 0 ? (
+            <div className="flex items-center justify-center py-12 text-zinc-400">
+              <Loader2 className="h-5 w-5 animate-spin text-emerald-400" />
+            </div>
+          ) : detectedItems.length === 0 ? (
+            <div className="py-12 text-center text-xs text-zinc-500">
+              {t("reclaim.noDetected")}
+            </div>
+          ) : (
+            <>
+              <div className="max-h-[520px] overflow-auto rounded-xl border border-zinc-800">
+                <table className="w-full text-left text-xs">
+                  <thead className="sticky top-0 z-10 bg-zinc-900 text-[11px] uppercase text-zinc-500">
+                    <tr>
+                      <th className="w-10 px-3 py-2">
+                        <input
+                          type="checkbox"
+                          checked={detectedItems.length > 0 && detectedItems.every((it) => selectedKeys.has(it.mediaKey))}
+                          onChange={(e) => (e.target.checked ? selectAllLoaded() : clearSelection())}
+                          className="h-3.5 w-3.5 rounded border-zinc-600 accent-emerald-500 cursor-pointer"
+                        />
+                      </th>
+                      <th className="px-3 py-2">{t("reclaim.colFile")}</th>
+                      <th className="px-3 py-2">{t("reclaim.colDate")}</th>
+                      <th className="px-3 py-2">{t("reclaim.colQuality")}</th>
+                      <th className="px-3 py-2 text-right">{t("reclaim.colSize")}</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-zinc-800/80">
+                    {detectedItems.map((it) => {
+                      const checked = selectedKeys.has(it.mediaKey);
+                      const bytes = it.spaceTaken > 0 ? it.spaceTaken : it.sizeBytes;
+                      const thumbBroken = brokenThumbs.has(it.mediaKey);
+                      return (
+                        <tr
+                          key={it.mediaKey}
+                          onClick={() => toggleSelect(it.mediaKey)}
+                          className={`cursor-pointer transition ${
+                            checked ? "bg-emerald-500/10" : "hover:bg-zinc-900/50"
+                          }`}
+                        >
+                          <td className="px-3 py-2" onClick={(e) => e.stopPropagation()}>
+                            <input
+                              type="checkbox"
+                              checked={checked}
+                              onChange={() => toggleSelect(it.mediaKey)}
+                              className="h-3.5 w-3.5 rounded border-zinc-600 accent-emerald-500 cursor-pointer"
+                            />
+                          </td>
+                          <td className="px-3 py-2">
+                            <div className="flex items-center gap-2.5 min-w-0">
+                              <div className="relative h-10 w-10 shrink-0 overflow-hidden rounded-lg border border-zinc-800 bg-zinc-900 flex items-center justify-center">
+                                {!thumbBroken ? (
+                                  <img
+                                    src={bridge.thumbProxyUrl(it.mediaKey, 96, 96, true)}
+                                    alt=""
+                                    loading="lazy"
+                                    onError={() =>
+                                      setBrokenThumbs((prev) => {
+                                        if (prev.has(it.mediaKey)) return prev;
+                                        const next = new Set(prev);
+                                        next.add(it.mediaKey);
+                                        return next;
+                                      })
+                                    }
+                                    className="h-full w-full object-cover"
+                                  />
+                                ) : it.isVideo ? (
+                                  <Film className="h-4 w-4 text-sky-400" />
+                                ) : (
+                                  <ImageIcon className="h-4 w-4 text-zinc-500" />
+                                )}
+                                {it.isVideo && !thumbBroken && (
+                                  <span className="absolute bottom-0.5 right-0.5 rounded bg-black/75 p-0.5 text-sky-300">
+                                    <Film className="h-2.5 w-2.5" />
+                                  </span>
+                                )}
+                              </div>
+                              <div className="min-w-0">
+                                <div className="truncate font-medium text-zinc-100 max-w-[320px]">
+                                  {it.filename || it.mediaKey}
+                                </div>
+                                <div className="text-[11px] text-zinc-500">
+                                  {it.resWidth > 0 && it.resHeight > 0
+                                    ? `${it.resWidth}×${it.resHeight}`
+                                    : it.isVideo
+                                    ? "Video"
+                                    : "Photo"}
+                                </div>
+                              </div>
+                            </div>
+                          </td>
+                          <td className="px-3 py-2 text-zinc-400 whitespace-nowrap">
+                            {it.timestampMs > 0 ? formatDate(it.timestampMs, lang) : "—"}
+                          </td>
+                          <td className="px-3 py-2 whitespace-nowrap">
+                            <span
+                              className={`rounded-md px-2 py-0.5 text-[10px] font-medium ${
+                                it.isOriginalQuality
+                                  ? "bg-amber-500/15 text-amber-300"
+                                  : "bg-zinc-800 text-zinc-300"
+                              }`}
+                            >
+                              {it.isOriginalQuality
+                                ? t("reclaim.qualityOriginal")
+                                : t("reclaim.qualitySaver")}
+                            </span>
+                          </td>
+                          <td className="px-3 py-2 text-right font-semibold text-amber-300 whitespace-nowrap">
+                            {formatBytes(bytes)}
+                          </td>
+                        </tr>
+                      );
+                    })}
+                  </tbody>
+                </table>
+              </div>
+              <div className="flex items-center justify-between text-xs text-zinc-400">
+                <span>
+                  {t("reclaim.showingOf", { shown: detectedItems.length, total: detectedTotal })}
+                </span>
+                {detectedItems.length < detectedTotal && (
+                  <button
+                    onClick={() => void loadDetected(detectedItems.length, true)}
+                    disabled={loadingDetected}
+                    className="flex items-center gap-1.5 rounded-lg border border-zinc-700 bg-zinc-900 px-3 py-1.5 text-zinc-200 hover:bg-zinc-800 disabled:opacity-50 cursor-pointer"
+                  >
+                    {loadingDetected && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
+                    {t("reclaim.loadMore")}
+                  </button>
+                )}
+              </div>
+            </>
+          )}
+        </div>
+      ) : (
+        <div className="grid gap-5 lg:grid-cols-3">
         <div className="rounded-2xl border border-zinc-800 bg-zinc-950 p-4 space-y-2">
           <h3 className="mb-2 text-xs font-semibold uppercase tracking-wider text-zinc-500">
             {t("reclaim.jobs")}
@@ -508,13 +805,14 @@ export function ReclaimerPage({
           )}
         </div>
       </div>
+      )}
 
       <ConfirmDialog
         open={confirmKind === "start"}
         title={t("reclaim.confirmStartTitle")}
         description={t("reclaim.confirmStartDesc", {
-          count: spaceConsumingCount,
-          size: formatBytes(spaceConsumingBytes),
+          count: selectedStats.count > 0 ? selectedStats.count : spaceConsumingCount,
+          size: formatBytes(selectedStats.count > 0 ? selectedStats.bytes : spaceConsumingBytes),
         })}
         confirmLabel={t("reclaim.confirmStartBtn")}
         cancelLabel={t("common.no")}
