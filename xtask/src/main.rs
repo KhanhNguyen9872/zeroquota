@@ -312,9 +312,17 @@ fn cmd_build(root: &Path, bundle: bool) -> Result<(), String> {
         run_cmd(
             Command::new("cargo")
                 .current_dir(root)
-                .args(["build", "--release", "-p", "zeroquota"]),
-            "cargo build --release -p zeroquota",
+                .args(["build", "--release", "-p", "zeroquota", "--features", "custom-protocol"]),
+            "cargo build --release -p zeroquota --features custom-protocol",
         )?;
+        let src_sidecar = sidecar_path(root);
+        let sidecar_name = if cfg!(windows) { "gotohp-cli.exe" } else { "gotohp-cli" };
+        let dst_sidecar = root.join("target").join("release").join(sidecar_name);
+        if src_sidecar.is_file() {
+            fs::copy(&src_sidecar, &dst_sidecar)
+                .map_err(|e| format!("failed staging sidecar to {}: {e}", dst_sidecar.display()))?;
+            println!("[xtask] Staged sidecar: {}", dst_sidecar.display());
+        }
     }
     Ok(())
 }
