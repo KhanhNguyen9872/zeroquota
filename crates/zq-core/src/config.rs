@@ -8,6 +8,7 @@ pub struct AppPaths {
     pub gotohp_config_path: PathBuf,
     pub reclaim_staging_dir: PathBuf,
     pub takeout_staging_dir: PathBuf,
+    pub cache_dir: PathBuf,
     pub thumb_cache_dir: PathBuf,
     pub logs_dir: PathBuf,
     pub fallback_secrets_path: PathBuf,
@@ -39,12 +40,14 @@ impl AppPaths {
 
     pub fn from_base_dir(data_dir: impl AsRef<Path>) -> Self {
         let data_dir = data_dir.as_ref().to_path_buf();
+        let cache_dir = data_dir.join("cache");
         Self {
             db_path: data_dir.join("zeroquota.db"),
             gotohp_config_path: data_dir.join("gotohp.config"),
             reclaim_staging_dir: data_dir.join("reclaim_staging"),
             takeout_staging_dir: data_dir.join("takeout_staging"),
-            thumb_cache_dir: data_dir.join("thumb_cache"),
+            thumb_cache_dir: cache_dir.join("thumbs"),
+            cache_dir,
             logs_dir: data_dir.join("logs"),
             fallback_secrets_path: data_dir.join("secrets.fallback.json"),
             data_dir,
@@ -55,7 +58,10 @@ impl AppPaths {
         std::fs::create_dir_all(&self.data_dir)?;
         std::fs::create_dir_all(&self.reclaim_staging_dir)?;
         std::fs::create_dir_all(&self.takeout_staging_dir)?;
-        std::fs::create_dir_all(&self.thumb_cache_dir)?;
+        std::fs::create_dir_all(&self.cache_dir)?;
+        std::fs::create_dir_all(self.cache_dir.join("thumbs"))?;
+        std::fs::create_dir_all(self.cache_dir.join("media"))?;
+        std::fs::create_dir_all(self.cache_dir.join("metadata"))?;
         std::fs::create_dir_all(&self.logs_dir)?;
         Ok(())
     }
@@ -86,6 +92,8 @@ pub struct AppSettings {
     pub auto_start_enabled: bool,
     pub theme: String,
     pub language: String,
+    pub cache_dir: String,
+    pub cache_max_size_mb: u64,
     pub frontend_dist_dir: String,
 }
 
@@ -137,10 +145,12 @@ impl Default for AppSettings {
             web_host: "127.0.0.1".to_string(),
             web_port: 47821,
             web_token: String::new(),
-            auto_sync_enabled: true,
+            auto_sync_enabled: false,
             auto_start_enabled: false,
             theme: "light".to_string(),
             language: "en".to_string(),
+            cache_dir: String::new(),
+            cache_max_size_mb: 500,
             frontend_dist_dir: detect_frontend_dist()
                 .map(|p| p.to_string_lossy().to_string())
                 .unwrap_or_default(),

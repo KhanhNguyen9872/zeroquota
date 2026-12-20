@@ -181,6 +181,122 @@ pub fn prune_thumb_cache_dir(dir: &Path, max_bytes: u64, max_files: usize) -> us
     removed
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CacheStats {
+    pub path: String,
+    pub default_path: String,
+    pub max_size_mb: u64,
+    pub total_files: usize,
+    pub total_bytes: u64,
+    pub thumbs_files: usize,
+    pub thumbs_bytes: u64,
+    pub media_files: usize,
+    pub media_bytes: u64,
+    pub metadata_files: usize,
+    pub metadata_bytes: u64,
+    // Backwards-compatible aliases
+    pub files: usize,
+    pub bytes: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct CachedVideoChunkMeta {
+    status: u16,
+    content_type: String,
+    content_range: Option<String>,
+    accept_ranges: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct CachedJsonEntry<T> {
+    cached_at_ms: i64,
+    data: T,
+}
+
+fn dir_stats(dir: &Path) -> (usize, u64) {
+    let mut count = 0usize;
+    let mut total = 0u64;
+    if let Ok(entries) = std::fs::read_dir(dir) {
+        for entry in entries.flatten() {
+            if let Ok(meta) = entry.metadata() {
+                if meta.is_file() {
+                    count += 1;
+                    total = total.saturating_add(meta.len());
+                }
+            }
+        }
+    }
+    (count, total)
+}
+
+fn move_file_with_fallback(src: &Path, dst: &Path) -> std::io::Result<()> {
+    if std::fs::rename(src, dst).is_ok() {
+        return Ok(());
+    }
+    std::fs::copy(src, dst)?;
+    let _ = std::fs::remove_file(src);
+    Ok(())
+}
+
+pub fn prune_unified_cache_dir(root: &Path, max_bytes: u64, max_files: usize) -> usize {
+    let mut entries_vec: Vec<(PathBuf, u64, std::time::SystemTime)> = Vec::new();
+    let mut total_bytes = 0u64;
+    for sub in ["thumbs", "media", "metadata"] {
+        let dir = root.join(sub);
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if let Ok(meta) = entry.metadata() {
+                if meta.is_file() {
+                    let len = meta.len();
+                    let modified = meta.modified().unwrap_or(std::time::UNIX_EPOCH);
+                    total_bytes = total_bytes.saturating_add(len);
+                    entries_vec.push((path, len, modified));
+                }
+            }
+        }
+    }
+    if total_bytes <= max_bytes && entries_vec.len() <= max_files {
+        return 0;
+    }
+    let target_bytes = (max_bytes * 4) / 5;
+    let target_files = (max_files * 4) / 5;
+    entries_vec.sort_by_key(|(_, _, m)| *m);
+    let mut remaining_files = entries_vec.len();
+    let mut removed = 0usize;
+    for (path, len, _) in entries_vec {
+        if total_bytes <= target_bytes && remaining_files <= target_files {
+            break;
+        }
+        if !path.exists() {
+            continue;
+        }
+        if std::fs::remove_file(&path).is_ok() {
+            total_bytes = total_bytes.saturating_sub(len);
+            remaining_files = remaining_files.saturating_sub(1);
+            removed += 1;
+            if path.extension().and_then(|s| s.to_str()) == Some("bin")
+                && path.parent().and_then(|p| p.file_name()).and_then(|s| s.to_str()) == Some("media")
+            {
+                let meta_sib = path.with_extension("meta");
+                if meta_sib.is_file() {
+                    if let Ok(m) = std::fs::metadata(&meta_sib) {
+                        if std::fs::remove_file(&meta_sib).is_ok() {
+                            total_bytes = total_bytes.saturating_sub(m.len());
+                            remaining_files = remaining_files.saturating_sub(1);
+                            removed += 1;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    removed
+}
+
 fn format_bytes_simple(bytes: i64) -> String {
     if bytes <= 0 {
         return "0 B".to_string();
@@ -202,8 +318,22 @@ fn format_bytes_simple(bytes: i64) -> String {
 pub const MAX_STREAM_CHUNK_BYTES: u64 = 2 * 1024 * 1024;
 pub const MAX_THUMB_CACHE_BYTES: u64 = 500 * 1024 * 1024;
 pub const MAX_THUMB_CACHE_FILES: usize = 15_000;
+pub const MAX_CACHE_SINGLE_PHOTO_BYTES: usize = 25 * 1024 * 1024;
+pub const MAX_CACHE_TOTAL_FILES: usize = 50_000;
 const PHOTO_DETAILS_TTL_MS: i64 = 5 * 60 * 1000;
 const PHOTO_DETAILS_MAX_ENTRIES: usize = 200;
+const DISK_PHOTO_DETAILS_TTL_MS: i64 = 24 * 60 * 60 * 1000;
+const DISK_QUOTA_DETAILS_TTL_MS: i64 = 10 * 60 * 1000;
+const FULL_RECONCILE_INTERVAL_MS: i64 = 6 * 60 * 60 * 1000;
+const ALBUM_REFRESH_INTERVAL_MS: i64 = 15 * 60 * 1000;
+const SMART_SYNC_ERROR_BACKOFF_MS: i64 = 60_000;
+
+#[derive(Debug, Default, Clone, Copy)]
+struct AccountSyncTimestamps {
+    last_smart_ms: i64,
+    last_full_ms: i64,
+    last_album_ms: i64,
+}
 
 /// Ensures video Range requests are always bounded to `max_chunk` bytes so WebViews/browsers
 /// sending `Range: bytes=0-` cannot buffer multi-GB videos into RAM.
@@ -260,6 +390,8 @@ pub struct AppState {
     photo_details_cache: Mutex<HashMap<String, (i64, crate::rpc::types::RichMediaDetails)>>,
     thumb_write_counter: Arc<AtomicU64>,
     exiftool_ver_cache: std::sync::Mutex<Option<(String, Option<String>)>>,
+    pub library_sync_lock: Arc<Mutex<()>>,
+    sync_timestamps: std::sync::Mutex<HashMap<String, AccountSyncTimestamps>>,
 }
 
 impl AppState {
@@ -310,6 +442,8 @@ impl AppState {
             photo_details_cache: Mutex::new(HashMap::new()),
             thumb_write_counter: Arc::new(AtomicU64::new(0)),
             exiftool_ver_cache: std::sync::Mutex::new(None),
+            library_sync_lock: Arc::new(Mutex::new(())),
+            sync_timestamps: std::sync::Mutex::new(HashMap::new()),
         });
         Ok(state)
     }
@@ -343,6 +477,8 @@ impl AppState {
             photo_details_cache: Mutex::new(HashMap::new()),
             thumb_write_counter: Arc::new(AtomicU64::new(0)),
             exiftool_ver_cache: std::sync::Mutex::new(None),
+            library_sync_lock: Arc::new(Mutex::new(())),
+            sync_timestamps: std::sync::Mutex::new(HashMap::new()),
         })
     }
 
@@ -355,6 +491,236 @@ impl AppState {
 
     pub fn settings(&self) -> AppSettings {
         self.db.get_settings().unwrap_or_default()
+    }
+
+    pub async fn set_auto_sync_enabled(self: &Arc<Self>, enabled: bool) -> Result<AppSettings, String> {
+        let mut settings = self.settings();
+        settings.auto_sync_enabled = enabled;
+        self.db.save_settings(&settings).map_err(|e| e.to_string())?;
+        if enabled {
+            let _ = self.start_auto_sync().await;
+        } else {
+            self.sync_manager.stop().await;
+        }
+        self.emit(
+            "sync:state",
+            json!({
+                "enabled": settings.auto_sync_enabled,
+                "running": self.sync_manager.is_running()
+            }),
+        );
+        Ok(settings)
+    }
+
+    pub fn record_library_sync(&self, email: &str, full: bool, albums: bool) {
+        let key = email.trim().to_lowercase();
+        let now = Database::now_ms();
+        if let Ok(mut guard) = self.sync_timestamps.lock() {
+            let entry = guard.entry(key).or_default();
+            entry.last_smart_ms = now;
+            if full {
+                entry.last_full_ms = now;
+            }
+            if albums || full {
+                entry.last_album_ms = now;
+            }
+        }
+    }
+
+    pub async fn invalidate_quota_details_cache(&self) {
+        *self.quota_details_cache.lock().await = None;
+        let meta_dir = self.metadata_cache_dir();
+        if let Ok(entries) = std::fs::read_dir(&meta_dir) {
+            for entry in entries.flatten() {
+                let path = entry.path();
+                let is_quota = path
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .is_some_and(|n| n.starts_with("quota_") && n.ends_with(".json"));
+                if is_quota {
+                    let _ = std::fs::remove_file(&path);
+                }
+            }
+        }
+    }
+
+    /// Smart automatic metadata resync for foreground/background/tray/reconnect triggers.
+    /// Never overlaps manual sync (`try_lock`), respects `min_cooldown_ms`, uses lightweight
+    /// incremental delta checks (1 RPC when idle), runs a full reconcile every 6 hours, and
+    /// suppresses progress events for background ticks so the UI stays calm.
+    pub async fn smart_resync_library(
+        self: &Arc<Self>,
+        min_cooldown_ms: i64,
+        allow_full_if_empty: bool,
+    ) -> Result<bool, String> {
+        if self.is_offline.load(Ordering::Relaxed) {
+            return Ok(false);
+        }
+        let Some(acc) = self.db.active_account().map_err(|e| e.to_string())? else {
+            return Ok(false);
+        };
+        if !acc.has_web_session {
+            return Ok(false);
+        }
+        let email = acc.email;
+        let email_key = email.trim().to_lowercase();
+        let now = Database::now_ms();
+        let ts = {
+            self.sync_timestamps
+                .lock()
+                .ok()
+                .and_then(|g| g.get(&email_key).copied())
+                .unwrap_or_default()
+        };
+        if ts.last_smart_ms > 0 && now - ts.last_smart_ms < min_cooldown_ms {
+            return Ok(false);
+        }
+        let Ok(_guard) = self.library_sync_lock.try_lock() else {
+            return Ok(false);
+        };
+
+        let cached_count = self.db.count_media_for_account(&email).unwrap_or(0);
+        let is_empty_full = cached_count == 0 && allow_full_if_empty;
+        let last_full_effective = if ts.last_full_ms > 0 {
+            ts.last_full_ms
+        } else {
+            acc.last_synced_at.unwrap_or(0)
+        };
+        let needs_periodic_full =
+            cached_count > 0 && (now - last_full_effective >= FULL_RECONCILE_INTERVAL_MS);
+        let should_refresh_albums =
+            ts.last_album_ms == 0 || (now - ts.last_album_ms >= ALBUM_REFRESH_INTERVAL_MS);
+
+        if is_empty_full || needs_periodic_full {
+            let st_db = self.clone();
+            let st_ev = self.clone();
+            let email_cb = email.clone();
+            let emit_progress = is_empty_full;
+            let res = self
+                .rpc_with_refresh(&email, move |rpc| {
+                    let st_db = st_db.clone();
+                    let st_ev = st_ev.clone();
+                    let em = email_cb.clone();
+                    async move {
+                        if emit_progress {
+                            let cb = move |p: crate::rpc::client::SyncProgress| {
+                                st_ev.emit(
+                                    "library:sync_progress",
+                                    serde_json::to_value(&p).unwrap_or(json!({})),
+                                );
+                            };
+                            crate::rpc::client::sync_library_to_db_with_progress(
+                                &st_db.db,
+                                &rpc,
+                                &em,
+                                500,
+                                Some(&cb),
+                            )
+                            .await
+                        } else {
+                            crate::rpc::client::sync_library_to_db_with_progress(
+                                &st_db.db, &rpc, &em, 500, None,
+                            )
+                            .await
+                        }
+                    }
+                })
+                .await;
+            match res {
+                Ok((items, albums, quota)) => {
+                    self.record_library_sync(&email, true, true);
+                    self.invalidate_quota_details_cache().await;
+                    let (space_count, space_bytes) = self
+                        .db
+                        .get_space_consuming_stats(Some(&email))
+                        .unwrap_or((0, 0));
+                    self.emit(
+                        "library:synced",
+                        json!({
+                            "items": items,
+                            "albums": albums,
+                            "quota": quota,
+                            "spaceConsumingCount": space_count,
+                            "spaceConsumingBytes": space_bytes,
+                            "background": !is_empty_full,
+                        }),
+                    );
+                    Ok(true)
+                }
+                Err(e) => {
+                    if let Ok(mut guard) = self.sync_timestamps.lock() {
+                        let entry = guard.entry(email_key).or_default();
+                        let backoff_ts = if min_cooldown_ms <= SMART_SYNC_ERROR_BACKOFF_MS {
+                            now
+                        } else {
+                            now - min_cooldown_ms + SMART_SYNC_ERROR_BACKOFF_MS
+                        };
+                        entry.last_smart_ms = entry.last_smart_ms.max(backoff_ts);
+                    }
+                    Err(e)
+                }
+            }
+        } else {
+            let st_db = self.clone();
+            let email_cb = email.clone();
+            let res = self
+                .rpc_with_refresh(&email, move |rpc| {
+                    let st_db = st_db.clone();
+                    let em = email_cb.clone();
+                    async move {
+                        crate::rpc::client::sync_library_smart_delta(
+                            &st_db.db,
+                            &rpc,
+                            &em,
+                            10,
+                            should_refresh_albums,
+                        )
+                        .await
+                    }
+                })
+                .await;
+            match res {
+                Ok(report) => {
+                    let albums_refreshed = should_refresh_albums
+                        || report.items_upserted > 0
+                        || report.quota_changed;
+                    self.record_library_sync(&email, false, albums_refreshed);
+                    if report.quota_changed {
+                        self.invalidate_quota_details_cache().await;
+                    }
+                    if report.changed {
+                        let (space_count, space_bytes) = self
+                            .db
+                            .get_space_consuming_stats(Some(&email))
+                            .unwrap_or((0, 0));
+                        self.emit(
+                            "library:synced",
+                            json!({
+                                "items": report.items_upserted,
+                                "albums": report.albums_updated,
+                                "quota": report.quota,
+                                "spaceConsumingCount": space_count,
+                                "spaceConsumingBytes": space_bytes,
+                                "background": true,
+                            }),
+                        );
+                    }
+                    Ok(report.changed)
+                }
+                Err(e) => {
+                    if let Ok(mut guard) = self.sync_timestamps.lock() {
+                        let entry = guard.entry(email_key).or_default();
+                        let backoff_ts = if min_cooldown_ms <= SMART_SYNC_ERROR_BACKOFF_MS {
+                            now
+                        } else {
+                            now - min_cooldown_ms + SMART_SYNC_ERROR_BACKOFF_MS
+                        };
+                        entry.last_smart_ms = entry.last_smart_ms.max(backoff_ts);
+                    }
+                    Err(e)
+                }
+            }
+        }
     }
 
     pub fn rpc_client_for(&self, email: &str) -> Result<GooglePhotosRpcClient, String> {
@@ -430,45 +796,30 @@ impl AppState {
         (Some(p.clone()), ver)
     }
 
-    /// Removes corrupted/non-image files (e.g. cached Google login HTML) and trims oldest
-    /// thumbnails when cache exceeds 5000 entries to keep disk usage bounded.
+    /// Migrates legacy `<data_dir>/thumb_cache` entries into the unified `cache/thumbs` folder,
+    /// removes corrupted/non-image files (e.g. cached Google login HTML), and enforces the
+    /// configured unified cache size budget.
     pub fn purge_corrupt_thumb_cache(&self) -> usize {
-        let Ok(entries) = std::fs::read_dir(&self.paths.thumb_cache_dir) else {
-            return 0;
-        };
         let mut removed = 0usize;
-        let mut valid_files: Vec<(std::time::SystemTime, PathBuf)> = Vec::new();
-        for entry in entries.flatten() {
-            let path = entry.path();
-            if !path.is_file() {
-                continue;
-            }
-            let mut head = [0u8; 16];
-            let valid = std::fs::File::open(&path)
-                .and_then(|mut f| f.read(&mut head))
-                .map(|n| n >= 4 && sniff_image_mime(&head[..n]) != "application/octet-stream")
-                .unwrap_or(false);
-            if !valid {
-                if std::fs::remove_file(&path).is_ok() {
-                    removed += 1;
+        self.migrate_legacy_thumb_cache();
+        let thumbs_dir = self.thumbs_cache_dir();
+        if let Ok(entries) = std::fs::read_dir(&thumbs_dir) {
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if !path.is_file() {
+                    continue;
                 }
-            } else {
-                let mtime = entry
-                    .metadata()
-                    .and_then(|m| m.modified())
-                    .unwrap_or(std::time::SystemTime::UNIX_EPOCH);
-                valid_files.push((mtime, path));
-            }
-        }
-        if valid_files.len() > 5000 {
-            valid_files.sort_by_key(|(t, _)| *t);
-            let to_prune = valid_files.len() - 4500;
-            for (_, p) in valid_files.into_iter().take(to_prune) {
-                if std::fs::remove_file(&p).is_ok() {
+                let mut head = [0u8; 16];
+                let valid = std::fs::File::open(&path)
+                    .and_then(|mut f| f.read(&mut head))
+                    .map(|n| n >= 4 && sniff_image_mime(&head[..n]) != "application/octet-stream")
+                    .unwrap_or(false);
+                if !valid && std::fs::remove_file(&path).is_ok() {
                     removed += 1;
                 }
             }
         }
+        removed += self.prune_cache_if_needed();
         removed
     }
 
@@ -489,6 +840,12 @@ impl AppState {
         let prev_offline = self.is_offline.swap(!online, Ordering::Relaxed);
         if prev_offline == online {
             self.emit("network:status", json!({ "online": online }));
+            if online {
+                let st = self.clone();
+                tokio::spawn(async move {
+                    let _ = st.smart_resync_library(30_000, true).await;
+                });
+            }
         }
         if online {
             let has_queued = self
@@ -567,6 +924,25 @@ impl AppState {
                 }
             }
         }
+        let disk_path = self.metadata_cache_dir().join(format!(
+            "details_{}_{}.json",
+            sanitize_thumb_key(&email.trim().to_lowercase()),
+            sanitize_thumb_key(media_key)
+        ));
+        let offline = self.is_offline.load(Ordering::Relaxed);
+        if let Ok(raw) = tokio::fs::read_to_string(&disk_path).await {
+            if let Ok(entry) =
+                serde_json::from_str::<CachedJsonEntry<crate::rpc::types::RichMediaDetails>>(&raw)
+            {
+                if offline || now - entry.cached_at_ms < DISK_PHOTO_DETAILS_TTL_MS {
+                    self.photo_details_cache
+                        .lock()
+                        .await
+                        .insert(cache_key, (entry.cached_at_ms, entry.data.clone()));
+                    return Ok(entry.data);
+                }
+            }
+        }
         let mk_rpc = media_key.to_string();
         let details = self
             .rpc_with_refresh(email, move |rpc| {
@@ -590,6 +966,16 @@ impl AppState {
             }
             guard.insert(cache_key, (now, details.clone()));
         }
+        let meta_dir = self.metadata_cache_dir();
+        let _ = tokio::fs::create_dir_all(&meta_dir).await;
+        if let Ok(payload) = serde_json::to_string(&CachedJsonEntry {
+            cached_at_ms: now,
+            data: details.clone(),
+        }) {
+            if tokio::fs::write(&disk_path, payload).await.is_ok() {
+                self.note_cache_write();
+            }
+        }
         Ok(details)
     }
 
@@ -599,27 +985,177 @@ impl AppState {
         }
         let mut guard = self.photo_details_cache.lock().await;
         guard.retain(|k, _| !media_keys.iter().any(|mk| k.ends_with(&format!(":{mk}"))));
+        drop(guard);
+        let safe_mks: Vec<String> = media_keys
+            .iter()
+            .map(|mk| format!("_{}.json", sanitize_thumb_key(mk)))
+            .collect();
+        let meta_dir = self.metadata_cache_dir();
+        if let Ok(entries) = std::fs::read_dir(&meta_dir) {
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if let Some(name) = path.file_name().and_then(|s| s.to_str()) {
+                    if name.starts_with("details_") && safe_mks.iter().any(|suf| name.ends_with(suf)) {
+                        let _ = std::fs::remove_file(&path);
+                    }
+                }
+            }
+        }
     }
 
     pub async fn clear_photo_details_cache(&self) {
         self.photo_details_cache.lock().await.clear();
     }
 
+    pub fn active_cache_dir(&self) -> PathBuf {
+        let cfg = self.settings().cache_dir;
+        let trimmed = cfg.trim();
+        if trimmed.is_empty() {
+            self.paths.cache_dir.clone()
+        } else {
+            PathBuf::from(trimmed)
+        }
+    }
+
+    pub fn cache_max_size_mb(&self) -> u64 {
+        self.settings().cache_max_size_mb.clamp(50, 102_400)
+    }
+
+    pub fn cache_max_bytes(&self) -> u64 {
+        self.cache_max_size_mb().saturating_mul(1024 * 1024)
+    }
+
+    fn thumbs_cache_dir(&self) -> PathBuf {
+        self.active_cache_dir().join("thumbs")
+    }
+
+    fn media_cache_dir(&self) -> PathBuf {
+        self.active_cache_dir().join("media")
+    }
+
+    fn metadata_cache_dir(&self) -> PathBuf {
+        self.active_cache_dir().join("metadata")
+    }
+
+    fn ensure_cache_subdirs(root: &Path) -> Result<(), String> {
+        std::fs::create_dir_all(root).map_err(|e| e.to_string())?;
+        for sub in ["thumbs", "media", "metadata"] {
+            std::fs::create_dir_all(root.join(sub)).map_err(|e| e.to_string())?;
+        }
+        Ok(())
+    }
+
+    pub fn migrate_legacy_thumb_cache(&self) -> usize {
+        let legacy = self.paths.data_dir.join("thumb_cache");
+        let target = self.thumbs_cache_dir();
+        if !legacy.is_dir() || legacy == target {
+            return 0;
+        }
+        if std::fs::create_dir_all(&target).is_err() {
+            return 0;
+        }
+        let mut moved = 0usize;
+        if let Ok(entries) = std::fs::read_dir(&legacy) {
+            for entry in entries.flatten() {
+                let src = entry.path();
+                if src.is_file() && src.extension().and_then(|s| s.to_str()) == Some("bin") {
+                    if let Some(name) = src.file_name() {
+                        let dst = target.join(name);
+                        if !dst.exists() && move_file_with_fallback(&src, &dst).is_ok() {
+                            moved += 1;
+                        }
+                    }
+                }
+            }
+        }
+        let _ = std::fs::remove_dir(&legacy);
+        moved
+    }
+
+    pub fn cache_stats(&self) -> CacheStats {
+        let root = self.active_cache_dir();
+        let (thumbs_files, thumbs_bytes) = dir_stats(&root.join("thumbs"));
+        let (media_files, media_bytes) = dir_stats(&root.join("media"));
+        let (metadata_files, metadata_bytes) = dir_stats(&root.join("metadata"));
+        let total_files = thumbs_files + media_files + metadata_files;
+        let total_bytes = thumbs_bytes + media_bytes + metadata_bytes;
+        CacheStats {
+            path: root.to_string_lossy().to_string(),
+            default_path: self.paths.cache_dir.to_string_lossy().to_string(),
+            max_size_mb: self.cache_max_size_mb(),
+            total_files,
+            total_bytes,
+            thumbs_files,
+            thumbs_bytes,
+            media_files,
+            media_bytes,
+            metadata_files,
+            metadata_bytes,
+            files: total_files,
+            bytes: total_bytes,
+        }
+    }
+
     pub fn thumb_cache_stats(&self) -> (usize, u64) {
-        thumb_cache_stats_dir(&self.paths.thumb_cache_dir)
+        let s = self.cache_stats();
+        (s.total_files, s.total_bytes)
+    }
+
+    pub async fn clear_cache(&self, scope: Option<&str>) -> Result<(usize, u64, CacheStats), String> {
+        let mode = scope.unwrap_or("all").trim().to_lowercase();
+        let subdirs: Vec<&str> = match mode.as_str() {
+            "" | "all" => vec!["thumbs", "media", "metadata"],
+            "thumbs" => vec!["thumbs"],
+            "media" => vec!["media"],
+            "metadata" => vec!["metadata"],
+            other => return Err(format!("Unknown cache scope: {other}")),
+        };
+        let root = self.active_cache_dir();
+        let mut removed = 0usize;
+        let mut freed = 0u64;
+        for sub in &subdirs {
+            let dir = root.join(sub);
+            if let Ok(entries) = std::fs::read_dir(&dir) {
+                for entry in entries.flatten() {
+                    let path = entry.path();
+                    if let Ok(meta) = entry.metadata() {
+                        if meta.is_file() {
+                            let len = meta.len();
+                            if std::fs::remove_file(&path).is_ok() {
+                                removed += 1;
+                                freed = freed.saturating_add(len);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if matches!(mode.as_str(), "" | "all" | "media") {
+            self.media_stream_cache.lock().await.clear();
+        }
+        if matches!(mode.as_str(), "" | "all" | "metadata") {
+            self.photo_details_cache.lock().await.clear();
+            *self.quota_details_cache.lock().await = None;
+        }
+        Ok((removed, freed, self.cache_stats()))
     }
 
     pub fn clear_thumb_cache(&self) -> Result<(usize, u64), String> {
+        let root = self.active_cache_dir();
         let mut removed = 0usize;
         let mut freed = 0u64;
-        if let Ok(entries) = std::fs::read_dir(&self.paths.thumb_cache_dir) {
-            for entry in entries.flatten() {
-                let path = entry.path();
-                if path.extension().and_then(|s| s.to_str()) == Some("bin") {
-                    let len = entry.metadata().map(|m| m.len()).unwrap_or(0);
-                    if std::fs::remove_file(&path).is_ok() {
-                        removed += 1;
-                        freed = freed.saturating_add(len);
+        for sub in ["thumbs", "media", "metadata"] {
+            if let Ok(entries) = std::fs::read_dir(root.join(sub)) {
+                for entry in entries.flatten() {
+                    let path = entry.path();
+                    if let Ok(meta) = entry.metadata() {
+                        if meta.is_file() {
+                            let len = meta.len();
+                            if std::fs::remove_file(&path).is_ok() {
+                                removed += 1;
+                                freed = freed.saturating_add(len);
+                            }
+                        }
                     }
                 }
             }
@@ -627,8 +1163,83 @@ impl AppState {
         Ok((removed, freed))
     }
 
+    pub fn change_cache_dir(&self, new_dir: &str, migrate_existing: bool) -> Result<CacheStats, String> {
+        let old_root = self.active_cache_dir();
+        let trimmed = new_dir.trim();
+        let new_root = if trimmed.is_empty() {
+            self.paths.cache_dir.clone()
+        } else {
+            PathBuf::from(trimmed)
+        };
+        if old_root == new_root {
+            Self::ensure_cache_subdirs(&new_root)?;
+            return Ok(self.cache_stats());
+        }
+        if new_root.starts_with(&old_root) || old_root.starts_with(&new_root) {
+            return Err(
+                "New cache folder cannot be inside the current cache folder (or vice versa)."
+                    .to_string(),
+            );
+        }
+        Self::ensure_cache_subdirs(&new_root)?;
+        // Verify write permissions before switching settings
+        let probe = new_root.join(".zq_write_test");
+        std::fs::write(&probe, b"ok")
+            .map_err(|e| format!("Cache folder is not writable: {e}"))?;
+        let _ = std::fs::remove_file(&probe);
+
+        if migrate_existing {
+            for sub in ["thumbs", "media", "metadata"] {
+                let src_dir = old_root.join(sub);
+                let dst_dir = new_root.join(sub);
+                if let Ok(entries) = std::fs::read_dir(&src_dir) {
+                    for entry in entries.flatten() {
+                        let src = entry.path();
+                        if src.is_file() {
+                            if let Some(name) = src.file_name() {
+                                let dst = dst_dir.join(name);
+                                let _ = move_file_with_fallback(&src, &dst);
+                            }
+                        }
+                    }
+                }
+                let _ = std::fs::remove_dir(&src_dir);
+            }
+            let _ = std::fs::remove_dir(&old_root);
+        }
+
+        let mut settings = self.settings();
+        settings.cache_dir = if trimmed.is_empty() {
+            String::new()
+        } else {
+            new_root.to_string_lossy().to_string()
+        };
+        self.db.save_settings(&settings).map_err(|e| e.to_string())?;
+        self.prune_cache_if_needed();
+        Ok(self.cache_stats())
+    }
+
+    pub fn prune_cache_if_needed(&self) -> usize {
+        prune_unified_cache_dir(
+            &self.active_cache_dir(),
+            self.cache_max_bytes(),
+            MAX_CACHE_TOTAL_FILES,
+        )
+    }
+
     pub fn prune_thumb_cache_if_needed(&self) -> usize {
-        prune_thumb_cache_dir(&self.paths.thumb_cache_dir, MAX_THUMB_CACHE_BYTES, MAX_THUMB_CACHE_FILES)
+        self.prune_cache_if_needed()
+    }
+
+    fn note_cache_write(&self) {
+        let count = self.thumb_write_counter.fetch_add(1, Ordering::Relaxed) + 1;
+        if count % 50 == 0 {
+            let dir = self.active_cache_dir();
+            let max_bytes = self.cache_max_bytes();
+            tokio::task::spawn_blocking(move || {
+                let _ = prune_unified_cache_dir(&dir, max_bytes, MAX_CACHE_TOTAL_FILES);
+            });
+        }
     }
 
     /// Fetches a Google Photos thumbnail (or full-resolution photo when `full = true`).
@@ -651,20 +1262,24 @@ impl AppState {
         let cw = w.clamp(64, 2048);
         let ch = h.clamp(64, 2048);
         let suffix = if crop { "c" } else { "n" };
-        let cache_path = self
-            .paths
-            .thumb_cache_dir
-            .join(format!("{safe_key}_{cw}x{ch}_{suffix}.bin"));
+        let target_dir = if full {
+            self.media_cache_dir()
+        } else {
+            self.thumbs_cache_dir()
+        };
+        let cache_path = if full {
+            target_dir.join(format!("{safe_key}_full.bin"))
+        } else {
+            target_dir.join(format!("{safe_key}_{cw}x{ch}_{suffix}.bin"))
+        };
 
-        if !full {
-            if let Ok(bytes) = tokio::fs::read(&cache_path).await {
-                let mime = sniff_image_mime(&bytes);
-                if !bytes.is_empty() && mime != "application/octet-stream" {
-                    return Ok((bytes, mime.to_string()));
-                }
-                // Corrupt/poisoned cache entry — delete and re-fetch
-                let _ = tokio::fs::remove_file(&cache_path).await;
+        if let Ok(bytes) = tokio::fs::read(&cache_path).await {
+            let mime = sniff_image_mime(&bytes);
+            if !bytes.is_empty() && mime != "application/octet-stream" {
+                return Ok((bytes, mime.to_string()));
             }
+            // Corrupt/poisoned cache entry — delete and re-fetch
+            let _ = tokio::fs::remove_file(&cache_path).await;
         }
 
         let (email, base_url) = self
@@ -709,19 +1324,10 @@ impl AppState {
             let bytes = resp.bytes().await.map_err(|e| e.to_string())?.to_vec();
             let mime = sniff_image_mime(&bytes);
             if !bytes.is_empty() && mime != "application/octet-stream" {
-                if !full {
-                    let _ = tokio::fs::create_dir_all(&self.paths.thumb_cache_dir).await;
-                    let _ = tokio::fs::write(&cache_path, &bytes).await;
-                    let count = self.thumb_write_counter.fetch_add(1, Ordering::Relaxed) + 1;
-                    if count % 200 == 0 {
-                        let dir = self.paths.thumb_cache_dir.clone();
-                        tokio::task::spawn_blocking(move || {
-                            let _ = prune_thumb_cache_dir(
-                                &dir,
-                                MAX_THUMB_CACHE_BYTES,
-                                MAX_THUMB_CACHE_FILES,
-                            );
-                        });
+                if !full || bytes.len() <= MAX_CACHE_SINGLE_PHOTO_BYTES {
+                    let _ = tokio::fs::create_dir_all(&target_dir).await;
+                    if tokio::fs::write(&cache_path, &bytes).await.is_ok() {
+                        self.note_cache_write();
                     }
                 }
                 return Ok((bytes, mime.to_string()));
@@ -843,6 +1449,29 @@ impl AppState {
         let email = self.active_email()?;
         let bounded_range = cap_range_header(range_header, MAX_STREAM_CHUNK_BYTES);
         let cache_key = format!("{}:{}", email.trim().to_lowercase(), decoded);
+        let media_dir = self.media_cache_dir();
+        let safe_key = sanitize_thumb_key(&decoded);
+        let range_tag = sanitize_thumb_key(&bounded_range);
+        let chunk_bin_path = media_dir.join(format!("v_{safe_key}_{range_tag}.bin"));
+        let chunk_meta_path = media_dir.join(format!("v_{safe_key}_{range_tag}.meta"));
+        if !safe_key.is_empty() {
+            if let (Ok(meta_raw), Ok(bytes)) = (
+                tokio::fs::read_to_string(&chunk_meta_path).await,
+                tokio::fs::read(&chunk_bin_path).await,
+            ) {
+                if !bytes.is_empty() {
+                    if let Ok(meta) = serde_json::from_str::<CachedVideoChunkMeta>(&meta_raw) {
+                        return Ok((
+                            meta.status,
+                            meta.content_type,
+                            meta.content_range,
+                            meta.accept_ranges,
+                            bytes,
+                        ));
+                    }
+                }
+            }
+        }
         let mut last_err = String::new();
 
         for round in 0..2 {
@@ -907,6 +1536,22 @@ impl AppState {
                             let winner = list.remove(pos);
                             list.insert(0, winner);
                             *ts = Database::now_ms();
+                        }
+                    }
+                }
+                if !safe_key.is_empty() {
+                    let _ = tokio::fs::create_dir_all(&media_dir).await;
+                    let meta = CachedVideoChunkMeta {
+                        status,
+                        content_type: content_type.clone(),
+                        content_range: content_range.clone(),
+                        accept_ranges: accept_ranges.clone(),
+                    };
+                    if let Ok(meta_json) = serde_json::to_string(&meta) {
+                        if tokio::fs::write(&chunk_bin_path, &bytes).await.is_ok()
+                            && tokio::fs::write(&chunk_meta_path, meta_json).await.is_ok()
+                        {
+                            self.note_cache_write();
                         }
                     }
                 }
@@ -1075,10 +1720,24 @@ impl AppState {
     pub async fn get_quota_details(&self, force_refresh: bool) -> Result<QuotaDetails, String> {
         let email = self.active_email()?;
         let now = Database::now_ms();
+        let quota_disk_path = self.metadata_cache_dir().join(format!(
+            "quota_{}.json",
+            sanitize_thumb_key(&email.trim().to_lowercase())
+        ));
         if !force_refresh {
             if let Some((cached_email, cached_at, details)) = self.quota_details_cache.lock().await.as_ref() {
                 if cached_email == &email && now - *cached_at < 300_000 {
                     return Ok(details.clone());
+                }
+            }
+            let offline = self.is_offline.load(Ordering::Relaxed);
+            if let Ok(raw) = tokio::fs::read_to_string(&quota_disk_path).await {
+                if let Ok(entry) = serde_json::from_str::<CachedJsonEntry<QuotaDetails>>(&raw) {
+                    if offline || now - entry.cached_at_ms < DISK_QUOTA_DETAILS_TTL_MS {
+                        *self.quota_details_cache.lock().await =
+                            Some((email.clone(), entry.cached_at_ms, entry.data.clone()));
+                        return Ok(entry.data);
+                    }
                 }
             }
         }
@@ -1097,6 +1756,15 @@ impl AppState {
                         .unwrap_or(0),
                 );
                 *self.quota_details_cache.lock().await = Some((email.clone(), now, details.clone()));
+                let _ = tokio::fs::create_dir_all(&self.metadata_cache_dir()).await;
+                if let Ok(payload) = serde_json::to_string(&CachedJsonEntry {
+                    cached_at_ms: now,
+                    data: details.clone(),
+                }) {
+                    if tokio::fs::write(&quota_disk_path, payload).await.is_ok() {
+                        self.note_cache_write();
+                    }
+                }
                 return Ok(details);
             }
         }
@@ -1478,7 +2146,15 @@ async fn run_queue_worker(state: Arc<AppState>) {
 
         let Some(item) = next_item else {
             state.emit_queue();
-            state.emit("upload:done", json!({ "queue": state.queue_snapshot() }));
+            let snap = state.queue_snapshot();
+            let completed = snap.completed;
+            state.emit("upload:done", json!({ "queue": snap }));
+            if completed > 0 {
+                let st = state.clone();
+                tokio::spawn(async move {
+                    let _ = st.smart_resync_library(15_000, false).await;
+                });
+            }
             break;
         };
         state.emit_queue();
@@ -1705,5 +2381,79 @@ mod tests {
         assert!(!dir.join("k0_256x256_n.bin").exists());
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn test_unified_cache_stats_prune_clear_and_move() {
+        let base = std::env::temp_dir().join(format!("zq_unified_cache_{}", uuid::Uuid::new_v4()));
+        let new_dir = std::env::temp_dir().join(format!("zq_unified_cache_new_{}", uuid::Uuid::new_v4()));
+        let paths = AppPaths::from_base_dir(&base);
+        let db = Database::open_in_memory().unwrap();
+        let state = AppState::for_tests(paths.clone(), db, Arc::new(crate::uploader::MockUploadEngine));
+
+        let t_file = paths.cache_dir.join("thumbs").join("a.bin");
+        let m_file = paths.cache_dir.join("media").join("v_a_bytes0-10.bin");
+        let m_meta = paths.cache_dir.join("media").join("v_a_bytes0-10.meta");
+        let j_file = paths.cache_dir.join("metadata").join("details_op_mk1.json");
+        let base_time = std::time::UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+
+        std::fs::write(&t_file, vec![1u8; 100]).unwrap();
+        std::fs::write(&m_file, vec![2u8; 200]).unwrap();
+        std::fs::write(&m_meta, b"{}").unwrap();
+        std::fs::write(&j_file, vec![3u8; 50]).unwrap();
+
+        let _ = std::fs::File::options().write(true).open(&t_file).unwrap().set_modified(base_time);
+        let _ = std::fs::File::options().write(true).open(&m_file).unwrap().set_modified(base_time + Duration::from_secs(20));
+        let _ = std::fs::File::options().write(true).open(&m_meta).unwrap().set_modified(base_time + Duration::from_secs(21));
+        let _ = std::fs::File::options().write(true).open(&j_file).unwrap().set_modified(base_time + Duration::from_secs(30));
+
+        let stats = state.cache_stats();
+        assert_eq!(stats.thumbs_files, 1);
+        assert_eq!(stats.thumbs_bytes, 100);
+        assert_eq!(stats.media_files, 2);
+        assert_eq!(stats.media_bytes, 202);
+        assert_eq!(stats.metadata_files, 1);
+        assert_eq!(stats.metadata_bytes, 50);
+        assert_eq!(stats.total_files, 4);
+        assert_eq!(stats.total_bytes, 352);
+
+        // Move cache dir with migration
+        let moved = state.change_cache_dir(&new_dir.to_string_lossy(), true).unwrap();
+        assert_eq!(moved.total_files, 4);
+        assert_eq!(state.settings().cache_dir, new_dir.to_string_lossy());
+        assert!(new_dir.join("thumbs").join("a.bin").exists());
+        assert!(new_dir.join("media").join("v_a_bytes0-10.bin").exists());
+        assert!(new_dir.join("metadata").join("details_op_mk1.json").exists());
+
+        // Reject nested directory
+        let nested = new_dir.join("inside");
+        assert!(state.change_cache_dir(&nested.to_string_lossy(), true).is_err());
+
+        // Prune oldest-first across unified cache (budget 300 -> target 240 bytes)
+        let keep_media = new_dir.join("media").join("keep_full.bin");
+        std::fs::write(&keep_media, vec![4u8; 80]).unwrap();
+        let _ = std::fs::File::options().write(true).open(&keep_media).unwrap().set_modified(base_time + Duration::from_secs(40));
+
+        let pruned = prune_unified_cache_dir(&new_dir, 300, 100);
+        assert!(pruned >= 2);
+        assert!(!new_dir.join("thumbs").join("a.bin").exists());
+        assert!(!new_dir.join("media").join("v_a_bytes0-10.bin").exists());
+        assert!(!new_dir.join("media").join("v_a_bytes0-10.meta").exists());
+        assert!(new_dir.join("metadata").join("details_op_mk1.json").exists());
+        assert!(keep_media.exists());
+
+        // Clear metadata bucket only
+        let (rm_meta, _, after_meta) = state.clear_cache(Some("metadata")).await.unwrap();
+        assert_eq!(rm_meta, 1);
+        assert_eq!(after_meta.metadata_files, 0);
+        assert_eq!(after_meta.media_files, 1);
+
+        // Clear all
+        let (_, _, after_all) = state.clear_cache(None).await.unwrap();
+        assert_eq!(after_all.total_files, 0);
+        assert_eq!(after_all.total_bytes, 0);
+
+        let _ = std::fs::remove_dir_all(&base);
+        let _ = std::fs::remove_dir_all(&new_dir);
     }
 }

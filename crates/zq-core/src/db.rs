@@ -874,6 +874,68 @@ impl Database {
         Ok(to_remove.len())
     }
 
+    pub fn count_media_for_account(&self, account_email: &str) -> Result<i64, DbError> {
+        let conn = self.conn.lock().unwrap();
+        let count: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM media_items WHERE account_email = ?1",
+            params![account_email],
+            |r| r.get(0),
+        )?;
+        Ok(count)
+    }
+
+    /// Returns `true` when every non-empty item in `items` already exists in SQLite for
+    /// `account_email`, has been enriched (`takes_up_space IS NOT NULL`), and matches its
+    /// timeline metadata (`timestamp_ms`, `is_archived`, `is_favorite`, `is_video`, `duration_ms`).
+    pub fn has_unchanged_media_batch(
+        &self,
+        account_email: &str,
+        items: &[MediaItem],
+    ) -> Result<bool, DbError> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT timestamp_ms, is_archived, is_favorite, is_video, duration_ms, takes_up_space
+             FROM media_items
+             WHERE account_email = ?1 AND media_key = ?2",
+        )?;
+        let mut checked = 0usize;
+        for item in items {
+            if item.media_key.is_empty() {
+                continue;
+            }
+            checked += 1;
+            let row: Option<(i64, i64, i64, i64, i64, Option<i64>)> = stmt
+                .query_row(params![account_email, item.media_key], |r| {
+                    Ok((
+                        r.get(0)?,
+                        r.get(1)?,
+                        r.get(2)?,
+                        r.get(3)?,
+                        r.get(4)?,
+                        r.get(5)?,
+                    ))
+                })
+                .optional()?;
+            let Some((ts, arch, fav, is_vid, dur, takes_space)) = row else {
+                return Ok(false);
+            };
+            if takes_space.is_none() {
+                return Ok(false);
+            }
+            let item_dur = item.duration.unwrap_or(0);
+            let item_is_vid = (item_dur > 0) as i64;
+            if ts != item.timestamp.unwrap_or(0)
+                || arch != item.is_archived.unwrap_or(false) as i64
+                || fav != item.is_favorite.unwrap_or(false) as i64
+                || dur != item_dur
+                || is_vid != item_is_vid
+            {
+                return Ok(false);
+            }
+        }
+        Ok(checked > 0)
+    }
+
     pub fn is_album_shared(&self, album_key: &str) -> Result<bool, DbError> {
         let conn = self.conn.lock().unwrap();
         let val: Option<i64> = conn
@@ -2062,5 +2124,52 @@ mod tests {
 
         db.delete_album_local("alb1").unwrap();
         assert!(db.list_albums(Some("acc@gmail.com")).unwrap().is_empty());
+    }
+
+    #[test]
+    fn test_has_unchanged_media_batch() {
+        let db = Database::open_in_memory().unwrap();
+        let email = "delta@gmail.com";
+        db.upsert_account(email, Some(true), Some(true), true).unwrap();
+
+        let item = MediaItem {
+            media_key: "mk_1".into(),
+            timestamp: Some(1_700_000_000_000),
+            is_archived: Some(false),
+            is_favorite: Some(false),
+            duration: Some(0),
+            ..Default::default()
+        };
+
+        assert_eq!(db.count_media_for_account(email).unwrap(), 0);
+        assert!(!db.has_unchanged_media_batch(email, &[]).unwrap());
+        assert!(!db.has_unchanged_media_batch(email, std::slice::from_ref(&item)).unwrap());
+
+        db.upsert_media_items(email, std::slice::from_ref(&item)).unwrap();
+        assert_eq!(db.count_media_for_account(email).unwrap(), 1);
+        // Unenriched item (takes_up_space = NULL) must not stop delta sync.
+        assert!(!db.has_unchanged_media_batch(email, std::slice::from_ref(&item)).unwrap());
+
+        db.update_media_enrichment("mk_1", Some("a.jpg"), Some(1234), Some(false), Some(0), Some(true))
+            .unwrap();
+        assert!(db.has_unchanged_media_batch(email, std::slice::from_ref(&item)).unwrap());
+
+        let mut fav_changed = item.clone();
+        fav_changed.is_favorite = Some(true);
+        assert!(!db.has_unchanged_media_batch(email, &[fav_changed]).unwrap());
+
+        let mut arch_changed = item.clone();
+        arch_changed.is_archived = Some(true);
+        assert!(!db.has_unchanged_media_batch(email, &[arch_changed]).unwrap());
+
+        let mut ts_changed = item.clone();
+        ts_changed.timestamp = Some(1_700_000_001_000);
+        assert!(!db.has_unchanged_media_batch(email, &[ts_changed]).unwrap());
+
+        let new_item = MediaItem {
+            media_key: "mk_new".into(),
+            ..Default::default()
+        };
+        assert!(!db.has_unchanged_media_batch(email, &[item, new_item]).unwrap());
     }
 }

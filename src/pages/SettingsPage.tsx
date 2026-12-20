@@ -1,10 +1,10 @@
 import { useEffect, useState } from "react";
-import { Bug, FolderOpen, Languages, Minus, Moon, Palette, Plus, Save, Sun, Trash2, Wrench } from "lucide-react";
+import { Bug, FolderOpen, HardDrive, Languages, Minus, Moon, Palette, Plus, RotateCcw, Save, Sun, Trash2, Wrench } from "lucide-react";
 import { bridge, isTauri } from "../lib/bridge";
 import { buildBlankBugReportUrl } from "../lib/errorReporter";
 import { formatBytes } from "../lib/format";
 import { useI18n, type Language, type ThemeMode } from "../lib/i18n";
-import type { AppSettings, ToolsStatus } from "../lib/types";
+import type { AppSettings, CacheStats, ToolsStatus } from "../lib/types";
 import { ConfirmDialog } from "../components/ConfirmDialog";
 
 interface SettingsPageProps {
@@ -62,8 +62,13 @@ export function SettingsPage({ isActive = true, settings, onSaved }: SettingsPag
   const [form, setForm] = useState<AppSettings | null>(settings);
   const [dirty, setDirty] = useState(false);
   const [tools, setTools] = useState<ToolsStatus | null>(null);
-  const [cacheStats, setCacheStats] = useState<{ files: number; bytes: number } | null>(null);
+  const [cacheStats, setCacheStats] = useState<CacheStats | null>(null);
   const [cacheMsg, setCacheMsg] = useState("");
+  const [cacheError, setCacheError] = useState("");
+  const [cachePathInput, setCachePathInput] = useState("");
+  const [migrateCache, setMigrateCache] = useState(true);
+  const [changingCacheDir, setChangingCacheDir] = useState(false);
+  const [clearScopeConfirm, setClearScopeConfirm] = useState<"all" | "thumbs" | "media" | "metadata" | null>(null);
   const [savedMsg, setSavedMsg] = useState("");
   const [confirmDeleteHost, setConfirmDeleteHost] = useState(false);
 
@@ -79,7 +84,13 @@ export function SettingsPage({ isActive = true, settings, onSaved }: SettingsPag
     } else {
       setForm((prev) =>
         prev
-          ? { ...prev, theme: settings.theme, language: settings.language }
+          ? {
+              ...prev,
+              theme: settings.theme,
+              language: settings.language,
+              autoSyncEnabled: settings.autoSyncEnabled,
+              cacheDir: settings.cacheDir,
+            }
           : settings
       );
     }
@@ -88,19 +99,77 @@ export function SettingsPage({ isActive = true, settings, onSaved }: SettingsPag
   useEffect(() => {
     if (!isActive) return;
     bridge.toolsStatus().then(setTools).catch(() => {});
-    bridge.getThumbCacheStats().then(setCacheStats).catch(() => {});
+    bridge
+      .getCacheStats()
+      .then((cs) => {
+        setCacheStats(cs);
+        setCachePathInput(cs.path);
+      })
+      .catch(() => {});
   }, [isActive]);
 
   if (!form) return null;
 
   const save = async (override?: AppSettings) => {
     const next = override ?? form;
-    const res = await bridge.saveSettings(next);
+    const clamped: AppSettings = {
+      ...next,
+      cacheMaxSizeMb: Math.max(50, Math.min(102400, Number(next.cacheMaxSizeMb) || 500)),
+    };
+    const res = await bridge.saveSettings(clamped);
     setDirty(false);
+    setForm(res);
     onSaved(res);
     setSavedMsg(t("common.saved"));
     setTimeout(() => setSavedMsg(""), 2000);
     bridge.toolsStatus().then(setTools).catch(() => {});
+    bridge
+      .getCacheStats()
+      .then((cs) => {
+        setCacheStats(cs);
+        setCachePathInput(cs.path);
+      })
+      .catch(() => {});
+  };
+
+  const applyCacheDir = async (nextDir: string) => {
+    setCacheError("");
+    setCacheMsg("");
+    setChangingCacheDir(true);
+    try {
+      const updated = await bridge.setCacheDir(nextDir, migrateCache);
+      setCacheStats(updated);
+      setCachePathInput(updated.path);
+      const nextSettings = await bridge.getSettings();
+      setForm((prev) => (prev ? { ...prev, cacheDir: nextSettings.cacheDir } : nextSettings));
+      onSaved(nextSettings);
+      setCacheMsg(t("settings.cacheMoved"));
+      setTimeout(() => setCacheMsg(""), 3000);
+    } catch (e) {
+      setCacheError(t("settings.cacheMoveFailed", { error: e instanceof Error ? e.message : String(e) }));
+    } finally {
+      setChangingCacheDir(false);
+    }
+  };
+
+  const handleClearCacheConfirm = async () => {
+    if (!clearScopeConfirm) return;
+    const scope = clearScopeConfirm;
+    setClearScopeConfirm(null);
+    setCacheError("");
+    try {
+      const res = await bridge.clearCache(scope);
+      setCacheStats(res.stats);
+      setCacheMsg(
+        t("settings.cacheCleared", {
+          files: res.files,
+          size: formatBytes(res.bytes),
+        })
+      );
+      setTimeout(() => setCacheMsg(""), 3000);
+    } catch (e) {
+      setCacheError(e instanceof Error ? e.message : String(e));
+    }
   };
 
   const applyTheme = (nextTheme: ThemeMode) => {
@@ -288,6 +357,7 @@ export function SettingsPage({ isActive = true, settings, onSaved }: SettingsPag
           />
           <ToggleRow
             label={t("settings.autoSyncFolders")}
+            hint={t("settings.autoSyncFoldersHint")}
             checked={form.autoSyncEnabled}
             onChange={(v) => patchForm({ ...form, autoSyncEnabled: v })}
           />
@@ -393,6 +463,226 @@ export function SettingsPage({ isActive = true, settings, onSaved }: SettingsPag
         </div>
       </div>
 
+      {/* Storage & Unified Cache */}
+      <div className="rounded-2xl border border-zinc-800 bg-zinc-950 p-5 space-y-4">
+        <div className="flex flex-wrap items-center justify-between gap-2 pb-2 border-b border-zinc-800/80">
+          <div className="flex items-center gap-2">
+            <HardDrive className="h-4 w-4 text-emerald-400" />
+            <div>
+              <h2 className="text-base font-semibold text-zinc-100">{t("settings.cacheTitle")}</h2>
+              <p className="text-xs text-zinc-500">{t("settings.cacheDesc")}</p>
+            </div>
+          </div>
+          {cacheStats && (
+            <span className="text-xs font-medium text-zinc-300 tabular-nums">
+              {t("settings.cacheUsage", {
+                used: formatBytes(cacheStats.totalBytes),
+                max: formatBytes((Number(form.cacheMaxSizeMb) || cacheStats.maxSizeMb) * 1024 * 1024),
+                files: cacheStats.totalFiles.toLocaleString(),
+              })}
+            </span>
+          )}
+        </div>
+
+        {cacheStats && (() => {
+          const maxBytes = Math.max(1, (Number(form.cacheMaxSizeMb) || cacheStats.maxSizeMb) * 1024 * 1024);
+          const thumbsPct = Math.min(100, (cacheStats.thumbsBytes / maxBytes) * 100);
+          const mediaPct = Math.min(100 - thumbsPct, (cacheStats.mediaBytes / maxBytes) * 100);
+          const metaPct = Math.min(100 - thumbsPct - mediaPct, (cacheStats.metadataBytes / maxBytes) * 100);
+          return (
+            <div className="space-y-3">
+              <div className="h-2.5 w-full overflow-hidden rounded-full bg-zinc-800 flex">
+                {thumbsPct > 0 && <div style={{ width: `${Math.max(thumbsPct, 0.8)}%` }} className="bg-emerald-500 transition-all" />}
+                {mediaPct > 0 && <div style={{ width: `${Math.max(mediaPct, 0.8)}%` }} className="bg-sky-500 transition-all" />}
+                {metaPct > 0 && <div style={{ width: `${Math.max(metaPct, 0.8)}%` }} className="bg-amber-400 transition-all" />}
+              </div>
+              <div className="grid gap-2 sm:grid-cols-3 text-xs">
+                <div className="flex items-center justify-between rounded-xl border border-zinc-800 bg-zinc-900/50 px-3 py-2">
+                  <span className="flex items-center gap-2 text-zinc-300">
+                    <span className="h-2 w-2 rounded-full bg-emerald-500" />
+                    {t("settings.cacheThumbs")}
+                  </span>
+                  <span className="font-medium text-zinc-100 tabular-nums">
+                    {formatBytes(cacheStats.thumbsBytes)} · {cacheStats.thumbsFiles.toLocaleString()}
+                  </span>
+                </div>
+                <div className="flex items-center justify-between rounded-xl border border-zinc-800 bg-zinc-900/50 px-3 py-2">
+                  <span className="flex items-center gap-2 text-zinc-300">
+                    <span className="h-2 w-2 rounded-full bg-sky-500" />
+                    {t("settings.cacheMedia")}
+                  </span>
+                  <span className="font-medium text-zinc-100 tabular-nums">
+                    {formatBytes(cacheStats.mediaBytes)} · {cacheStats.mediaFiles.toLocaleString()}
+                  </span>
+                </div>
+                <div className="flex items-center justify-between rounded-xl border border-zinc-800 bg-zinc-900/50 px-3 py-2">
+                  <span className="flex items-center gap-2 text-zinc-300">
+                    <span className="h-2 w-2 rounded-full bg-amber-400" />
+                    {t("settings.cacheMetadata")}
+                  </span>
+                  <span className="font-medium text-zinc-100 tabular-nums">
+                    {formatBytes(cacheStats.metadataBytes)} · {cacheStats.metadataFiles.toLocaleString()}
+                  </span>
+                </div>
+              </div>
+            </div>
+          );
+        })()}
+
+        <div className="space-y-2 text-xs">
+          <div className="flex items-center justify-between">
+            <span className="text-zinc-400">{t("settings.cacheFolder")}</span>
+            {cacheStats && cacheStats.path === cacheStats.defaultPath && (
+              <span className="text-[11px] text-zinc-500">{t("settings.cacheDefaultHint")}</span>
+            )}
+          </div>
+          <div className="flex flex-wrap gap-2">
+            <input
+              value={cachePathInput}
+              readOnly={isTauri()}
+              onChange={(e) => setCachePathInput(e.target.value)}
+              className="min-w-[220px] flex-1 rounded-lg border border-zinc-800 bg-zinc-900 px-3 py-2 font-mono text-[11px] text-zinc-200 outline-none focus:border-emerald-500/50"
+            />
+            {isTauri() ? (
+              <button
+                type="button"
+                disabled={changingCacheDir}
+                onClick={async () => {
+                  const picked = await bridge.pickFolder();
+                  if (picked) void applyCacheDir(picked);
+                }}
+                className="flex items-center gap-1.5 rounded-lg border border-zinc-700 bg-zinc-900 px-3 py-2 text-xs font-medium text-zinc-100 hover:bg-zinc-800 cursor-pointer disabled:opacity-50"
+              >
+                <FolderOpen className="h-3.5 w-3.5 text-emerald-400" /> {t("settings.changeFolder")}
+              </button>
+            ) : (
+              <button
+                type="button"
+                disabled={changingCacheDir || !cachePathInput.trim()}
+                onClick={() => void applyCacheDir(cachePathInput.trim())}
+                className="rounded-lg border border-zinc-700 bg-zinc-900 px-3 py-2 text-xs font-medium text-zinc-100 hover:bg-zinc-800 cursor-pointer disabled:opacity-50"
+              >
+                {t("settings.applyFolder")}
+              </button>
+            )}
+            {isTauri() && (
+              <button
+                type="button"
+                onClick={() => void bridge.openCacheDir()}
+                className="flex items-center gap-1.5 rounded-lg border border-zinc-700 bg-zinc-900 px-3 py-2 text-xs font-medium text-zinc-200 hover:bg-zinc-800 cursor-pointer"
+              >
+                <FolderOpen className="h-3.5 w-3.5 text-zinc-400" /> {t("settings.openFolder")}
+              </button>
+            )}
+            {cacheStats && cacheStats.path !== cacheStats.defaultPath && (
+              <button
+                type="button"
+                disabled={changingCacheDir}
+                onClick={() => void applyCacheDir("")}
+                className="flex items-center gap-1.5 rounded-lg border border-zinc-700 bg-zinc-900 px-3 py-2 text-xs font-medium text-zinc-200 hover:bg-zinc-800 cursor-pointer disabled:opacity-50"
+              >
+                <RotateCcw className="h-3.5 w-3.5 text-zinc-400" /> {t("settings.resetFolder")}
+              </button>
+            )}
+          </div>
+          <label className="inline-flex items-center gap-2 text-[11px] text-zinc-400 cursor-pointer pt-0.5">
+            <input
+              type="checkbox"
+              checked={migrateCache}
+              onChange={(e) => setMigrateCache(e.target.checked)}
+            />
+            {t("settings.migrateCacheLabel")}
+          </label>
+        </div>
+
+        <div className="space-y-2 pt-2 border-t border-zinc-800/80 text-xs">
+          <div className="flex flex-wrap items-end gap-3">
+            <label className="space-y-1.5 w-48">
+              <span className="text-zinc-400">{t("settings.cacheMaxSize")}</span>
+              <input
+                type="number"
+                min={50}
+                max={102400}
+                step={50}
+                value={form.cacheMaxSizeMb}
+                onChange={(e) =>
+                  patchForm({ ...form, cacheMaxSizeMb: Number(e.target.value) || 50 })
+                }
+                className="w-full rounded-lg border border-zinc-800 bg-zinc-900 px-3 py-2 text-zinc-100 outline-none focus:border-emerald-500/50 tabular-nums"
+              />
+            </label>
+            <div className="flex flex-wrap gap-1.5 pb-0.5">
+              {[250, 500, 1024, 2048, 5120, 10240].map((mb) => {
+                const label = mb >= 1024 ? `${mb / 1024} GB` : `${mb} MB`;
+                const active = Number(form.cacheMaxSizeMb) === mb;
+                return (
+                  <button
+                    key={mb}
+                    type="button"
+                    onClick={() => patchForm({ ...form, cacheMaxSizeMb: mb })}
+                    className={`rounded-lg border px-2.5 py-1.5 text-[11px] font-medium cursor-pointer transition-colors ${
+                      active
+                        ? "border-emerald-500/60 bg-emerald-500/15 text-emerald-400"
+                        : "border-zinc-800 bg-zinc-900 text-zinc-400 hover:text-zinc-200"
+                    }`}
+                  >
+                    {label}
+                  </button>
+                );
+              })}
+            </div>
+            <button
+              type="button"
+              onClick={() => void save()}
+              className="flex items-center gap-1.5 rounded-lg bg-emerald-500 px-3 py-2 text-xs font-semibold text-zinc-950 hover:bg-emerald-400 cursor-pointer ml-auto"
+            >
+              <Save className="h-3.5 w-3.5" /> {t("common.save")}
+            </button>
+          </div>
+          <p className="text-[11px] text-zinc-500">{t("settings.cacheMaxSizeHint")}</p>
+        </div>
+
+        <div className="flex flex-wrap items-center gap-2 pt-2 border-t border-zinc-800/80">
+          <button
+            type="button"
+            disabled={!cacheStats || cacheStats.totalFiles === 0}
+            onClick={() => setClearScopeConfirm("all")}
+            className="inline-flex items-center gap-1.5 rounded-lg border border-rose-500/30 bg-rose-500/10 px-3 py-1.5 text-xs font-medium text-rose-400 hover:bg-rose-500/20 cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed"
+          >
+            <Trash2 className="h-3.5 w-3.5" /> {t("settings.clearAllCache")}
+          </button>
+          {cacheStats && cacheStats.thumbsFiles > 0 && (
+            <button
+              type="button"
+              onClick={() => setClearScopeConfirm("thumbs")}
+              className="inline-flex items-center gap-1 rounded-lg border border-zinc-700 bg-zinc-900 px-2.5 py-1.5 text-[11px] font-medium text-zinc-300 hover:bg-zinc-800 cursor-pointer"
+            >
+              {t("settings.clearThumbs")}
+            </button>
+          )}
+          {cacheStats && cacheStats.mediaFiles > 0 && (
+            <button
+              type="button"
+              onClick={() => setClearScopeConfirm("media")}
+              className="inline-flex items-center gap-1 rounded-lg border border-zinc-700 bg-zinc-900 px-2.5 py-1.5 text-[11px] font-medium text-zinc-300 hover:bg-zinc-800 cursor-pointer"
+            >
+              {t("settings.clearMedia")}
+            </button>
+          )}
+          {cacheStats && cacheStats.metadataFiles > 0 && (
+            <button
+              type="button"
+              onClick={() => setClearScopeConfirm("metadata")}
+              className="inline-flex items-center gap-1 rounded-lg border border-zinc-700 bg-zinc-900 px-2.5 py-1.5 text-[11px] font-medium text-zinc-300 hover:bg-zinc-800 cursor-pointer"
+            >
+              {t("settings.clearMetadata")}
+            </button>
+          )}
+          {cacheMsg && <span className="text-xs text-emerald-400">{cacheMsg}</span>}
+          {cacheError && <span className="text-xs text-rose-400">{cacheError}</span>}
+        </div>
+      </div>
+
       {tools && (
         <div className="rounded-2xl border border-zinc-800 bg-zinc-950 p-5 text-xs space-y-2 text-zinc-400">
           <div className="flex items-center gap-2 font-semibold text-zinc-200 mb-2">
@@ -410,39 +700,6 @@ export function SettingsPage({ isActive = true, settings, onSaved }: SettingsPag
               {tools.exiftoolVersion ? `ExifTool ${tools.exiftoolVersion}` : t("settings.notInstalled")}
             </span>
           </div>
-          {cacheStats && (
-            <div className="flex flex-wrap items-center gap-2">
-              <span>
-                {t("settings.thumbCache")}{" "}
-                <span className="text-zinc-200">
-                  {t("settings.thumbCacheVal", {
-                    size: formatBytes(cacheStats.bytes),
-                    files: cacheStats.files.toLocaleString(),
-                  })}
-                </span>
-              </span>
-              {cacheStats.files > 0 && (
-                <button
-                  type="button"
-                  onClick={async () => {
-                    const res = await bridge.clearThumbCache();
-                    setCacheMsg(
-                      t("settings.cacheCleared", {
-                        files: res.files,
-                        size: formatBytes(res.bytes),
-                      })
-                    );
-                    setCacheStats({ files: 0, bytes: 0 });
-                    setTimeout(() => setCacheMsg(""), 3000);
-                  }}
-                  className="inline-flex items-center gap-1 rounded-md border border-zinc-700 bg-zinc-900 px-2 py-0.5 text-[11px] font-medium text-zinc-200 hover:bg-zinc-800 cursor-pointer"
-                >
-                  <Trash2 className="h-3 w-3 text-rose-400" /> {t("settings.clearCache")}
-                </button>
-              )}
-              {cacheMsg && <span className="text-[11px] text-emerald-400">{cacheMsg}</span>}
-            </div>
-          )}
           <div className="flex flex-wrap items-center gap-2 pt-2">
             <button
               type="button"
@@ -476,6 +733,28 @@ export function SettingsPage({ isActive = true, settings, onSaved }: SettingsPag
           setConfirmDeleteHost(false);
           patchForm({ ...form, deleteFromHost: true });
         }}
+      />
+
+      <ConfirmDialog
+        open={clearScopeConfirm !== null}
+        title={t("settings.confirmClearCacheTitle")}
+        description={t("settings.confirmClearCacheDesc", {
+          target:
+            clearScopeConfirm === "thumbs"
+              ? t("settings.cacheThumbs").toLowerCase()
+              : clearScopeConfirm === "media"
+                ? t("settings.cacheMedia").toLowerCase()
+                : clearScopeConfirm === "metadata"
+                  ? t("settings.cacheMetadata").toLowerCase()
+                  : lang === "vi"
+                    ? "toàn bộ"
+                    : "all cached",
+        })}
+        confirmLabel={t("settings.confirmClearCacheBtn")}
+        cancelLabel={t("common.no")}
+        danger
+        onCancel={() => setClearScopeConfirm(null)}
+        onConfirm={() => void handleClearCacheConfirm()}
       />
     </div>
   );

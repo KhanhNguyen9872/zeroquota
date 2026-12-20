@@ -132,12 +132,14 @@ pub fn build_router(state: Arc<AppState>, dist_dir: Option<PathBuf>) -> Router {
         .route("/sync/folders/toggle", post(api_toggle_sync_folder))
         .route("/sync/folders/remove", delete(api_remove_sync_folder))
         .route("/sync/scan", post(api_scan_sync_folder))
+        .route("/sync/toggle", post(api_toggle_auto_sync))
         .route("/sync/history", get(api_sync_history))
         .route("/takeout/runs", get(api_takeout_runs))
         .route("/takeout/import", post(api_takeout_import))
         .route("/settings", get(api_get_settings).post(api_save_settings))
         .route("/cache/stats", get(api_cache_stats))
         .route("/cache/clear", post(api_cache_clear))
+        .route("/cache/dir", post(api_cache_set_dir))
         .route("/tools/status", get(api_tools_status))
         .route("/ws", get(api_ws));
 
@@ -308,6 +310,10 @@ async fn api_set_active_account(
     match state.db.set_active_account(&req.email) {
         Ok(()) => {
             state.emit("account:switched", json!({ "email": req.email }));
+            let st = state.clone();
+            tokio::spawn(async move {
+                let _ = st.smart_resync_library(30_000, true).await;
+            });
             Json(json!({ "ok": true })).into_response()
         }
         Err(e) => internal_err(e.to_string()).into_response(),
@@ -399,6 +405,7 @@ async fn api_sync_library(State(state): State<Arc<AppState>>) -> impl IntoRespon
         Ok(e) => e,
         Err(e) => return bad_req(e).into_response(),
     };
+    let _sync_guard = state.library_sync_lock.lock().await;
     let st_db = state.clone();
     let st_ev = state.clone();
     let email_cb = email.clone();
@@ -420,6 +427,8 @@ async fn api_sync_library(State(state): State<Arc<AppState>>) -> impl IntoRespon
         .await
     {
         Ok((items, albums, quota)) => {
+            state.invalidate_quota_details_cache().await;
+            state.record_library_sync(&email, true, true);
             let (space_count, space_bytes) = state
                 .db
                 .get_space_consuming_stats(Some(&email))
@@ -473,15 +482,41 @@ async fn api_photo_details(
     }
 }
 
-async fn api_cache_stats(State(state): State<Arc<AppState>>) -> impl IntoResponse {
-    let (files, bytes) = state.thumb_cache_stats();
-    Json(json!({ "files": files, "bytes": bytes }))
+#[derive(Deserialize, Default)]
+struct ClearCacheReq {
+    scope: Option<String>,
 }
 
-async fn api_cache_clear(State(state): State<Arc<AppState>>) -> impl IntoResponse {
-    match state.clear_thumb_cache() {
-        Ok((files, bytes)) => Json(json!({ "files": files, "bytes": bytes })).into_response(),
+#[derive(Deserialize)]
+struct SetCacheDirReq {
+    path: String,
+    migrate: Option<bool>,
+}
+
+async fn api_cache_stats(State(state): State<Arc<AppState>>) -> impl IntoResponse {
+    Json(state.cache_stats())
+}
+
+async fn api_cache_clear(
+    State(state): State<Arc<AppState>>,
+    body: Option<Json<ClearCacheReq>>,
+) -> impl IntoResponse {
+    let scope = body.and_then(|Json(r)| r.scope);
+    match state.clear_cache(scope.as_deref()).await {
+        Ok((files, bytes, stats)) => {
+            Json(json!({ "files": files, "bytes": bytes, "stats": stats })).into_response()
+        }
         Err(e) => internal_err(e).into_response(),
+    }
+}
+
+async fn api_cache_set_dir(
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<SetCacheDirReq>,
+) -> impl IntoResponse {
+    match state.change_cache_dir(&req.path, req.migrate.unwrap_or(true)) {
+        Ok(stats) => Json(stats).into_response(),
+        Err(e) => bad_req(e).into_response(),
     }
 }
 
@@ -1387,6 +1422,21 @@ async fn api_get_settings(State(state): State<Arc<AppState>>) -> impl IntoRespon
     Json(state.settings())
 }
 
+#[derive(Deserialize)]
+struct ToggleAutoSyncReq {
+    enabled: bool,
+}
+
+async fn api_toggle_auto_sync(
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<ToggleAutoSyncReq>,
+) -> impl IntoResponse {
+    match state.set_auto_sync_enabled(req.enabled).await {
+        Ok(settings) => Json(settings).into_response(),
+        Err(e) => internal_err(e).into_response(),
+    }
+}
+
 async fn api_save_settings(
     State(state): State<Arc<AppState>>,
     Json(mut settings): Json<AppSettings>,
@@ -1406,6 +1456,17 @@ async fn api_save_settings(
     } else {
         state.sync_manager.stop().await;
     }
+    state.emit(
+        "sync:state",
+        json!({
+            "enabled": settings.auto_sync_enabled,
+            "running": state.sync_manager.is_running()
+        }),
+    );
+    let st_prune = state.clone();
+    tokio::task::spawn_blocking(move || {
+        let _ = st_prune.prune_cache_if_needed();
+    });
     Json(settings).into_response()
 }
 

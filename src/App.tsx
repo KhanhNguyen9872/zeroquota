@@ -139,6 +139,18 @@ export function App() {
         if (kind === "network:status") {
           const data = payload as { online?: boolean };
           if (typeof data?.online === "boolean") setOnline(data.online);
+        } else if (kind === "sync:state") {
+          const data = payload as { enabled?: boolean; running?: boolean };
+          if (typeof data?.enabled === "boolean") {
+            setSettings((prev) =>
+              prev ? { ...prev, autoSyncEnabled: data.enabled! } : prev
+            );
+          }
+          if (typeof data?.running === "boolean") {
+            setTools((prev) =>
+              prev ? { ...prev, syncRunning: data.running! } : prev
+            );
+          }
         } else if (kind === "library:sync_progress") {
           const p = payload as {
             phase?: string;
@@ -323,6 +335,20 @@ export function App() {
     [setLang]
   );
 
+  const handleToggleAutoSync = useCallback(
+    async (enabled: boolean) => {
+      try {
+        const updated = await bridge.setAutoSync(enabled);
+        setSettings(updated);
+        bridge.toolsStatus().then(setTools).catch(() => {});
+        showToast(tRef.current(enabled ? "sync.autoSyncOnToast" : "sync.autoSyncOffToast"));
+      } catch (e) {
+        showToast(String(e));
+      }
+    },
+    [showToast]
+  );
+
   return (
     <div
       className="relative flex h-screen w-screen overflow-hidden bg-zinc-950 text-zinc-100"
@@ -361,7 +387,9 @@ export function App() {
         onSelect={setPage}
         spaceConsumingCount={spaceCount}
         webEnabled={Boolean(settings?.webEnabled)}
+        autoSyncEnabled={Boolean(settings?.autoSyncEnabled)}
         syncRunning={Boolean(tools?.syncRunning)}
+        onToggleAutoSync={handleToggleAutoSync}
         mobileOpen={mobileMenuOpen}
         onCloseMobile={() => setMobileMenuOpen(false)}
       />
@@ -465,6 +493,8 @@ export function App() {
                 <SyncPage
                   refreshSignal={refreshSignal}
                   activeAccountEmail={activeAccount?.email}
+                  autoSyncEnabled={Boolean(settings?.autoSyncEnabled)}
+                  onToggleAutoSync={handleToggleAutoSync}
                 />
               </KeepAlivePane>
             )}

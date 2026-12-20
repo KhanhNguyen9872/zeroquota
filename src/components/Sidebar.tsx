@@ -16,7 +16,9 @@ interface SidebarProps {
   onSelect: (p: PageId) => void;
   spaceConsumingCount: number;
   webEnabled: boolean;
+  autoSyncEnabled: boolean;
   syncRunning: boolean;
+  onToggleAutoSync: (enabled: boolean) => void;
   mobileOpen: boolean;
   onCloseMobile: () => void;
 }
@@ -36,7 +38,9 @@ export function Sidebar({
   onSelect,
   spaceConsumingCount,
   webEnabled,
+  autoSyncEnabled,
   syncRunning,
+  onToggleAutoSync,
   mobileOpen,
   onCloseMobile,
 }: SidebarProps) {
@@ -106,13 +110,28 @@ export function Sidebar({
         </nav>
 
         <div className="mt-4 space-y-2 rounded-xl border border-zinc-800/80 bg-zinc-900/60 p-3 text-xs">
-          <div className="flex items-center justify-between">
+          <button
+            type="button"
+            onClick={() => onToggleAutoSync(!autoSyncEnabled)}
+            title={t("sidebar.toggleSyncTooltip")}
+            className="flex w-full items-center justify-between rounded-lg -mx-1 px-1 py-0.5 hover:bg-zinc-800/70 transition cursor-pointer"
+          >
             <span className="text-zinc-500">{t("sidebar.autoSync")}</span>
-            <span className={`font-medium ${syncRunning ? "text-emerald-400" : "text-zinc-500"}`}>
-              {syncRunning ? t("sidebar.watching") : t("common.idle")}
+            <span
+              className={`rounded-full px-2 py-0.5 text-[10px] font-semibold ${
+                autoSyncEnabled
+                  ? "bg-emerald-500/20 text-emerald-400"
+                  : "bg-zinc-800 text-zinc-400"
+              }`}
+            >
+              {autoSyncEnabled
+                ? syncRunning
+                  ? t("sidebar.watching")
+                  : t("common.on")
+                : t("common.off")}
             </span>
-          </div>
-          <div className="flex items-center justify-between">
+          </button>
+          <div className="flex items-center justify-between px-0.5">
             <span className="text-zinc-500">{t("sidebar.webUi")}</span>
             <span className={`font-medium ${webEnabled ? "text-sky-400" : "text-zinc-500"}`}>
               {webEnabled ? t("common.online") : t("common.off")}

@@ -3,6 +3,7 @@ import type {
   AccountRecord,
   AlbumRecord,
   AppSettings,
+  CacheStats,
   ErrorReportResult,
   PhotoFilter,
   PhotoQueryResult,
@@ -454,13 +455,49 @@ export const bridge = {
   toolsStatus: (): Promise<ToolsStatus> =>
     isTauri() ? tauriInvoke("tools_status") : apiFetch("/api/tools/status"),
 
-  getThumbCacheStats: (): Promise<{ files: number; bytes: number }> =>
-    isTauri() ? tauriInvoke("get_thumb_cache_stats") : apiFetch("/api/cache/stats"),
-
-  clearThumbCache: (): Promise<{ files: number; bytes: number }> =>
+  setAutoSync: (enabled: boolean): Promise<AppSettings> =>
     isTauri()
-      ? tauriInvoke("clear_thumb_cache")
-      : apiFetch("/api/cache/clear", { method: "POST" }),
+      ? tauriInvoke("set_auto_sync", { enabled })
+      : apiFetch("/api/sync/toggle", {
+          method: "POST",
+          body: JSON.stringify({ enabled }),
+        }),
+
+  getCacheStats: (): Promise<CacheStats> =>
+    isTauri() ? tauriInvoke("get_cache_stats") : apiFetch("/api/cache/stats"),
+
+  getThumbCacheStats: (): Promise<CacheStats> =>
+    isTauri() ? tauriInvoke("get_cache_stats") : apiFetch("/api/cache/stats"),
+
+  clearCache: (
+    scope: "all" | "thumbs" | "media" | "metadata" = "all"
+  ): Promise<{ files: number; bytes: number; stats: CacheStats }> =>
+    isTauri()
+      ? tauriInvoke("clear_cache", { scope })
+      : apiFetch("/api/cache/clear", {
+          method: "POST",
+          body: JSON.stringify({ scope }),
+        }),
+
+  clearThumbCache: (): Promise<{ files: number; bytes: number; stats: CacheStats }> =>
+    isTauri()
+      ? tauriInvoke("clear_cache", { scope: "all" })
+      : apiFetch("/api/cache/clear", {
+          method: "POST",
+          body: JSON.stringify({ scope: "all" }),
+        }),
+
+  setCacheDir: (path: string, migrate = true): Promise<CacheStats> =>
+    isTauri()
+      ? tauriInvoke("set_cache_dir", { path, migrate })
+      : apiFetch("/api/cache/dir", {
+          method: "POST",
+          body: JSON.stringify({ path, migrate }),
+        }),
+
+  openCacheDir: async (): Promise<void> => {
+    if (isTauri()) return tauriInvoke("open_cache_dir");
+  },
 
   subscribeEvents: async (onEvent: (kind: string, payload: unknown) => void): Promise<() => void> => {
     if (isTauri()) {
@@ -476,6 +513,7 @@ export const bridge = {
         listen("reclaim:updated", (e) => onEvent("reclaim:updated", e.payload)),
         listen("reclaim:progress", (e) => onEvent("reclaim:progress", e.payload)),
         listen("network:status", (e) => onEvent("network:status", e.payload)),
+        listen("sync:state", (e) => onEvent("sync:state", e.payload)),
         listen("takeout:done", (e) => onEvent("takeout:done", e.payload)),
       ]);
       return () => unsubs.forEach((u) => u());

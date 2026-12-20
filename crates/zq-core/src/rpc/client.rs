@@ -970,6 +970,179 @@ pub async fn sync_library_to_db_with_progress(
     Ok((total_items, total_albums, quota))
 }
 
+#[derive(Debug, Clone, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SmartSyncReport {
+    pub changed: bool,
+    pub quota_changed: bool,
+    pub items_upserted: usize,
+    pub enriched: usize,
+    pub albums_updated: usize,
+    pub is_full: bool,
+    pub quota: StorageQuota,
+}
+
+/// Lightweight incremental sync: checks storage quota, walks recent timeline pages until it hits
+/// an already-synced unchanged page (1 RPC when idle), enriches pending items (bounded to 2,000),
+/// and optionally refreshes albums when changes occurred or `refresh_albums` is true.
+pub async fn sync_library_smart_delta(
+    db: &Database,
+    rpc: &GooglePhotosRpcClient,
+    account_email: &str,
+    max_delta_pages: usize,
+    refresh_albums: bool,
+) -> Result<SmartSyncReport, RpcError> {
+    let prev_quota = db
+        .list_accounts()
+        .ok()
+        .and_then(|accs| {
+            accs.into_iter()
+                .find(|a| a.email.eq_ignore_ascii_case(account_email))
+                .map(|a| (a.total_used, a.total_available, a.used_by_gphotos))
+        });
+
+    let quota = rpc.get_storage_quota().await?;
+    db.update_account_quota(
+        account_email,
+        quota.total_used,
+        quota.total_available,
+        quota.used_by_gphotos,
+    )?;
+    let quota_changed = prev_quota
+        .map(|(u, a, g)| u != quota.total_used || a != quota.total_available || g != quota.used_by_gphotos)
+        .unwrap_or(true);
+
+    let mut changed = quota_changed;
+    let mut items_upserted = 0usize;
+    let mut page_id: Option<String> = None;
+    let mut visited_pages: std::collections::HashSet<String> = std::collections::HashSet::new();
+
+    for _ in 0..max_delta_pages {
+        if let Some(ref pid) = page_id {
+            if !visited_pages.insert(pid.clone()) {
+                break;
+            }
+        }
+        let page = rpc
+            .get_items_by_taken_date(None, "both", page_id.as_deref(), 100)
+            .await?;
+        if page.items.is_empty() {
+            break;
+        }
+        if db.has_unchanged_media_batch(account_email, &page.items)? {
+            break;
+        }
+        items_upserted += db.upsert_media_items(account_email, &page.items)?;
+        changed = true;
+        page_id = page.next_page_id;
+        if page_id.is_none() {
+            break;
+        }
+    }
+
+    // Enrich newly inserted / still-pending items in a bounded pass so background ticks stay light.
+    let mut enriched = 0usize;
+    for _ in 0..20 {
+        let pending = db.list_keys_needing_enrichment(account_email, 100)?;
+        if pending.is_empty() {
+            break;
+        }
+        let info_list = rpc.get_batch_media_info(&pending).await?;
+        if info_list.is_empty() {
+            break;
+        }
+        db.update_media_enrichment_batch(&info_list)?;
+        enriched += info_list.len();
+        changed = true;
+        if info_list.len() < pending.len() {
+            break;
+        }
+    }
+
+    let mut albums_updated = 0usize;
+    if refresh_albums || items_upserted > 0 || quota_changed {
+        let existing_albums: std::collections::HashMap<String, (String, i64)> = db
+            .list_albums(Some(account_email))
+            .unwrap_or_default()
+            .into_iter()
+            .map(|a| (a.album_key, (a.title, a.item_count)))
+            .collect();
+        let mut alb_page: Option<String> = None;
+        let mut visited_alb_pages: std::collections::HashSet<String> =
+            std::collections::HashSet::new();
+        for _ in 0..200 {
+            if let Some(ref pid) = alb_page {
+                if !visited_alb_pages.insert(pid.clone()) {
+                    break;
+                }
+            }
+            let page = rpc.get_albums(alb_page.as_deref(), 100).await?;
+            if page.items.is_empty() {
+                break;
+            }
+            let _ = db.upsert_albums(account_email, &page.items)?;
+            for alb in &page.items {
+                let new_title = alb.title.as_deref().unwrap_or("Untitled");
+                let new_count = alb.item_count.unwrap_or(0);
+                let has_members = db.has_album_memberships(&alb.media_key).unwrap_or(false);
+                let needs_meta_update = match existing_albums.get(&alb.media_key) {
+                    Some((old_title, old_count)) => old_title != new_title || *old_count != new_count,
+                    None => true,
+                };
+                let needs_members_fetch = match existing_albums.get(&alb.media_key) {
+                    Some((_, old_count)) => *old_count != new_count || !has_members,
+                    None => true,
+                };
+                if needs_meta_update || needs_members_fetch {
+                    albums_updated += 1;
+                    changed = true;
+                }
+                if !needs_members_fetch {
+                    continue;
+                }
+                let mut mkeys = Vec::new();
+                let mut ap: Option<String> = None;
+                let mut visited_ap: std::collections::HashSet<String> =
+                    std::collections::HashSet::new();
+                for _ in 0..50 {
+                    if let Some(ref pid) = ap {
+                        if !visited_ap.insert(pid.clone()) {
+                            break;
+                        }
+                    }
+                    if let Ok(items_page) = rpc
+                        .get_album_page(&alb.media_key, ap.as_deref(), alb.auth_key.as_deref())
+                        .await
+                    {
+                        mkeys.extend(items_page.items.into_iter().map(|i| i.media_key));
+                        ap = items_page.next_page_id;
+                        if ap.is_none() {
+                            break;
+                        }
+                    } else {
+                        break;
+                    }
+                }
+                let _ = db.set_album_membership(&alb.media_key, &mkeys);
+            }
+            alb_page = page.next_page_id;
+            if alb_page.is_none() {
+                break;
+            }
+        }
+    }
+
+    Ok(SmartSyncReport {
+        changed: changed || quota_changed,
+        quota_changed,
+        items_upserted,
+        enriched,
+        albums_updated,
+        is_full: false,
+        quota,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

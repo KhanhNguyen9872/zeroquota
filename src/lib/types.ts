@@ -310,7 +310,25 @@ export interface AppSettings {
   autoStartEnabled: boolean;
   theme: "light" | "dark";
   language: "en" | "vi";
+  cacheDir: string;
+  cacheMaxSizeMb: number;
   frontendDistDir: string;
+}
+
+export interface CacheStats {
+  path: string;
+  defaultPath: string;
+  maxSizeMb: number;
+  totalFiles: number;
+  totalBytes: number;
+  thumbsFiles: number;
+  thumbsBytes: number;
+  mediaFiles: number;
+  mediaBytes: number;
+  metadataFiles: number;
+  metadataBytes: number;
+  files: number;
+  bytes: number;
 }
 
 export interface ToolsStatus {

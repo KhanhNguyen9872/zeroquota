@@ -24,6 +24,8 @@ import { ContextMenu, type ContextMenuState } from "../components/ContextMenu";
 interface SyncPageProps {
   refreshSignal: number;
   activeAccountEmail?: string;
+  autoSyncEnabled?: boolean;
+  onToggleAutoSync?: (enabled: boolean) => void;
 }
 
 const EMPTY_QUEUE: UploadQueueSnapshot = {
@@ -36,7 +38,12 @@ const EMPTY_QUEUE: UploadQueueSnapshot = {
   items: [],
 };
 
-export function SyncPage({ refreshSignal, activeAccountEmail }: SyncPageProps) {
+export function SyncPage({
+  refreshSignal,
+  activeAccountEmail,
+  autoSyncEnabled = false,
+  onToggleAutoSync,
+}: SyncPageProps) {
   const { lang, t, tStatus } = useI18n();
   const [folders, setFolders] = useState<SyncFolderRecord[]>([]);
   const [history, setHistory] = useState<SyncHistoryRecord[]>([]);
@@ -340,8 +347,39 @@ export function SyncPage({ refreshSignal, activeAccountEmail }: SyncPageProps) {
       <div className="rounded-2xl border border-zinc-800 bg-zinc-950 p-5 space-y-4">
         <div className="flex flex-wrap items-center justify-between gap-3">
           <div>
-            <h3 className="text-sm font-semibold text-zinc-100">{t("sync.watchedTitle")}</h3>
-            <p className="text-xs text-zinc-500">{t("sync.watchedDesc")}</p>
+            <div className="flex items-center gap-3">
+              <h3 className="text-sm font-semibold text-zinc-100">{t("sync.watchedTitle")}</h3>
+              {onToggleAutoSync && (
+                <button
+                  type="button"
+                  role="switch"
+                  aria-checked={autoSyncEnabled}
+                  onClick={() => onToggleAutoSync(!autoSyncEnabled)}
+                  className="inline-flex items-center gap-2 rounded-full border border-zinc-700 bg-zinc-900 pl-2.5 pr-1 py-1 text-[11px] font-medium text-zinc-200 hover:bg-zinc-800 cursor-pointer"
+                >
+                  <span>
+                    {t("sync.masterLabel")}:{" "}
+                    <strong className={autoSyncEnabled ? "text-emerald-400" : "text-zinc-400"}>
+                      {autoSyncEnabled ? t("common.on") : t("common.off")}
+                    </strong>
+                  </span>
+                  <span
+                    className={`relative h-4 w-7 rounded-full transition-colors ${
+                      autoSyncEnabled ? "bg-emerald-500" : "bg-zinc-600"
+                    }`}
+                  >
+                    <span
+                      className={`absolute top-0.5 left-0.5 h-3 w-3 rounded-full bg-white shadow transition-transform ${
+                        autoSyncEnabled ? "translate-x-3" : "translate-x-0"
+                      }`}
+                    />
+                  </span>
+                </button>
+              )}
+            </div>
+            <p className="text-xs text-zinc-500 mt-0.5">
+              {autoSyncEnabled ? t("sync.watchedDesc") : t("sync.masterOffHint")}
+            </p>
           </div>
           <div className="flex items-center gap-2">
             <input

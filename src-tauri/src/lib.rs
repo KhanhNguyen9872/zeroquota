@@ -5,7 +5,7 @@ use std::path::PathBuf;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use tauri::{
-    menu::{Menu, MenuItem},
+    menu::{Menu, MenuItem, PredefinedMenuItem},
     tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent},
     AppHandle, Emitter, Manager, State, WindowEvent,
 };
@@ -31,6 +31,12 @@ fn restore_main_window(app: &AppHandle) {
         let _ = w.unminimize();
         let _ = w.show();
         let _ = w.set_focus();
+    }
+    if let Some(st) = app.try_state::<Arc<AppState>>() {
+        let st = st.inner().clone();
+        tauri::async_runtime::spawn(async move {
+            let _ = st.smart_resync_library(90_000, true).await;
+        });
     }
 }
 
@@ -123,6 +129,10 @@ async fn set_active_account(state: State<'_, Arc<AppState>>, email: String) -> C
     let _ = state.uploader.creds_set(&email).await;
     state.db.set_active_account(&email).map_err(|e| e.to_string())?;
     state.emit("account:switched", json!({ "email": email }));
+    let st = state.inner().clone();
+    tauri::async_runtime::spawn(async move {
+        let _ = st.smart_resync_library(30_000, true).await;
+    });
     Ok(())
 }
 
@@ -219,15 +229,44 @@ async fn get_photo_details(
 }
 
 #[tauri::command]
-fn get_thumb_cache_stats(state: State<'_, Arc<AppState>>) -> CmdResult<serde_json::Value> {
-    let (files, bytes) = state.thumb_cache_stats();
-    Ok(json!({ "files": files, "bytes": bytes }))
+fn get_cache_stats(state: State<'_, Arc<AppState>>) -> CmdResult<zq_core::state::CacheStats> {
+    Ok(state.cache_stats())
 }
 
 #[tauri::command]
-fn clear_thumb_cache(state: State<'_, Arc<AppState>>) -> CmdResult<serde_json::Value> {
-    let (files, bytes) = state.clear_thumb_cache()?;
-    Ok(json!({ "files": files, "bytes": bytes }))
+fn get_thumb_cache_stats(state: State<'_, Arc<AppState>>) -> CmdResult<zq_core::state::CacheStats> {
+    Ok(state.cache_stats())
+}
+
+#[tauri::command]
+async fn clear_cache(
+    state: State<'_, Arc<AppState>>,
+    scope: Option<String>,
+) -> CmdResult<serde_json::Value> {
+    let (files, bytes, stats) = state.clear_cache(scope.as_deref()).await?;
+    Ok(json!({ "files": files, "bytes": bytes, "stats": stats }))
+}
+
+#[tauri::command]
+async fn clear_thumb_cache(state: State<'_, Arc<AppState>>) -> CmdResult<serde_json::Value> {
+    let (files, bytes, stats) = state.clear_cache(None).await?;
+    Ok(json!({ "files": files, "bytes": bytes, "stats": stats }))
+}
+
+#[tauri::command]
+fn set_cache_dir(
+    state: State<'_, Arc<AppState>>,
+    path: String,
+    migrate: Option<bool>,
+) -> CmdResult<zq_core::state::CacheStats> {
+    state.change_cache_dir(&path, migrate.unwrap_or(true))
+}
+
+#[tauri::command]
+fn open_cache_dir(state: State<'_, Arc<AppState>>) -> CmdResult<()> {
+    let dir = state.active_cache_dir();
+    let _ = std::fs::create_dir_all(&dir);
+    open_folder_in_os(&dir)
 }
 
 #[tauri::command]
@@ -241,6 +280,7 @@ fn query_photos(state: State<'_, Arc<AppState>>, mut filter: PhotoFilter) -> Cmd
 #[tauri::command]
 async fn sync_library(state: State<'_, Arc<AppState>>) -> CmdResult<serde_json::Value> {
     let email = state.active_email()?;
+    let _sync_guard = state.library_sync_lock.lock().await;
     let st_db = state.inner().clone();
     let st_ev = state.inner().clone();
     let email_cb = email.clone();
@@ -260,6 +300,8 @@ async fn sync_library(state: State<'_, Arc<AppState>>) -> CmdResult<serde_json::
             }
         })
         .await?;
+    state.invalidate_quota_details_cache().await;
+    state.record_library_sync(&email, true, true);
     let (space_count, space_bytes) = state
         .db
         .get_space_consuming_stats(Some(&email))
@@ -570,6 +612,47 @@ fn open_external_url(app: AppHandle, url: String) -> CmdResult<()> {
     }
 }
 
+fn open_folder_in_os(target: &std::path::Path) -> CmdResult<()> {
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        let mut cmd = std::process::Command::new("explorer");
+        if target.is_file() {
+            cmd.arg(format!("/select,{}", target.to_string_lossy()));
+        } else {
+            cmd.arg(target);
+        }
+        cmd.creation_flags(0x0800_0000)
+            .spawn()
+            .map_err(|e| e.to_string())?;
+        return Ok(());
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let mut cmd = std::process::Command::new("open");
+        if target.is_file() {
+            cmd.arg("-R").arg(target);
+        } else {
+            cmd.arg(target);
+        }
+        cmd.spawn().map_err(|e| e.to_string())?;
+        return Ok(());
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        let dir = if target.is_file() {
+            target.parent().unwrap_or(target).to_path_buf()
+        } else {
+            target.to_path_buf()
+        };
+        std::process::Command::new("xdg-open")
+            .arg(dir)
+            .spawn()
+            .map_err(|e| e.to_string())?;
+        return Ok(());
+    }
+}
+
 #[tauri::command]
 fn reveal_log_file(state: State<'_, Arc<AppState>>, path: Option<String>) -> CmdResult<()> {
     let target = path
@@ -585,44 +668,7 @@ fn reveal_log_file(state: State<'_, Arc<AppState>>, path: Option<String>) -> Cmd
                 state.paths.logs_dir.clone()
             }
         });
-    #[cfg(target_os = "windows")]
-    {
-        use std::os::windows::process::CommandExt;
-        let mut cmd = std::process::Command::new("explorer");
-        if target.is_file() {
-            cmd.arg(format!("/select,{}", target.to_string_lossy()));
-        } else {
-            cmd.arg(&target);
-        }
-        cmd.creation_flags(0x0800_0000)
-            .spawn()
-            .map_err(|e| e.to_string())?;
-        return Ok(());
-    }
-    #[cfg(target_os = "macos")]
-    {
-        let mut cmd = std::process::Command::new("open");
-        if target.is_file() {
-            cmd.arg("-R").arg(&target);
-        } else {
-            cmd.arg(&target);
-        }
-        cmd.spawn().map_err(|e| e.to_string())?;
-        return Ok(());
-    }
-    #[cfg(all(unix, not(target_os = "macos")))]
-    {
-        let dir = if target.is_file() {
-            target.parent().unwrap_or(&state.paths.logs_dir).to_path_buf()
-        } else {
-            target
-        };
-        std::process::Command::new("xdg-open")
-            .arg(dir)
-            .spawn()
-            .map_err(|e| e.to_string())?;
-        return Ok(());
-    }
+    open_folder_in_os(&target)
 }
 
 #[tauri::command]
@@ -952,35 +998,72 @@ fn get_settings(state: State<'_, Arc<AppState>>) -> CmdResult<AppSettings> {
     Ok(state.settings())
 }
 
-fn tray_labels(lang: &str) -> (&'static str, &'static str, &'static str) {
+fn tray_labels(lang: &str, auto_sync: bool) -> (&'static str, &'static str, &'static str, &'static str) {
     if lang.eq_ignore_ascii_case("vi") {
         (
             "Mở ZeroQuota",
+            if auto_sync {
+                "✓ Tự động đồng bộ: Bật"
+            } else {
+                "Tự động đồng bộ: Tắt"
+            },
             "Thoát ZeroQuota",
-            "ZeroQuota — Đang chạy nền",
+            if auto_sync {
+                "ZeroQuota — Tự động đồng bộ: Bật"
+            } else {
+                "ZeroQuota — Tự động đồng bộ: Tắt"
+            },
         )
     } else {
         (
             "Open ZeroQuota",
+            if auto_sync {
+                "✓ Auto-Sync: On"
+            } else {
+                "Auto-Sync: Off"
+            },
             "Quit ZeroQuota",
-            "ZeroQuota — Running in background",
+            if auto_sync {
+                "ZeroQuota — Auto-Sync: On"
+            } else {
+                "ZeroQuota — Auto-Sync: Off"
+            },
         )
     }
 }
 
-fn apply_tray_language(app: &AppHandle, lang: &str) {
+fn build_tray_menu(
+    app: &AppHandle,
+    lang: &str,
+    auto_sync: bool,
+) -> tauri::Result<(Menu<tauri::Wry>, &'static str)> {
+    let (show_label, sync_label, quit_label, tooltip) = tray_labels(lang, auto_sync);
+    let show_i = MenuItem::with_id(app, "show", show_label, true, None::<&str>)?;
+    let sync_i = MenuItem::with_id(app, "toggle_sync", sync_label, true, None::<&str>)?;
+    let sep = PredefinedMenuItem::separator(app)?;
+    let quit_i = MenuItem::with_id(app, "quit", quit_label, true, None::<&str>)?;
+    let menu = Menu::with_items(app, &[&show_i, &sync_i, &sep, &quit_i])?;
+    Ok((menu, tooltip))
+}
+
+fn refresh_tray(app: &AppHandle, lang: &str, auto_sync: bool) {
     if let Some(tray) = app.tray_by_id("main-tray") {
-        let (show_label, quit_label, tooltip) = tray_labels(lang);
-        if let (Ok(show_i), Ok(quit_i)) = (
-            MenuItem::with_id(app, "show", show_label, true, None::<&str>),
-            MenuItem::with_id(app, "quit", quit_label, true, None::<&str>),
-        ) {
-            if let Ok(menu) = Menu::with_items(app, &[&show_i, &quit_i]) {
-                let _ = tray.set_menu(Some(menu));
-            }
+        if let Ok((menu, tooltip)) = build_tray_menu(app, lang, auto_sync) {
+            let _ = tray.set_menu(Some(menu));
+            let _ = tray.set_tooltip(Some(tooltip));
         }
-        let _ = tray.set_tooltip(Some(tooltip));
     }
+}
+
+#[tauri::command]
+async fn set_auto_sync(
+    app: AppHandle,
+    state: State<'_, Arc<AppState>>,
+    enabled: bool,
+) -> CmdResult<AppSettings> {
+    let updated = state.inner().set_auto_sync_enabled(enabled).await?;
+    refresh_tray(&app, &updated.language, updated.auto_sync_enabled);
+    Ok(updated)
 }
 
 #[tauri::command]
@@ -996,7 +1079,7 @@ async fn save_settings(
         settings.web_token = uuid::Uuid::new_v4().simple().to_string();
     }
     state.db.save_settings(&settings).map_err(|e| e.to_string())?;
-    apply_tray_language(&app, &settings.language);
+    refresh_tray(&app, &settings.language, settings.auto_sync_enabled);
     let _ = zq_core::autostart::set_auto_start(settings.auto_start_enabled);
     if settings.web_enabled {
         let _ = web::start_web_server(state.inner().clone(), &settings.web_host, settings.web_port).await;
@@ -1008,6 +1091,17 @@ async fn save_settings(
     } else {
         state.sync_manager.stop().await;
     }
+    state.emit(
+        "sync:state",
+        json!({
+            "enabled": settings.auto_sync_enabled,
+            "running": state.sync_manager.is_running()
+        }),
+    );
+    let st_prune = state.inner().clone();
+    tokio::task::spawn_blocking(move || {
+        let _ = st_prune.prune_cache_if_needed();
+    });
     Ok(settings)
 }
 
@@ -1168,18 +1262,31 @@ pub fn run() {
         .manage(state)
         .on_window_event(|window, event| {
             if window.label() == "main" {
-                if let WindowEvent::CloseRequested { api, .. } = event {
-                    // Stay alive in background system tray; quit only via tray menu -> Quit ZeroQuota
-                    api.prevent_close();
-                    let _ = window.hide();
+                match event {
+                    WindowEvent::CloseRequested { api, .. } => {
+                        // Stay alive in background system tray; quit only via tray menu -> Quit ZeroQuota
+                        api.prevent_close();
+                        let _ = window.hide();
+                    }
+                    WindowEvent::Focused(true) => {
+                        if let Some(st) = window.try_state::<Arc<AppState>>() {
+                            let st = st.inner().clone();
+                            tauri::async_runtime::spawn(async move {
+                                let _ = st.smart_resync_library(90_000, true).await;
+                            });
+                        }
+                    }
+                    _ => {}
                 }
             }
         })
         .setup(move |app| {
-            let (show_label, quit_label, tooltip) = tray_labels(&boot_state.settings().language);
-            let show_i = MenuItem::with_id(app, "show", show_label, true, None::<&str>)?;
-            let quit_i = MenuItem::with_id(app, "quit", quit_label, true, None::<&str>)?;
-            let menu = Menu::with_items(app, &[&show_i, &quit_i])?;
+            let boot_settings = boot_state.settings();
+            let (menu, tooltip) = build_tray_menu(
+                app.handle(),
+                &boot_settings.language,
+                boot_settings.auto_sync_enabled,
+            )?;
             let _tray = TrayIconBuilder::with_id("main-tray")
                 .icon(app.default_window_icon().unwrap().clone())
                 .tooltip(tooltip)
@@ -1187,6 +1294,16 @@ pub fn run() {
                 .show_menu_on_left_click(false)
                 .on_menu_event(|app, ev| match ev.id().as_ref() {
                     "show" => restore_main_window(app),
+                    "toggle_sync" => {
+                        let app_c = app.clone();
+                        let st = app.state::<Arc<AppState>>().inner().clone();
+                        tauri::async_runtime::spawn(async move {
+                            let next = !st.settings().auto_sync_enabled;
+                            if let Ok(updated) = st.set_auto_sync_enabled(next).await {
+                                refresh_tray(&app_c, &updated.language, updated.auto_sync_enabled);
+                            }
+                        });
+                    }
                     "quit" => app.exit(0),
                     _ => {}
                 })
@@ -1230,6 +1347,7 @@ pub fn run() {
 
             let settings = boot_state.settings();
             let st_sync = boot_state.clone();
+            let app_bg = app.handle().clone();
             tauri::async_runtime::spawn(async move {
                 let _ = st_sync.purge_corrupt_thumb_cache();
                 if settings.auto_sync_enabled {
@@ -1240,11 +1358,31 @@ pub fn run() {
                 }
                 let st_prune = st_sync.clone();
                 tokio::task::spawn_blocking(move || {
-                    let _ = st_prune.prune_thumb_cache_if_needed();
+                    let _ = st_prune.prune_cache_if_needed();
                 });
-                // Background connectivity watchdog & crash-recovery auto-resume
+                // Initial smart metadata resync after a short settle delay (foreground or --minimized tray boot)
+                let initial_online = st_sync.check_connectivity().await;
+                if initial_online {
+                    let st_boot = st_sync.clone();
+                    tokio::spawn(async move {
+                        tokio::time::sleep(std::time::Duration::from_secs(4)).await;
+                        let _ = st_boot.smart_resync_library(0, true).await;
+                    });
+                }
+                // Background connectivity watchdog, crash-recovery auto-resume & adaptive smart resync
                 loop {
-                    let _ = st_sync.check_connectivity().await;
+                    let online = st_sync.check_connectivity().await;
+                    if online {
+                        let is_visible = app_bg
+                            .get_webview_window("main")
+                            .and_then(|w| w.is_visible().ok())
+                            .unwrap_or(false);
+                        let interval_ms = if is_visible { 180_000 } else { 600_000 };
+                        let st_tick = st_sync.clone();
+                        tokio::spawn(async move {
+                            let _ = st_tick.smart_resync_library(interval_ms, false).await;
+                        });
+                    }
                     tokio::time::sleep(std::time::Duration::from_secs(12)).await;
                 }
             });
@@ -1266,8 +1404,12 @@ pub fn run() {
             get_quota,
             get_quota_details,
             get_photo_details,
+            get_cache_stats,
             get_thumb_cache_stats,
+            clear_cache,
             clear_thumb_cache,
+            set_cache_dir,
+            open_cache_dir,
             query_photos,
             sync_library,
             trash_photos,
@@ -1303,6 +1445,7 @@ pub fn run() {
             toggle_sync_folder,
             remove_sync_folder,
             scan_sync_folder,
+            set_auto_sync,
             list_sync_history,
             list_takeout_runs,
             import_takeout,
