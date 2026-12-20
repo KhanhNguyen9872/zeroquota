@@ -161,6 +161,69 @@ pub fn detect_gotohp_binary() -> Option<PathBuf> {
     candidates.into_iter().find(|p| p.is_file())
 }
 
+pub(crate) fn build_upload_args(
+    config_path: &Path,
+    paths: &[PathBuf],
+    opts: &UploadOptions,
+) -> Vec<std::ffi::OsString> {
+    let mut args: Vec<std::ffi::OsString> = Vec::new();
+    args.push("--config".into());
+    args.push(config_path.as_os_str().to_os_string());
+    args.push("upload".into());
+    for p in paths {
+        args.push(p.as_os_str().to_os_string());
+    }
+    if let Some(acc) = &opts.account {
+        if !acc.trim().is_empty() {
+            args.push("--account".into());
+            args.push(acc.trim().into());
+        }
+    }
+    if let Some(proxy) = &opts.proxy {
+        if !proxy.trim().is_empty() {
+            args.push("--proxy".into());
+            args.push(proxy.trim().into());
+        }
+    }
+    args.push(format!("--use-quota={}", opts.use_quota).into());
+    args.push(format!("--saver={}", opts.saver).into());
+    args.push(format!("--recursive={}", opts.recursive).into());
+    args.push("-t".into());
+    args.push(opts.threads.max(1).to_string().into());
+    args.push(format!("--force={}", opts.force).into());
+    args.push(format!("--delete={}", opts.delete_from_host).into());
+    args.push(format!("--date-from-filename={}", opts.date_from_filename).into());
+    args.push(format!("--disable-filter={}", opts.disable_filter).into());
+    args.push(format!("--pair-live-photos={}", opts.pair_live_photos).into());
+    // gotohp-cli v0.11.1 rejects these sub-flags whenever --pair-live-photos is false.
+    if opts.pair_live_photos {
+        args.push(
+            format!(
+                "--upload-incomplete-live-photos={}",
+                opts.upload_incomplete_live_photos
+            )
+            .into(),
+        );
+        args.push(
+            format!(
+                "--update-existing-photos-to-live={}",
+                opts.update_existing_photos_to_live
+            )
+            .into(),
+        );
+    }
+    if let Some(album) = &opts.album {
+        if !album.trim().is_empty() {
+            args.push("-a".into());
+            args.push(album.trim().into());
+        }
+    }
+    args.push("--no-tui".into());
+    args.push("--log-level".into());
+    args.push("info".into());
+    args
+}
+
 #[async_trait]
 impl UploadEngine for GotohpSidecarEngine {
     async fn creds_add_stdin(&self, secret: &str, proxy: Option<&str>) -> Result<String, UploadError> {
@@ -252,38 +315,7 @@ impl UploadEngine for GotohpSidecarEngine {
             return Ok(UploadSummary::default());
         }
         let mut cmd = Command::new(&self.binary_path);
-        cmd.arg("--config").arg(&self.config_path);
-        cmd.arg("upload");
-        for p in paths {
-            cmd.arg(p);
-        }
-        if let Some(acc) = &opts.account {
-            if !acc.trim().is_empty() {
-                cmd.args(["--account", acc.trim()]);
-            }
-        }
-        if let Some(proxy) = &opts.proxy {
-            if !proxy.trim().is_empty() {
-                cmd.args(["--proxy", proxy.trim()]);
-            }
-        }
-        cmd.arg(format!("--use-quota={}", opts.use_quota));
-        cmd.arg(format!("--saver={}", opts.saver));
-        cmd.arg(format!("--recursive={}", opts.recursive));
-        cmd.args(["-t", &opts.threads.max(1).to_string()]);
-        cmd.arg(format!("--force={}", opts.force));
-        cmd.arg(format!("--delete={}", opts.delete_from_host));
-        cmd.arg(format!("--date-from-filename={}", opts.date_from_filename));
-        cmd.arg(format!("--disable-filter={}", opts.disable_filter));
-        cmd.arg(format!("--pair-live-photos={}", opts.pair_live_photos));
-        cmd.arg(format!("--upload-incomplete-live-photos={}", opts.upload_incomplete_live_photos));
-        cmd.arg(format!("--update-existing-photos-to-live={}", opts.update_existing_photos_to_live));
-        if let Some(album) = &opts.album {
-            if !album.trim().is_empty() {
-                cmd.args(["-a", album.trim()]);
-            }
-        }
-        cmd.args(["--no-tui", "--log-level", "info"]);
+        cmd.args(build_upload_args(&self.config_path, paths, opts));
         cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
 
         let out = no_window_tokio(&mut cmd).output().await?;
@@ -343,5 +375,44 @@ impl UploadEngine for MockUploadEngine {
             skipped: 0,
             results,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_build_upload_args_omits_live_subflags_when_pair_disabled() {
+        let cfg = Path::new("gotohp.config");
+        let files = vec![PathBuf::from("a.jpg")];
+
+        let off_opts = UploadOptions {
+            pair_live_photos: false,
+            upload_incomplete_live_photos: true,
+            update_existing_photos_to_live: true,
+            ..Default::default()
+        };
+        let off_args: Vec<String> = build_upload_args(cfg, &files, &off_opts)
+            .into_iter()
+            .map(|a| a.to_string_lossy().to_string())
+            .collect();
+        assert!(off_args.contains(&"--pair-live-photos=false".to_string()));
+        assert!(!off_args.iter().any(|a| a.starts_with("--upload-incomplete-live-photos")));
+        assert!(!off_args.iter().any(|a| a.starts_with("--update-existing-photos-to-live")));
+
+        let on_opts = UploadOptions {
+            pair_live_photos: true,
+            upload_incomplete_live_photos: false,
+            update_existing_photos_to_live: true,
+            ..Default::default()
+        };
+        let on_args: Vec<String> = build_upload_args(cfg, &files, &on_opts)
+            .into_iter()
+            .map(|a| a.to_string_lossy().to_string())
+            .collect();
+        assert!(on_args.contains(&"--pair-live-photos=true".to_string()));
+        assert!(on_args.contains(&"--upload-incomplete-live-photos=false".to_string()));
+        assert!(on_args.contains(&"--update-existing-photos-to-live=true".to_string()));
     }
 }

@@ -411,7 +411,9 @@ fn is_network_error(err: &ReclaimError) -> bool {
         || is_network_error_msg(&err.to_string())
 }
 
-/// Returns `true` when all Phase 1 items are finished and Phase 2 items remain.
+/// Returns `true` when all Phase 1 items are finished and Phase 2 items remain
+/// (including items that failed during Phase 2 upload while their verified local copy
+/// still exists on disk).
 pub fn should_resume_phase2(items: &[ReclaimItemRecord]) -> bool {
     let has_phase1 = items.iter().any(|i| {
         matches!(
@@ -423,7 +425,11 @@ pub fn should_resume_phase2(items: &[ReclaimItemRecord]) -> bool {
         matches!(
             i.state.as_str(),
             "await_trash_purge" | "reuploading" | "restoring" | "restoring_albums"
-        )
+        ) || (i.state == "failed"
+            && i.local_sha1.is_some()
+            && i.local_path
+                .as_deref()
+                .is_some_and(|p| Path::new(p).is_file()))
     });
     !has_phase1 && has_phase2
 }
@@ -1667,8 +1673,11 @@ pub async fn run_reclaim_finalize(
     }
 
     let final_items = db.list_reclaim_items(job_id)?;
+    let any_done = final_items.iter().any(|i| i.state == "done");
     let any_failed = final_items.iter().any(|i| i.state == "failed");
-    let final_status = if any_failed {
+    let final_status = if any_failed && !any_done {
+        "failed"
+    } else if any_failed {
         "completed_with_errors"
     } else {
         if let Ok(dirs) = staging_dirs_seen.lock() {
@@ -2258,5 +2267,112 @@ mod tests {
             .unwrap();
         assert_eq!(s2.status, "done");
         assert_eq!(s2.completed_items, 1);
+    }
+
+    #[tokio::test]
+    async fn test_should_resume_phase2_recovers_failed_uploads_with_local_copy() {
+        struct FailOnceUploader {
+            fail_all: AtomicBool,
+        }
+
+        #[async_trait]
+        impl UploadEngine for FailOnceUploader {
+            async fn creds_add_stdin(&self, _s: &str, _p: Option<&str>) -> Result<String, crate::uploader::UploadError> {
+                Ok("op@gmail.com".into())
+            }
+            async fn creds_list(&self) -> Result<Vec<(String, bool)>, crate::uploader::UploadError> {
+                Ok(vec![])
+            }
+            async fn creds_set(&self, _e: &str) -> Result<(), crate::uploader::UploadError> {
+                Ok(())
+            }
+            async fn creds_remove(&self, _e: &str) -> Result<(), crate::uploader::UploadError> {
+                Ok(())
+            }
+            async fn upload_paths(
+                &self,
+                paths: &[PathBuf],
+                _opts: &UploadOptions,
+            ) -> Result<crate::uploader::UploadSummary, crate::uploader::UploadError> {
+                if self.fail_all.load(Ordering::Relaxed) {
+                    return Err(crate::uploader::UploadError::Command("simulated flag error".into()));
+                }
+                let results = paths
+                    .iter()
+                    .map(|p| crate::uploader::UploadItemResult {
+                        path: p.to_string_lossy().to_string(),
+                        success: true,
+                        skipped: false,
+                        media_key: Some(format!("AF1QipNew_{}", uuid::Uuid::new_v4().simple())),
+                        error: None,
+                    })
+                    .collect();
+                Ok(crate::uploader::UploadSummary {
+                    total: paths.len(),
+                    succeeded: paths.len(),
+                    failed: 0,
+                    skipped: 0,
+                    results,
+                })
+            }
+        }
+
+        let db = Database::open_in_memory().unwrap();
+        db.upsert_account("op@gmail.com", Some(true), Some(true), true)
+            .unwrap();
+        db.upsert_media_items(
+            "op@gmail.com",
+            &[MediaItem {
+                media_key: "mk_rec".into(),
+                dedup_key: Some("dk_rec".into()),
+                timestamp: Some(1_700_000_000_000),
+                ..Default::default()
+            }],
+        )
+        .unwrap();
+        db.update_media_enrichment("mk_rec", Some("rec.jpg"), Some(13), Some(true), Some(13), Some(true))
+            .unwrap();
+        let job = create_job_from_space_consuming(&db, "op@gmail.com", None).unwrap();
+        let tmp = tempfile::tempdir().unwrap();
+        let cloud = MockCloud {
+            trashed: Mutex::new(Vec::new()),
+            permanently_deleted: Mutex::new(Vec::new()),
+            restored_albums: Mutex::new(Vec::new()),
+            restored_favorites: Mutex::new(Vec::new()),
+            restored_archived: Mutex::new(Vec::new()),
+            restored_descriptions: Mutex::new(Vec::new()),
+            restored_timestamps: Mutex::new(Vec::new()),
+            trash_empty: AtomicBool::new(true),
+        };
+        let pause = Arc::new(AtomicBool::new(false));
+        let stop = Arc::new(AtomicBool::new(false));
+
+        let s1 = run_reclaim_stage_to_trash(&db, &cloud, None, tmp.path(), &job.id, pause.clone(), stop.clone(), 7, 2, None)
+            .await
+            .unwrap();
+        assert_eq!(s1.status, "await_trash_purge");
+
+        // All Phase 2 uploads fail -> job status must be "failed" (not "completed_with_errors"), local copy intact!
+        let uploader = FailOnceUploader {
+            fail_all: AtomicBool::new(true),
+        };
+        let failed_job = run_reclaim_finalize(&db, &cloud, &uploader, &job.id, true, &UploadOptions::default(), pause.clone(), stop.clone(), 2, None)
+            .await
+            .unwrap();
+        assert_eq!(failed_job.status, "failed");
+
+        let items_after_fail = db.list_reclaim_items(&job.id).unwrap();
+        assert!(
+            should_resume_phase2(&items_after_fail),
+            "must resume Phase 2 when failed items still have verified local copies on disk"
+        );
+
+        // Retry with fixed uploader -> completes cleanly from disk!
+        uploader.fail_all.store(false, Ordering::Relaxed);
+        let done_job = run_reclaim_finalize(&db, &cloud, &uploader, &job.id, true, &UploadOptions::default(), pause, stop, 2, None)
+            .await
+            .unwrap();
+        assert_eq!(done_job.status, "done");
+        assert_eq!(done_job.completed_items, 1);
     }
 }

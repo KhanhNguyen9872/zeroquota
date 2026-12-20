@@ -602,6 +602,7 @@ export function App() {
                     });
                   }}
                   onSyncLibrary={handleSyncLibrary}
+                  onOpenTrash={() => setPage("trash")}
                   refreshSignal={refreshSignal}
                   onChanged={refreshAll}
                 />
@@ -628,6 +629,7 @@ export function App() {
               <KeepAlivePane active={page === "accounts"}>
                 <AccountsPage
                   accounts={accounts}
+                  syncing={syncing}
                   onChanged={() => {
                     setRefreshSignal((n) => n + 1);
                     refreshAll();

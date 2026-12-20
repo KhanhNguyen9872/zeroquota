@@ -315,6 +315,18 @@ async fn api_set_active_account(
     State(state): State<Arc<AppState>>,
     Json(req): Json<EmailReq>,
 ) -> impl IntoResponse {
+    let switching = state
+        .active_email()
+        .ok()
+        .is_some_and(|cur| !cur.eq_ignore_ascii_case(&req.email));
+    if switching {
+        let snap = state.queue_snapshot();
+        if matches!(snap.status.as_str(), "running" | "waiting_network") {
+            let _ = state.pause_queue();
+        }
+        state.reclaim_pause.store(true, Ordering::Relaxed);
+        state.emit("reclaim:updated", json!({ "pausedBySwitch": true }));
+    }
     let _ = state.uploader.creds_set(&req.email).await;
     match state.db.set_active_account(&req.email) {
         Ok(()) => {

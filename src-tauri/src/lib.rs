@@ -301,6 +301,18 @@ async fn add_account_manual(
 
 #[tauri::command]
 async fn set_active_account(state: State<'_, Arc<AppState>>, email: String) -> CmdResult<()> {
+    let switching = state
+        .active_email()
+        .ok()
+        .is_some_and(|cur| !cur.eq_ignore_ascii_case(&email));
+    if switching {
+        let snap = state.queue_snapshot();
+        if matches!(snap.status.as_str(), "running" | "waiting_network") {
+            let _ = state.pause_queue();
+        }
+        state.reclaim_pause.store(true, Ordering::Relaxed);
+        state.emit("reclaim:updated", json!({ "pausedBySwitch": true }));
+    }
     let _ = state.uploader.creds_set(&email).await;
     state.db.set_active_account(&email).map_err(|e| e.to_string())?;
     state.emit("account:switched", json!({ "email": email }));

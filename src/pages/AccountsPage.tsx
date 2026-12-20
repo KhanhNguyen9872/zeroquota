@@ -23,18 +23,82 @@ import { ContextMenu, type ContextMenuState } from "../components/ContextMenu";
 
 interface AccountsPageProps {
   accounts: AccountRecord[];
+  syncing?: boolean;
   onChanged: () => void;
   onSyncAccount?: (email: string) => void;
 }
 
 type AddMode = "oauth" | "file" | "paste";
 
-export function AccountsPage({ accounts, onChanged, onSyncAccount }: AccountsPageProps) {
+export function AccountsPage({
+  accounts,
+  syncing = false,
+  onChanged,
+  onSyncAccount,
+}: AccountsPageProps) {
   const { t } = useI18n();
   const [msg, setMsg] = useState("");
   const [error, setError] = useState("");
   const [pendingRemoveEmail, setPendingRemoveEmail] = useState<string | null>(null);
+  const [pendingSwitch, setPendingSwitch] = useState<{
+    targetEmail: string;
+    activeEmail: string;
+    activeTasks: string[];
+    afterSwitch?: () => void;
+  } | null>(null);
   const [menu, setMenu] = useState<ContextMenuState | null>(null);
+
+  const performSwitchAccount = async (targetEmail: string, afterSwitch?: () => void) => {
+    try {
+      await bridge.setActiveAccount(targetEmail);
+      onChanged();
+      afterSwitch?.();
+    } catch (e) {
+      setError(String(e));
+    }
+  };
+
+  const requestSwitchAccount = async (targetEmail: string, afterSwitch?: () => void) => {
+    const active = accounts.find((a) => a.isActive);
+    if (!active || active.email.toLowerCase() === targetEmail.toLowerCase()) {
+      afterSwitch?.();
+      return;
+    }
+    const tasks: string[] = [];
+    if (syncing) {
+      tasks.push(t("accounts.taskSync"));
+    }
+    try {
+      const q = await bridge.getUploadQueue();
+      if (
+        q.status === "running" ||
+        q.status === "waiting_network" ||
+        q.items.some((i) => i.status === "uploading")
+      ) {
+        tasks.push(t("accounts.taskUpload"));
+      }
+    } catch {
+      // ignore transient check failure
+    }
+    try {
+      const jobs = await bridge.listReclaimJobs();
+      if (jobs.some((j) => j.status === "running" || j.status === "reuploading")) {
+        tasks.push(t("accounts.taskReclaim"));
+      }
+    } catch {
+      // ignore transient check failure
+    }
+    if (tasks.length > 0) {
+      setPendingSwitch({
+        targetEmail,
+        activeEmail: active.email,
+        activeTasks: tasks,
+        afterSwitch,
+      });
+      return;
+    }
+    await performSwitchAccount(targetEmail, afterSwitch);
+  };
 
   // Add Account modal
   const [addOpen, setAddOpen] = useState(false);
@@ -319,7 +383,7 @@ export function AccountsPage({ accounts, onChanged, onSyncAccount }: AccountsPag
                       label: t("accounts.setActive"),
                       icon: <CheckCircle2 className="h-3.5 w-3.5 text-emerald-400" />,
                       onSelect: () => {
-                        void bridge.setActiveAccount(a.email).then(() => onChanged());
+                        void requestSwitchAccount(a.email);
                       },
                     });
                   }
@@ -338,9 +402,7 @@ export function AccountsPage({ accounts, onChanged, onSyncAccount }: AccountsPag
                       label: t("accounts.relinkWeb"),
                       icon: <Globe className="h-3.5 w-3.5" />,
                       onSelect: () => {
-                        void bridge
-                          .setActiveAccount(a.email)
-                          .then(() => openSignIn(true));
+                        void requestSwitchAccount(a.email, () => openSignIn(true));
                       },
                     },
                     {
@@ -409,10 +471,7 @@ export function AccountsPage({ accounts, onChanged, onSyncAccount }: AccountsPag
                   )}
                   {!a.isActive && (
                     <button
-                      onClick={async () => {
-                        await bridge.setActiveAccount(a.email);
-                        onChanged();
-                      }}
+                      onClick={() => void requestSwitchAccount(a.email)}
                       className="rounded-lg bg-zinc-100 px-3 py-1.5 font-semibold text-zinc-950 hover:opacity-90 cursor-pointer"
                     >
                       {t("accounts.use")}
@@ -634,6 +693,26 @@ export function AccountsPage({ accounts, onChanged, onSyncAccount }: AccountsPag
       )}
 
       <ContextMenu menu={menu} onClose={() => setMenu(null)} />
+
+      <ConfirmDialog
+        open={pendingSwitch !== null}
+        title={t("accounts.confirmSwitchTitle")}
+        description={t("accounts.confirmSwitchDesc", {
+          from: pendingSwitch?.activeEmail || "",
+          to: pendingSwitch?.targetEmail || "",
+          tasks: pendingSwitch?.activeTasks.join(", ") || "",
+        })}
+        confirmLabel={t("accounts.confirmSwitchBtn")}
+        cancelLabel={t("common.no")}
+        danger={false}
+        onCancel={() => setPendingSwitch(null)}
+        onConfirm={async () => {
+          const req = pendingSwitch;
+          setPendingSwitch(null);
+          if (!req) return;
+          await performSwitchAccount(req.targetEmail, req.afterSwitch);
+        }}
+      />
 
       <ConfirmDialog
         open={pendingRemoveEmail !== null}

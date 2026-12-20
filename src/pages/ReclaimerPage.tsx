@@ -2,7 +2,6 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import {
   AlertTriangle,
   CheckCircle2,
-  ExternalLink,
   Film,
   Image as ImageIcon,
   Loader2,
@@ -12,6 +11,7 @@ import {
   Search,
   Sparkles,
   Square,
+  Trash2,
 } from "lucide-react";
 import { bridge } from "../lib/bridge";
 import { formatBytes, formatDate } from "../lib/format";
@@ -33,6 +33,7 @@ interface ReclaimerPageProps {
   reclaimThreads: number;
   onChangeReclaimThreads: (threads: number) => void;
   onSyncLibrary: () => void;
+  onOpenTrash: () => void;
   refreshSignal: number;
   onChanged: () => void;
 }
@@ -45,14 +46,19 @@ const STEPS: Array<{ id: string; labelKey: TranslationKey }> = [
   { id: "reuploading", labelKey: "reclaim.step.reuploading" },
 ];
 
-function stepIndex(status: string, progressStep?: string): number {
+function stepIndex(status: string, progressStep?: string, items?: ReclaimItemRecord[]): number {
   const s = progressStep || status;
   if (s === "downloading" || s === "running") return 0;
   if (s === "exif" || s === "verified" || s === "exif_fixed") return 1;
   if (s === "trashing") return 2;
-  if (s === "await_trash_purge") return 3;
+  if (s === "await_trash_purge" || s === "emptying_trash") return 3;
   if (s === "reuploading" || s === "restoring" || s === "restoring_albums") return 4;
-  if (s === "done" || s === "completed_with_errors") return 5;
+  if (status === "completed_with_errors") return 4;
+  if (status === "failed") {
+    const hasLocal = items?.some((i) => i.localSha1 && i.localPath);
+    return hasLocal ? 4 : 0;
+  }
+  if (s === "done") return 5;
   return -1;
 }
 
@@ -72,6 +78,7 @@ export function ReclaimerPage({
   reclaimThreads,
   onChangeReclaimThreads,
   onSyncLibrary,
+  onOpenTrash,
   refreshSignal,
   onChanged,
 }: ReclaimerPageProps) {
@@ -336,8 +343,10 @@ export function ReclaimerPage({
     const hasPhase1 = items.some((i) =>
       ["pending", "downloading", "verified", "exif_fixed"].includes(i.state)
     );
-    const hasPhase2 = items.some((i) =>
-      ["await_trash_purge", "reuploading", "restoring", "restoring_albums"].includes(i.state)
+    const hasPhase2 = items.some(
+      (i) =>
+        ["await_trash_purge", "reuploading", "restoring", "restoring_albums"].includes(i.state) ||
+        (i.state === "failed" && Boolean(i.localSha1) && Boolean(i.localPath))
     );
     const optimisticStatus = !hasPhase1 && hasPhase2 ? "reuploading" : "running";
     setJobs((prev) => prev.map((j) => (j.id === jobId ? { ...j, status: optimisticStatus } : j)));
@@ -369,7 +378,7 @@ export function ReclaimerPage({
 
   const currentProgress =
     liveProgress && activeJob && liveProgress.jobId === activeJob.id ? liveProgress : null;
-  const activeIdx = activeJob ? stepIndex(activeJob.status, currentProgress?.step) : -1;
+  const activeIdx = activeJob ? stepIndex(activeJob.status, currentProgress?.step, items) : -1;
   const overallPct =
     activeJob && activeJob.totalItems > 0
       ? Math.round((activeJob.completedItems / activeJob.totalItems) * 100)
@@ -854,7 +863,9 @@ export function ReclaimerPage({
                       </button>
                     </>
                   )}
-                  {(activeJob.status === "paused" || activeJob.status === "paused_offline" || activeJob.status === "stopped" || activeJob.status === "failed") && (
+                  {["paused", "paused_offline", "stopped", "failed", "completed_with_errors"].includes(
+                    activeJob.status
+                  ) && (
                     <button
                       onClick={() => void resume(activeJob.id)}
                       disabled={busy}
@@ -866,10 +877,10 @@ export function ReclaimerPage({
                   {activeJob.status === "await_trash_purge" && (
                     <>
                       <button
-                        onClick={() => bridge.openTrashWindow()}
+                        onClick={onOpenTrash}
                         className="flex items-center gap-1.5 rounded-lg border border-amber-500/40 bg-amber-500/15 px-3 py-1.5 text-xs font-medium text-amber-200 hover:bg-amber-500/25 cursor-pointer"
                       >
-                        <ExternalLink className="h-3.5 w-3.5" /> {t("reclaim.emptyTrash")}
+                        <Trash2 className="h-3.5 w-3.5" /> {t("reclaim.emptyTrash")}
                       </button>
                       <button
                         onClick={() => finalize(activeJob.id, false)}
@@ -893,14 +904,19 @@ export function ReclaimerPage({
               {/* 5-step pipeline bar */}
               <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-2">
                 {STEPS.map((st, idx) => {
-                  const done = activeIdx > idx || activeJob.status === "done";
-                  const current = activeIdx === idx && activeJob.status !== "done";
+                  const isJobError =
+                    activeJob.status === "failed" || activeJob.status === "completed_with_errors";
+                  const done = activeJob.status === "done" || activeIdx > idx;
+                  const errored = isJobError && activeIdx === idx;
+                  const current = !isJobError && activeIdx === idx && activeJob.status !== "done";
                   return (
                     <div
                       key={st.id}
                       className={`rounded-xl border px-2.5 py-2 text-[11px] ${
                         done
                           ? "border-emerald-500/40 bg-emerald-500/10 text-emerald-300"
+                          : errored
+                          ? "border-rose-500/40 bg-rose-500/10 text-rose-300"
                           : current
                           ? "border-sky-500/40 bg-sky-500/10 text-sky-200"
                           : "border-zinc-800 bg-zinc-900/40 text-zinc-500"
@@ -909,6 +925,8 @@ export function ReclaimerPage({
                       <div className="flex items-center gap-1.5 font-medium">
                         {done ? (
                           <CheckCircle2 className="h-3.5 w-3.5 shrink-0 text-emerald-400" />
+                        ) : errored ? (
+                          <AlertTriangle className="h-3.5 w-3.5 shrink-0 text-rose-400" />
                         ) : current ? (
                           <Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin text-sky-400" />
                         ) : (

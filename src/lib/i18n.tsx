@@ -476,6 +476,12 @@ const EN = {
   "accounts.confirmRemoveTitle": "Remove Google Account?",
   "accounts.confirmRemoveDesc": "Remove \"{email}\" from ZeroQuota? Saved tokens and sessions on this device will be deleted. Your cloud photos are NOT affected.",
   "accounts.confirmRemoveBtn": "Yes, Remove Account",
+  "accounts.taskSync": "Library Sync",
+  "accounts.taskUpload": "Upload Queue",
+  "accounts.taskReclaim": "Quota Reclaimer",
+  "accounts.confirmSwitchTitle": "Switch account and pause active tasks?",
+  "accounts.confirmSwitchDesc": "{from} currently has active tasks ({tasks}). Switching to {to} will pause them cleanly (progress is saved and can be resumed later).",
+  "accounts.confirmSwitchBtn": "Yes, Pause & Switch",
 
   // SettingsPage
   "settings.appearanceTitle": "Appearance & Language",
@@ -1152,6 +1158,12 @@ const VI: Record<TranslationKey, string> = {
   "accounts.confirmRemoveTitle": "Xóa tài khoản Google?",
   "accounts.confirmRemoveDesc": "Xóa \"{email}\" khỏi ZeroQuota? Token và phiên đã lưu trên thiết bị này sẽ bị xóa. Ảnh trên cloud KHÔNG bị ảnh hưởng.",
   "accounts.confirmRemoveBtn": "Có, xóa tài khoản",
+  "accounts.taskSync": "Đồng bộ thư viện",
+  "accounts.taskUpload": "Hàng đợi tải lên",
+  "accounts.taskReclaim": "Thu hồi dung lượng",
+  "accounts.confirmSwitchTitle": "Đổi tài khoản và tạm dừng tác vụ?",
+  "accounts.confirmSwitchDesc": "{from} đang chạy tác vụ ({tasks}). Chuyển sang {to} sẽ tạm dừng toàn bộ tiến trình này (tiến độ đã lưu, có thể tiếp tục sau).",
+  "accounts.confirmSwitchBtn": "Có, tạm dừng & đổi",
 
   // SettingsPage
   "settings.appearanceTitle": "Giao diện & Ngôn ngữ",

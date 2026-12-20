@@ -5663,7 +5663,7 @@ dependencies = [
 
 [[package]]
 name = "xtask"
-version = "0.1.3"
+version = "0.1.4"
 dependencies = [
  "serde",
  "serde_json",
@@ -5825,7 +5825,7 @@ dependencies = [
 
 [[package]]
 name = "zeroquota"
-version = "0.1.3"
+version = "0.1.4"
 dependencies = [
  "http",
  "serde",
@@ -5925,7 +5925,7 @@ dependencies = [
 
 [[package]]
 name = "zq-core"
-version = "0.1.3"
+version = "0.1.4"
 dependencies = [
  "async-trait",
  "axum",
