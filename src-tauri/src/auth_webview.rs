@@ -47,8 +47,14 @@ pub async fn open_mobile_login_window(
         EMBEDDED_SETUP_URL
     };
     let url: tauri::Url = start_url.parse().map_err(|e| format!("invalid url: {e}"))?;
+    let is_vi = state.settings().language.eq_ignore_ascii_case("vi");
+    let title = if is_vi {
+        "Đăng nhập Google — ZeroQuota"
+    } else {
+        "Sign in to Google — ZeroQuota"
+    };
     let win = WebviewWindowBuilder::new(&app, "google-login", WebviewUrl::External(url))
-        .title("Sign in to Google — ZeroQuota")
+        .title(title)
         .inner_size(460.0, 680.0)
         .resizable(true)
         .center()
@@ -60,7 +66,7 @@ pub async fn open_mobile_login_window(
     Ok(())
 }
 
-pub async fn open_trash_window(app: AppHandle) -> Result<(), String> {
+pub async fn open_trash_window(app: AppHandle, state: Arc<AppState>) -> Result<(), String> {
     if let Some(existing) = app.get_webview_window("google-trash") {
         let _ = existing.set_focus();
         return Ok(());
@@ -68,8 +74,14 @@ pub async fn open_trash_window(app: AppHandle) -> Result<(), String> {
     let url: tauri::Url = PHOTOS_TRASH_URL
         .parse()
         .map_err(|e| format!("invalid url: {e}"))?;
+    let is_vi = state.settings().language.eq_ignore_ascii_case("vi");
+    let title = if is_vi {
+        "Dọn thùng rác — Google Photos"
+    } else {
+        "Empty Trash — Google Photos"
+    };
     WebviewWindowBuilder::new(&app, "google-trash", WebviewUrl::External(url))
-        .title("Empty Trash — Google Photos")
+        .title(title)
         .inner_size(1024.0, 720.0)
         .center()
         .build()

@@ -10,7 +10,7 @@ interface TakeoutPageProps {
 }
 
 export function TakeoutPage({ initialPath }: TakeoutPageProps) {
-  const { lang, t } = useI18n();
+  const { lang, t, tStatus } = useI18n();
   const [sourcePath, setSourcePath] = useState(initialPath || "");
   const [report, setReport] = useState<TakeoutReport | null>(null);
   const [runs, setRuns] = useState<TakeoutRunRecord[]>([]);
@@ -28,7 +28,7 @@ export function TakeoutPage({ initialPath }: TakeoutPageProps) {
   }, []);
 
   const pickZip = async () => {
-    const picked = await bridge.pickFiles(false, [{ name: "Takeout ZIP", extensions: ["zip"] }]);
+    const picked = await bridge.pickFiles(false, [{ name: t("takeout.filterZip"), extensions: ["zip"] }]);
     if (picked[0]) setSourcePath(picked[0]);
   };
 
@@ -135,7 +135,7 @@ export function TakeoutPage({ initialPath }: TakeoutPageProps) {
                 {runs.map((r) => (
                   <tr key={r.id}>
                     <td className="px-3 py-2 text-zinc-300 truncate max-w-[260px]">{r.sourcePath}</td>
-                    <td className="px-3 py-2 text-zinc-200">{r.status}</td>
+                    <td className="px-3 py-2 text-zinc-200">{tStatus(r.status)}</td>
                     <td className="px-3 py-2 text-zinc-400">{r.totalMedia}</td>
                     <td className="px-3 py-2 text-zinc-400">{r.dupesSkipped}</td>
                     <td className="px-3 py-2 text-emerald-400">{r.uploaded}</td>

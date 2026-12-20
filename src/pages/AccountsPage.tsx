@@ -57,9 +57,20 @@ export function AccountsPage({ accounts, onChanged, onSyncAccount }: AccountsPag
     bridge
       .subscribeEvents((kind, payload) => {
         if (kind === "auth:progress") {
-          const data = payload as { message?: string; stage?: string };
-          if (data?.stage === "mobile_error") {
-            setError(data.message || t("accounts.msgSignInFailed"));
+          const data = payload as { message?: string; stage?: string; email?: string };
+          if (data?.stage === "mobile_connecting") {
+            setMsg(t("accounts.authConnecting"));
+            setError("");
+          } else if (data?.stage === "mobile_connected") {
+            setMsg(t("accounts.authConnectedLinking", { email: data.email || "" }));
+            setError("");
+          } else if (data?.stage === "mobile_error") {
+            const raw = data.message || "";
+            setError(
+              raw.toLowerCase().includes("no email")
+                ? t("accounts.authNoEmail")
+                : raw || t("accounts.msgSignInFailed")
+            );
             setMsg("");
           } else if (data?.message) {
             setMsg(data.message);
@@ -126,7 +137,11 @@ export function AccountsPage({ accounts, onChanged, onSyncAccount }: AccountsPag
           list: rep.imported.join(", "),
         })
       );
-      setError(rep.failed.length > 0 ? `Failed: ${rep.failed.join(" | ")}` : "");
+      setError(
+        rep.failed.length > 0
+          ? t("accounts.failedPrefix", { list: rep.failed.join(" | ") })
+          : ""
+      );
       setPasteJson("");
       setAddOpen(false);
       onChanged();
@@ -139,7 +154,7 @@ export function AccountsPage({ accounts, onChanged, onSyncAccount }: AccountsPag
     setError("");
     if (isTauri()) {
       const files = await bridge.pickFiles(false, [
-        { name: "JSON Account File", extensions: ["json"] },
+        { name: t("accounts.filterJsonAccount"), extensions: ["json"] },
       ]);
       if (!files[0]) return;
       setBusy(true);
@@ -218,7 +233,7 @@ export function AccountsPage({ accounts, onChanged, onSyncAccount }: AccountsPag
       : "zeroquota-accounts.json";
     if (isTauri()) {
       const path = await bridge.saveFile(safeName, [
-        { name: "JSON File", extensions: ["json"] },
+        { name: t("accounts.filterJson"), extensions: ["json"] },
       ]);
       if (!path) return;
       try {

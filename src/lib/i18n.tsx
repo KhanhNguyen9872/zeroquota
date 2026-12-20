@@ -464,6 +464,57 @@ const EN = {
   "error.dismiss": "Dismiss error",
   "error.reportShort": "Report on GitHub",
   "error.logShort": "Log File",
+
+  // Statuses
+  "status.idle": "Idle",
+  "status.running": "Running",
+  "status.paused": "Paused",
+  "status.paused_offline": "Paused (Offline)",
+  "status.stopped": "Stopped",
+  "status.waiting_network": "Waiting for network",
+  "status.queued": "Queued",
+  "status.pending": "Pending",
+  "status.downloading": "Downloading",
+  "status.verified": "Verified",
+  "status.exif": "Fixing EXIF",
+  "status.exif_fixed": "EXIF Fixed",
+  "status.trashing": "Moving to Trash",
+  "status.await_trash_purge": "Awaiting Empty Trash",
+  "status.reuploading": "Re-uploading",
+  "status.restoring": "Restoring",
+  "status.restoring_albums": "Restoring Albums",
+  "status.uploading": "Uploading",
+  "status.uploaded": "Uploaded",
+  "status.done": "Done",
+  "status.completed_with_errors": "Done (with errors)",
+  "status.skipped": "Skipped",
+  "status.failed": "Failed",
+  "status.cancelled": "Cancelled",
+  "status.dry_run": "Preview",
+
+  // Reclaimer pills & live progress
+  "reclaim.pillDl": "DL",
+  "reclaim.pillExif": "EXIF",
+  "reclaim.pillTrash": "Trash",
+  "reclaim.pillUp": "Up",
+  "reclaim.prog.downloading": "Downloading {name}",
+  "reclaim.prog.exif": "Embedding date for {name}",
+  "reclaim.prog.trashing": "Moving verified items to Trash",
+  "reclaim.prog.reuploading": "Re-uploading {name}",
+  "reclaim.prog.restoring": "Restoring albums & metadata for {name}",
+  "reclaim.prog.done": "Completed {name}",
+  "reclaim.prog.paused": "Paused",
+  "reclaim.prog.paused_offline": "Network offline — paused safely",
+  "reclaim.prog.stopped": "Stopped by user",
+
+  // Auth progress & dialog filters
+  "accounts.authConnecting": "Completing sign-in...",
+  "accounts.authConnectedLinking": "Connected {email} — linking Photos library...",
+  "accounts.authNoEmail": "Google sign-in completed but no email was returned.",
+  "accounts.failedPrefix": "Failed: {list}",
+  "accounts.filterJsonAccount": "JSON Account File",
+  "accounts.filterJson": "JSON File",
+  "takeout.filterZip": "Takeout ZIP",
 } as const;
 
 export type TranslationKey = keyof typeof EN;
@@ -902,6 +953,57 @@ const VI: Record<TranslationKey, string> = {
   "error.dismiss": "Đóng thông báo lỗi",
   "error.reportShort": "Báo trên GitHub",
   "error.logShort": "Tệp log",
+
+  // Statuses
+  "status.idle": "Nghỉ",
+  "status.running": "Đang chạy",
+  "status.paused": "Tạm dừng",
+  "status.paused_offline": "Tạm dừng (Ngoại tuyến)",
+  "status.stopped": "Đã dừng",
+  "status.waiting_network": "Đang chờ mạng",
+  "status.queued": "Chờ xử lý",
+  "status.pending": "Đang chờ",
+  "status.downloading": "Đang tải về",
+  "status.verified": "Đã kiểm tra",
+  "status.exif": "Đang sửa EXIF",
+  "status.exif_fixed": "Đã sửa EXIF",
+  "status.trashing": "Đang chuyển thùng rác",
+  "status.await_trash_purge": "Chờ dọn thùng rác",
+  "status.reuploading": "Đang tải lên lại",
+  "status.restoring": "Đang khôi phục",
+  "status.restoring_albums": "Đang khôi phục album",
+  "status.uploading": "Đang tải lên",
+  "status.uploaded": "Đã tải lên",
+  "status.done": "Hoàn tất",
+  "status.completed_with_errors": "Hoàn tất (có lỗi)",
+  "status.skipped": "Bỏ qua",
+  "status.failed": "Lỗi",
+  "status.cancelled": "Đã hủy",
+  "status.dry_run": "Xem trước",
+
+  // Reclaimer pills & live progress
+  "reclaim.pillDl": "Tải",
+  "reclaim.pillExif": "EXIF",
+  "reclaim.pillTrash": "Rác",
+  "reclaim.pillUp": "Lên",
+  "reclaim.prog.downloading": "Đang tải {name}",
+  "reclaim.prog.exif": "Đang ghi ngày cho {name}",
+  "reclaim.prog.trashing": "Đang chuyển mục đã xác minh vào thùng rác",
+  "reclaim.prog.reuploading": "Đang tải lên lại {name}",
+  "reclaim.prog.restoring": "Đang khôi phục album & metadata cho {name}",
+  "reclaim.prog.done": "Đã xong {name}",
+  "reclaim.prog.paused": "Đã tạm dừng",
+  "reclaim.prog.paused_offline": "Mất mạng — đã tạm dừng an toàn",
+  "reclaim.prog.stopped": "Người dùng đã dừng",
+
+  // Auth progress & dialog filters
+  "accounts.authConnecting": "Đang hoàn tất đăng nhập...",
+  "accounts.authConnectedLinking": "Đã kết nối {email} — đang liên kết thư viện Photos...",
+  "accounts.authNoEmail": "Đăng nhập Google xong nhưng không nhận được email.",
+  "accounts.failedPrefix": "Thất bại: {list}",
+  "accounts.filterJsonAccount": "Tệp tài khoản JSON",
+  "accounts.filterJson": "Tệp JSON",
+  "takeout.filterZip": "Tệp nén Takeout ZIP",
 };
 
 const DICT: Record<Language, Record<TranslationKey, string>> = {
@@ -932,6 +1034,7 @@ interface I18nContextValue {
   setTheme: (t: ThemeMode) => void;
   toggleTheme: () => void;
   t: (key: TranslationKey, vars?: Record<string, string | number>) => string;
+  tStatus: (raw: string) => string;
 }
 
 const I18nContext = createContext<I18nContextValue | null>(null);
@@ -1010,9 +1113,19 @@ export function I18nProvider({ children }: { children: ReactNode }) {
     [lang]
   );
 
+  const tStatus = useCallback(
+    (raw: string) => {
+      const normalized = raw.trim().toLowerCase();
+      const key = `status.${normalized}` as TranslationKey;
+      const table = DICT[lang] || EN;
+      return table[key] ?? EN[key] ?? raw;
+    },
+    [lang]
+  );
+
   const value = useMemo<I18nContextValue>(
-    () => ({ lang, setLang, toggleLang, theme, setTheme, toggleTheme, t }),
-    [lang, setLang, toggleLang, theme, setTheme, toggleTheme, t]
+    () => ({ lang, setLang, toggleLang, theme, setTheme, toggleTheme, t, tStatus }),
+    [lang, setLang, toggleLang, theme, setTheme, toggleTheme, t, tStatus]
   );
 
   return <I18nContext.Provider value={value}>{children}</I18nContext.Provider>;

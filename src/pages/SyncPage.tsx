@@ -37,7 +37,7 @@ const EMPTY_QUEUE: UploadQueueSnapshot = {
 };
 
 export function SyncPage({ refreshSignal, activeAccountEmail }: SyncPageProps) {
-  const { lang, t } = useI18n();
+  const { lang, t, tStatus } = useI18n();
   const [folders, setFolders] = useState<SyncFolderRecord[]>([]);
   const [history, setHistory] = useState<SyncHistoryRecord[]>([]);
   const [queue, setQueue] = useState<UploadQueueSnapshot>(EMPTY_QUEUE);
@@ -173,7 +173,7 @@ export function SyncPage({ refreshSignal, activeAccountEmail }: SyncPageProps) {
                   : "bg-zinc-800 text-zinc-400"
               }`}
             >
-              {queue.status === "waiting_network" ? t("sync.waitingNetwork") : queue.status}
+              {tStatus(queue.status)}
             </span>
             {queue.total > 0 && (
               <span className="text-xs text-zinc-400">
@@ -328,7 +328,7 @@ export function SyncPage({ refreshSignal, activeAccountEmail }: SyncPageProps) {
                         : "bg-zinc-800 text-zinc-300"
                     }`}
                   >
-                    {it.status}
+                    {tStatus(it.status)}
                   </span>
                 </div>
               </div>
@@ -478,7 +478,7 @@ export function SyncPage({ refreshSignal, activeAccountEmail }: SyncPageProps) {
                             : "bg-zinc-800 text-zinc-300"
                         }`}
                       >
-                        {h.status}
+                        {tStatus(h.status)}
                       </span>
                     </td>
                     <td className="px-3 py-2 text-zinc-500">{formatDate(h.uploadedAt, lang)}</td>

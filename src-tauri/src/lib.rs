@@ -45,8 +45,8 @@ async fn open_mobile_login(
 }
 
 #[tauri::command]
-async fn open_trash_window(app: AppHandle) -> CmdResult<()> {
-    auth_webview::open_trash_window(app).await
+async fn open_trash_window(app: AppHandle, state: State<'_, Arc<AppState>>) -> CmdResult<()> {
+    auth_webview::open_trash_window(app, state.inner().clone()).await
 }
 
 #[tauri::command]
@@ -934,8 +934,43 @@ fn get_settings(state: State<'_, Arc<AppState>>) -> CmdResult<AppSettings> {
     Ok(state.settings())
 }
 
+fn tray_labels(lang: &str) -> (&'static str, &'static str, &'static str) {
+    if lang.eq_ignore_ascii_case("vi") {
+        (
+            "Mở ZeroQuota",
+            "Thoát ZeroQuota",
+            "ZeroQuota — Đang chạy nền",
+        )
+    } else {
+        (
+            "Open ZeroQuota",
+            "Quit ZeroQuota",
+            "ZeroQuota — Running in background",
+        )
+    }
+}
+
+fn apply_tray_language(app: &AppHandle, lang: &str) {
+    if let Some(tray) = app.tray_by_id("main-tray") {
+        let (show_label, quit_label, tooltip) = tray_labels(lang);
+        if let (Ok(show_i), Ok(quit_i)) = (
+            MenuItem::with_id(app, "show", show_label, true, None::<&str>),
+            MenuItem::with_id(app, "quit", quit_label, true, None::<&str>),
+        ) {
+            if let Ok(menu) = Menu::with_items(app, &[&show_i, &quit_i]) {
+                let _ = tray.set_menu(Some(menu));
+            }
+        }
+        let _ = tray.set_tooltip(Some(tooltip));
+    }
+}
+
 #[tauri::command]
-async fn save_settings(state: State<'_, Arc<AppState>>, mut settings: AppSettings) -> CmdResult<AppSettings> {
+async fn save_settings(
+    app: AppHandle,
+    state: State<'_, Arc<AppState>>,
+    mut settings: AppSettings,
+) -> CmdResult<AppSettings> {
     if settings.web_enabled
         && !web::is_loopback_host(&settings.web_host)
         && settings.web_token.trim().is_empty()
@@ -943,6 +978,7 @@ async fn save_settings(state: State<'_, Arc<AppState>>, mut settings: AppSetting
         settings.web_token = uuid::Uuid::new_v4().simple().to_string();
     }
     state.db.save_settings(&settings).map_err(|e| e.to_string())?;
+    apply_tray_language(&app, &settings.language);
     let _ = zq_core::autostart::set_auto_start(settings.auto_start_enabled);
     if settings.web_enabled {
         let _ = web::start_web_server(state.inner().clone(), &settings.web_host, settings.web_port).await;
@@ -1122,12 +1158,13 @@ pub fn run() {
             }
         })
         .setup(move |app| {
-            let show_i = MenuItem::with_id(app, "show", "Open ZeroQuota", true, None::<&str>)?;
-            let quit_i = MenuItem::with_id(app, "quit", "Quit ZeroQuota", true, None::<&str>)?;
+            let (show_label, quit_label, tooltip) = tray_labels(&boot_state.settings().language);
+            let show_i = MenuItem::with_id(app, "show", show_label, true, None::<&str>)?;
+            let quit_i = MenuItem::with_id(app, "quit", quit_label, true, None::<&str>)?;
             let menu = Menu::with_items(app, &[&show_i, &quit_i])?;
             let _tray = TrayIconBuilder::with_id("main-tray")
                 .icon(app.default_window_icon().unwrap().clone())
-                .tooltip("ZeroQuota — Running in background")
+                .tooltip(tooltip)
                 .menu(&menu)
                 .show_menu_on_left_click(false)
                 .on_menu_event(|app, ev| match ev.id().as_ref() {

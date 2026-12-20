@@ -60,7 +60,7 @@ export function ReclaimerPage({
   refreshSignal,
   onChanged,
 }: ReclaimerPageProps) {
-  const { lang, t } = useI18n();
+  const { lang, t, tStatus } = useI18n();
   const [jobs, setJobs] = useState<ReclaimJobRecord[]>([]);
   const [activeJobId, setActiveJobId] = useState<string | null>(null);
   const [items, setItems] = useState<ReclaimItemRecord[]>([]);
@@ -171,6 +171,32 @@ export function ReclaimerPage({
       ? Math.round((activeJob.completedItems / activeJob.totalItems) * 100)
       : 0;
 
+  const formatProgressMessage = (ev: ReclaimProgressEvent): string => {
+    const name = ev.filename || "";
+    switch (ev.step) {
+      case "downloading":
+        return name ? t("reclaim.prog.downloading", { name }) : ev.message;
+      case "exif":
+        return name ? t("reclaim.prog.exif", { name }) : ev.message;
+      case "trashing":
+        return t("reclaim.prog.trashing");
+      case "reuploading":
+        return name ? t("reclaim.prog.reuploading", { name }) : ev.message;
+      case "restoring":
+        return name ? t("reclaim.prog.restoring", { name }) : ev.message;
+      case "done":
+        return name ? t("reclaim.prog.done", { name }) : ev.message;
+      case "paused":
+        return t("reclaim.prog.paused");
+      case "paused_offline":
+        return t("reclaim.prog.paused_offline");
+      case "stopped":
+        return t("reclaim.prog.stopped");
+      default:
+        return ev.message;
+    }
+  };
+
   return (
     <div className="h-full overflow-auto p-4 sm:p-6 space-y-5">
       <div className="flex flex-wrap items-center justify-between gap-4 rounded-2xl border border-zinc-800 bg-zinc-900/60 p-5">
@@ -224,7 +250,7 @@ export function ReclaimerPage({
                 }`}
               >
                 <div className="flex items-center justify-between text-xs">
-                  <span className="font-semibold text-zinc-200">{j.status}</span>
+                  <span className="font-semibold text-zinc-200">{tStatus(j.status)}</span>
                   <span className="text-zinc-500">
                     {j.completedItems}/{j.totalItems}
                   </span>
@@ -245,7 +271,7 @@ export function ReclaimerPage({
             <>
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <div>
-                  <div className="text-sm font-semibold text-zinc-100">{activeJob.status}</div>
+                  <div className="text-sm font-semibold text-zinc-100">{tStatus(activeJob.status)}</div>
                   <div className="text-xs text-zinc-400">
                     {t("reclaim.summary", {
                       done: activeJob.completedItems,
@@ -347,7 +373,7 @@ export function ReclaimerPage({
                       ) : (
                         <ImageIcon className="h-3.5 w-3.5 text-emerald-400 shrink-0" />
                       )}
-                      <span className="truncate">{currentProgress.message}</span>
+                      <span className="truncate">{formatProgressMessage(currentProgress)}</span>
                     </span>
                     <span className="text-[11px] text-zinc-400 shrink-0 ml-2">
                       {currentProgress.totalBytes
@@ -405,10 +431,10 @@ export function ReclaimerPage({
                           </td>
                           <td className="px-3 py-2 text-zinc-400">{formatBytes(it.sizeBytes)}</td>
                           <td className="px-3 py-2 text-[10px] whitespace-nowrap space-x-1.5">
-                            <span className={f.dl ? "text-emerald-400" : "text-zinc-600"}>DL{f.dl ? " ✓" : ""}</span>
-                            <span className={f.exif ? "text-emerald-400" : "text-zinc-600"}>EXIF{f.exif ? " ✓" : ""}</span>
-                            <span className={f.trash ? "text-emerald-400" : "text-zinc-600"}>Trash{f.trash ? " ✓" : ""}</span>
-                            <span className={f.up ? "text-emerald-400" : "text-zinc-600"}>Up{f.up ? " ✓" : ""}</span>
+                            <span className={f.dl ? "text-emerald-400" : "text-zinc-600"}>{t("reclaim.pillDl")}{f.dl ? " ✓" : ""}</span>
+                            <span className={f.exif ? "text-emerald-400" : "text-zinc-600"}>{t("reclaim.pillExif")}{f.exif ? " ✓" : ""}</span>
+                            <span className={f.trash ? "text-emerald-400" : "text-zinc-600"}>{t("reclaim.pillTrash")}{f.trash ? " ✓" : ""}</span>
+                            <span className={f.up ? "text-emerald-400" : "text-zinc-600"}>{t("reclaim.pillUp")}{f.up ? " ✓" : ""}</span>
                           </td>
                           <td className="px-3 py-2">
                             <span
@@ -420,7 +446,7 @@ export function ReclaimerPage({
                                   : "bg-zinc-800 text-zinc-200"
                               }`}
                             >
-                              {it.state}
+                              {tStatus(it.state)}
                             </span>
                             {it.error && <div className="mt-1 text-[10px] text-rose-400">{it.error}</div>}
                           </td>
