@@ -309,6 +309,150 @@ impl GooglePhotosRpcClient {
         Ok(parser::parse_item_info_ext(&val))
     }
 
+    /// Fetches rich on-demand metadata for a single photo/video (`VrseUb` + `fDcn4b`).
+    pub async fn get_rich_media_details(&self, media_key: &str) -> Result<RichMediaDetails, RpcError> {
+        let (info_res, ext_res) = tokio::join!(
+            self.call_rpc("VrseUb", json!([media_key, null, null, null, null])),
+            self.call_rpc("fDcn4b", json!([media_key, 1, null, null, 1]))
+        );
+        let info_val = info_res?;
+        let info = parser::parse_item_info(&info_val);
+
+        let mut details = RichMediaDetails {
+            media_key: media_key.to_string(),
+            dedup_key: info.dedup_key.clone(),
+            filename: String::new(),
+            description: info.description_full.clone().unwrap_or_default(),
+            timestamp_ms: info.timestamp.unwrap_or(0),
+            timezone_offset_ms: info.timezone_offset.unwrap_or(25_200_000),
+            upload_timestamp_ms: info.creation_timestamp.unwrap_or(0),
+            size_bytes: 0,
+            res_width: info.res_width.unwrap_or(0),
+            res_height: info.res_height.unwrap_or(0),
+            takes_up_space: info.takes_up_space,
+            space_taken: info.space_taken.unwrap_or(0),
+            is_original_quality: info.is_original_quality,
+            is_video: info.duration.unwrap_or(0) > 0,
+            duration_ms: info.duration.unwrap_or(0),
+            is_favorite: info.is_favorite.unwrap_or(false),
+            is_archived: info.is_archived.unwrap_or(false),
+            download_url: info.download_original_url.or(info.download_url),
+            ..Default::default()
+        };
+
+        if let Ok(ext_val) = ext_res {
+            let ext = parser::parse_item_info_ext(&ext_val);
+            if let Some(f) = ext.file_name {
+                details.filename = f;
+            }
+            if let Some(d) = ext.description_full {
+                if !d.is_empty() {
+                    details.description = d;
+                }
+            }
+            if let Some(s) = ext.size {
+                details.size_bytes = s;
+            }
+            if let Some(w) = ext.res_width {
+                if w > 0 {
+                    details.res_width = w;
+                }
+            }
+            if let Some(h) = ext.res_height {
+                if h > 0 {
+                    details.res_height = h;
+                }
+            }
+            if let Some(ts) = ext.timestamp {
+                if ts > 0 {
+                    details.timestamp_ms = ts;
+                }
+            }
+            if let Some(tz) = ext.timezone_offset {
+                details.timezone_offset_ms = tz;
+            }
+            if ext.takes_up_space.is_some() {
+                details.takes_up_space = ext.takes_up_space;
+            }
+            if let Some(st) = ext.space_taken {
+                details.space_taken = st;
+            }
+            if ext.is_original_quality.is_some() {
+                details.is_original_quality = ext.is_original_quality;
+            }
+            details.albums = ext
+                .albums
+                .into_iter()
+                .filter(|a| !a.media_key.is_empty())
+                .map(|a| AlbumRef {
+                    album_key: a.media_key,
+                    title: a.title.unwrap_or_else(|| "Album".to_string()),
+                })
+                .collect();
+
+            // Extract upload source/device from raw fDcn4b[0][27] (e.g. [1, [null, ["Zalo"], 1]])
+            if let Some(root) = ext_val.get(0).and_then(|v| v.as_array()) {
+                if let Some(src_arr) = root.get(27).and_then(|v| v.as_array()) {
+                    let dev_code = src_arr.first().and_then(|v| v.as_i64()).unwrap_or(0);
+                    let dev_label = match dev_code {
+                        1 => "Android",
+                        2 => "iOS",
+                        3 => "Web",
+                        4 => "Desktop",
+                        _ => "",
+                    };
+                    let app_tag = src_arr
+                        .get(1)
+                        .and_then(|v| v.get(1))
+                        .and_then(|v| v.as_array())
+                        .and_then(|arr| arr.first())
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("");
+                    let combined = match (dev_label.is_empty(), app_tag.is_empty()) {
+                        (false, false) => format!("{dev_label} · {app_tag}"),
+                        (false, true) => dev_label.to_string(),
+                        (true, false) => app_tag.to_string(),
+                        _ => String::new(),
+                    };
+                    if !combined.is_empty() {
+                        details.upload_source = Some(combined);
+                    }
+                }
+                // Camera EXIF block if present at fDcn4b[0][8]
+                if let Some(cam) = root.get(8).and_then(|v| v.as_array()) {
+                    details.camera_make = cam.first().and_then(|v| v.as_str()).map(|s| s.to_string());
+                    details.camera_model = cam.get(1).and_then(|v| v.as_str()).map(|s| s.to_string());
+                    details.focal_length = cam.get(2).and_then(|v| v.as_f64());
+                    details.aperture = cam.get(3).and_then(|v| v.as_f64());
+                    details.iso = cam.get(4).and_then(|v| v.as_i64());
+                    if let Some(exp) = cam.get(5).and_then(|v| v.as_f64()) {
+                        if exp > 0.0 && exp < 1.0 {
+                            details.exposure_time = Some(format!("1/{}s", (1.0 / exp).round() as i64));
+                        } else if exp >= 1.0 {
+                            details.exposure_time = Some(format!("{exp:.1}s"));
+                        }
+                    }
+                }
+                // Location name if present at fDcn4b[0][13] or [9]
+                if let Some(loc_name) = root
+                    .get(13)
+                    .and_then(|v| v.get(0))
+                    .and_then(|v| v.get(0))
+                    .and_then(|v| v.as_str())
+                    .filter(|s| !s.trim().is_empty())
+                {
+                    details.location_name = Some(loc_name.to_string());
+                }
+                // Video flag check via fDcn4b[0][29] == 2
+                if root.get(29).and_then(|v| v.as_i64()) == Some(2) {
+                    details.is_video = true;
+                }
+            }
+        }
+
+        Ok(details)
+    }
+
     pub async fn move_items_to_trash(&self, dedup_keys: &[String]) -> Result<(), RpcError> {
         if dedup_keys.is_empty() {
             return Ok(());
@@ -477,23 +621,20 @@ pub async fn sync_library_to_db(
         if info_list.is_empty() {
             break;
         }
-        for info in &info_list {
-            db.update_media_enrichment(
-                &info.media_key,
-                info.file_name.as_deref(),
-                info.size,
-                info.takes_up_space,
-                info.space_taken,
-                info.is_original_quality,
-            )?;
-            enriched += 1;
-        }
+        db.update_media_enrichment_batch(&info_list)?;
+        enriched += info_list.len();
         if info_list.len() < pending.len() {
             break;
         }
     }
 
-    // Sync albums and memberships
+    // Sync albums and memberships (metadata-only; skip re-fetching unchanged albums)
+    let existing_albums: std::collections::HashMap<String, i64> = db
+        .list_albums(Some(account_email))
+        .unwrap_or_default()
+        .into_iter()
+        .map(|a| (a.album_key, a.item_count))
+        .collect();
     let mut alb_page: Option<String> = None;
     let mut total_albums = 0usize;
     for _ in 0..20 {
@@ -503,6 +644,12 @@ pub async fn sync_library_to_db(
         }
         total_albums += db.upsert_albums(account_email, &page.items)?;
         for alb in &page.items {
+            let new_count = alb.item_count.unwrap_or(0);
+            if let Some(&old_count) = existing_albums.get(&alb.media_key) {
+                if old_count == new_count && db.has_album_memberships(&alb.media_key).unwrap_or(false) {
+                    continue;
+                }
+            }
             let mut mkeys = Vec::new();
             let mut ap: Option<String> = None;
             for _ in 0..10 {

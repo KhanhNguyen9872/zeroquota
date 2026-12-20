@@ -205,6 +205,8 @@ impl Database {
             "
             PRAGMA journal_mode = WAL;
             PRAGMA synchronous = NORMAL;
+            PRAGMA cache_size = -16000;
+            PRAGMA temp_store = MEMORY;
             PRAGMA foreign_keys = ON;
 
             CREATE TABLE IF NOT EXISTS accounts (
@@ -261,6 +263,22 @@ impl Database {
                 album_key TEXT NOT NULL,
                 media_key TEXT NOT NULL,
                 PRIMARY KEY (album_key, media_key)
+            );
+            CREATE INDEX IF NOT EXISTS idx_album_items_media ON album_items(media_key);
+
+            CREATE TABLE IF NOT EXISTS upload_queue (
+                id TEXT PRIMARY KEY,
+                path TEXT NOT NULL,
+                filename TEXT NOT NULL,
+                is_video INTEGER NOT NULL DEFAULT 0,
+                size_bytes INTEGER NOT NULL DEFAULT 0,
+                source TEXT NOT NULL,
+                album TEXT,
+                folder_id TEXT,
+                status TEXT NOT NULL,
+                progress_pct INTEGER NOT NULL DEFAULT 0,
+                error TEXT,
+                updated_at INTEGER NOT NULL
             );
 
             CREATE TABLE IF NOT EXISTS sha1_index (
@@ -570,6 +588,43 @@ impl Database {
         Ok(())
     }
 
+    pub fn update_media_enrichment_batch(
+        &self,
+        list: &[crate::rpc::types::BulkMediaInfo],
+    ) -> Result<(), DbError> {
+        if list.is_empty() {
+            return Ok(());
+        }
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction()?;
+        let now = Self::now_ms();
+        {
+            let mut stmt = tx.prepare(
+                "UPDATE media_items SET
+                    filename = COALESCE(?2, filename),
+                    size_bytes = COALESCE(?3, size_bytes),
+                    takes_up_space = COALESCE(?4, takes_up_space),
+                    space_taken = COALESCE(?5, space_taken),
+                    is_original_quality = COALESCE(?6, is_original_quality),
+                    updated_at = ?7
+                 WHERE media_key = ?1",
+            )?;
+            for info in list {
+                stmt.execute(params![
+                    info.media_key,
+                    info.file_name,
+                    info.size,
+                    info.takes_up_space.map(|b| b as i64),
+                    info.space_taken,
+                    info.is_original_quality.map(|b| b as i64),
+                    now,
+                ])?;
+            }
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
     pub fn update_media_hashes(
         &self,
         media_key: &str,
@@ -688,6 +743,18 @@ impl Database {
             }
         }
         Ok(out)
+    }
+
+    pub fn has_album_memberships(&self, album_key: &str) -> Result<bool, DbError> {
+        let conn = self.conn.lock().unwrap();
+        let found: Option<i64> = conn
+            .query_row(
+                "SELECT 1 FROM album_items WHERE album_key = ?1 LIMIT 1",
+                params![album_key],
+                |r| r.get(0),
+            )
+            .optional()?;
+        Ok(found.is_some())
     }
 
     pub fn get_albums_for_media(&self, media_key: &str) -> Result<Vec<String>, DbError> {
@@ -841,12 +908,35 @@ impl Database {
             .collect::<Result<Vec<_>, _>>()?;
 
         drop(stmt);
-        let mut album_stmt = conn.prepare("SELECT album_key FROM album_items WHERE media_key = ?1")?;
-        for item in &mut items {
-            let keys = album_stmt
-                .query_map(params![&item.media_key], |r| r.get::<_, String>(0))?
-                .collect::<Result<Vec<_>, _>>()?;
-            item.albums = keys;
+        // Batched album membership lookup (eliminates N+1 per-item queries)
+        if !items.is_empty() {
+            let mut map: std::collections::HashMap<String, Vec<String>> =
+                std::collections::HashMap::new();
+            for chunk in items.chunks(400) {
+                let placeholders = (1..=chunk.len())
+                    .map(|i| format!("?{i}"))
+                    .collect::<Vec<_>>()
+                    .join(",");
+                let sql = format!(
+                    "SELECT media_key, album_key FROM album_items WHERE media_key IN ({placeholders})"
+                );
+                let mut album_stmt = conn.prepare(&sql)?;
+                let vals: Vec<rusqlite::types::Value> = chunk
+                    .iter()
+                    .map(|it| rusqlite::types::Value::Text(it.media_key.clone()))
+                    .collect();
+                let rows = album_stmt.query_map(rusqlite::params_from_iter(vals.iter()), |r| {
+                    Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+                })?;
+                for row in rows.flatten() {
+                    map.entry(row.0).or_default().push(row.1);
+                }
+            }
+            for item in &mut items {
+                if let Some(keys) = map.remove(&item.media_key) {
+                    item.albums = keys;
+                }
+            }
         }
 
         Ok(PhotoQueryResult {
@@ -1236,6 +1326,96 @@ impl Database {
         Ok(())
     }
 
+    // ---------------- Persistent Upload Queue & Crash Recovery ----------------
+
+    pub fn upsert_queue_item(&self, item: &crate::sync_engine::UploadQueueItem) -> Result<(), DbError> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "INSERT INTO upload_queue (
+                id, path, filename, is_video, size_bytes, source, album, folder_id,
+                status, progress_pct, error, updated_at
+            ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12)
+            ON CONFLICT(id) DO UPDATE SET
+                status = excluded.status,
+                progress_pct = excluded.progress_pct,
+                error = excluded.error,
+                updated_at = excluded.updated_at",
+            params![
+                item.id,
+                item.path,
+                item.filename,
+                item.is_video as i64,
+                item.size_bytes as i64,
+                item.source,
+                item.album,
+                item.folder_id,
+                item.status,
+                item.progress_pct as i64,
+                item.error,
+                item.updated_at,
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn load_queue_items(&self) -> Result<Vec<crate::sync_engine::UploadQueueItem>, DbError> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT id, path, filename, is_video, size_bytes, source, album, folder_id,
+                    status, progress_pct, error, updated_at
+             FROM upload_queue ORDER BY updated_at ASC, id ASC",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            Ok(crate::sync_engine::UploadQueueItem {
+                id: r.get(0)?,
+                path: r.get(1)?,
+                filename: r.get(2)?,
+                is_video: r.get::<_, i64>(3)? != 0,
+                size_bytes: r.get::<_, i64>(4)?.max(0) as u64,
+                source: r.get(5)?,
+                album: r.get(6)?,
+                folder_id: r.get(7)?,
+                status: r.get(8)?,
+                progress_pct: r.get::<_, i64>(9)?.clamp(0, 100) as u8,
+                error: r.get(10)?,
+                updated_at: r.get(11)?,
+            })
+        })?;
+        Ok(rows.collect::<Result<Vec<_>, _>>()?)
+    }
+
+    pub fn clear_finished_queue_items(&self) -> Result<(), DbError> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "DELETE FROM upload_queue WHERE status NOT IN ('queued', 'uploading')",
+            [],
+        )?;
+        Ok(())
+    }
+
+    /// Recovers interrupted upload queue items & reclaimer jobs after a crash/power-loss.
+    pub fn recover_interrupted_on_boot(&self) -> Result<(usize, usize), DbError> {
+        let conn = self.conn.lock().unwrap();
+        let now = Self::now_ms();
+        let queue_recovered = conn.execute(
+            "UPDATE upload_queue SET status = 'queued', progress_pct = 0, updated_at = ?1 WHERE status = 'uploading'",
+            params![now],
+        )?;
+        conn.execute(
+            "UPDATE reclaim_items SET state = 'pending', updated_at = ?1 WHERE state = 'downloading'",
+            params![now],
+        )?;
+        conn.execute(
+            "UPDATE reclaim_items SET state = 'await_trash_purge', updated_at = ?1 WHERE state IN ('reuploading', 'restoring')",
+            params![now],
+        )?;
+        let reclaim_recovered = conn.execute(
+            "UPDATE reclaim_jobs SET status = 'paused', updated_at = ?1 WHERE status IN ('running', 'reuploading')",
+            params![now],
+        )?;
+        Ok((queue_recovered, reclaim_recovered))
+    }
+
     // ---------------- Takeout Runs ----------------
 
     pub fn record_takeout_run(&self, run: &TakeoutRunRecord) -> Result<(), DbError> {
@@ -1378,5 +1558,33 @@ mod tests {
             .unwrap();
         assert_eq!(vids.total, 1);
         assert_eq!(vids.items[0].media_key, "mk2");
+    }
+
+    #[test]
+    fn test_queue_persistence_and_crash_recovery() {
+        let db = Database::open_in_memory().unwrap();
+        let item = crate::sync_engine::UploadQueueItem {
+            id: "q1".into(),
+            path: "/tmp/a.jpg".into(),
+            filename: "a.jpg".into(),
+            is_video: false,
+            size_bytes: 1024,
+            source: "manual".into(),
+            album: None,
+            folder_id: None,
+            status: "uploading".into(),
+            progress_pct: 50,
+            error: None,
+            updated_at: 100,
+        };
+        db.upsert_queue_item(&item).unwrap();
+        let (q_rec, _) = db.recover_interrupted_on_boot().unwrap();
+        assert_eq!(q_rec, 1);
+        let loaded = db.load_queue_items().unwrap();
+        assert_eq!(loaded.len(), 1);
+        assert_eq!(loaded[0].status, "queued");
+        assert_eq!(loaded[0].progress_pct, 0);
+        db.clear_finished_queue_items().unwrap();
+        assert_eq!(db.load_queue_items().unwrap().len(), 1);
     }
 }

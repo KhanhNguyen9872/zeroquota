@@ -83,6 +83,7 @@ pub struct AppSettings {
     pub web_port: u16,
     pub web_token: String,
     pub auto_sync_enabled: bool,
+    pub auto_start_enabled: bool,
     pub frontend_dist_dir: String,
 }
 
@@ -135,6 +136,7 @@ impl Default for AppSettings {
             web_port: 47821,
             web_token: String::new(),
             auto_sync_enabled: true,
+            auto_start_enabled: false,
             frontend_dist_dir: detect_frontend_dist()
                 .map(|p| p.to_string_lossy().to_string())
                 .unwrap_or_default(),

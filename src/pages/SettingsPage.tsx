@@ -2,6 +2,7 @@ import { useEffect, useState } from "react";
 import { Minus, Plus, Save, Wrench } from "lucide-react";
 import { bridge } from "../lib/bridge";
 import type { AppSettings, ToolsStatus } from "../lib/types";
+import { ConfirmDialog } from "../components/ConfirmDialog";
 
 interface SettingsPageProps {
   settings: AppSettings | null;
@@ -56,6 +57,7 @@ export function SettingsPage({ settings, onSaved }: SettingsPageProps) {
   const [form, setForm] = useState<AppSettings | null>(settings);
   const [tools, setTools] = useState<ToolsStatus | null>(null);
   const [savedMsg, setSavedMsg] = useState("");
+  const [confirmDeleteHost, setConfirmDeleteHost] = useState(false);
 
   useEffect(() => {
     setForm(settings);
@@ -76,7 +78,7 @@ export function SettingsPage({ settings, onSaved }: SettingsPageProps) {
   };
 
   return (
-    <div className="h-full overflow-auto p-6 space-y-6">
+    <div className="h-full overflow-auto p-4 sm:p-6 space-y-6">
       {/* gotohp-style Upload Options */}
       <div className="rounded-2xl border border-zinc-800 bg-zinc-950 p-5 space-y-3">
         <div className="flex items-center justify-between pb-2 border-b border-zinc-800/80">
@@ -165,13 +167,23 @@ export function SettingsPage({ settings, onSaved }: SettingsPageProps) {
           />
           <ToggleRow
             label="Delete From Host After Upload"
+            hint="Permanently deletes local files after successful upload"
             checked={form.deleteFromHost}
-            onChange={(v) => setForm({ ...form, deleteFromHost: v })}
+            onChange={(v) => {
+              if (v) setConfirmDeleteHost(true);
+              else setForm({ ...form, deleteFromHost: false });
+            }}
           />
           <ToggleRow
             label="Auto-Sync Watched Folders"
             checked={form.autoSyncEnabled}
             onChange={(v) => setForm({ ...form, autoSyncEnabled: v })}
+          />
+          <ToggleRow
+            label="Launch at Startup (Minimized to Tray)"
+            hint="Supports Windows, macOS, and Linux (off by default)"
+            checked={form.autoStartEnabled}
+            onChange={(v) => setForm({ ...form, autoStartEnabled: v })}
           />
         </div>
 
@@ -264,6 +276,20 @@ export function SettingsPage({ settings, onSaved }: SettingsPageProps) {
           <div>Metadata Tool: <span className="text-zinc-200">{tools.exiftoolVersion ? `ExifTool ${tools.exiftoolVersion}` : "Not installed"}</span></div>
         </div>
       )}
+
+      <ConfirmDialog
+        open={confirmDeleteHost}
+        title="Enable Delete From Host After Upload?"
+        description="When enabled, local photos and videos will be permanently deleted from your computer immediately after uploading. Are you sure?"
+        confirmLabel="Yes, Enable"
+        cancelLabel="No"
+        danger
+        onCancel={() => setConfirmDeleteHost(false)}
+        onConfirm={() => {
+          setConfirmDeleteHost(false);
+          setForm({ ...form, deleteFromHost: true });
+        }}
+      />
     </div>
   );
 }

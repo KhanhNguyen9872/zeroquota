@@ -17,6 +17,7 @@ import type {
   ReclaimJobRecord,
   ReclaimProgressEvent,
 } from "../lib/types";
+import { ConfirmDialog } from "../components/ConfirmDialog";
 
 interface ReclaimerPageProps {
   spaceConsumingCount: number;
@@ -64,6 +65,7 @@ export function ReclaimerPage({
   const [liveProgress, setLiveProgress] = useState<ReclaimProgressEvent | null>(null);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
+  const [confirmKind, setConfirmKind] = useState<null | "start" | "stop" | "force">(null);
 
   const loadJobs = async () => {
     const list = await bridge.listReclaimJobs();
@@ -168,7 +170,7 @@ export function ReclaimerPage({
       : 0;
 
   return (
-    <div className="h-full overflow-auto p-6 space-y-5">
+    <div className="h-full overflow-auto p-4 sm:p-6 space-y-5">
       <div className="flex flex-wrap items-center justify-between gap-4 rounded-2xl border border-zinc-800 bg-zinc-900/60 p-5">
         <div>
           <h2 className="text-lg font-semibold text-zinc-100">Quota Reclaimer</h2>
@@ -183,7 +185,7 @@ export function ReclaimerPage({
             <div className="text-[11px] text-zinc-400">{spaceConsumingCount} items</div>
           </div>
           <button
-            onClick={start}
+            onClick={() => setConfirmKind("start")}
             disabled={busy || spaceConsumingCount === 0}
             className="flex items-center gap-2 rounded-xl bg-emerald-500 px-4 py-2.5 text-sm font-semibold text-zinc-950 hover:bg-emerald-400 disabled:opacity-50 cursor-pointer"
           >
@@ -254,14 +256,14 @@ export function ReclaimerPage({
                         <Pause className="h-3.5 w-3.5" /> Pause
                       </button>
                       <button
-                        onClick={() => bridge.stopReclaim()}
+                        onClick={() => setConfirmKind("stop")}
                         className="flex items-center gap-1.5 rounded-lg border border-rose-500/40 bg-rose-500/10 px-3 py-1.5 text-xs text-rose-200 hover:bg-rose-500/20 cursor-pointer"
                       >
                         <Square className="h-3.5 w-3.5" /> Stop
                       </button>
                     </>
                   )}
-                  {(activeJob.status === "paused" || activeJob.status === "stopped") && (
+                  {(activeJob.status === "paused" || activeJob.status === "paused_offline" || activeJob.status === "stopped") && (
                     <button
                       onClick={() => bridge.resumeReclaim(activeJob.id)}
                       className="flex items-center gap-1.5 rounded-lg bg-emerald-500 px-3 py-1.5 text-xs font-semibold text-zinc-950 hover:bg-emerald-400 cursor-pointer"
@@ -269,7 +271,13 @@ export function ReclaimerPage({
                       <Play className="h-3.5 w-3.5" /> Resume
                     </button>
                   )}
-                  {activeJob.status === "await_trash_purge" && (
+                  {activeJob.status === "paused_offline" && (
+                <div className="rounded-xl border border-rose-500/30 bg-rose-500/10 p-3 text-xs text-rose-200">
+                  Paused because the network went offline. Progress is saved — click <strong>Resume</strong> once back online to continue from where it stopped.
+                </div>
+              )}
+
+              {activeJob.status === "await_trash_purge" && (
                     <>
                       <button
                         onClick={() => bridge.openTrashWindow()}
@@ -285,7 +293,7 @@ export function ReclaimerPage({
                         <CheckCircle2 className="h-3.5 w-3.5" /> Continue
                       </button>
                       <button
-                        onClick={() => finalize(activeJob.id, true)}
+                        onClick={() => setConfirmKind("force")}
                         disabled={busy}
                         className="flex items-center gap-1.5 rounded-lg border border-zinc-700 bg-zinc-900 px-3 py-1.5 text-xs text-zinc-300 hover:bg-zinc-800 cursor-pointer"
                       >
@@ -297,7 +305,7 @@ export function ReclaimerPage({
               </div>
 
               {/* 5-step pipeline bar */}
-              <div className="grid grid-cols-5 gap-2">
+              <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-2">
                 {STEPS.map((st, idx) => {
                   const done = activeIdx > idx || activeJob.status === "done";
                   const current = activeIdx === idx && activeJob.status !== "done";
@@ -350,6 +358,12 @@ export function ReclaimerPage({
                       style={{ width: `${currentProgress.itemPercent}%` }}
                     />
                   </div>
+                </div>
+              )}
+
+              {activeJob.status === "paused_offline" && (
+                <div className="rounded-xl border border-rose-500/30 bg-rose-500/10 p-3 text-xs text-rose-200">
+                  Paused because the network went offline. Progress is saved — click <strong>Resume</strong> once back online to continue from where it stopped.
                 </div>
               )}
 
@@ -415,6 +429,48 @@ export function ReclaimerPage({
           )}
         </div>
       </div>
+
+      <ConfirmDialog
+        open={confirmKind === "start"}
+        title="Start Quota Reclaimer?"
+        description={`Download ${spaceConsumingCount} items (${formatBytes(spaceConsumingBytes)}), fix dates/EXIF, and move cloud originals to Trash before re-uploading zero-quota?`}
+        confirmLabel="Yes, Start"
+        cancelLabel="No"
+        danger={false}
+        onCancel={() => setConfirmKind(null)}
+        onConfirm={async () => {
+          setConfirmKind(null);
+          await start();
+        }}
+      />
+
+      <ConfirmDialog
+        open={confirmKind === "stop"}
+        title="Stop Reclaim Job?"
+        description="Current progress is saved locally in SQLite. You can resume later from the exact item where it stopped."
+        confirmLabel="Yes, Stop"
+        cancelLabel="No"
+        danger
+        onCancel={() => setConfirmKind(null)}
+        onConfirm={() => {
+          setConfirmKind(null);
+          bridge.stopReclaim();
+        }}
+      />
+
+      <ConfirmDialog
+        open={confirmKind === "force"}
+        title="Force Re-upload Without Trash Check?"
+        description="If Trash has not been emptied yet, duplicates may appear. Only continue if you are sure Trash is already cleared."
+        confirmLabel="Yes, Force Re-upload"
+        cancelLabel="No"
+        danger
+        onCancel={() => setConfirmKind(null)}
+        onConfirm={async () => {
+          setConfirmKind(null);
+          if (activeJob) await finalize(activeJob.id, true);
+        }}
+      />
     </div>
   );
 }

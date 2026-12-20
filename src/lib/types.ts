@@ -15,6 +15,78 @@ export interface StorageQuota {
   usedByGphotos: number;
 }
 
+export interface ServiceQuotaItem {
+  code: number;
+  name: string;
+  bytes: number;
+  label: string;
+  percent: number;
+  colorHex: string;
+  manageUrl: string | null;
+}
+
+export interface FamilyMemberQuota {
+  name: string;
+  email: string;
+  bytes: number;
+  label: string;
+}
+
+export interface GoogleOnePlan {
+  planName: string;
+  skuId: string;
+  tierLabel: string;
+  priceLabel: string | null;
+  expiresAtSec: number | null;
+  benefits: string[];
+}
+
+export interface QuotaDetails {
+  accountEmail: string;
+  ownerName: string | null;
+  totalBytes: number;
+  totalLabel: string;
+  usedBytes: number;
+  usedLabel: string;
+  remainingBytes: number;
+  remainingLabel: string;
+  services: ServiceQuotaItem[];
+  familyMembers: FamilyMemberQuota[];
+  plan: GoogleOnePlan | null;
+  source: string;
+  fetchedAtMs: number;
+}
+
+export interface RichMediaDetails {
+  mediaKey: string;
+  dedupKey: string | null;
+  filename: string;
+  description: string;
+  timestampMs: number;
+  timezoneOffsetMs: number;
+  uploadTimestampMs: number;
+  sizeBytes: number;
+  resWidth: number;
+  resHeight: number;
+  takesUpSpace: boolean | null;
+  spaceTaken: number;
+  isOriginalQuality: boolean | null;
+  isVideo: boolean;
+  durationMs: number;
+  isFavorite: boolean;
+  isArchived: boolean;
+  cameraMake: string | null;
+  cameraModel: string | null;
+  focalLength: number | null;
+  aperture: number | null;
+  iso: number | null;
+  exposureTime: string | null;
+  uploadSource: string | null;
+  locationName: string | null;
+  albums: Array<{ albumKey: string; title: string }>;
+  downloadUrl: string | null;
+}
+
 export interface PhotoRecord {
   accountEmail: string;
   mediaKey: string;
@@ -233,6 +305,7 @@ export interface AppSettings {
   webPort: number;
   webToken: string;
   autoSyncEnabled: boolean;
+  autoStartEnabled: boolean;
   frontendDistDir: string;
 }
 

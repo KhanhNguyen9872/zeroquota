@@ -1,17 +1,21 @@
-use reqwest::header::{COOKIE, USER_AGENT};
+use reqwest::cookie::Jar;
+use reqwest::header::{RANGE, USER_AGENT};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
+use std::collections::HashMap;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
-use tokio::sync::{broadcast, Mutex};
+use tokio::sync::{broadcast, Mutex, Semaphore};
 use walkdir::WalkDir;
 
 use crate::config::{AppPaths, AppSettings};
 use crate::db::Database;
 use crate::dedup::sha1_file_hex;
-use crate::keyring_store::SecretStore;
+use crate::keyring_store::{SecretStore, StoredWebSession};
+use crate::quota_details::{fetch_google_one_quota_details, QuotaDetails, ServiceQuotaItem};
 use crate::rpc::GooglePhotosRpcClient;
 use crate::sync_engine::{
     is_excluded, is_supported_media, is_video_path, SyncEvent, SyncManager, UploadQueueItem,
@@ -55,6 +59,71 @@ fn recompute_queue_stats(snap: &mut UploadQueueSnapshot) {
     snap.failed = snap.items.iter().filter(|i| i.status == "failed").count();
 }
 
+fn load_cookie_header_into_jar(jar: &Jar, cookie_header: &str, url_str: &str) {
+    let Ok(url) = reqwest::Url::parse(url_str) else {
+        return;
+    };
+    let domain_attr = match url.host_str() {
+        Some("www.google.com") | Some("google.com") => "; Domain=.google.com; Path=/; Secure",
+        _ => "; Path=/; Secure",
+    };
+    for pair in cookie_header.split(';') {
+        let trimmed = pair.trim();
+        if trimmed.is_empty() || !trimmed.contains('=') {
+            continue;
+        }
+        // __Host- cookies must NOT have a Domain attribute per RFC 6265bis
+        if trimmed.starts_with("__Host-") {
+            jar.add_cookie_str(&format!("{trimmed}; Path=/; Secure"), &url);
+        } else {
+            jar.add_cookie_str(&format!("{trimmed}{domain_attr}"), &url);
+        }
+    }
+}
+
+fn build_jar_client_from_session(session: &StoredWebSession, proxy: Option<&str>) -> reqwest::Client {
+    let jar = Arc::new(Jar::default());
+    load_cookie_header_into_jar(&jar, &session.cookie_header, "https://www.google.com/");
+    load_cookie_header_into_jar(&jar, &session.cookie_header, "https://photos.google.com/");
+    if let Some(ref acc) = session.accounts_cookie_header {
+        load_cookie_header_into_jar(&jar, acc, "https://accounts.google.com/");
+    }
+    if let Some(ref fife) = session.fife_cookie_header {
+        load_cookie_header_into_jar(&jar, fife, "https://photos.fife.usercontent.google.com/");
+    }
+    let mut builder = reqwest::Client::builder()
+        .cookie_provider(jar)
+        .redirect(reqwest::redirect::Policy::limited(10))
+        .timeout(Duration::from_secs(30))
+        .user_agent(THUMB_UA);
+    if let Some(p) = proxy {
+        if !p.trim().is_empty() {
+            if let Ok(pr) = reqwest::Proxy::all(p.trim()) {
+                builder = builder.proxy(pr);
+            }
+        }
+    }
+    builder.build().unwrap_or_else(|_| reqwest::Client::new())
+}
+
+fn format_bytes_simple(bytes: i64) -> String {
+    if bytes <= 0 {
+        return "0 B".to_string();
+    }
+    let units = ["B", "KB", "MB", "GB", "TB"];
+    let mut val = bytes as f64;
+    let mut idx = 0;
+    while val >= 1024.0 && idx < units.len() - 1 {
+        val /= 1024.0;
+        idx += 1;
+    }
+    if idx == 0 || val >= 10.0 {
+        format!("{val:.1} {}", units[idx])
+    } else {
+        format!("{val:.2} {}", units[idx])
+    }
+}
+
 pub struct AppState {
     pub paths: AppPaths,
     pub db: Database,
@@ -67,26 +136,29 @@ pub struct AppState {
     pub reclaim_stop: Arc<AtomicBool>,
     pub queue_pause: Arc<AtomicBool>,
     pub queue_stop: Arc<AtomicBool>,
+    pub is_offline: Arc<AtomicBool>,
     queue_running: Arc<AtomicBool>,
     queue_state: std::sync::Mutex<UploadQueueSnapshot>,
     pub web_shutdown: Mutex<Option<tokio::sync::oneshot::Sender<()>>>,
-    http_client: reqwest::Client,
+    session_clients: Mutex<HashMap<String, reqwest::Client>>,
+    session_refresh_lock: Mutex<()>,
+    thumb_semaphore: Arc<Semaphore>,
+    quota_details_cache: Mutex<Option<(String, i64, QuotaDetails)>>,
     exiftool_ver_cache: std::sync::Mutex<Option<(String, Option<String>)>>,
 }
 
 impl AppState {
-    fn build_http_client() -> reqwest::Client {
-        reqwest::Client::builder()
-            .timeout(Duration::from_secs(30))
-            .user_agent(THUMB_UA)
-            .build()
-            .unwrap_or_else(|_| reqwest::Client::new())
-    }
-
     pub fn init_default() -> Result<Arc<Self>, Box<dyn std::error::Error + Send + Sync>> {
         let paths = AppPaths::default_os();
         paths.ensure_dirs()?;
         let db = Database::open(&paths.db_path)?;
+        let _ = db.recover_interrupted_on_boot();
+        let saved_queue = db.load_queue_items().unwrap_or_default();
+        let mut initial_snap = UploadQueueSnapshot {
+            items: saved_queue,
+            ..Default::default()
+        };
+        recompute_queue_stats(&mut initial_snap);
         let secrets = SecretStore::new(paths.fallback_secrets_path.clone());
         let sidecar = GotohpSidecarEngine::detect(paths.gotohp_config_path.clone())
             .unwrap_or_else(|| {
@@ -111,10 +183,14 @@ impl AppState {
             reclaim_stop: Arc::new(AtomicBool::new(false)),
             queue_pause: Arc::new(AtomicBool::new(false)),
             queue_stop: Arc::new(AtomicBool::new(false)),
+            is_offline: Arc::new(AtomicBool::new(false)),
             queue_running: Arc::new(AtomicBool::new(false)),
-            queue_state: std::sync::Mutex::new(UploadQueueSnapshot::default()),
+            queue_state: std::sync::Mutex::new(initial_snap),
             web_shutdown: Mutex::new(None),
-            http_client: Self::build_http_client(),
+            session_clients: Mutex::new(HashMap::new()),
+            session_refresh_lock: Mutex::new(()),
+            thumb_semaphore: Arc::new(Semaphore::new(8)),
+            quota_details_cache: Mutex::new(None),
             exiftool_ver_cache: std::sync::Mutex::new(None),
         });
         Ok(state)
@@ -137,10 +213,14 @@ impl AppState {
             reclaim_stop: Arc::new(AtomicBool::new(false)),
             queue_pause: Arc::new(AtomicBool::new(false)),
             queue_stop: Arc::new(AtomicBool::new(false)),
+            is_offline: Arc::new(AtomicBool::new(false)),
             queue_running: Arc::new(AtomicBool::new(false)),
             queue_state: std::sync::Mutex::new(UploadQueueSnapshot::default()),
             web_shutdown: Mutex::new(None),
-            http_client: Self::build_http_client(),
+            session_clients: Mutex::new(HashMap::new()),
+            session_refresh_lock: Mutex::new(()),
+            thumb_semaphore: Arc::new(Semaphore::new(8)),
+            quota_details_cache: Mutex::new(None),
             exiftool_ver_cache: std::sync::Mutex::new(None),
         })
     }
@@ -206,13 +286,137 @@ impl AppState {
         (Some(p.clone()), ver)
     }
 
-    /// Fetches a Google Photos thumbnail using saved session cookies and caches it on disk.
+    /// Removes corrupted/non-image files (e.g. cached Google login HTML) and trims oldest
+    /// thumbnails when cache exceeds 5000 entries to keep disk usage bounded.
+    pub fn purge_corrupt_thumb_cache(&self) -> usize {
+        let Ok(entries) = std::fs::read_dir(&self.paths.thumb_cache_dir) else {
+            return 0;
+        };
+        let mut removed = 0usize;
+        let mut valid_files: Vec<(std::time::SystemTime, PathBuf)> = Vec::new();
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if !path.is_file() {
+                continue;
+            }
+            let mut head = [0u8; 16];
+            let valid = std::fs::File::open(&path)
+                .and_then(|mut f| f.read(&mut head))
+                .map(|n| n >= 4 && sniff_image_mime(&head[..n]) != "application/octet-stream")
+                .unwrap_or(false);
+            if !valid {
+                if std::fs::remove_file(&path).is_ok() {
+                    removed += 1;
+                }
+            } else {
+                let mtime = entry
+                    .metadata()
+                    .and_then(|m| m.modified())
+                    .unwrap_or(std::time::SystemTime::UNIX_EPOCH);
+                valid_files.push((mtime, path));
+            }
+        }
+        if valid_files.len() > 5000 {
+            valid_files.sort_by_key(|(t, _)| *t);
+            let to_prune = valid_files.len() - 4500;
+            for (_, p) in valid_files.into_iter().take(to_prune) {
+                if std::fs::remove_file(&p).is_ok() {
+                    removed += 1;
+                }
+            }
+        }
+        removed
+    }
+
+    pub fn get_network_status(&self) -> bool {
+        !self.is_offline.load(Ordering::Relaxed)
+    }
+
+    /// Lightweight TCP connectivity check to `photos.google.com:443`.
+    /// Emits `network:status` on state transitions and auto-resumes queued uploads when online.
+    pub async fn check_connectivity(self: &Arc<Self>) -> bool {
+        let online = tokio::time::timeout(
+            Duration::from_secs(3),
+            tokio::net::TcpStream::connect("photos.google.com:443"),
+        )
+        .await
+        .is_ok_and(|r| r.is_ok());
+
+        let prev_offline = self.is_offline.swap(!online, Ordering::Relaxed);
+        if prev_offline == online {
+            self.emit("network:status", json!({ "online": online }));
+        }
+        if online {
+            let has_queued = self
+                .queue_state
+                .lock()
+                .map(|g| g.items.iter().any(|i| i.status == "queued"))
+                .unwrap_or(false);
+            let paused = self.queue_pause.load(Ordering::Relaxed);
+            if has_queued && !paused {
+                let _ = self.resume_queue();
+            }
+        }
+        online
+    }
+
+    /// Returns a `Jar`-backed `reqwest::Client` authenticated across `google.com`,
+    /// `accounts.google.com`, `photos.google.com`, and `photos.fife.usercontent.google.com`.
+    /// Automatically re-mints fresh cookies from `gotohp.config` if `accounts_cookie_header` is
+    /// missing or `force_refresh` is requested (serialized so concurrent thumbnails never stampede).
+    pub async fn ensure_media_client(
+        &self,
+        email: &str,
+        force_refresh: bool,
+    ) -> Result<reqwest::Client, String> {
+        let key = email.trim().to_lowercase();
+        if !force_refresh {
+            if let Some(c) = self.session_clients.lock().await.get(&key).cloned() {
+                return Ok(c);
+            }
+        }
+
+        let _refresh_guard = self.session_refresh_lock.lock().await;
+        if !force_refresh {
+            if let Some(c) = self.session_clients.lock().await.get(&key).cloned() {
+                return Ok(c);
+            }
+        }
+
+        let mut stored_opt = self
+            .secrets
+            .load_web_session(email)
+            .map_err(|e| e.to_string())?;
+        let needs_mint = force_refresh
+            || stored_opt.as_ref().is_none_or(|s| {
+                s.accounts_cookie_header.is_none() || s.fife_cookie_header.is_none()
+            });
+
+        if needs_mint {
+            // Try minting fresh multi-domain cookies from gotohp.config master token
+            if self.link_web_session_from_mobile(email).await.is_ok() {
+                stored_opt = self.secrets.load_web_session(email).ok().flatten();
+            }
+        }
+
+        let stored = stored_opt
+            .ok_or_else(|| format!("No web session saved for {email}. Sign in again."))?;
+        let settings = self.settings();
+        let proxy = (!settings.proxy_url.trim().is_empty()).then_some(settings.proxy_url.as_str());
+        let client = build_jar_client_from_session(&stored, proxy);
+        self.session_clients.lock().await.insert(key, client.clone());
+        Ok(client)
+    }
+
+    /// Fetches a Google Photos thumbnail (or full-resolution photo when `full = true`).
+    /// Never caches non-image responses (e.g. HTML sign-in redirects) to disk.
     pub async fn fetch_or_cache_thumb(
         &self,
         raw_media_key: &str,
         w: u32,
         h: u32,
         crop: bool,
+        full: bool,
     ) -> Result<(Vec<u8>, String), String> {
         let decoded = urlencoding::decode(raw_media_key)
             .map(|s| s.into_owned())
@@ -229,10 +433,14 @@ impl AppState {
             .thumb_cache_dir
             .join(format!("{safe_key}_{cw}x{ch}_{suffix}.bin"));
 
-        if let Ok(bytes) = tokio::fs::read(&cache_path).await {
-            if !bytes.is_empty() {
-                let mime = sniff_image_mime(&bytes).to_string();
-                return Ok((bytes, mime));
+        if !full {
+            if let Ok(bytes) = tokio::fs::read(&cache_path).await {
+                let mime = sniff_image_mime(&bytes);
+                if !bytes.is_empty() && mime != "application/octet-stream" {
+                    return Ok((bytes, mime.to_string()));
+                }
+                // Corrupt/poisoned cache entry — delete and re-fetch
+                let _ = tokio::fs::remove_file(&cache_path).await;
             }
         }
 
@@ -246,51 +454,193 @@ impl AppState {
         }
         let target_url = if base_url.contains('=') {
             base_url
+        } else if full {
+            format!("{base_url}=s0")
         } else if crop {
             format!("{base_url}=w{cw}-h{ch}-c-no")
         } else {
             format!("{base_url}=w{cw}-h{ch}-no")
         };
 
-        let cookie_header = self
-            .secrets
-            .load_web_session(&email)
-            .map_err(|e| e.to_string())?
-            .map(|s| s.cookie_header)
-            .unwrap_or_default();
+        // Limit concurrent upstream thumbnail downloads to keep scrolling smooth
+        let _permit = self
+            .thumb_semaphore
+            .acquire()
+            .await
+            .map_err(|e| e.to_string())?;
 
-        let mut req = self
-            .http_client
-            .get(&target_url)
-            .header(USER_AGENT, THUMB_UA);
-        if !cookie_header.is_empty() {
-            req = req.header(COOKIE, cookie_header);
+        for attempt in 0..2 {
+            let client = self.ensure_media_client(&email, attempt == 1).await?;
+            let resp = client
+                .get(&target_url)
+                .header(USER_AGENT, THUMB_UA)
+                .send()
+                .await
+                .map_err(|e| e.to_string())?;
+            if !resp.status().is_success() {
+                if attempt == 0 {
+                    continue;
+                }
+                return Err(format!("Upstream thumbnail HTTP {}", resp.status()));
+            }
+            let bytes = resp.bytes().await.map_err(|e| e.to_string())?.to_vec();
+            let mime = sniff_image_mime(&bytes);
+            if !bytes.is_empty() && mime != "application/octet-stream" {
+                if !full {
+                    let _ = tokio::fs::create_dir_all(&self.paths.thumb_cache_dir).await;
+                    let _ = tokio::fs::write(&cache_path, &bytes).await;
+                }
+                return Ok((bytes, mime.to_string()));
+            }
+            // Likely HTML redirect to sign-in — refresh cookies and retry once
         }
-        // Intentionally omit Referer header
+
+        Err("Upstream did not return a valid image (try signing in again)".into())
+    }
+
+    /// Streams a full video/media item on-demand (called only when user opens it in Lightbox).
+    pub async fn fetch_media_stream(
+        &self,
+        raw_media_key: &str,
+        range_header: Option<&str>,
+    ) -> Result<(u16, String, Option<String>, Option<String>, Vec<u8>), String> {
+        let decoded = urlencoding::decode(raw_media_key)
+            .map(|s| s.into_owned())
+            .unwrap_or_else(|_| raw_media_key.to_string());
+        let email = self.active_email()?;
+        let rpc = self.rpc_client_for(&email)?;
+        let info = rpc
+            .get_item_info(&decoded, None, None)
+            .await
+            .map_err(|e| e.to_string())?;
+        let url = info
+            .download_url
+            .or(info.download_original_url)
+            .ok_or_else(|| "No stream URL available for this item".to_string())?;
+
+        let client = self.ensure_media_client(&email, false).await?;
+        let mut req = client.get(&url).header(USER_AGENT, THUMB_UA);
+        if let Some(r) = range_header {
+            if !r.trim().is_empty() {
+                req = req.header(RANGE, r.trim());
+            }
+        }
         let resp = req.send().await.map_err(|e| e.to_string())?;
-        if !resp.status().is_success() {
-            return Err(format!("Upstream thumbnail HTTP {}", resp.status()));
-        }
-        let content_type_hdr = resp
+        let status = resp.status().as_u16();
+        let content_type = resp
             .headers()
             .get(reqwest::header::CONTENT_TYPE)
             .and_then(|v| v.to_str().ok())
+            .unwrap_or("video/mp4")
+            .to_string();
+        let content_range = resp
+            .headers()
+            .get(reqwest::header::CONTENT_RANGE)
+            .and_then(|v| v.to_str().ok())
+            .map(|s| s.to_string());
+        let accept_ranges = resp
+            .headers()
+            .get(reqwest::header::ACCEPT_RANGES)
+            .and_then(|v| v.to_str().ok())
             .map(|s| s.to_string());
         let bytes = resp.bytes().await.map_err(|e| e.to_string())?.to_vec();
-        if bytes.is_empty() {
-            return Err("Empty thumbnail body".into());
+        Ok((status, content_type, content_range, accept_ranges, bytes))
+    }
+
+    /// Fetches detailed Google One + per-service storage quota (cached for 5 minutes).
+    pub async fn get_quota_details(&self, force_refresh: bool) -> Result<QuotaDetails, String> {
+        let email = self.active_email()?;
+        let now = Database::now_ms();
+        if !force_refresh {
+            if let Some((cached_email, cached_at, details)) = self.quota_details_cache.lock().await.as_ref() {
+                if cached_email == &email && now - *cached_at < 300_000 {
+                    return Ok(details.clone());
+                }
+            }
         }
 
-        let _ = tokio::fs::create_dir_all(&self.paths.thumb_cache_dir).await;
-        let _ = tokio::fs::write(&cache_path, &bytes).await;
+        if let Ok(client) = self.ensure_media_client(&email, false).await {
+            if let Ok(details) = fetch_google_one_quota_details(&client, &email).await {
+                let _ = self.db.update_account_quota(
+                    &email,
+                    details.used_bytes,
+                    details.total_bytes,
+                    details
+                        .services
+                        .iter()
+                        .find(|s| s.code == 3)
+                        .map(|s| s.bytes)
+                        .unwrap_or(0),
+                );
+                *self.quota_details_cache.lock().await = Some((email.clone(), now, details.clone()));
+                return Ok(details);
+            }
+        }
 
-        let sniffed = sniff_image_mime(&bytes);
-        let mime = if sniffed != "application/octet-stream" {
-            sniffed.to_string()
+        // Fallback to cached DB / EzwWhf quota
+        let acc = self.db.active_account().map_err(|e| e.to_string())?;
+        let (total, used, photos_used) = if let Ok(rpc) = self.rpc_client_for(&email) {
+            if let Ok(q) = rpc.get_storage_quota().await {
+                let _ = self
+                    .db
+                    .update_account_quota(&email, q.total_used, q.total_available, q.used_by_gphotos);
+                (q.total_available, q.total_used, q.used_by_gphotos)
+            } else {
+                acc.as_ref()
+                    .map(|a| (a.total_available, a.total_used, a.used_by_gphotos))
+                    .unwrap_or((0, 0, 0))
+            }
         } else {
-            content_type_hdr.unwrap_or_else(|| "image/jpeg".to_string())
+            acc.as_ref()
+                .map(|a| (a.total_available, a.total_used, a.used_by_gphotos))
+                .unwrap_or((0, 0, 0))
         };
-        Ok((bytes, mime))
+        let remaining = (total - used).max(0);
+        let pct_photos = if total > 0 {
+            (photos_used as f64 / total as f64) * 100.0
+        } else {
+            0.0
+        };
+        let other = (used - photos_used).max(0);
+        let pct_other = if total > 0 {
+            (other as f64 / total as f64) * 100.0
+        } else {
+            0.0
+        };
+        Ok(QuotaDetails {
+            account_email: email,
+            owner_name: None,
+            total_bytes: total,
+            total_label: format_bytes_simple(total),
+            used_bytes: used,
+            used_label: format_bytes_simple(used),
+            remaining_bytes: remaining,
+            remaining_label: format_bytes_simple(remaining),
+            services: vec![
+                ServiceQuotaItem {
+                    code: 3,
+                    name: "Google Photos".to_string(),
+                    bytes: photos_used,
+                    label: format_bytes_simple(photos_used),
+                    percent: pct_photos,
+                    color_hex: "#FBBC04".to_string(),
+                    manage_url: Some("https://photos.google.com".to_string()),
+                },
+                ServiceQuotaItem {
+                    code: 2,
+                    name: "Drive / Gmail / Other".to_string(),
+                    bytes: other,
+                    label: format_bytes_simple(other),
+                    percent: pct_other,
+                    color_hex: "#4285F4".to_string(),
+                    manage_url: Some("https://one.google.com/storage".to_string()),
+                },
+            ],
+            family_members: Vec::new(),
+            plan: None,
+            source: "gphotos_fallback".to_string(),
+            fetched_at_ms: now,
+        })
     }
 
     // ---------------- Live Upload / Sync Queue ----------------
@@ -355,7 +705,7 @@ impl AppState {
                         .file_name()
                         .map(|n| n.to_string_lossy().to_string())
                         .unwrap_or_else(|| fp_str.clone());
-                    guard.items.push(UploadQueueItem {
+                    let item = UploadQueueItem {
                         id: uuid::Uuid::new_v4().to_string(),
                         path: fp_str,
                         filename,
@@ -368,7 +718,9 @@ impl AppState {
                         progress_pct: 0,
                         error: None,
                         updated_at: now,
-                    });
+                    };
+                    let _ = self.db.upsert_queue_item(&item);
+                    guard.items.push(item);
                 }
                 recompute_queue_stats(&mut guard);
             }
@@ -431,6 +783,7 @@ impl AppState {
                 if item.status == "queued" {
                     item.status = "cancelled".to_string();
                     item.updated_at = now;
+                    let _ = self.db.upsert_queue_item(item);
                 }
             }
             guard.status = "stopped".to_string();
@@ -452,12 +805,14 @@ impl AppState {
                 guard.current_id = None;
             }
         }
+        let _ = self.db.clear_finished_queue_items();
         self.emit_queue();
         self.queue_snapshot()
     }
 
-    /// Silently mints and stores a `photos.google.com` web session from the account's
-    /// Android master token in `gotohp.config` via `weblogin` → `MergeSession`.
+    /// Silently mints and stores a multi-domain web session (`photos.google.com`,
+    /// `accounts.google.com`, and `photos.fife.usercontent.google.com`) from the account's
+    /// Android master token in `gotohp.config`.
     pub async fn link_web_session_from_mobile(
         &self,
         email: &str,
@@ -484,6 +839,13 @@ impl AppState {
         self.db
             .upsert_account(&final_email, Some(true), Some(true), true)
             .map_err(|e| e.to_string())?;
+
+        // Update cached jar client immediately
+        let jar_client = build_jar_client_from_session(&stored, proxy);
+        self.session_clients
+            .lock()
+            .await
+            .insert(final_email.to_lowercase(), jar_client);
 
         let client = GooglePhotosRpcClient::new(stored.cookie_header, stored.wiz, proxy)
             .map_err(|e| e.to_string())?;
@@ -528,6 +890,18 @@ async fn run_queue_worker(state: Arc<AppState>) {
             continue;
         }
 
+        if state.is_offline.load(Ordering::Relaxed) {
+            if let Ok(mut guard) = state.queue_state.lock() {
+                if guard.status != "waiting_network" {
+                    guard.status = "waiting_network".to_string();
+                }
+            }
+            state.emit_queue();
+            tokio::time::sleep(Duration::from_secs(3)).await;
+            let _ = state.check_connectivity().await;
+            continue;
+        }
+
         let next_item = {
             let Ok(mut guard) = state.queue_state.lock() else {
                 break;
@@ -539,7 +913,9 @@ async fn run_queue_worker(state: Arc<AppState>) {
                 guard.items[idx].progress_pct = 25;
                 guard.items[idx].updated_at = Database::now_ms();
                 guard.current_id = Some(guard.items[idx].id.clone());
-                Some(guard.items[idx].clone())
+                let cloned = guard.items[idx].clone();
+                let _ = state.db.upsert_queue_item(&cloned);
+                Some(cloned)
             } else {
                 guard.status = "idle".to_string();
                 guard.current_id = None;
@@ -625,12 +1001,36 @@ async fn run_queue_worker(state: Arc<AppState>) {
             }
         };
 
+        let is_net_fail = err_msg
+            .as_deref()
+            .is_some_and(crate::reclaimer::is_network_error_msg);
+
+        if is_net_fail && new_status == "failed" {
+            state.is_offline.store(true, Ordering::Relaxed);
+            state.emit("network:status", json!({ "online": false }));
+            if let Ok(mut guard) = state.queue_state.lock() {
+                if let Some(slot) = guard.items.iter_mut().find(|i| i.id == item.id) {
+                    slot.status = "queued".to_string();
+                    slot.progress_pct = 0;
+                    slot.error = Some("waiting for network".to_string());
+                    slot.updated_at = Database::now_ms();
+                    let _ = state.db.upsert_queue_item(slot);
+                }
+                guard.status = "waiting_network".to_string();
+                guard.current_id = None;
+                recompute_queue_stats(&mut guard);
+            }
+            state.emit_queue();
+            continue;
+        }
+
         if let Ok(mut guard) = state.queue_state.lock() {
             if let Some(slot) = guard.items.iter_mut().find(|i| i.id == item.id) {
                 slot.status = new_status;
                 slot.progress_pct = 100;
                 slot.error = err_msg;
                 slot.updated_at = Database::now_ms();
+                let _ = state.db.upsert_queue_item(slot);
             }
             recompute_queue_stats(&mut guard);
         }

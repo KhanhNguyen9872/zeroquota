@@ -152,3 +152,42 @@ pub struct RemoteMatch {
     pub dedup_key: Option<String>,
     pub timestamp: Option<i64>,
 }
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct AlbumRef {
+    pub album_key: String,
+    pub title: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct RichMediaDetails {
+    pub media_key: String,
+    pub dedup_key: Option<String>,
+    pub filename: String,
+    pub description: String,
+    pub timestamp_ms: i64,
+    pub timezone_offset_ms: i64,
+    pub upload_timestamp_ms: i64,
+    pub size_bytes: i64,
+    pub res_width: i64,
+    pub res_height: i64,
+    pub takes_up_space: Option<bool>,
+    pub space_taken: i64,
+    pub is_original_quality: Option<bool>,
+    pub is_video: bool,
+    pub duration_ms: i64,
+    pub is_favorite: bool,
+    pub is_archived: bool,
+    pub camera_make: Option<String>,
+    pub camera_model: Option<String>,
+    pub focal_length: Option<f64>,
+    pub aperture: Option<f64>,
+    pub iso: Option<i64>,
+    pub exposure_time: Option<String>,
+    pub upload_source: Option<String>,
+    pub location_name: Option<String>,
+    pub albums: Vec<AlbumRef>,
+    pub download_url: Option<String>,
+}

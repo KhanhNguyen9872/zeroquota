@@ -4,8 +4,10 @@ import type {
   AppSettings,
   PhotoFilter,
   PhotoQueryResult,
+  QuotaDetails,
   ReclaimItemRecord,
   ReclaimJobRecord,
+  RichMediaDetails,
   StorageQuota,
   SyncFolderRecord,
   SyncHistoryRecord,
@@ -103,8 +105,23 @@ export const bridge = {
       ? tauriInvoke("remove_account", { email })
       : apiFetch(`/api/accounts/remove?email=${encodeURIComponent(email)}`, { method: "DELETE" }),
 
+  getNetworkStatus: (): Promise<boolean> =>
+    isTauri()
+      ? tauriInvoke("get_network_status")
+      : apiFetch<{ online: boolean }>("/api/network/status").then((r) => r.online),
+
   getQuota: (): Promise<StorageQuota> =>
     isTauri() ? tauriInvoke("get_quota") : apiFetch("/api/quota"),
+
+  getQuotaDetails: (refresh = false): Promise<QuotaDetails> =>
+    isTauri()
+      ? tauriInvoke("get_quota_details", { refresh })
+      : apiFetch(`/api/quota/details?refresh=${refresh ? 1 : 0}`),
+
+  getPhotoDetails: (mediaKey: string): Promise<RichMediaDetails> =>
+    isTauri()
+      ? tauriInvoke("get_photo_details", { mediaKey })
+      : apiFetch(`/api/photos/details?mediaKey=${encodeURIComponent(mediaKey)}`),
 
   queryPhotos: (filter: PhotoFilter): Promise<PhotoQueryResult> => {
     if (isTauri()) return tauriInvoke("query_photos", { filter });
@@ -115,18 +132,37 @@ export const bridge = {
     return apiFetch(`/api/photos?${qs.toString()}`);
   },
 
-  thumbProxyUrl: (mediaKey: string, width = 360, height = 360, crop = true): string => {
+  thumbProxyUrl: (
+    mediaKey: string,
+    width = 280,
+    height = 280,
+    crop = true,
+    full = false
+  ): string => {
     const encoded = encodeURIComponent(mediaKey);
     const cropFlag = crop ? 1 : 0;
+    const fullParam = full ? "&full=1" : "";
     if (isTauri()) {
       const isWin = typeof navigator !== "undefined" && navigator.userAgent.includes("Windows");
       if (isWin) {
-        return `http://zqthumb.localhost/${encoded}?w=${width}&h=${height}&crop=${cropFlag}`;
+        return `http://zqthumb.localhost/${encoded}?w=${width}&h=${height}&crop=${cropFlag}${fullParam}`;
       }
-      return `zqthumb://localhost/${encoded}?w=${width}&h=${height}&crop=${cropFlag}`;
+      return `zqthumb://localhost/${encoded}?w=${width}&h=${height}&crop=${cropFlag}${fullParam}`;
     }
     const token = getWebToken();
-    return `/api/thumb/${encoded}?w=${width}&h=${height}&crop=${cropFlag}${token ? `&token=${encodeURIComponent(token)}` : ""}`;
+    return `/api/thumb/${encoded}?w=${width}&h=${height}&crop=${cropFlag}${fullParam}${token ? `&token=${encodeURIComponent(token)}` : ""}`;
+  },
+
+  mediaStreamUrl: (mediaKey: string): string => {
+    const encoded = encodeURIComponent(mediaKey);
+    if (isTauri()) {
+      const isWin = typeof navigator !== "undefined" && navigator.userAgent.includes("Windows");
+      return isWin
+        ? `http://zqmedia.localhost/${encoded}`
+        : `zqmedia://localhost/${encoded}`;
+    }
+    const token = getWebToken();
+    return `/api/media/${encoded}${token ? `?token=${encodeURIComponent(token)}` : ""}`;
   },
 
   syncLibrary: (): Promise<{
@@ -307,6 +343,7 @@ export const bridge = {
         listen("queue:updated", (e) => onEvent("queue:updated", e.payload)),
         listen("reclaim:updated", (e) => onEvent("reclaim:updated", e.payload)),
         listen("reclaim:progress", (e) => onEvent("reclaim:progress", e.payload)),
+        listen("network:status", (e) => onEvent("network:status", e.payload)),
         listen("takeout:done", (e) => onEvent("takeout:done", e.payload)),
       ]);
       return () => unsubs.forEach((u) => u());

@@ -15,6 +15,7 @@ import {
 import { bridge } from "../lib/bridge";
 import { formatBytes, formatDate } from "../lib/format";
 import type { SyncFolderRecord, SyncHistoryRecord, UploadQueueSnapshot } from "../lib/types";
+import { ConfirmDialog } from "../components/ConfirmDialog";
 
 interface SyncPageProps {
   refreshSignal: number;
@@ -37,6 +38,8 @@ export function SyncPage({ refreshSignal }: SyncPageProps) {
   const [manualPath, setManualPath] = useState("");
   const [albumName, setAlbumName] = useState("");
   const [busy, setBusy] = useState(false);
+  const [confirmStopQueue, setConfirmStopQueue] = useState(false);
+  const [pendingRemoveFolder, setPendingRemoveFolder] = useState<SyncFolderRecord | null>(null);
 
   const load = async () => {
     const [f, h, q] = await Promise.all([
@@ -107,7 +110,7 @@ export function SyncPage({ refreshSignal }: SyncPageProps) {
   const activeItem = queue.items.find((i) => i.id === queue.currentId) || null;
 
   return (
-    <div className="h-full overflow-auto p-6 space-y-6">
+    <div className="h-full overflow-auto p-4 sm:p-6 space-y-6">
       <div className="rounded-2xl border border-dashed border-emerald-500/40 bg-emerald-500/5 p-6">
         <div className="flex flex-wrap items-center justify-between gap-4">
           <div className="flex items-center gap-3">
@@ -148,14 +151,14 @@ export function SyncPage({ refreshSignal }: SyncPageProps) {
               className={`rounded-full px-2.5 py-0.5 text-[10px] font-semibold uppercase ${
                 queue.status === "running"
                   ? "bg-emerald-500/20 text-emerald-300"
-                  : queue.status === "paused"
+                  : queue.status === "paused" || queue.status === "waiting_network"
                   ? "bg-amber-500/20 text-amber-300"
                   : queue.status === "stopped"
                   ? "bg-rose-500/20 text-rose-300"
                   : "bg-zinc-800 text-zinc-400"
               }`}
             >
-              {queue.status}
+              {queue.status === "waiting_network" ? "Waiting for network" : queue.status}
             </span>
             {queue.total > 0 && (
               <span className="text-xs text-zinc-400">
@@ -181,9 +184,9 @@ export function SyncPage({ refreshSignal }: SyncPageProps) {
                 <Play className="h-3.5 w-3.5" /> Resume
               </button>
             )}
-            {(queue.status === "running" || queue.status === "paused") && (
+            {(queue.status === "running" || queue.status === "paused" || queue.status === "waiting_network") && (
               <button
-                onClick={() => bridge.stopUploadQueue().then(setQueue)}
+                onClick={() => setConfirmStopQueue(true)}
                 className="flex items-center gap-1 rounded-lg border border-rose-500/40 bg-rose-500/10 px-2.5 py-1.5 text-xs text-rose-200 hover:bg-rose-500/20 cursor-pointer"
               >
                 <Square className="h-3.5 w-3.5" /> Stop
@@ -335,10 +338,7 @@ export function SyncPage({ refreshSignal }: SyncPageProps) {
                     {f.enabled ? "On" : "Off"}
                   </button>
                   <button
-                    onClick={async () => {
-                      await bridge.removeSyncFolder(f.id);
-                      load();
-                    }}
+                    onClick={() => setPendingRemoveFolder(f)}
                     className="rounded-lg p-1.5 text-zinc-500 hover:bg-zinc-800 hover:text-rose-400 cursor-pointer"
                   >
                     <Trash2 className="h-3.5 w-3.5" />
@@ -389,6 +389,37 @@ export function SyncPage({ refreshSignal }: SyncPageProps) {
           </div>
         )}
       </div>
+
+      <ConfirmDialog
+        open={confirmStopQueue}
+        title="Stop Transfer Queue?"
+        description="Remaining queued items will be cancelled. Already uploaded files remain safely in Google Photos."
+        confirmLabel="Yes, Stop Queue"
+        cancelLabel="No"
+        danger
+        onCancel={() => setConfirmStopQueue(false)}
+        onConfirm={() => {
+          setConfirmStopQueue(false);
+          bridge.stopUploadQueue().then(setQueue);
+        }}
+      />
+
+      <ConfirmDialog
+        open={pendingRemoveFolder !== null}
+        title="Remove Watched Folder?"
+        description={`Stop auto-syncing "${pendingRemoveFolder?.folderPath || ""}"? Local files will NOT be deleted.`}
+        confirmLabel="Yes, Remove"
+        cancelLabel="No"
+        danger
+        onCancel={() => setPendingRemoveFolder(null)}
+        onConfirm={async () => {
+          const target = pendingRemoveFolder;
+          setPendingRemoveFolder(null);
+          if (!target) return;
+          await bridge.removeSyncFolder(target.id);
+          load();
+        }}
+      />
     </div>
   );
 }

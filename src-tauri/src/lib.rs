@@ -15,8 +15,9 @@ use zq_core::db::{
     SyncFolderRecord, SyncHistoryRecord, TakeoutRunRecord,
 };
 use zq_core::keyring_store::StoredWebSession;
+use zq_core::quota_details::QuotaDetails;
 use zq_core::reclaimer::{self, LiveReclaimCloudClient, ReclaimProgressCallback};
-use zq_core::rpc::{client::sync_library_to_db, GooglePhotosRpcClient};
+use zq_core::rpc::{client::sync_library_to_db, types::RichMediaDetails, GooglePhotosRpcClient};
 use zq_core::sync_engine::UploadQueueSnapshot;
 use zq_core::takeout::{run_smart_takeout_import, TakeoutReport};
 use zq_core::uploader::UploadSummary;
@@ -89,6 +90,8 @@ async fn add_account_manual(
                     &StoredWebSession {
                         cookie_header: cookies.trim().to_string(),
                         wiz: client.wiz,
+                        accounts_cookie_header: None,
+                        fife_cookie_header: None,
                     },
                 )
                 .map_err(|e| e.to_string())?;
@@ -150,6 +153,31 @@ async fn get_quota(state: State<'_, Arc<AppState>>) -> CmdResult<serde_json::Val
         }),
         None => json!({ "totalUsed": 0, "totalAvailable": 0, "usedByGphotos": 0 }),
     })
+}
+
+#[tauri::command]
+fn get_network_status(state: State<'_, Arc<AppState>>) -> CmdResult<bool> {
+    Ok(state.get_network_status())
+}
+
+#[tauri::command]
+async fn get_quota_details(
+    state: State<'_, Arc<AppState>>,
+    refresh: Option<bool>,
+) -> CmdResult<QuotaDetails> {
+    state.get_quota_details(refresh.unwrap_or(false)).await
+}
+
+#[tauri::command]
+async fn get_photo_details(
+    state: State<'_, Arc<AppState>>,
+    media_key: String,
+) -> CmdResult<RichMediaDetails> {
+    let email = state.active_email()?;
+    let rpc = state.rpc_client_for(&email)?;
+    rpc.get_rich_media_details(&media_key)
+        .await
+        .map_err(|e| e.to_string())
 }
 
 #[tauri::command]
@@ -365,23 +393,45 @@ async fn resume_reclaim(state: State<'_, Arc<AppState>>, job_id: String) -> CmdR
     tokio::spawn(async move {
         let cloud = LiveReclaimCloudClient::new(rpc);
         let et = st.exiftool_path();
-        let tz = st.settings().default_timezone_offset_hours;
+        let settings = st.settings();
+        let tz = settings.default_timezone_offset_hours;
+        let items = st.db.list_reclaim_items(&job_id).unwrap_or_default();
         let st_cb = st.clone();
         let cb: ReclaimProgressCallback = Arc::new(move |ev| {
             st_cb.emit("reclaim:progress", serde_json::to_value(&ev).unwrap_or(json!({})));
         });
-        let _ = reclaimer::run_reclaim_stage_to_trash(
-            &st.db,
-            &cloud,
-            et.as_deref(),
-            &st.paths.reclaim_staging_dir,
-            &job_id,
-            st.reclaim_pause.clone(),
-            st.reclaim_stop.clone(),
-            tz,
-            Some(cb),
-        )
-        .await;
+        if reclaimer::should_resume_phase2(&items) {
+            let mut opts = settings.to_upload_options(Some(email), None);
+            opts.use_quota = false;
+            opts.saver = false;
+            opts.recursive = false;
+            opts.delete_from_host = false;
+            let _ = reclaimer::run_reclaim_finalize(
+                &st.db,
+                &cloud,
+                st.uploader.as_ref(),
+                &job_id,
+                false,
+                &opts,
+                st.reclaim_pause.clone(),
+                st.reclaim_stop.clone(),
+                Some(cb),
+            )
+            .await;
+        } else {
+            let _ = reclaimer::run_reclaim_stage_to_trash(
+                &st.db,
+                &cloud,
+                et.as_deref(),
+                &st.paths.reclaim_staging_dir,
+                &job_id,
+                st.reclaim_pause.clone(),
+                st.reclaim_stop.clone(),
+                tz,
+                Some(cb),
+            )
+            .await;
+        }
         st.emit("reclaim:updated", json!({ "jobId": job_id }));
     });
     Ok(())
@@ -533,6 +583,7 @@ fn get_settings(state: State<'_, Arc<AppState>>) -> CmdResult<AppSettings> {
 #[tauri::command]
 async fn save_settings(state: State<'_, Arc<AppState>>, settings: AppSettings) -> CmdResult<AppSettings> {
     state.db.save_settings(&settings).map_err(|e| e.to_string())?;
+    let _ = zq_core::autostart::set_auto_start(settings.auto_start_enabled);
     if settings.web_enabled {
         let _ = web::start_web_server(state.inner().clone(), &settings.web_host, settings.web_port).await;
     } else {
@@ -581,6 +632,7 @@ pub fn run() {
     let state = AppState::init_default().expect("failed initializing ZeroQuota AppState");
     let boot_state = state.clone();
     let thumb_state = state.clone();
+    let media_state = state.clone();
 
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
@@ -591,23 +643,65 @@ pub fn run() {
             let query = request.uri().query().unwrap_or("").to_string();
             let w = parse_query_param(&query, "w")
                 .and_then(|s| s.parse::<u32>().ok())
-                .unwrap_or(360);
+                .unwrap_or(280);
             let h = parse_query_param(&query, "h")
                 .and_then(|s| s.parse::<u32>().ok())
-                .unwrap_or(360);
+                .unwrap_or(280);
             let crop = parse_query_param(&query, "crop")
                 .map(|s| s != "0")
                 .unwrap_or(true);
+            let full = parse_query_param(&query, "full")
+                .map(|s| s == "1")
+                .unwrap_or(false);
 
             tauri::async_runtime::spawn(async move {
-                let response = match st.fetch_or_cache_thumb(&raw_key, w, h, crop).await {
+                let response = match st.fetch_or_cache_thumb(&raw_key, w, h, crop, full).await {
                     Ok((bytes, mime)) => http::Response::builder()
                         .status(200)
                         .header("Content-Type", mime)
-                        .header("Cache-Control", "public, max-age=86400")
+                        .header(
+                            "Cache-Control",
+                            if full {
+                                "no-store"
+                            } else {
+                                "public, max-age=604800, immutable"
+                            },
+                        )
                         .header("Access-Control-Allow-Origin", "*")
                         .body(bytes)
                         .unwrap(),
+                    Err(_) => http::Response::builder()
+                        .status(404)
+                        .body(Vec::new())
+                        .unwrap(),
+                };
+                responder.respond(response);
+            });
+        })
+        .register_asynchronous_uri_scheme_protocol("zqmedia", move |_ctx, request, responder| {
+            let st = media_state.clone();
+            let raw_key = request.uri().path().trim_start_matches('/').to_string();
+            let range = request
+                .headers()
+                .get("range")
+                .and_then(|v| v.to_str().ok())
+                .map(|s| s.to_string());
+
+            tauri::async_runtime::spawn(async move {
+                let response = match st.fetch_media_stream(&raw_key, range.as_deref()).await {
+                    Ok((status, ct, cr, ar, bytes)) => {
+                        let mut b = http::Response::builder()
+                            .status(status)
+                            .header("Content-Type", ct)
+                            .header("Access-Control-Allow-Origin", "*");
+                        if let Some(v) = cr {
+                            b = b.header("Content-Range", v);
+                        }
+                        if let Some(v) = ar {
+                            b = b.header("Accept-Ranges", v);
+                        }
+                        b.body(bytes).unwrap()
+                    }
                     Err(_) => http::Response::builder()
                         .status(404)
                         .body(Vec::new())
@@ -671,9 +765,17 @@ pub fn run() {
                 }
             });
 
+            // Boot silently in system tray if launched by OS auto-start with --minimized
+            if std::env::args().any(|a| a == "--minimized") {
+                if let Some(w) = app.get_webview_window("main") {
+                    let _ = w.hide();
+                }
+            }
+
             let settings = boot_state.settings();
             let st_sync = boot_state.clone();
             tauri::async_runtime::spawn(async move {
+                let _ = st_sync.purge_corrupt_thumb_cache();
                 if settings.auto_sync_enabled {
                     let _ = st_sync
                         .sync_manager
@@ -681,7 +783,12 @@ pub fn run() {
                         .await;
                 }
                 if settings.web_enabled {
-                    let _ = web::start_web_server(st_sync, &settings.web_host, settings.web_port).await;
+                    let _ = web::start_web_server(st_sync.clone(), &settings.web_host, settings.web_port).await;
+                }
+                // Background connectivity watchdog & crash-recovery auto-resume
+                loop {
+                    let _ = st_sync.check_connectivity().await;
+                    tokio::time::sleep(std::time::Duration::from_secs(12)).await;
                 }
             });
 
@@ -694,7 +801,10 @@ pub fn run() {
             add_account_manual,
             set_active_account,
             remove_account,
+            get_network_status,
             get_quota,
+            get_quota_details,
+            get_photo_details,
             query_photos,
             sync_library,
             trash_photos,

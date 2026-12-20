@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useState } from "react";
-import { AlertTriangle, UploadCloud, X } from "lucide-react";
+import { AlertTriangle, UploadCloud, WifiOff, X } from "lucide-react";
 import { bridge, isTauri } from "./lib/bridge";
 import { formatBytes } from "./lib/format";
 import type {
@@ -11,6 +11,7 @@ import type {
 } from "./lib/types";
 import { Sidebar } from "./components/Sidebar";
 import { TopBar } from "./components/TopBar";
+import { QuotaModal } from "./components/QuotaModal";
 import { PhotosPage } from "./pages/PhotosPage";
 import { ReclaimerPage } from "./pages/ReclaimerPage";
 import { SyncPage } from "./pages/SyncPage";
@@ -31,6 +32,11 @@ export function App() {
   const [spaceCount, setSpaceCount] = useState(0);
   const [spaceBytes, setSpaceBytes] = useState(0);
   const [bannerDismissed, setBannerDismissed] = useState(false);
+  const [quotaModalOpen, setQuotaModalOpen] = useState(false);
+  const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
+  const [online, setOnline] = useState(
+    typeof navigator !== "undefined" ? navigator.onLine : true
+  );
   const [syncing, setSyncing] = useState(false);
   const [refreshSignal, setRefreshSignal] = useState(0);
   const [dragging, setDragging] = useState(false);
@@ -63,11 +69,20 @@ export function App() {
   useEffect(() => {
     refreshAll();
     bridge.toolsStatus().then(setTools).catch(() => {});
+    bridge.getNetworkStatus().then(setOnline).catch(() => {});
+
+    const onBrowserOnline = () => setOnline(true);
+    const onBrowserOffline = () => setOnline(false);
+    window.addEventListener("online", onBrowserOnline);
+    window.addEventListener("offline", onBrowserOffline);
 
     let cleanupEvents: (() => void) | undefined;
     bridge
       .subscribeEvents((kind, payload) => {
-        if (kind === "library:synced") {
+        if (kind === "network:status") {
+          const data = payload as { online?: boolean };
+          if (typeof data?.online === "boolean") setOnline(data.online);
+        } else if (kind === "library:synced") {
           const data = payload as {
             spaceConsumingCount?: number;
             spaceConsumingBytes?: number;
@@ -124,6 +139,8 @@ export function App() {
     }
 
     return () => {
+      window.removeEventListener("online", onBrowserOnline);
+      window.removeEventListener("offline", onBrowserOffline);
       if (cleanupEvents) cleanupEvents();
       if (cleanupDrop) cleanupDrop();
     };
@@ -193,6 +210,8 @@ export function App() {
         spaceConsumingCount={spaceCount}
         webEnabled={Boolean(settings?.webEnabled)}
         syncRunning={Boolean(tools?.syncRunning)}
+        mobileOpen={mobileMenuOpen}
+        onCloseMobile={() => setMobileMenuOpen(false)}
       />
 
       <div className="flex min-w-0 flex-1 flex-col">
@@ -201,9 +220,21 @@ export function App() {
           quota={quota}
           settings={settings}
           syncing={syncing}
+          online={online}
           onSyncLibrary={handleSyncLibrary}
           onQuickUpload={handleQuickUpload}
+          onOpenQuotaDetails={() => setQuotaModalOpen(true)}
+          onOpenMenu={() => setMobileMenuOpen(true)}
         />
+
+        {!online && (
+          <div className="flex items-center gap-2 border-b border-rose-500/30 bg-rose-500/10 px-4 sm:px-5 py-2 text-xs text-rose-200">
+            <WifiOff className="h-4 w-4 shrink-0 text-rose-400" />
+            <span>
+              <strong>Offline mode</strong> — browsing local cached library. Uploads &amp; sync resume automatically when reconnected.
+            </span>
+          </div>
+        )}
 
         {spaceCount > 0 && !bannerDismissed && (
           <div className="flex items-center justify-between gap-3 border-b border-amber-500/30 bg-amber-500/10 px-5 py-2 text-xs text-amber-200">
@@ -276,6 +307,14 @@ export function App() {
           {toast}
         </div>
       )}
+
+      <QuotaModal
+        open={quotaModalOpen}
+        spaceConsumingCount={spaceCount}
+        spaceConsumingBytes={spaceBytes}
+        onClose={() => setQuotaModalOpen(false)}
+        onOpenReclaimer={() => setPage("reclaimer")}
+      />
     </div>
   );
 }

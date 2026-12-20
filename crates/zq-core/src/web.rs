@@ -69,16 +69,20 @@ async fn bearer_auth(
 pub fn build_router(state: Arc<AppState>, dist_dir: Option<PathBuf>) -> Router {
     let api = Router::new()
         .route("/health", get(api_health))
+        .route("/network/status", get(api_network_status))
         .route("/accounts", get(api_list_accounts).post(api_add_account_manual))
         .route("/accounts/active", post(api_set_active_account))
         .route("/accounts/remove", delete(api_remove_account))
         .route("/quota", get(api_get_quota))
+        .route("/quota/details", get(api_get_quota_details))
         .route("/photos", get(api_query_photos))
+        .route("/photos/details", get(api_photo_details))
         .route("/photos/sync", post(api_sync_library))
         .route("/photos/trash", post(api_trash_photos))
         .route("/photos/timestamp", post(api_set_timestamp))
         .route("/photos/album", post(api_add_to_album))
         .route("/thumb/{media_key}", get(api_thumb))
+        .route("/media/{media_key}", get(api_media_stream))
         .route("/albums", get(api_list_albums))
         .route("/upload", post(api_upload_paths))
         .route("/queue", get(api_get_queue))
@@ -162,6 +166,10 @@ async fn api_health() -> impl IntoResponse {
     Json(json!({ "ok": true, "service": "zeroquota", "version": env!("CARGO_PKG_VERSION") }))
 }
 
+async fn api_network_status(State(state): State<Arc<AppState>>) -> impl IntoResponse {
+    Json(json!({ "online": state.get_network_status() }))
+}
+
 async fn api_list_accounts(State(state): State<Arc<AppState>>) -> impl IntoResponse {
     match state.db.list_accounts() {
         Ok(list) => Json(list).into_response(),
@@ -206,6 +214,8 @@ async fn api_add_account_manual(
                     let stored = StoredWebSession {
                         cookie_header: cookies.trim().to_string(),
                         wiz: client.wiz,
+                        accounts_cookie_header: None,
+                        fife_cookie_header: None,
                     };
                     if let Err(e) = state.secrets.save_web_session(&email, &stored) {
                         return internal_err(e.to_string()).into_response();
@@ -323,10 +333,50 @@ async fn api_sync_library(State(state): State<Arc<AppState>>) -> impl IntoRespon
 }
 
 #[derive(Deserialize)]
+struct RefreshQuery {
+    refresh: Option<u8>,
+}
+
+async fn api_get_quota_details(
+    State(state): State<Arc<AppState>>,
+    Query(q): Query<RefreshQuery>,
+) -> impl IntoResponse {
+    match state.get_quota_details(q.refresh.unwrap_or(0) != 0).await {
+        Ok(d) => Json(d).into_response(),
+        Err(e) => internal_err(e).into_response(),
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct MediaKeyQuery {
+    media_key: String,
+}
+
+async fn api_photo_details(
+    State(state): State<Arc<AppState>>,
+    Query(q): Query<MediaKeyQuery>,
+) -> impl IntoResponse {
+    let email = match state.active_email() {
+        Ok(e) => e,
+        Err(e) => return bad_req(e).into_response(),
+    };
+    let rpc = match state.rpc_client_for(&email) {
+        Ok(r) => r,
+        Err(e) => return bad_req(e).into_response(),
+    };
+    match rpc.get_rich_media_details(&q.media_key).await {
+        Ok(d) => Json(d).into_response(),
+        Err(e) => internal_err(e.to_string()).into_response(),
+    }
+}
+
+#[derive(Deserialize)]
 struct ThumbQuery {
     w: Option<u32>,
     h: Option<u32>,
     crop: Option<u8>,
+    full: Option<u8>,
 }
 
 async fn api_thumb(
@@ -334,10 +384,11 @@ async fn api_thumb(
     AxumPath(media_key): AxumPath<String>,
     Query(q): Query<ThumbQuery>,
 ) -> Response {
-    let w = q.w.unwrap_or(360);
-    let h = q.h.unwrap_or(360);
+    let w = q.w.unwrap_or(280);
+    let h = q.h.unwrap_or(280);
     let crop = q.crop.unwrap_or(1) != 0;
-    match state.fetch_or_cache_thumb(&media_key, w, h, crop).await {
+    let full = q.full.unwrap_or(0) != 0;
+    match state.fetch_or_cache_thumb(&media_key, w, h, crop, full).await {
         Ok((bytes, mime)) => (
             StatusCode::OK,
             [
@@ -347,6 +398,34 @@ async fn api_thumb(
             bytes,
         )
             .into_response(),
+        Err(_) => StatusCode::NOT_FOUND.into_response(),
+    }
+}
+
+async fn api_media_stream(
+    State(state): State<Arc<AppState>>,
+    AxumPath(media_key): AxumPath<String>,
+    req: Request,
+) -> Response {
+    let range = req
+        .headers()
+        .get(header::RANGE)
+        .and_then(|v| v.to_str().ok())
+        .map(|s| s.to_string());
+    match state.fetch_media_stream(&media_key, range.as_deref()).await {
+        Ok((status, ct, cr, ar, bytes)) => {
+            let mut resp = Response::builder()
+                .status(StatusCode::from_u16(status).unwrap_or(StatusCode::OK))
+                .header(header::CONTENT_TYPE, ct);
+            if let Some(v) = cr {
+                resp = resp.header(header::CONTENT_RANGE, v);
+            }
+            if let Some(v) = ar {
+                resp = resp.header(header::ACCEPT_RANGES, v);
+            }
+            resp.body(axum::body::Body::from(bytes))
+                .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
+        }
         Err(_) => StatusCode::NOT_FOUND.into_response(),
     }
 }
@@ -609,23 +688,45 @@ async fn api_reclaim_resume(
     tokio::spawn(async move {
         let cloud = LiveReclaimCloudClient::new(rpc);
         let et = st.exiftool_path();
-        let tz = st.settings().default_timezone_offset_hours;
+        let settings = st.settings();
+        let tz = settings.default_timezone_offset_hours;
+        let items = st.db.list_reclaim_items(&jid).unwrap_or_default();
         let st_cb = st.clone();
         let cb: ReclaimProgressCallback = Arc::new(move |ev| {
             st_cb.emit("reclaim:progress", serde_json::to_value(&ev).unwrap_or(json!({})));
         });
-        let _ = reclaimer::run_reclaim_stage_to_trash(
-            &st.db,
-            &cloud,
-            et.as_deref(),
-            &st.paths.reclaim_staging_dir,
-            &jid,
-            st.reclaim_pause.clone(),
-            st.reclaim_stop.clone(),
-            tz,
-            Some(cb),
-        )
-        .await;
+        if reclaimer::should_resume_phase2(&items) {
+            let mut opts = settings.to_upload_options(Some(email), None);
+            opts.use_quota = false;
+            opts.saver = false;
+            opts.recursive = false;
+            opts.delete_from_host = false;
+            let _ = reclaimer::run_reclaim_finalize(
+                &st.db,
+                &cloud,
+                st.uploader.as_ref(),
+                &jid,
+                false,
+                &opts,
+                st.reclaim_pause.clone(),
+                st.reclaim_stop.clone(),
+                Some(cb),
+            )
+            .await;
+        } else {
+            let _ = reclaimer::run_reclaim_stage_to_trash(
+                &st.db,
+                &cloud,
+                et.as_deref(),
+                &st.paths.reclaim_staging_dir,
+                &jid,
+                st.reclaim_pause.clone(),
+                st.reclaim_stop.clone(),
+                tz,
+                Some(cb),
+            )
+            .await;
+        }
         st.emit("reclaim:updated", json!({ "jobId": jid }));
     });
     Json(json!({ "ok": true })).into_response()
@@ -837,6 +938,7 @@ async fn api_save_settings(
     if let Err(e) = state.db.save_settings(&settings) {
         return internal_err(e.to_string()).into_response();
     }
+    let _ = crate::autostart::set_auto_start(settings.auto_start_enabled);
     Json(settings).into_response()
 }
 

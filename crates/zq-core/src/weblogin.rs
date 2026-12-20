@@ -145,32 +145,52 @@ pub async fn mint_photos_web_session(
 
     let wiz = parse_wiz_global_data(&html)?;
 
-    // Collect merged cookies across google.com and photos.google.com (photos wins on conflict)
-    let mut merged: BTreeMap<String, String> = BTreeMap::new();
-    for u in ["https://www.google.com/", "https://photos.google.com/"] {
-        if let Ok(parsed_url) = reqwest::Url::parse(u) {
-            if let Some(hdr) = jar.cookies(&parsed_url) {
-                if let Ok(s) = hdr.to_str() {
-                    for pair in s.split(';') {
-                        if let Some((k, v)) = pair.trim().split_once('=') {
-                            merged.insert(k.trim().to_string(), v.trim().to_string());
+    // Also mint OSID / __Secure-OSID on photos.fife.usercontent.google.com so thumbnails work
+    let _ = http
+        .get("https://accounts.google.com/ServiceLogin?passive=true&osid=1&continue=https%3A%2F%2Fphotos.fife.usercontent.google.com%2F")
+        .header(USER_AGENT, CHROME_UA)
+        .send()
+        .await;
+
+    let collect_cookies = |urls: &[&str]| -> String {
+        let mut merged: BTreeMap<String, String> = BTreeMap::new();
+        for u in urls {
+            if let Ok(parsed_url) = reqwest::Url::parse(u) {
+                if let Some(hdr) = jar.cookies(&parsed_url) {
+                    if let Ok(s) = hdr.to_str() {
+                        for pair in s.split(';') {
+                            if let Some((k, v)) = pair.trim().split_once('=') {
+                                merged.insert(k.trim().to_string(), v.trim().to_string());
+                            }
                         }
                     }
                 }
             }
         }
-    }
-    let cookie_header = merged
-        .iter()
-        .map(|(k, v)| format!("{k}={v}"))
-        .collect::<Vec<_>>()
-        .join("; ");
+        merged
+            .iter()
+            .map(|(k, v)| format!("{k}={v}"))
+            .collect::<Vec<_>>()
+            .join("; ")
+    };
+
+    let cookie_header = collect_cookies(&["https://www.google.com/", "https://photos.google.com/"]);
+    let accounts_raw = collect_cookies(&["https://accounts.google.com/"]);
+    let fife_raw = collect_cookies(&[
+        "https://www.google.com/",
+        "https://photos.fife.usercontent.google.com/",
+    ]);
 
     if cookie_header.is_empty() {
         return Err(RpcError::Bootstrap("MergeSession returned empty cookie jar".into()));
     }
 
-    Ok(StoredWebSession { cookie_header, wiz })
+    Ok(StoredWebSession {
+        cookie_header,
+        wiz,
+        accounts_cookie_header: (!accounts_raw.is_empty()).then_some(accounts_raw),
+        fife_cookie_header: (!fife_raw.is_empty()).then_some(fife_raw),
+    })
 }
 
 pub async fn mint_web_session_from_gotohp_config(

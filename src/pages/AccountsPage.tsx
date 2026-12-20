@@ -3,6 +3,7 @@ import { CheckCircle2, ChevronDown, Globe, KeyRound, Plus, Trash2 } from "lucide
 import { bridge, isTauri } from "../lib/bridge";
 import { formatBytes } from "../lib/format";
 import type { AccountRecord } from "../lib/types";
+import { ConfirmDialog } from "../components/ConfirmDialog";
 
 interface AccountsPageProps {
   accounts: AccountRecord[];
@@ -15,6 +16,7 @@ export function AccountsPage({ accounts, onChanged }: AccountsPageProps) {
   const [busy, setBusy] = useState(false);
   const [msg, setMsg] = useState("");
   const [error, setError] = useState("");
+  const [pendingRemoveEmail, setPendingRemoveEmail] = useState<string | null>(null);
 
   useEffect(() => {
     let cleanup: (() => void) | undefined;
@@ -155,10 +157,7 @@ export function AccountsPage({ accounts, onChanged }: AccountsPageProps) {
                     </button>
                   )}
                   <button
-                    onClick={async () => {
-                      await bridge.removeAccount(a.email);
-                      onChanged();
-                    }}
+                    onClick={() => setPendingRemoveEmail(a.email)}
                     className="rounded-lg p-1.5 text-zinc-500 hover:bg-zinc-800 hover:text-rose-400 cursor-pointer"
                   >
                     <Trash2 className="h-4 w-4" />
@@ -200,6 +199,23 @@ export function AccountsPage({ accounts, onChanged }: AccountsPageProps) {
           </button>
         </div>
       </details>
+
+      <ConfirmDialog
+        open={pendingRemoveEmail !== null}
+        title="Remove Google Account?"
+        description={`Remove "${pendingRemoveEmail || ""}" from ZeroQuota? Saved tokens and sessions on this device will be deleted. Your cloud photos are NOT affected.`}
+        confirmLabel="Yes, Remove Account"
+        cancelLabel="No"
+        danger
+        onCancel={() => setPendingRemoveEmail(null)}
+        onConfirm={async () => {
+          const email = pendingRemoveEmail;
+          setPendingRemoveEmail(null);
+          if (!email) return;
+          await bridge.removeAccount(email);
+          onChanged();
+        }}
+      />
     </div>
   );
 }

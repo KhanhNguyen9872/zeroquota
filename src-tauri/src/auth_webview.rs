@@ -209,6 +209,8 @@ fn spawn_cookie_watcher(
                     &StoredWebSession {
                         cookie_header,
                         wiz: client.wiz.clone(),
+                        accounts_cookie_header: None,
+                        fife_cookie_header: None,
                     },
                 );
                 let _ = state.db.upsert_account(&email, None, Some(true), true);

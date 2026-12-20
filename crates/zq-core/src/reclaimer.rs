@@ -190,6 +190,47 @@ fn emit_progress(cb: &Option<ReclaimProgressCallback>, ev: ReclaimProgressEvent)
     }
 }
 
+pub fn is_network_error_msg(msg: &str) -> bool {
+    let m = msg.to_lowercase();
+    [
+        "connect",
+        "timeout",
+        "timed out",
+        "dns",
+        "network",
+        "unreachable",
+        "reset by peer",
+        "broken pipe",
+        "eof",
+        "failed to lookup",
+        "error sending request",
+    ]
+    .iter()
+    .any(|k| m.contains(k))
+}
+
+fn is_network_error(err: &ReclaimError) -> bool {
+    matches!(err, ReclaimError::Rpc(crate::rpc::RpcError::Http(_)))
+        || is_network_error_msg(&err.to_string())
+}
+
+/// Returns `true` when all Phase 1 items are finished and Phase 2 items remain.
+pub fn should_resume_phase2(items: &[ReclaimItemRecord]) -> bool {
+    let has_phase1 = items.iter().any(|i| {
+        matches!(
+            i.state.as_str(),
+            "pending" | "downloading" | "verified" | "exif_fixed"
+        )
+    });
+    let has_phase2 = items.iter().any(|i| {
+        matches!(
+            i.state.as_str(),
+            "await_trash_purge" | "reuploading" | "restoring" | "restoring_albums"
+        )
+    });
+    !has_phase1 && has_phase2
+}
+
 pub fn create_job_from_space_consuming(
     db: &Database,
     account_email: &str,
@@ -334,6 +375,29 @@ pub async fn run_reclaim_stage_to_trash(
             let url = match cloud.resolve_download_url(&item.media_key).await {
                 Ok(u) => u,
                 Err(e) => {
+                    if is_network_error(&e) {
+                        db.update_reclaim_item(item.id, "pending", None, None, None, Some("paused: network offline"))?;
+                        db.update_reclaim_job_status(job_id, "paused_offline")?;
+                        emit_progress(
+                            &on_progress,
+                            ReclaimProgressEvent {
+                                job_id: job_id.to_string(),
+                                status: "paused_offline".to_string(),
+                                item_id: Some(item.id),
+                                filename: Some(display_name),
+                                is_video: item.is_video,
+                                step: "paused_offline".to_string(),
+                                item_percent: 0,
+                                downloaded_bytes: 0,
+                                total_bytes: None,
+                                completed,
+                                failed,
+                                total,
+                                message: "Network offline — job paused, safe to resume later".to_string(),
+                            },
+                        );
+                        return Ok(db.get_reclaim_job(job_id)?.unwrap_or(job));
+                    }
                     failed += 1;
                     db.update_reclaim_item(item.id, "failed", None, None, None, Some(&e.to_string()))?;
                     emit_progress(
@@ -398,6 +462,29 @@ pub async fn run_reclaim_stage_to_trash(
                 .await;
 
             if let Err(e) = dl_res {
+                if is_network_error(&e) {
+                    db.update_reclaim_item(item.id, "pending", None, None, None, Some("paused: network offline"))?;
+                    db.update_reclaim_job_status(job_id, "paused_offline")?;
+                    emit_progress(
+                        &on_progress,
+                        ReclaimProgressEvent {
+                            job_id: job_id.to_string(),
+                            status: "paused_offline".to_string(),
+                            item_id: Some(item.id),
+                            filename: Some(display_name),
+                            is_video: item.is_video,
+                            step: "paused_offline".to_string(),
+                            item_percent: 0,
+                            downloaded_bytes: 0,
+                            total_bytes: None,
+                            completed,
+                            failed,
+                            total,
+                            message: "Network offline — download paused, safe to resume later".to_string(),
+                        },
+                    );
+                    return Ok(db.get_reclaim_job(job_id)?.unwrap_or(job));
+                }
                 failed += 1;
                 db.update_reclaim_item(item.id, "failed", None, None, None, Some(&e.to_string()))?;
                 continue;
@@ -704,7 +791,35 @@ pub async fn run_reclaim_finalize(
         opts.force = skip_trash_check;
         opts.account = Some(job.account_email.clone());
 
-        let summary = uploader.upload_paths(std::slice::from_ref(&path), &opts).await?;
+        let summary = match uploader.upload_paths(std::slice::from_ref(&path), &opts).await {
+            Ok(s) => s,
+            Err(e) => {
+                if is_network_error_msg(&e.to_string()) {
+                    db.update_reclaim_item(item.id, "await_trash_purge", None, None, None, Some("paused: network offline"))?;
+                    db.update_reclaim_job_status(job_id, "paused_offline")?;
+                    emit_progress(
+                        &on_progress,
+                        ReclaimProgressEvent {
+                            job_id: job_id.to_string(),
+                            status: "paused_offline".to_string(),
+                            item_id: Some(item.id),
+                            filename: Some(display_name),
+                            is_video: item.is_video,
+                            step: "paused_offline".to_string(),
+                            item_percent: 0,
+                            downloaded_bytes: 0,
+                            total_bytes: None,
+                            completed,
+                            failed,
+                            total,
+                            message: "Network offline — re-upload paused, safe to resume later".to_string(),
+                        },
+                    );
+                    return Ok(db.get_reclaim_job(job_id)?.unwrap_or(job));
+                }
+                return Err(ReclaimError::Upload(e));
+            }
+        };
         let new_key = summary.results.first().and_then(|r| r.media_key.clone());
 
         if summary.succeeded > 0 || summary.skipped > 0 {

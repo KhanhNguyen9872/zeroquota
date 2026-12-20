@@ -12,6 +12,10 @@ const SERVICE_NAME: &str = "zeroquota";
 pub struct StoredWebSession {
     pub cookie_header: String,
     pub wiz: WizSession,
+    #[serde(default)]
+    pub accounts_cookie_header: Option<String>,
+    #[serde(default)]
+    pub fife_cookie_header: Option<String>,
 }
 
 #[derive(Debug, thiserror::Error)]

@@ -1,10 +1,11 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useVirtualizer } from "@tanstack/react-virtual";
 import {
   Check,
   Film,
   HardDrive,
   Heart,
+  Loader2,
   Search,
   Sparkles,
   Trash2,
@@ -13,11 +14,89 @@ import { bridge } from "../lib/bridge";
 import { formatBytes, formatDayHeading, formatDuration } from "../lib/format";
 import type { AlbumRecord, PhotoFilter, PhotoRecord } from "../lib/types";
 import { Lightbox } from "../components/Lightbox";
+import { ConfirmDialog } from "../components/ConfirmDialog";
+
+const PhotoTile = memo(function PhotoTile({
+  photo,
+  isSelected,
+  onOpen,
+  onToggleSelect,
+}: {
+  photo: PhotoRecord;
+  isSelected: boolean;
+  onOpen: (p: PhotoRecord) => void;
+  onToggleSelect: (mk: string) => void;
+}) {
+  return (
+    <div
+      onClick={() => onOpen(photo)}
+      className={`group relative overflow-hidden rounded-xl border bg-zinc-900 cursor-pointer transition ${
+        isSelected
+          ? "border-emerald-400 ring-2 ring-emerald-500/40"
+          : "border-zinc-800 hover:border-zinc-600"
+      }`}
+    >
+      {photo.thumbUrl ? (
+        <img
+          src={bridge.thumbProxyUrl(photo.mediaKey, 280, 280, true, false)}
+          alt={photo.filename}
+          loading="lazy"
+          decoding="async"
+          className="h-full w-full object-cover transition duration-200 group-hover:scale-[1.03]"
+        />
+      ) : (
+        <div className="flex h-full items-center justify-center text-[11px] text-zinc-600 p-2 text-center truncate">
+          {photo.filename || "No preview"}
+        </div>
+      )}
+
+      <button
+        onClick={(e) => {
+          e.stopPropagation();
+          onToggleSelect(photo.mediaKey);
+        }}
+        className={`absolute left-2 top-2 flex h-5 w-5 items-center justify-center rounded-full border transition cursor-pointer ${
+          isSelected
+            ? "border-emerald-400 bg-emerald-400 text-zinc-950"
+            : "border-white/60 bg-black/40 text-transparent opacity-0 group-hover:opacity-100"
+        }`}
+      >
+        <Check className="h-3 w-3" />
+      </button>
+
+      <div className="absolute right-2 top-2 flex items-center gap-1">
+        {photo.takesUpSpace && (
+          <span
+            title={`Consumes ${formatBytes(photo.spaceTaken || photo.sizeBytes)}`}
+            className="flex items-center gap-1 rounded-md bg-amber-500/90 px-1.5 py-0.5 text-[10px] font-semibold text-zinc-950"
+          >
+            <HardDrive className="h-2.5 w-2.5" />
+            {formatBytes(photo.spaceTaken || photo.sizeBytes)}
+          </span>
+        )}
+        {photo.isFavorite && (
+          <span className="rounded-md bg-black/60 p-1 text-rose-400">
+            <Heart className="h-3 w-3 fill-current" />
+          </span>
+        )}
+      </div>
+
+      {photo.isVideo && (
+        <div className="absolute bottom-2 right-2 flex items-center gap-1 rounded-md bg-black/70 px-1.5 py-0.5 text-[10px] font-medium text-white">
+          <Film className="h-2.5 w-2.5" />
+          {formatDuration(photo.durationMs)}
+        </div>
+      )}
+    </div>
+  );
+});
 
 interface PhotosPageProps {
   refreshSignal: number;
   onChanged: () => void;
 }
+
+const PAGE_SIZE = 300;
 
 const MODES: Array<{ id: NonNullable<PhotoFilter["mode"]>; label: string }> = [
   { id: "all", label: "All" },
@@ -29,9 +108,19 @@ const MODES: Array<{ id: NonNullable<PhotoFilter["mode"]>; label: string }> = [
   { id: "missing_exif", label: "Missing EXIF" },
 ];
 
+function computeCols(width: number): number {
+  if (width >= 1500) return 7;
+  if (width >= 1220) return 6;
+  if (width >= 940) return 5;
+  if (width >= 680) return 4;
+  if (width >= 440) return 3;
+  return 2;
+}
+
 export function PhotosPage({ refreshSignal, onChanged }: PhotosPageProps) {
   const [mode, setMode] = useState<NonNullable<PhotoFilter["mode"]>>("all");
   const [search, setSearch] = useState("");
+  const [debouncedSearch, setDebouncedSearch] = useState("");
   const [minMb, setMinMb] = useState("");
   const [albumKey, setAlbumKey] = useState("");
   const [albums, setAlbums] = useState<AlbumRecord[]>([]);
@@ -40,34 +129,79 @@ export function PhotosPage({ refreshSignal, onChanged }: PhotosPageProps) {
   const [selected, setSelected] = useState<Set<string>>(new Set());
   const [lightbox, setLightbox] = useState<PhotoRecord | null>(null);
   const [loading, setLoading] = useState(false);
-
-  const parentRef = useRef<HTMLDivElement>(null);
-  const cols = 5;
-
-  const load = async () => {
-    setLoading(true);
-    try {
-      const [res, albs] = await Promise.all([
-        bridge.queryPhotos({
-          mode,
-          search: search || undefined,
-          albumKey: albumKey || undefined,
-          minSizeBytes: minMb ? Math.floor(Number(minMb) * 1024 * 1024) : undefined,
-          limit: 1000,
-        }),
-        bridge.listAlbums(),
-      ]);
-      setItems(res.items);
-      setTotal(res.total);
-      setAlbums(albs);
-    } finally {
-      setLoading(false);
-    }
-  };
+  const [loadingMore, setLoadingMore] = useState(false);
+  const [cols, setCols] = useState(5);
+  const [tileSize, setTileSize] = useState(192);
+  const [confirmAction, setConfirmAction] = useState<null | "trash" | "reclaim">(null);
 
   useEffect(() => {
-    load();
-  }, [mode, albumKey, refreshSignal]);
+    const t = setTimeout(() => setDebouncedSearch(search), 300);
+    return () => clearTimeout(t);
+  }, [search]);
+
+  const parentRef = useRef<HTMLDivElement>(null);
+
+  useEffect(() => {
+    const el = parentRef.current;
+    if (!el) return;
+    const update = () => {
+      const w = Math.max(240, el.clientWidth - 40);
+      const c = computeCols(w);
+      setCols(c);
+      const gap = 10;
+      setTileSize(Math.max(120, Math.floor((w - gap * (c - 1)) / c)));
+    };
+    update();
+    const ro = new ResizeObserver(update);
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, []);
+
+  const loadPage = useCallback(
+    async (offset: number, append: boolean) => {
+      if (append) setLoadingMore(true);
+      else setLoading(true);
+      try {
+        const res = await bridge.queryPhotos({
+          mode,
+          search: debouncedSearch || undefined,
+          albumKey: albumKey || undefined,
+          minSizeBytes: minMb ? Math.floor(Number(minMb) * 1024 * 1024) : undefined,
+          offset,
+          limit: PAGE_SIZE,
+        });
+        setTotal(res.total);
+        if (append) {
+          setItems((prev) => {
+            const seen = new Set(prev.map((x) => x.mediaKey));
+            const next = [...prev];
+            for (const it of res.items) {
+              if (!seen.has(it.mediaKey)) next.push(it);
+            }
+            return next;
+          });
+        } else {
+          setItems(res.items);
+        }
+      } finally {
+        setLoading(false);
+        setLoadingMore(false);
+      }
+    },
+    [mode, debouncedSearch, albumKey, minMb]
+  );
+
+  const loadInitial = useCallback(async () => {
+    const [, albs] = await Promise.all([
+      loadPage(0, false),
+      bridge.listAlbums().catch(() => [] as AlbumRecord[]),
+    ]);
+    setAlbums(albs);
+  }, [loadPage]);
+
+  useEffect(() => {
+    loadInitial();
+  }, [mode, albumKey, debouncedSearch, refreshSignal]);
 
   const rows = useMemo(() => {
     const grouped: Array<{ type: "header"; label: string } | { type: "row"; items: PhotoRecord[] }> = [];
@@ -91,23 +225,37 @@ export function PhotosPage({ refreshSignal, onChanged }: PhotosPageProps) {
     }
     flush();
     return grouped;
-  }, [items]);
+  }, [items, cols]);
 
   const virtualizer = useVirtualizer({
     count: rows.length,
     getScrollElement: () => parentRef.current,
-    estimateSize: (idx) => (rows[idx]?.type === "header" ? 38 : 208),
-    overscan: 6,
+    estimateSize: (idx) => (rows[idx]?.type === "header" ? 36 : tileSize + 10),
+    overscan: 2,
   });
 
-  const toggleSelect = (mk: string) => {
+  useEffect(() => {
+    virtualizer.measure();
+  }, [tileSize, cols]);
+
+  // Infinite scroll trigger when reaching near bottom
+  const handleScroll = () => {
+    const el = parentRef.current;
+    if (!el || loading || loadingMore) return;
+    if (items.length >= total) return;
+    if (el.scrollHeight - el.scrollTop - el.clientHeight < 600) {
+      loadPage(items.length, true);
+    }
+  };
+
+  const toggleSelect = useCallback((mk: string) => {
     setSelected((prev) => {
       const next = new Set(prev);
       if (next.has(mk)) next.delete(mk);
       else next.add(mk);
       return next;
     });
-  };
+  }, []);
 
   const handleTrashSelected = async () => {
     const targets = items.filter((i) => selected.has(i.mediaKey));
@@ -116,7 +264,7 @@ export function PhotosPage({ refreshSignal, onChanged }: PhotosPageProps) {
     if (dks.length === 0) return;
     await bridge.trashPhotos(dks, mks);
     setSelected(new Set());
-    load();
+    loadPage(0, false);
     onChanged();
   };
 
@@ -129,26 +277,28 @@ export function PhotosPage({ refreshSignal, onChanged }: PhotosPageProps) {
 
   return (
     <div className="flex h-full flex-col">
-      <div className="flex flex-wrap items-center gap-2 border-b border-zinc-800/80 bg-zinc-950/60 px-5 py-3">
-        {MODES.map((m) => (
-          <button
-            key={m.id}
-            onClick={() => setMode(m.id)}
-            className={`rounded-lg px-3 py-1.5 text-xs font-medium transition cursor-pointer ${
-              mode === m.id
-                ? "bg-emerald-500/20 text-emerald-300 border border-emerald-500/40"
-                : "bg-zinc-900 text-zinc-400 border border-zinc-800 hover:text-zinc-200"
-            }`}
-          >
-            {m.label}
-          </button>
-        ))}
+      <div className="flex flex-wrap items-center gap-2 border-b border-zinc-800/80 bg-zinc-950/60 px-3 sm:px-5 py-2.5 sm:py-3">
+        <div className="flex flex-wrap items-center gap-1.5">
+          {MODES.map((m) => (
+            <button
+              key={m.id}
+              onClick={() => setMode(m.id)}
+              className={`rounded-lg px-2.5 py-1 text-[11px] sm:text-xs font-medium transition cursor-pointer ${
+                mode === m.id
+                  ? "bg-emerald-500/20 text-emerald-300 border border-emerald-500/40"
+                  : "bg-zinc-900 text-zinc-400 border border-zinc-800 hover:text-zinc-200"
+              }`}
+            >
+              {m.label}
+            </button>
+          ))}
+        </div>
 
-        <div className="ml-auto flex items-center gap-2">
+        <div className="ml-auto flex flex-wrap items-center gap-2">
           <select
             value={albumKey}
             onChange={(e) => setAlbumKey(e.target.value)}
-            className="rounded-lg border border-zinc-800 bg-zinc-900 px-2.5 py-1.5 text-xs text-zinc-200 outline-none"
+            className="rounded-lg border border-zinc-800 bg-zinc-900 px-2 py-1.5 text-xs text-zinc-200 outline-none max-w-[160px]"
           >
             <option value="">All Albums</option>
             {albums.map((a) => (
@@ -161,7 +311,7 @@ export function PhotosPage({ refreshSignal, onChanged }: PhotosPageProps) {
           <input
             value={minMb}
             onChange={(e) => setMinMb(e.target.value)}
-            onKeyDown={(e) => e.key === "Enter" && load()}
+            onKeyDown={(e) => e.key === "Enter" && loadPage(0, false)}
             placeholder="Min MB"
             className="w-20 rounded-lg border border-zinc-800 bg-zinc-900 px-2.5 py-1.5 text-xs text-zinc-200 placeholder-zinc-500 outline-none focus:border-emerald-500/50"
           />
@@ -171,26 +321,26 @@ export function PhotosPage({ refreshSignal, onChanged }: PhotosPageProps) {
             <input
               value={search}
               onChange={(e) => setSearch(e.target.value)}
-              onKeyDown={(e) => e.key === "Enter" && load()}
+              onKeyDown={(e) => e.key === "Enter" && loadPage(0, false)}
               placeholder="Search filename..."
-              className="w-44 rounded-lg border border-zinc-800 bg-zinc-900 py-1.5 pl-8 pr-2.5 text-xs text-zinc-200 placeholder-zinc-500 outline-none focus:border-emerald-500/50"
+              className="w-36 sm:w-44 rounded-lg border border-zinc-800 bg-zinc-900 py-1.5 pl-8 pr-2.5 text-xs text-zinc-200 placeholder-zinc-500 outline-none focus:border-emerald-500/50"
             />
           </div>
         </div>
       </div>
 
       {selected.size > 0 && (
-        <div className="flex items-center justify-between border-b border-emerald-500/30 bg-emerald-500/10 px-5 py-2 text-xs">
+        <div className="flex flex-wrap items-center justify-between gap-2 border-b border-emerald-500/30 bg-emerald-500/10 px-4 sm:px-5 py-2 text-xs">
           <span className="font-medium text-emerald-200">{selected.size} items selected</span>
           <div className="flex items-center gap-2">
             <button
-              onClick={handleReclaimSelected}
+              onClick={() => setConfirmAction("reclaim")}
               className="flex items-center gap-1.5 rounded-lg bg-emerald-500 px-2.5 py-1 font-semibold text-zinc-950 hover:bg-emerald-400 cursor-pointer"
             >
               <Sparkles className="h-3.5 w-3.5" /> Reclaim Storage
             </button>
             <button
-              onClick={handleTrashSelected}
+              onClick={() => setConfirmAction("trash")}
               className="flex items-center gap-1.5 rounded-lg border border-rose-500/40 bg-rose-500/15 px-2.5 py-1 font-medium text-rose-200 hover:bg-rose-500/25 cursor-pointer"
             >
               <Trash2 className="h-3.5 w-3.5" /> Move to Trash
@@ -205,7 +355,11 @@ export function PhotosPage({ refreshSignal, onChanged }: PhotosPageProps) {
         </div>
       )}
 
-      <div ref={parentRef} className="flex-1 overflow-auto px-5 py-3">
+      <div
+        ref={parentRef}
+        onScroll={handleScroll}
+        className="flex-1 overflow-auto px-3 sm:px-5 py-3"
+      >
         {loading && items.length === 0 ? (
           <div className="flex h-64 items-center justify-center text-sm text-zinc-500">
             Loading library cache...
@@ -223,6 +377,7 @@ export function PhotosPage({ refreshSignal, onChanged }: PhotosPageProps) {
           >
             {virtualizer.getVirtualItems().map((vItem) => {
               const row = rows[vItem.index];
+              if (!row) return null;
               return (
                 <div
                   key={vItem.key}
@@ -240,70 +395,22 @@ export function PhotosPage({ refreshSignal, onChanged }: PhotosPageProps) {
                       {row.label}
                     </div>
                   ) : (
-                    <div className="grid h-[196px] grid-cols-5 gap-2.5">
-                      {row.items.map((p) => {
-                        const isSel = selected.has(p.mediaKey);
-                        return (
-                          <div
-                            key={p.mediaKey}
-                            onClick={() => setLightbox(p)}
-                            className={`group relative overflow-hidden rounded-xl border bg-zinc-900 cursor-pointer transition ${
-                              isSel ? "border-emerald-400 ring-2 ring-emerald-500/40" : "border-zinc-800 hover:border-zinc-600"
-                            }`}
-                          >
-                            {p.thumbUrl ? (
-                              <img
-                                src={bridge.thumbProxyUrl(p.mediaKey, 360, 360, true)}
-                                alt={p.filename}
-                                loading="lazy"
-                                className="h-full w-full object-cover transition duration-300 group-hover:scale-[1.03]"
-                              />
-                            ) : (
-                              <div className="flex h-full items-center justify-center text-[11px] text-zinc-600">
-                                {p.filename || "No preview"}
-                              </div>
-                            )}
-
-                            <button
-                              onClick={(e) => {
-                                e.stopPropagation();
-                                toggleSelect(p.mediaKey);
-                              }}
-                              className={`absolute left-2 top-2 flex h-5 w-5 items-center justify-center rounded-full border transition cursor-pointer ${
-                                isSel
-                                  ? "border-emerald-400 bg-emerald-400 text-zinc-950"
-                                  : "border-white/60 bg-black/40 text-transparent opacity-0 group-hover:opacity-100"
-                              }`}
-                            >
-                              <Check className="h-3 w-3" />
-                            </button>
-
-                            <div className="absolute right-2 top-2 flex items-center gap-1">
-                              {p.takesUpSpace && (
-                                <span
-                                  title={`Consumes ${formatBytes(p.spaceTaken || p.sizeBytes)}`}
-                                  className="flex items-center gap-1 rounded-md bg-amber-500/90 px-1.5 py-0.5 text-[10px] font-semibold text-zinc-950"
-                                >
-                                  <HardDrive className="h-2.5 w-2.5" />
-                                  {formatBytes(p.spaceTaken || p.sizeBytes)}
-                                </span>
-                              )}
-                              {p.isFavorite && (
-                                <span className="rounded-md bg-black/60 p-1 text-rose-400">
-                                  <Heart className="h-3 w-3 fill-current" />
-                                </span>
-                              )}
-                            </div>
-
-                            {p.isVideo && (
-                              <div className="absolute bottom-2 right-2 flex items-center gap-1 rounded-md bg-black/70 px-1.5 py-0.5 text-[10px] font-medium text-white">
-                                <Film className="h-2.5 w-2.5" />
-                                {formatDuration(p.durationMs)}
-                              </div>
-                            )}
-                          </div>
-                        );
-                      })}
+                    <div
+                      className="grid gap-2.5"
+                      style={{
+                        gridTemplateColumns: `repeat(${cols}, minmax(0, 1fr))`,
+                        height: `${tileSize}px`,
+                      }}
+                    >
+                      {row.items.map((p) => (
+                        <PhotoTile
+                          key={p.mediaKey}
+                          photo={p}
+                          isSelected={selected.has(p.mediaKey)}
+                          onOpen={setLightbox}
+                          onToggleSelect={toggleSelect}
+                        />
+                      ))}
                     </div>
                   )}
                 </div>
@@ -313,8 +420,22 @@ export function PhotosPage({ refreshSignal, onChanged }: PhotosPageProps) {
         )}
       </div>
 
-      <div className="border-t border-zinc-800/80 px-5 py-1.5 text-[11px] text-zinc-500">
-        Showing {items.length} of {total} cached items
+      <div className="flex items-center justify-between border-t border-zinc-800/80 px-4 sm:px-5 py-1.5 text-[11px] text-zinc-500">
+        <span>
+          Loaded {items.length} of {total} cached items
+        </span>
+        {loadingMore ? (
+          <span className="flex items-center gap-1.5 text-zinc-400">
+            <Loader2 className="h-3 w-3 animate-spin" /> Loading more...
+          </span>
+        ) : items.length < total ? (
+          <button
+            onClick={() => loadPage(items.length, true)}
+            className="text-emerald-400 hover:text-emerald-300 cursor-pointer"
+          >
+            Load next {Math.min(PAGE_SIZE, total - items.length)}
+          </button>
+        ) : null}
       </div>
 
       {lightbox && (
@@ -325,7 +446,7 @@ export function PhotosPage({ refreshSignal, onChanged }: PhotosPageProps) {
             if (!p.dedupKey) return;
             await bridge.trashPhotos([p.dedupKey], [p.mediaKey]);
             setLightbox(null);
-            load();
+            loadPage(0, false);
             onChanged();
           }}
           onReclaim={async (p) => {
@@ -335,6 +456,34 @@ export function PhotosPage({ refreshSignal, onChanged }: PhotosPageProps) {
           }}
         />
       )}
+
+      <ConfirmDialog
+        open={confirmAction === "trash"}
+        title={`Move ${selected.size} item(s) to Trash?`}
+        description="Selected photos/videos will be moved to Google Photos Trash. You can still restore them from Trash within 60 days unless emptied."
+        confirmLabel="Yes, Move to Trash"
+        cancelLabel="No"
+        danger
+        onCancel={() => setConfirmAction(null)}
+        onConfirm={async () => {
+          setConfirmAction(null);
+          await handleTrashSelected();
+        }}
+      />
+
+      <ConfirmDialog
+        open={confirmAction === "reclaim"}
+        title={`Reclaim ${selected.size} item(s)?`}
+        description="ZeroQuota will download originals locally, fix dates, move cloud originals to Trash, and re-upload them as zero-quota while restoring metadata."
+        confirmLabel="Yes, Start Reclaim"
+        cancelLabel="No"
+        danger={false}
+        onCancel={() => setConfirmAction(null)}
+        onConfirm={async () => {
+          setConfirmAction(null);
+          await handleReclaimSelected();
+        }}
+      />
     </div>
   );
 }
