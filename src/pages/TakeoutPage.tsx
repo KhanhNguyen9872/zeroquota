@@ -7,9 +7,10 @@ import type { TakeoutReport, TakeoutRunRecord } from "../lib/types";
 
 interface TakeoutPageProps {
   initialPath?: string;
+  refreshSignal?: number;
 }
 
-export function TakeoutPage({ initialPath }: TakeoutPageProps) {
+export function TakeoutPage({ initialPath, refreshSignal = 0 }: TakeoutPageProps) {
   const { lang, t, tStatus } = useI18n();
   const [sourcePath, setSourcePath] = useState(initialPath || "");
   const [report, setReport] = useState<TakeoutReport | null>(null);
@@ -25,7 +26,7 @@ export function TakeoutPage({ initialPath }: TakeoutPageProps) {
 
   useEffect(() => {
     loadRuns();
-  }, []);
+  }, [refreshSignal]);
 
   const pickZip = async () => {
     const picked = await bridge.pickFiles(false, [{ name: t("takeout.filterZip"), extensions: ["zip"] }]);

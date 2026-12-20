@@ -8,6 +8,7 @@ import type { AppSettings, ToolsStatus } from "../lib/types";
 import { ConfirmDialog } from "../components/ConfirmDialog";
 
 interface SettingsPageProps {
+  isActive?: boolean;
   settings: AppSettings | null;
   onSaved: (s: AppSettings) => void;
 }
@@ -56,29 +57,46 @@ function ToggleRow({
   );
 }
 
-export function SettingsPage({ settings, onSaved }: SettingsPageProps) {
+export function SettingsPage({ isActive = true, settings, onSaved }: SettingsPageProps) {
   const { lang, setLang, theme, setTheme, t } = useI18n();
   const [form, setForm] = useState<AppSettings | null>(settings);
+  const [dirty, setDirty] = useState(false);
   const [tools, setTools] = useState<ToolsStatus | null>(null);
   const [cacheStats, setCacheStats] = useState<{ files: number; bytes: number } | null>(null);
   const [cacheMsg, setCacheMsg] = useState("");
   const [savedMsg, setSavedMsg] = useState("");
   const [confirmDeleteHost, setConfirmDeleteHost] = useState(false);
 
+  const patchForm = (next: AppSettings) => {
+    setDirty(true);
+    setForm(next);
+  };
+
   useEffect(() => {
-    setForm(settings);
+    if (!settings) return;
+    if (!dirty) {
+      setForm(settings);
+    } else {
+      setForm((prev) =>
+        prev
+          ? { ...prev, theme: settings.theme, language: settings.language }
+          : settings
+      );
+    }
   }, [settings]);
 
   useEffect(() => {
+    if (!isActive) return;
     bridge.toolsStatus().then(setTools).catch(() => {});
     bridge.getThumbCacheStats().then(setCacheStats).catch(() => {});
-  }, []);
+  }, [isActive]);
 
   if (!form) return null;
 
   const save = async (override?: AppSettings) => {
     const next = override ?? form;
     const res = await bridge.saveSettings(next);
+    setDirty(false);
     onSaved(res);
     setSavedMsg(t("common.saved"));
     setTimeout(() => setSavedMsg(""), 2000);
@@ -183,7 +201,7 @@ export function SettingsPage({ settings, onSaved }: SettingsPageProps) {
               <button
                 type="button"
                 onClick={() =>
-                  setForm({ ...form, uploadThreads: Math.max(1, form.uploadThreads - 1) })
+                  patchForm({ ...form, uploadThreads: Math.max(1, form.uploadThreads - 1) })
                 }
                 className="px-2.5 py-1.5 text-zinc-300 hover:text-zinc-100 cursor-pointer"
               >
@@ -195,7 +213,7 @@ export function SettingsPage({ settings, onSaved }: SettingsPageProps) {
               <button
                 type="button"
                 onClick={() =>
-                  setForm({ ...form, uploadThreads: Math.min(16, form.uploadThreads + 1) })
+                  patchForm({ ...form, uploadThreads: Math.min(16, form.uploadThreads + 1) })
                 }
                 className="px-2.5 py-1.5 text-zinc-300 hover:text-zinc-100 cursor-pointer"
               >
@@ -210,54 +228,54 @@ export function SettingsPage({ settings, onSaved }: SettingsPageProps) {
             label={t("settings.useQuota")}
             hint={t("settings.useQuotaHint")}
             checked={form.useQuota}
-            onChange={(v) => setForm({ ...form, useQuota: v })}
+            onChange={(v) => patchForm({ ...form, useQuota: v })}
           />
           <ToggleRow
             label={t("settings.storageSaver")}
             checked={form.storageSaver}
-            onChange={(v) => setForm({ ...form, storageSaver: v })}
+            onChange={(v) => patchForm({ ...form, storageSaver: v })}
           />
           <ToggleRow
             label={t("settings.recursiveUpload")}
             checked={form.recursiveUpload}
-            onChange={(v) => setForm({ ...form, recursiveUpload: v })}
+            onChange={(v) => patchForm({ ...form, recursiveUpload: v })}
           />
           <ToggleRow
             label={t("settings.forceUpload")}
             hint={t("settings.forceUploadHint")}
             checked={form.forceUpload}
-            onChange={(v) => setForm({ ...form, forceUpload: v })}
+            onChange={(v) => patchForm({ ...form, forceUpload: v })}
           />
           <div className="py-1">
             <ToggleRow
               label={t("settings.pairLivePhotos")}
               checked={form.pairLivePhotos}
-              onChange={(v) => setForm({ ...form, pairLivePhotos: v })}
+              onChange={(v) => patchForm({ ...form, pairLivePhotos: v })}
             />
             <ToggleRow
               label={t("settings.skipIncompleteLive")}
               indent
               disabled={!form.pairLivePhotos}
               checked={form.skipIncompleteLivePhotos}
-              onChange={(v) => setForm({ ...form, skipIncompleteLivePhotos: v })}
+              onChange={(v) => patchForm({ ...form, skipIncompleteLivePhotos: v })}
             />
             <ToggleRow
               label={t("settings.updateExistingLive")}
               indent
               disabled={!form.pairLivePhotos}
               checked={form.updateExistingToLivePhotos}
-              onChange={(v) => setForm({ ...form, updateExistingToLivePhotos: v })}
+              onChange={(v) => patchForm({ ...form, updateExistingToLivePhotos: v })}
             />
           </div>
           <ToggleRow
             label={t("settings.disableFilter")}
             checked={form.disableUnsupportedFilter}
-            onChange={(v) => setForm({ ...form, disableUnsupportedFilter: v })}
+            onChange={(v) => patchForm({ ...form, disableUnsupportedFilter: v })}
           />
           <ToggleRow
             label={t("settings.dateFromFilename")}
             checked={form.dateFromFilename}
-            onChange={(v) => setForm({ ...form, dateFromFilename: v })}
+            onChange={(v) => patchForm({ ...form, dateFromFilename: v })}
           />
           <ToggleRow
             label={t("settings.deleteFromHost")}
@@ -265,19 +283,19 @@ export function SettingsPage({ settings, onSaved }: SettingsPageProps) {
             checked={form.deleteFromHost}
             onChange={(v) => {
               if (v) setConfirmDeleteHost(true);
-              else setForm({ ...form, deleteFromHost: false });
+              else patchForm({ ...form, deleteFromHost: false });
             }}
           />
           <ToggleRow
             label={t("settings.autoSyncFolders")}
             checked={form.autoSyncEnabled}
-            onChange={(v) => setForm({ ...form, autoSyncEnabled: v })}
+            onChange={(v) => patchForm({ ...form, autoSyncEnabled: v })}
           />
           <ToggleRow
             label={t("settings.autoStart")}
             hint={t("settings.autoStartHint")}
             checked={form.autoStartEnabled}
-            onChange={(v) => setForm({ ...form, autoStartEnabled: v })}
+            onChange={(v) => patchForm({ ...form, autoStartEnabled: v })}
           />
         </div>
 
@@ -286,7 +304,7 @@ export function SettingsPage({ settings, onSaved }: SettingsPageProps) {
             <span className="text-zinc-400">{t("settings.proxyUrl")}</span>
             <input
               value={form.proxyUrl}
-              onChange={(e) => setForm({ ...form, proxyUrl: e.target.value })}
+              onChange={(e) => patchForm({ ...form, proxyUrl: e.target.value })}
               placeholder="http://127.0.0.1:7890"
               className="w-full rounded-lg border border-zinc-800 bg-zinc-900 px-3 py-2 text-zinc-100 outline-none focus:border-emerald-500/50"
             />
@@ -297,7 +315,7 @@ export function SettingsPage({ settings, onSaved }: SettingsPageProps) {
               type="number"
               value={form.defaultTimezoneOffsetHours}
               onChange={(e) =>
-                setForm({ ...form, defaultTimezoneOffsetHours: Number(e.target.value) || 0 })
+                patchForm({ ...form, defaultTimezoneOffsetHours: Number(e.target.value) || 0 })
               }
               className="w-full rounded-lg border border-zinc-800 bg-zinc-900 px-3 py-2 text-zinc-100 outline-none focus:border-emerald-500/50"
             />
@@ -315,7 +333,7 @@ export function SettingsPage({ settings, onSaved }: SettingsPageProps) {
             <input
               type="checkbox"
               checked={form.webEnabled}
-              onChange={(e) => setForm({ ...form, webEnabled: e.target.checked })}
+              onChange={(e) => patchForm({ ...form, webEnabled: e.target.checked })}
             />
             {t("common.on")}
           </label>
@@ -326,7 +344,7 @@ export function SettingsPage({ settings, onSaved }: SettingsPageProps) {
             <span className="text-zinc-400">{t("settings.host")}</span>
             <input
               value={form.webHost}
-              onChange={(e) => setForm({ ...form, webHost: e.target.value })}
+              onChange={(e) => patchForm({ ...form, webHost: e.target.value })}
               className="w-full rounded-lg border border-zinc-800 bg-zinc-900 px-3 py-2 text-zinc-100 outline-none"
             />
           </label>
@@ -335,7 +353,7 @@ export function SettingsPage({ settings, onSaved }: SettingsPageProps) {
             <input
               type="number"
               value={form.webPort}
-              onChange={(e) => setForm({ ...form, webPort: Number(e.target.value) || 47821 })}
+              onChange={(e) => patchForm({ ...form, webPort: Number(e.target.value) || 47821 })}
               className="w-full rounded-lg border border-zinc-800 bg-zinc-900 px-3 py-2 text-zinc-100 outline-none"
             />
           </label>
@@ -344,7 +362,7 @@ export function SettingsPage({ settings, onSaved }: SettingsPageProps) {
             <div className="flex gap-1.5">
               <input
                 value={form.webToken}
-                onChange={(e) => setForm({ ...form, webToken: e.target.value })}
+                onChange={(e) => patchForm({ ...form, webToken: e.target.value })}
                 placeholder={t("settings.tokenPlaceholder")}
                 className="min-w-0 flex-1 rounded-lg border border-zinc-800 bg-zinc-900 px-3 py-2 text-zinc-100 outline-none focus:border-emerald-500/50"
               />
@@ -354,7 +372,7 @@ export function SettingsPage({ settings, onSaved }: SettingsPageProps) {
                   const bytes = new Uint8Array(16);
                   crypto.getRandomValues(bytes);
                   const tok = Array.from(bytes, (b) => b.toString(16).padStart(2, "0")).join("");
-                  setForm({ ...form, webToken: tok });
+                  patchForm({ ...form, webToken: tok });
                 }}
                 className="shrink-0 rounded-lg border border-zinc-700 bg-zinc-900 px-2.5 py-2 text-[11px] font-medium text-zinc-200 hover:bg-zinc-800 cursor-pointer"
               >
@@ -456,7 +474,7 @@ export function SettingsPage({ settings, onSaved }: SettingsPageProps) {
         onCancel={() => setConfirmDeleteHost(false)}
         onConfirm={() => {
           setConfirmDeleteHost(false);
-          setForm({ ...form, deleteFromHost: true });
+          patchForm({ ...form, deleteFromHost: true });
         }}
       />
     </div>

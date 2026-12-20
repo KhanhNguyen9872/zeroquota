@@ -1,5 +1,5 @@
-import { useCallback, useEffect, useRef, useState } from "react";
-import { AlertTriangle, UploadCloud, WifiOff, X } from "lucide-react";
+import { lazy, Suspense, useCallback, useEffect, useRef, useState, type ReactNode } from "react";
+import { AlertTriangle, Loader2, UploadCloud, WifiOff, X } from "lucide-react";
 import { bridge, isTauri } from "./lib/bridge";
 import { captureAppError } from "./lib/errorReporter";
 import { formatBytes } from "./lib/format";
@@ -17,12 +17,33 @@ import { TopBar } from "./components/TopBar";
 import { QuotaModal } from "./components/QuotaModal";
 import { ErrorBanner } from "./components/ErrorBanner";
 import { PhotosPage } from "./pages/PhotosPage";
-import { AlbumsPage } from "./pages/AlbumsPage";
-import { ReclaimerPage } from "./pages/ReclaimerPage";
-import { SyncPage } from "./pages/SyncPage";
-import { TakeoutPage } from "./pages/TakeoutPage";
-import { AccountsPage } from "./pages/AccountsPage";
-import { SettingsPage } from "./pages/SettingsPage";
+
+const AlbumsPage = lazy(() =>
+  import("./pages/AlbumsPage").then((m) => ({ default: m.AlbumsPage }))
+);
+const ReclaimerPage = lazy(() =>
+  import("./pages/ReclaimerPage").then((m) => ({ default: m.ReclaimerPage }))
+);
+const SyncPage = lazy(() =>
+  import("./pages/SyncPage").then((m) => ({ default: m.SyncPage }))
+);
+const TakeoutPage = lazy(() =>
+  import("./pages/TakeoutPage").then((m) => ({ default: m.TakeoutPage }))
+);
+const AccountsPage = lazy(() =>
+  import("./pages/AccountsPage").then((m) => ({ default: m.AccountsPage }))
+);
+const SettingsPage = lazy(() =>
+  import("./pages/SettingsPage").then((m) => ({ default: m.SettingsPage }))
+);
+
+function KeepAlivePane({ active, children }: { active: boolean; children: ReactNode }) {
+  return (
+    <div className={active ? "h-full" : "hidden"} aria-hidden={!active}>
+      {children}
+    </div>
+  );
+}
 
 export function App() {
   const { setTheme, setLang, t } = useI18n();
@@ -30,7 +51,7 @@ export function App() {
   const tRef = useRef(t);
   tRef.current = t;
   const [page, setPage] = useState<PageId>("photos");
-  const [albumsMounted, setAlbumsMounted] = useState(false);
+  const [mountedPages, setMountedPages] = useState<Set<PageId>>(() => new Set(["photos"]));
   const [activeAlbumFilter, setActiveAlbumFilter] = useState("");
   const [accounts, setAccounts] = useState<AccountRecord[]>([]);
   const [quota, setQuota] = useState<StorageQuota>({
@@ -205,7 +226,12 @@ export function App() {
   const activeAccount = accounts.find((a) => a.isActive) || null;
 
   useEffect(() => {
-    if (page === "albums") setAlbumsMounted(true);
+    setMountedPages((prev) => {
+      if (prev.has(page)) return prev;
+      const next = new Set(prev);
+      next.add(page);
+      return next;
+    });
   }, [page]);
 
   const handleSyncLibrary = useCallback(async () => {
@@ -394,7 +420,7 @@ export function App() {
         )}
 
         <main className="min-h-0 flex-1 overflow-hidden">
-          <div className={page === "photos" ? "h-full" : "hidden"}>
+          <KeepAlivePane active={page === "photos"}>
             <PhotosPage
               isActive={page === "photos"}
               activeAccountEmail={activeAccount?.email || ""}
@@ -403,60 +429,81 @@ export function App() {
               onChanged={refreshAll}
               onToast={showToast}
             />
-          </div>
-          {albumsMounted && (
-            <div className={page === "albums" ? "h-full" : "hidden"}>
-              <AlbumsPage
-                activeAccountEmail={activeAccount?.email || ""}
-                refreshSignal={refreshSignal}
-                onOpenAlbum={(albumKey) => {
-                  setActiveAlbumFilter(albumKey);
-                  setPage("photos");
-                }}
-                onToast={showToast}
-              />
-            </div>
-          )}
-          {page === "reclaimer" && (
-            <ReclaimerPage
-              spaceConsumingCount={spaceCount}
-              spaceConsumingBytes={spaceBytes}
-              refreshSignal={refreshSignal}
-              onChanged={refreshAll}
-            />
-          )}
-          {page === "sync" && (
-            <SyncPage
-              refreshSignal={refreshSignal}
-              activeAccountEmail={activeAccount?.email}
-            />
-          )}
-          {page === "takeout" && <TakeoutPage initialPath={takeoutPrefill} />}
-          {page === "accounts" && (
-            <AccountsPage
-              accounts={accounts}
-              onChanged={() => {
-                setRefreshSignal((n) => n + 1);
-                refreshAll();
-              }}
-              onSyncAccount={async (email) => {
-                if (!activeAccount || activeAccount.email !== email) {
-                  await bridge.setActiveAccount(email);
-                  await refreshAll();
-                }
-                void handleSyncLibrary();
-              }}
-            />
-          )}
-          {page === "settings" && (
-            <SettingsPage
-              settings={settings}
-              onSaved={(s) => {
-                setSettings(s);
-                bridge.toolsStatus().then(setTools).catch(() => {});
-              }}
-            />
-          )}
+          </KeepAlivePane>
+          <Suspense
+            fallback={
+              <div className="flex h-full items-center justify-center">
+                <Loader2 className="h-5 w-5 animate-spin text-emerald-400" />
+              </div>
+            }
+          >
+            {mountedPages.has("albums") && (
+              <KeepAlivePane active={page === "albums"}>
+                <AlbumsPage
+                  activeAccountEmail={activeAccount?.email || ""}
+                  refreshSignal={refreshSignal}
+                  onOpenAlbum={(albumKey) => {
+                    setActiveAlbumFilter(albumKey);
+                    setPage("photos");
+                  }}
+                  onToast={showToast}
+                />
+              </KeepAlivePane>
+            )}
+            {mountedPages.has("reclaimer") && (
+              <KeepAlivePane active={page === "reclaimer"}>
+                <ReclaimerPage
+                  spaceConsumingCount={spaceCount}
+                  spaceConsumingBytes={spaceBytes}
+                  refreshSignal={refreshSignal}
+                  onChanged={refreshAll}
+                />
+              </KeepAlivePane>
+            )}
+            {mountedPages.has("sync") && (
+              <KeepAlivePane active={page === "sync"}>
+                <SyncPage
+                  refreshSignal={refreshSignal}
+                  activeAccountEmail={activeAccount?.email}
+                />
+              </KeepAlivePane>
+            )}
+            {mountedPages.has("takeout") && (
+              <KeepAlivePane active={page === "takeout"}>
+                <TakeoutPage initialPath={takeoutPrefill} refreshSignal={refreshSignal} />
+              </KeepAlivePane>
+            )}
+            {mountedPages.has("accounts") && (
+              <KeepAlivePane active={page === "accounts"}>
+                <AccountsPage
+                  accounts={accounts}
+                  onChanged={() => {
+                    setRefreshSignal((n) => n + 1);
+                    refreshAll();
+                  }}
+                  onSyncAccount={async (email) => {
+                    if (!activeAccount || activeAccount.email !== email) {
+                      await bridge.setActiveAccount(email);
+                      await refreshAll();
+                    }
+                    void handleSyncLibrary();
+                  }}
+                />
+              </KeepAlivePane>
+            )}
+            {mountedPages.has("settings") && (
+              <KeepAlivePane active={page === "settings"}>
+                <SettingsPage
+                  isActive={page === "settings"}
+                  settings={settings}
+                  onSaved={(s) => {
+                    setSettings(s);
+                    bridge.toolsStatus().then(setTools).catch(() => {});
+                  }}
+                />
+              </KeepAlivePane>
+            )}
+          </Suspense>
         </main>
       </div>
 

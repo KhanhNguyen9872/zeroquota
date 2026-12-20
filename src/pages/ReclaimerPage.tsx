@@ -72,7 +72,12 @@ export function ReclaimerPage({
   const loadJobs = async () => {
     const list = await bridge.listReclaimJobs();
     setJobs(list);
-    if (!activeJobId && list.length > 0) setActiveJobId(list[0].id);
+    if (list.length === 0) {
+      setActiveJobId(null);
+      setItems([]);
+    } else if (!activeJobId || !list.some((j) => j.id === activeJobId)) {
+      setActiveJobId(list[0].id);
+    }
   };
 
   useEffect(() => {

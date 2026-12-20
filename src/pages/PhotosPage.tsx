@@ -330,6 +330,7 @@ export function PhotosPage({
   }, [items.length, lightboxIndex]);
 
   useEffect(() => {
+    if (!isActive) return;
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === "Escape" && lightboxIndex === null && !albumModalKeys && !confirmAction && selected.size > 0) {
         setSelected(new Set());
@@ -337,7 +338,7 @@ export function PhotosPage({
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [lightboxIndex, albumModalKeys, confirmAction, selected.size]);
+  }, [isActive, lightboxIndex, albumModalKeys, confirmAction, selected.size]);
 
   useEffect(() => {
     const t = setTimeout(() => setDebouncedSearch(search), 300);
