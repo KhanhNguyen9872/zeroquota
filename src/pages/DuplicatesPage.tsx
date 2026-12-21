@@ -14,7 +14,9 @@ import {
 import { bridge } from "../lib/bridge";
 import { formatBytes, formatDate } from "../lib/format";
 import { useI18n } from "../lib/i18n";
+import { useCloudDrag } from "../lib/useCloudDrag";
 import type { DuplicateGroup, DuplicateScanResult, PhotoRecord } from "../lib/types";
+import { CloudActionDock } from "../components/CloudActionDock";
 import { ConfirmDialog } from "../components/ConfirmDialog";
 import { Lightbox, type LightboxOriginRect } from "../components/Lightbox";
 import { MediaThumb } from "../components/MediaThumb";
@@ -23,6 +25,7 @@ interface DuplicatesPageProps {
   isActive?: boolean;
   activeAccountEmail?: string;
   refreshSignal: number;
+  onDuplicatesSummary?: (count: number, wastedBytes: number) => void;
   onChanged: () => void;
   onToast?: (msg: string) => void;
 }
@@ -31,6 +34,7 @@ export function DuplicatesPage({
   isActive = true,
   activeAccountEmail = "",
   refreshSignal,
+  onDuplicatesSummary,
   onChanged,
   onToast,
 }: DuplicatesPageProps) {
@@ -56,6 +60,7 @@ export function DuplicatesPage({
       const res = await bridge.findDuplicatePhotos();
       setResult(res);
       setSelected(new Set());
+      onDuplicatesSummary?.(res.totalDuplicateItems, res.totalWastedBytes);
     } catch (e) {
       setError(String(e));
     } finally {
@@ -151,6 +156,25 @@ export function DuplicatesPage({
     }
   };
 
+  const { activeDrag, getCardDragProps, shouldSuppressClick } = useCloudDrag({
+    enabled: groups.length > 0 && !busy,
+    selectedKeys: selected,
+    onSelectKey: (mk) => setSelected(new Set([mk])),
+    onAddSelectedKey: (mk) =>
+      setSelected((prev) => {
+        if (prev.has(mk)) return prev;
+        const next = new Set(prev);
+        next.add(mk);
+        return next;
+      }),
+    onDropAction: (actionId, keys) => {
+      if (actionId === "trash" && keys.length > 0) {
+        setSelected(new Set(keys));
+        setConfirmTrash(true);
+      }
+    },
+  });
+
   const reasonLabel = (reason: DuplicateGroup["reason"]) => {
     if (reason === "exact_hash") return t("duplicates.reason.exact_hash");
     if (reason === "same_file_size") return t("duplicates.reason.same_file_size");
@@ -231,7 +255,7 @@ export function DuplicatesPage({
 
       <div
         ref={scrollRef}
-        className="flex-1 min-h-0 overflow-y-auto overscroll-y-contain px-4 pb-[calc(5rem+env(safe-area-inset-bottom))] sm:px-6 sm:pb-8"
+        className="flex-1 min-h-0 overflow-y-auto overscroll-y-contain px-4 pb-[calc(1.25rem+env(safe-area-inset-bottom))] sm:px-6 sm:pb-8"
       >
         {scanning && !result ? (
           <div className="flex h-48 flex-col items-center justify-center gap-2 text-zinc-400">
@@ -293,8 +317,18 @@ export function DuplicatesPage({
                         return (
                           <div
                             key={it.mediaKey}
-                            onClick={() => toggleSelect(it.mediaKey)}
-                            className={`flex items-center gap-3 rounded-xl border p-2.5 cursor-pointer transition ${
+                            {...getCardDragProps({
+                              key: it.mediaKey,
+                              label: it.filename || it.mediaKey,
+                              thumbKey: it.mediaKey,
+                              isVideo: it.isVideo,
+                              takesUpSpace: Boolean(it.takesUpSpace),
+                            })}
+                            onClick={() => {
+                              if (shouldSuppressClick()) return;
+                              toggleSelect(it.mediaKey);
+                            }}
+                            className={`flex items-center gap-3 rounded-xl border p-2.5 cursor-pointer transition zq-card-lift ${
                               checked
                                 ? "border-rose-500/60 bg-rose-500/10"
                                 : isKeep
@@ -406,6 +440,18 @@ export function DuplicatesPage({
         danger
         onCancel={() => setConfirmTrash(false)}
         onConfirm={() => void handleTrashSelected()}
+      />
+
+      <CloudActionDock
+        drag={activeDrag}
+        actions={[
+          {
+            id: "trash",
+            label: t("drag.trash"),
+            icon: <Trash2 className="h-4 w-4" />,
+            tone: "rose",
+          },
+        ]}
       />
     </div>
   );

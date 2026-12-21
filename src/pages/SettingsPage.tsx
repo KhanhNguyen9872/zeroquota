@@ -212,7 +212,7 @@ export function SettingsPage({
   };
 
   return (
-    <div className="h-full overflow-y-auto overscroll-y-contain p-4 pb-[calc(4.5rem+env(safe-area-inset-bottom))] sm:p-6 sm:pb-8 space-y-6">
+    <div className="h-full overflow-y-auto overscroll-y-contain p-4 pb-[calc(1.25rem+env(safe-area-inset-bottom))] sm:p-6 sm:pb-8 space-y-6">
       {/* Appearance & Language */}
       <div className="rounded-2xl border border-zinc-800 bg-zinc-950 p-5 space-y-4">
         <div className="flex items-center gap-2 pb-2 border-b border-zinc-800/80">
@@ -593,16 +593,6 @@ export function SettingsPage({
             </div>
           );
         })()}
-
-        <div className="flex items-center gap-3 pt-2">
-          <button
-            onClick={() => void save()}
-            className="flex items-center gap-2 rounded-xl bg-emerald-500 px-4 py-2 text-xs font-semibold text-zinc-950 hover:bg-emerald-400 cursor-pointer"
-          >
-            <Save className="h-3.5 w-3.5" /> {t("common.save")}
-          </button>
-          {savedMsg && <span className="text-xs text-emerald-400">{savedMsg}</span>}
-        </div>
       </div>
 
       {/* Storage & Unified Cache */}
@@ -773,13 +763,6 @@ export function SettingsPage({
                 );
               })}
             </div>
-            <button
-              type="button"
-              onClick={() => void save()}
-              className="flex items-center gap-1.5 rounded-lg bg-emerald-500 px-3 py-2 text-xs font-semibold text-zinc-950 hover:bg-emerald-400 cursor-pointer ml-auto"
-            >
-              <Save className="h-3.5 w-3.5" /> {t("common.save")}
-            </button>
           </div>
           <p className="text-[11px] text-zinc-500">{t("settings.cacheMaxSizeHint")}</p>
         </div>
@@ -971,6 +954,23 @@ export function SettingsPage({
               </button>
             )}
           </div>
+        </div>
+      )}
+
+      {(dirty || savedMsg) && (
+        <div className="sticky bottom-3 z-20 flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-zinc-700/80 bg-zinc-950/92 px-4 py-3 shadow-2xl backdrop-blur-xl zq-animate-toast">
+          <span className={`text-xs font-medium ${dirty ? "text-amber-300" : "text-emerald-400"}`}>
+            {dirty ? t("settings.unsavedChanges") : savedMsg}
+          </span>
+          {dirty && (
+            <button
+              type="button"
+              onClick={() => void save()}
+              className="flex items-center gap-2 rounded-xl bg-emerald-500 px-4 py-2 text-xs font-semibold text-zinc-950 hover:bg-emerald-400 cursor-pointer zq-press"
+            >
+              <Save className="h-3.5 w-3.5" /> {t("common.save")}
+            </button>
+          )}
         </div>
       )}
 

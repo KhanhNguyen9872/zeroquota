@@ -23,6 +23,7 @@ import {
   Loader2,
   MapPin,
   Maximize2,
+  MoreVertical,
   Pencil,
   Play,
   RotateCcw,
@@ -469,14 +470,170 @@ export function Lightbox({
     }
   };
 
+  const openActionsMenu = (x: number, y: number) => {
+    const itemsList = [];
+    if (!isVideo) {
+      itemsList.push(
+        {
+          id: "zoom-in",
+          label: t("lightbox.zoomIn"),
+          shortcut: "+",
+          icon: <ZoomIn className="h-3.5 w-3.5" />,
+          disabled: zoom >= 5,
+          onSelect: () => changeZoom(zoom + 0.5),
+        },
+        {
+          id: "zoom-out",
+          label: t("lightbox.zoomOut"),
+          shortcut: "-",
+          icon: <ZoomOut className="h-3.5 w-3.5" />,
+          disabled: zoom <= 1,
+          onSelect: () => changeZoom(zoom - 0.5),
+        },
+        {
+          id: "zoom-fit",
+          label: t("lightbox.resetZoom"),
+          shortcut: "0",
+          icon: <Maximize2 className="h-3.5 w-3.5" />,
+          disabled: zoom <= 1,
+          onSelect: resetZoom,
+        },
+        { id: "sep-zoom", separator: true }
+      );
+    }
+    if (mode === "library") {
+      itemsList.push(
+        {
+          id: "fav",
+          label: isFav ? t("photos.unfavorite") : t("photos.favorite"),
+          shortcut: "F",
+          icon: <Heart className={`h-3.5 w-3.5 ${isFav ? "fill-rose-400 text-rose-400" : ""}`} />,
+          onSelect: () => void toggleFavorite(),
+        },
+        {
+          id: "arch",
+          label: isArch ? t("photos.unarchive") : t("photos.archive"),
+          icon: <Archive className="h-3.5 w-3.5" />,
+          onSelect: () => void toggleArchive(),
+        },
+        {
+          id: "album",
+          label: t("photos.addToAlbum"),
+          icon: <FolderPlus className="h-3.5 w-3.5" />,
+          onSelect: () => setAlbumModalOpen(true),
+        }
+      );
+    }
+    if (!isVideo) {
+      if (mode === "library") {
+        itemsList.push({
+          id: "edit-photo",
+          label: t("editor.open"),
+          shortcut: "E",
+          icon: <SlidersHorizontal className="h-3.5 w-3.5 text-emerald-400" />,
+          onSelect: () => setEditorOpen(true),
+        });
+      }
+      itemsList.push({
+        id: "copy-image",
+        label: t("photos.copyImage"),
+        shortcut: "Ctrl+C",
+        icon: <ImageIcon className="h-3.5 w-3.5" />,
+        onSelect: () => void handleCopyImage(),
+      });
+    }
+    itemsList.push(
+      {
+        id: "dl",
+        label: t("photos.downloadOriginal"),
+        icon: <Download className="h-3.5 w-3.5" />,
+        onSelect: () => void handleDownload(),
+      },
+      {
+        id: "info",
+        label: showInfo ? t("lightbox.hideInfo") : t("lightbox.showInfo"),
+        shortcut: "I",
+        icon: <Info className="h-3.5 w-3.5" />,
+        onSelect: () => setShowInfo((s) => !s),
+      },
+      {
+        id: "copy-name",
+        label: t("photos.copyFilename"),
+        icon: <Copy className="h-3.5 w-3.5" />,
+        onSelect: () => {
+          void copyTextToClipboard(filename);
+          onToast?.(t("photos.copiedFilename"));
+        },
+      },
+      { id: "sep-trash", separator: true }
+    );
+    if (mode === "library" && takesUpSpace && onReclaim) {
+      itemsList.push({
+        id: "reclaim",
+        label: t("photos.reclaimStorage"),
+        icon: <Sparkles className="h-3.5 w-3.5 text-emerald-400" />,
+        onSelect: () => setConfirmKind("reclaim"),
+      });
+    }
+    if (mode === "trash") {
+      if (onRestore) {
+        itemsList.push({
+          id: "restore",
+          label: t("trash.restoreSelected"),
+          icon: <RotateCcw className="h-3.5 w-3.5" />,
+          onSelect: () => setConfirmKind("restore"),
+        });
+      }
+      if (onDeletePermanent) {
+        itemsList.push({
+          id: "delete-perm",
+          label: t("trash.deleteSelected"),
+          icon: <Trash2 className="h-3.5 w-3.5" />,
+          danger: true,
+          onSelect: () => setConfirmKind("delete"),
+        });
+      }
+    } else if (mode === "locked") {
+      if (onUnlock) {
+        itemsList.push({
+          id: "unlock",
+          label: t("locked.unlockSelected"),
+          icon: <Unlock className="h-3.5 w-3.5" />,
+          onSelect: () => setConfirmKind("unlock"),
+        });
+      }
+      if (onTrash) {
+        itemsList.push({
+          id: "trash",
+          label: t("photos.moveToTrash"),
+          icon: <Trash2 className="h-3.5 w-3.5" />,
+          danger: true,
+          onSelect: () => setConfirmKind("trash"),
+        });
+      }
+    } else if (onTrash) {
+      itemsList.push({
+        id: "trash",
+        label: t("photos.moveToTrash"),
+        icon: <Trash2 className="h-3.5 w-3.5" />,
+        danger: true,
+        onSelect: () => setConfirmKind("trash"),
+      });
+    }
+    setMenu({ x, y, header: filename, items: itemsList });
+  };
+
   return createPortal(
+    <>
     <div
       style={{
         opacity: stageReady && !closing ? 1 : 0,
         transition: closing ? "opacity 170ms ease-in" : "opacity 190ms ease-out",
       }}
       className="fixed inset-0 z-50 flex h-dvh w-screen flex-col lg:flex-row overflow-hidden bg-zinc-950/95 backdrop-blur-sm"
-      onClick={requestClose}
+      onClick={(e) => {
+        if (e.target === e.currentTarget && !editorOpen) requestClose();
+      }}
     >
       {/* Media Stage: 3-row flex layout (Header bar + Media canvas + Bottom control bar) */}
       <div
@@ -503,12 +660,12 @@ export function Lightbox({
             </span>
           </div>
 
-          <div className="flex items-center gap-1 sm:gap-1.5 shrink-0 overflow-x-auto">
+          <div className="flex items-center gap-1 sm:gap-1.5 shrink-0">
             {mode === "library" && takesUpSpace && onReclaim && (
               <button
                 type="button"
                 onClick={() => setConfirmKind("reclaim")}
-                className="inline-flex shrink-0 items-center gap-1 rounded-lg bg-emerald-500 px-2 py-1.5 sm:px-2.5 sm:py-2 text-[11px] sm:text-xs font-semibold text-zinc-950 hover:bg-emerald-400 cursor-pointer"
+                className="hidden sm:inline-flex shrink-0 items-center gap-1 rounded-lg bg-emerald-500 px-2 py-1.5 sm:px-2.5 sm:py-2 text-[11px] sm:text-xs font-semibold text-zinc-950 hover:bg-emerald-400 cursor-pointer zq-press"
                 title={t("photos.reclaimStorage")}
               >
                 <Sparkles className="h-3.5 w-3.5 sm:h-4 sm:w-4" />
@@ -518,7 +675,7 @@ export function Lightbox({
             {mode === "library" && !isVideo && (
               <button
                 onClick={() => setEditorOpen(true)}
-                className="inline-flex shrink-0 items-center gap-1 rounded-lg border border-zinc-700 bg-zinc-900/80 px-2 py-2 sm:px-2.5 text-xs font-medium text-zinc-100 hover:bg-zinc-800 cursor-pointer"
+                className="inline-flex shrink-0 items-center gap-1 rounded-lg border border-zinc-700 bg-zinc-900/80 px-2 py-2 sm:px-2.5 text-xs font-medium text-zinc-100 hover:bg-zinc-800 cursor-pointer zq-press"
                 title={`${t("editor.open")} (E)`}
               >
                 <SlidersHorizontal className="h-4 w-4 text-emerald-400" />
@@ -529,7 +686,7 @@ export function Lightbox({
               <>
                 <button
                   onClick={toggleFavorite}
-                  className={`rounded-lg border p-2 transition cursor-pointer shrink-0 ${
+                  className={`hidden sm:flex rounded-lg border p-2 transition cursor-pointer shrink-0 zq-press ${
                     isFav
                       ? "border-rose-500/40 bg-rose-500/20 text-rose-400"
                       : "border-zinc-700 bg-zinc-900/80 text-zinc-200 hover:bg-zinc-800"
@@ -540,7 +697,7 @@ export function Lightbox({
                 </button>
                 <button
                   onClick={toggleArchive}
-                  className={`rounded-lg border p-2 transition cursor-pointer shrink-0 ${
+                  className={`hidden sm:flex rounded-lg border p-2 transition cursor-pointer shrink-0 zq-press ${
                     isArch
                       ? "border-amber-500/40 bg-amber-500/20 text-amber-300"
                       : "border-zinc-700 bg-zinc-900/80 text-zinc-200 hover:bg-zinc-800"
@@ -551,7 +708,7 @@ export function Lightbox({
                 </button>
                 <button
                   onClick={() => setAlbumModalOpen(true)}
-                  className="rounded-lg border border-zinc-700 bg-zinc-900/80 p-2 text-zinc-200 hover:bg-zinc-800 cursor-pointer shrink-0"
+                  className="hidden sm:flex rounded-lg border border-zinc-700 bg-zinc-900/80 p-2 text-zinc-200 hover:bg-zinc-800 cursor-pointer shrink-0 zq-press"
                   title={t("photos.addToAlbum")}
                 >
                   <FolderPlus className="h-4 w-4" />
@@ -561,7 +718,7 @@ export function Lightbox({
             {mode === "trash" && onRestore && (
               <button
                 onClick={() => setConfirmKind("restore")}
-                className="rounded-lg border border-emerald-500/40 bg-emerald-500/15 p-2 text-emerald-300 hover:bg-emerald-500/25 cursor-pointer shrink-0"
+                className="rounded-lg border border-emerald-500/40 bg-emerald-500/15 p-2 text-emerald-300 hover:bg-emerald-500/25 cursor-pointer shrink-0 zq-press"
                 title={t("trash.restoreSelected")}
               >
                 <RotateCcw className="h-4 w-4" />
@@ -570,7 +727,7 @@ export function Lightbox({
             {mode === "trash" && onDeletePermanent && (
               <button
                 onClick={() => setConfirmKind("delete")}
-                className="rounded-lg border border-rose-500/40 bg-rose-500/15 p-2 text-rose-300 hover:bg-rose-500/25 cursor-pointer shrink-0"
+                className="hidden sm:flex rounded-lg border border-rose-500/40 bg-rose-500/15 p-2 text-rose-300 hover:bg-rose-500/25 cursor-pointer shrink-0 zq-press"
                 title={t("trash.deleteSelected")}
               >
                 <Trash2 className="h-4 w-4" />
@@ -579,7 +736,7 @@ export function Lightbox({
             {mode === "locked" && onUnlock && (
               <button
                 onClick={() => setConfirmKind("unlock")}
-                className="rounded-lg border border-emerald-500/40 bg-emerald-500/15 p-2 text-emerald-300 hover:bg-emerald-500/25 cursor-pointer shrink-0"
+                className="rounded-lg border border-emerald-500/40 bg-emerald-500/15 p-2 text-emerald-300 hover:bg-emerald-500/25 cursor-pointer shrink-0 zq-press"
                 title={t("locked.unlockSelected")}
               >
                 <Unlock className="h-4 w-4" />
@@ -588,7 +745,7 @@ export function Lightbox({
             {!isVideo && (
               <button
                 onClick={() => void handleCopyImage()}
-                className="rounded-lg border border-zinc-700 bg-zinc-900/80 p-2 text-zinc-200 hover:bg-zinc-800 cursor-pointer shrink-0"
+                className="hidden sm:flex rounded-lg border border-zinc-700 bg-zinc-900/80 p-2 text-zinc-200 hover:bg-zinc-800 cursor-pointer shrink-0 zq-press"
                 title={`${t("photos.copyImage")} (Ctrl+C)`}
               >
                 <ImageIcon className="h-4 w-4" />
@@ -597,7 +754,7 @@ export function Lightbox({
             <button
               onClick={handleDownload}
               disabled={downloading}
-              className="rounded-lg border border-zinc-700 bg-zinc-900/80 p-2 text-zinc-200 hover:bg-zinc-800 disabled:opacity-50 cursor-pointer shrink-0"
+              className="hidden sm:flex rounded-lg border border-zinc-700 bg-zinc-900/80 p-2 text-zinc-200 hover:bg-zinc-800 disabled:opacity-50 cursor-pointer shrink-0 zq-press"
               title={t("photos.downloadOriginal")}
             >
               {downloading ? (
@@ -608,7 +765,7 @@ export function Lightbox({
             </button>
             <button
               onClick={() => setShowInfo((s) => !s)}
-              className={`rounded-lg border p-2 text-xs transition cursor-pointer shrink-0 ${
+              className={`rounded-lg border p-2 text-xs transition cursor-pointer shrink-0 zq-press ${
                 showInfo
                   ? "bg-emerald-500/20 text-emerald-300 border-emerald-500/40"
                   : "bg-zinc-900/80 text-zinc-300 border-zinc-700 hover:bg-zinc-800"
@@ -618,8 +775,20 @@ export function Lightbox({
               <Info className="h-4 w-4" />
             </button>
             <button
+              type="button"
+              onClick={(e) => {
+                e.stopPropagation();
+                openActionsMenu(e.clientX, e.clientY);
+              }}
+              className="sm:hidden rounded-lg border border-zinc-700 bg-zinc-900/80 p-2 text-zinc-200 hover:bg-zinc-800 cursor-pointer shrink-0 zq-press"
+              title={t("lightbox.moreActions")}
+              aria-label={t("lightbox.moreActions")}
+            >
+              <MoreVertical className="h-4 w-4" />
+            </button>
+            <button
               onClick={requestClose}
-              className="rounded-lg border border-zinc-700 bg-zinc-900/80 p-2 text-zinc-200 hover:bg-zinc-800 cursor-pointer shrink-0"
+              className="rounded-lg border border-zinc-700 bg-zinc-900/80 p-2 text-zinc-200 hover:bg-zinc-800 cursor-pointer shrink-0 zq-press"
               title={t("lightbox.close")}
             >
               <X className="h-4 w-4" />
@@ -637,156 +806,7 @@ export function Lightbox({
           onContextMenu={(e) => {
             e.preventDefault();
             e.stopPropagation();
-            const itemsList = [];
-            if (!isVideo) {
-              itemsList.push(
-                {
-                  id: "zoom-in",
-                  label: t("lightbox.zoomIn"),
-                  shortcut: "+",
-                  icon: <ZoomIn className="h-3.5 w-3.5" />,
-                  disabled: zoom >= 5,
-                  onSelect: () => changeZoom(zoom + 0.5),
-                },
-                {
-                  id: "zoom-out",
-                  label: t("lightbox.zoomOut"),
-                  shortcut: "-",
-                  icon: <ZoomOut className="h-3.5 w-3.5" />,
-                  disabled: zoom <= 1,
-                  onSelect: () => changeZoom(zoom - 0.5),
-                },
-                {
-                  id: "zoom-fit",
-                  label: t("lightbox.resetZoom"),
-                  shortcut: "0",
-                  icon: <Maximize2 className="h-3.5 w-3.5" />,
-                  disabled: zoom <= 1,
-                  onSelect: resetZoom,
-                },
-                { id: "sep-zoom", separator: true }
-              );
-            }
-            if (mode === "library") {
-              itemsList.push(
-                {
-                  id: "fav",
-                  label: isFav ? t("photos.unfavorite") : t("photos.favorite"),
-                  shortcut: "F",
-                  icon: <Heart className={`h-3.5 w-3.5 ${isFav ? "fill-rose-400 text-rose-400" : ""}`} />,
-                  onSelect: () => void toggleFavorite(),
-                },
-                {
-                  id: "arch",
-                  label: isArch ? t("photos.unarchive") : t("photos.archive"),
-                  icon: <Archive className="h-3.5 w-3.5" />,
-                  onSelect: () => void toggleArchive(),
-                },
-                {
-                  id: "album",
-                  label: t("photos.addToAlbum"),
-                  icon: <FolderPlus className="h-3.5 w-3.5" />,
-                  onSelect: () => setAlbumModalOpen(true),
-                }
-              );
-            }
-            if (!isVideo) {
-              if (mode === "library") {
-                itemsList.push({
-                  id: "edit-photo",
-                  label: t("editor.open"),
-                  shortcut: "E",
-                  icon: <SlidersHorizontal className="h-3.5 w-3.5 text-emerald-400" />,
-                  onSelect: () => setEditorOpen(true),
-                });
-              }
-              itemsList.push({
-                id: "copy-image",
-                label: t("photos.copyImage"),
-                shortcut: "Ctrl+C",
-                icon: <ImageIcon className="h-3.5 w-3.5" />,
-                onSelect: () => void handleCopyImage(),
-              });
-            }
-            itemsList.push(
-              {
-                id: "dl",
-                label: t("photos.downloadOriginal"),
-                icon: <Download className="h-3.5 w-3.5" />,
-                onSelect: () => void handleDownload(),
-              },
-              {
-                id: "info",
-                label: showInfo ? t("lightbox.hideInfo") : t("lightbox.showInfo"),
-                shortcut: "I",
-                icon: <Info className="h-3.5 w-3.5" />,
-                onSelect: () => setShowInfo((s) => !s),
-              },
-              {
-                id: "copy-name",
-                label: t("photos.copyFilename"),
-                icon: <Copy className="h-3.5 w-3.5" />,
-                onSelect: () => {
-                  void copyTextToClipboard(filename);
-                  onToast?.(t("photos.copiedFilename"));
-                },
-              },
-              { id: "sep-trash", separator: true }
-            );
-            if (mode === "library" && takesUpSpace && onReclaim) {
-              itemsList.push({
-                id: "reclaim",
-                label: t("photos.reclaimStorage"),
-                icon: <Sparkles className="h-3.5 w-3.5 text-emerald-400" />,
-                onSelect: () => setConfirmKind("reclaim"),
-              });
-            }
-            if (mode === "trash") {
-              if (onRestore) {
-                itemsList.push({
-                  id: "restore",
-                  label: t("trash.restoreSelected"),
-                  icon: <RotateCcw className="h-3.5 w-3.5" />,
-                  onSelect: () => setConfirmKind("restore"),
-                });
-              }
-              if (onDeletePermanent) {
-                itemsList.push({
-                  id: "delete-perm",
-                  label: t("trash.deleteSelected"),
-                  icon: <Trash2 className="h-3.5 w-3.5" />,
-                  danger: true,
-                  onSelect: () => setConfirmKind("delete"),
-                });
-              }
-            } else if (mode === "locked") {
-              if (onUnlock) {
-                itemsList.push({
-                  id: "unlock",
-                  label: t("locked.unlockSelected"),
-                  icon: <Unlock className="h-3.5 w-3.5" />,
-                  onSelect: () => setConfirmKind("unlock"),
-                });
-              }
-              if (onTrash) {
-                itemsList.push({
-                  id: "trash",
-                  label: t("photos.moveToTrash"),
-                  icon: <Trash2 className="h-3.5 w-3.5" />,
-                  danger: true,
-                  onSelect: () => setConfirmKind("trash"),
-                });
-              }
-            } else if (onTrash) {
-              itemsList.push({
-                id: "trash",
-                label: t("photos.moveToTrash"),
-                icon: <Trash2 className="h-3.5 w-3.5" />,
-                danger: true,
-                onSelect: () => setConfirmKind("trash"),
-              });
-            }
-            setMenu({ x: e.clientX, y: e.clientY, header: filename, items: itemsList });
+            openActionsMenu(e.clientX, e.clientY);
           }}
         >
           {/* Desktop Prev / Next Navigation (mobile arrows live in dedicated bottom bar) */}
@@ -1052,12 +1072,17 @@ export function Lightbox({
         )}
       </div>
 
-      {/* Rich Info Panel */}
-      {showInfo && (
-        <div
-          className="zq-animate-panel-in flex w-full lg:w-88 max-h-[45dvh] lg:max-h-full shrink-0 flex-col border-t lg:border-t-0 lg:border-l border-zinc-800 bg-zinc-950 p-4 pb-[calc(1.25rem+env(safe-area-inset-bottom))] sm:p-5 overflow-y-auto overscroll-y-contain"
-          onClick={(e) => e.stopPropagation()}
-        >
+      {/* Rich Animated Info Panel (slides smoothly on open & close) */}
+      <div
+        aria-hidden={!showInfo}
+        onClick={(e) => e.stopPropagation()}
+        className={`shrink-0 overflow-hidden bg-zinc-950 transition-[max-height,width,opacity,transform] duration-300 ease-[cubic-bezier(0.22,1,0.36,1)] ${
+          showInfo
+            ? "max-h-[45dvh] lg:max-h-full w-full lg:w-88 opacity-100 translate-y-0 lg:translate-y-0 lg:translate-x-0 border-t lg:border-t-0 lg:border-l border-zinc-800"
+            : "max-h-0 lg:max-h-full w-full lg:w-0 opacity-0 translate-y-4 lg:translate-y-0 lg:translate-x-6 border-t-0 lg:border-l-0 pointer-events-none"
+        }`}
+      >
+        <div className="flex h-full max-h-[45dvh] lg:max-h-full w-full lg:w-88 flex-col p-4 pb-[calc(1.25rem+env(safe-area-inset-bottom))] sm:p-5 overflow-y-auto overscroll-y-contain">
           <div className="mb-4 flex items-center justify-between gap-2">
             <h3 className="text-sm font-semibold text-zinc-100 truncate" title={filename}>
               {filename}
@@ -1381,7 +1406,7 @@ export function Lightbox({
             )}
           </div>
         </div>
-      )}
+      </div>
 
       <ContextMenu menu={menu} onClose={() => setMenu(null)} />
 
@@ -1464,6 +1489,7 @@ export function Lightbox({
           onUnlock?.(photo);
         }}
       />
+    </div>
 
       {editorOpen && !isVideo && (
         <Suspense
@@ -1491,7 +1517,7 @@ export function Lightbox({
           />
         </Suspense>
       )}
-    </div>,
+    </>,
     document.body
   );
 }

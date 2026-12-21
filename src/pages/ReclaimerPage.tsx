@@ -25,6 +25,7 @@ import { bridge } from "../lib/bridge";
 import { copyTextToClipboard } from "../lib/clipboard";
 import { formatBytes, formatDate } from "../lib/format";
 import { useI18n, type TranslationKey } from "../lib/i18n";
+import { useCloudDrag } from "../lib/useCloudDrag";
 import { isDesktopViewport } from "../lib/viewport";
 import type {
   LiveActivity,
@@ -35,6 +36,8 @@ import type {
   ReclaimProgressEvent,
   ReclaimStagingStats,
 } from "../lib/types";
+import { CloudActionDock } from "../components/CloudActionDock";
+import { Collapsible } from "../components/Collapsible";
 import { ConfirmDialog } from "../components/ConfirmDialog";
 import { ContextMenu, type ContextMenuState } from "../components/ContextMenu";
 import { Lightbox, type LightboxOriginRect } from "../components/Lightbox";
@@ -157,7 +160,7 @@ export function ReclaimerPage({
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
   const [confirmKind, setConfirmKind] = useState<
-    null | "start" | "stop" | "force" | "cleanup" | "delete_job" | "clear_jobs"
+    null | "start" | "stop" | "force" | "cleanup" | "delete_job" | "clear_jobs" | "trash_detected"
   >(null);
   const [pendingDeleteJobId, setPendingDeleteJobId] = useState<string | null>(null);
   const [menu, setMenu] = useState<ContextMenuState | null>(null);
@@ -454,6 +457,28 @@ export function ReclaimerPage({
     setSelectedKeys(new Set());
   };
 
+  const { activeDrag, getCardDragProps, shouldSuppressClick } = useCloudDrag({
+    enabled: tab === "detected" && detectedItems.length > 0 && !busy,
+    selectedKeys,
+    onSelectKey: (mk) => setSelectedKeys(new Set([mk])),
+    onAddSelectedKey: (mk) =>
+      setSelectedKeys((prev) => {
+        if (prev.has(mk)) return prev;
+        const next = new Set(prev);
+        next.add(mk);
+        return next;
+      }),
+    onDropAction: (actionId, keys) => {
+      if (keys.length === 0) return;
+      setSelectedKeys(new Set(keys));
+      if (actionId === "reclaim") {
+        setConfirmKind("start");
+      } else if (actionId === "trash") {
+        setConfirmKind("trash_detected");
+      }
+    },
+  });
+
   const start = async () => {
     setBusy(true);
     setError("");
@@ -635,7 +660,6 @@ export function ReclaimerPage({
 
   const isRunning =
     activeJob?.status === "running" || activeJob?.status === "reuploading";
-  const [headerExpanded, setHeaderExpanded] = useState(() => isDesktopViewport());
   const [detectedFilterOpen, setDetectedFilterOpen] = useState(() => isDesktopViewport());
   const [jobItemFilter, setJobItemFilter] = useState<"all" | "active" | "done" | "failed" | "skipped">("all");
   const [jobItemSearch, setJobItemSearch] = useState("");
@@ -753,46 +777,41 @@ export function ReclaimerPage({
   };
 
   return (
-    <div className="h-full overflow-y-auto overscroll-y-contain p-4 pb-[calc(4.5rem+env(safe-area-inset-bottom))] sm:p-6 sm:pb-8 space-y-4 sm:space-y-5">
-      <div className="rounded-2xl border border-zinc-800 bg-zinc-900/60 p-3.5 sm:p-5 space-y-3">
+    <div className="h-full overflow-y-auto overscroll-y-contain p-4 pb-[calc(1.25rem+env(safe-area-inset-bottom))] sm:p-6 sm:pb-8 space-y-4 sm:space-y-5">
+      <div className="rounded-2xl border border-zinc-800 bg-zinc-900/60 p-3.5 sm:p-5">
         <div className="flex flex-wrap items-center justify-between gap-2.5 sm:gap-4">
           <div className="min-w-0">
             <h2 className="flex items-center gap-2 text-base sm:text-lg font-semibold text-zinc-100">
               <Sparkles className="h-4 w-4 sm:h-5 sm:w-5 text-emerald-400 shrink-0" />
               <span className="truncate">{t("reclaim.title")}</span>
             </h2>
-            {headerExpanded && (
-              <p className="mt-0.5 text-xs text-zinc-400">
-                {t("reclaim.subtitle")}
-              </p>
-            )}
+            <p className="hidden sm:block mt-0.5 text-xs text-zinc-400">
+              {t("reclaim.subtitle")}
+            </p>
           </div>
 
-          <div className="flex items-center gap-2 sm:gap-3 shrink-0 ml-auto">
+          <div className="flex flex-wrap items-center gap-2 sm:gap-3 shrink-0 ml-auto">
             <div className="text-right">
               <div className="text-base sm:text-xl font-bold text-amber-300 leading-tight">{formatBytes(spaceConsumingBytes)}</div>
               <div className="text-[10px] sm:text-[11px] text-zinc-400">
                 {t("reclaim.itemsCount", { count: spaceConsumingCount })}
               </div>
             </div>
-            <button
-              type="button"
-              onClick={() => setHeaderExpanded((v) => !v)}
-              className={`inline-flex items-center gap-1 rounded-xl border px-2.5 py-2 text-xs font-medium transition cursor-pointer ${
-                headerExpanded
-                  ? "border-emerald-500/40 bg-emerald-500/15 text-emerald-300"
-                  : "border-zinc-700 bg-zinc-900 text-zinc-300 hover:bg-zinc-800"
-              }`}
-              title={headerExpanded ? t("ui.collapse") : t("ui.options")}
-            >
-              <SlidersHorizontal className="h-3.5 w-3.5" />
-              <span className="hidden sm:inline">{t("ui.options")}</span>
-              {headerExpanded ? (
-                <ChevronUp className="h-3.5 w-3.5" />
-              ) : (
-                <ChevronDown className="h-3.5 w-3.5" />
-              )}
-            </button>
+            <label className="flex items-center gap-1.5 rounded-xl border border-zinc-700 bg-zinc-900 px-2.5 py-2 text-xs text-zinc-300">
+              <span className="hidden sm:inline text-zinc-400">{t("reclaim.threads")}</span>
+              <select
+                value={reclaimThreads}
+                aria-label={t("reclaim.threads")}
+                onChange={(e) => onChangeReclaimThreads(Number(e.target.value))}
+                className="bg-transparent font-semibold text-zinc-100 focus:outline-none cursor-pointer"
+              >
+                {[1, 2, 4, 6, 8, 12, 16].map((n) => (
+                  <option key={n} value={n} className="bg-zinc-900 text-zinc-100">
+                    {n}
+                  </option>
+                ))}
+              </select>
+            </label>
             <button
               onClick={() => setConfirmKind("start")}
               disabled={busy || spaceConsumingCount === 0}
@@ -805,33 +824,6 @@ export function ReclaimerPage({
             </button>
           </div>
         </div>
-
-        {headerExpanded && (
-          <div className="flex flex-wrap items-center justify-end gap-2.5 border-t border-zinc-800/70 pt-3 zq-animate-fade">
-            <label className="flex items-center gap-2 rounded-xl border border-zinc-700 bg-zinc-900 px-3 py-2 text-xs text-zinc-300">
-              <span className="text-zinc-400">{t("reclaim.threads")}</span>
-              <select
-                value={reclaimThreads}
-                onChange={(e) => onChangeReclaimThreads(Number(e.target.value))}
-                className="bg-transparent font-semibold text-zinc-100 focus:outline-none cursor-pointer"
-              >
-                {[1, 2, 4, 6, 8, 12, 16].map((n) => (
-                  <option key={n} value={n} className="bg-zinc-900 text-zinc-100">
-                    {n}
-                  </option>
-                ))}
-              </select>
-            </label>
-            <button
-              onClick={onSyncLibrary}
-              disabled={busy || syncing}
-              className="flex items-center gap-2 rounded-xl border border-zinc-700 bg-zinc-900 px-3.5 py-2 text-xs sm:text-sm font-medium text-zinc-200 hover:bg-zinc-800 disabled:opacity-50 cursor-pointer"
-            >
-              <RefreshCw className={`h-4 w-4 ${syncing ? "animate-spin" : ""}`} />
-              {syncing ? t("reclaim.scanning") : t("reclaim.scanLibrary")}
-            </button>
-          </div>
-        )}
       </div>
 
       {spaceConsumingCount === 0 && usedByGphotos > 0 && (
@@ -937,19 +929,20 @@ export function ReclaimerPage({
                   <CheckSquare className="h-3.5 w-3.5" />
                   {t("reclaim.selectAll")}
                 </button>
-                <button
-                  onClick={clearSelection}
-                  disabled={selectedStats.count === 0}
-                  className="flex items-center gap-1.5 rounded-lg border border-zinc-700 bg-zinc-900 px-2.5 py-1 text-zinc-400 hover:bg-zinc-800 hover:text-zinc-200 disabled:opacity-40 cursor-pointer"
-                >
-                  <X className="h-3.5 w-3.5" />
-                  {t("reclaim.clearSelection")}
-                </button>
+                {selectedStats.count > 0 && (
+                  <button
+                    onClick={clearSelection}
+                    className="flex items-center gap-1.5 rounded-lg border border-zinc-700 bg-zinc-900 px-2.5 py-1 text-zinc-400 hover:bg-zinc-800 hover:text-zinc-200 cursor-pointer"
+                  >
+                    <X className="h-3.5 w-3.5" />
+                    {t("reclaim.clearSelection")}
+                  </button>
+                )}
               </div>
             </div>
 
-            {detectedFilterOpen && (
-              <div className="flex flex-wrap items-center gap-2 zq-animate-fade">
+            <Collapsible open={detectedFilterOpen}>
+              <div className="flex flex-wrap items-center gap-2 pt-0.5">
                 <div className="relative flex-1 min-w-[180px] max-w-xs">
                   <Search className="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-zinc-500" />
                   <input
@@ -970,7 +963,7 @@ export function ReclaimerPage({
                   <option value="name_asc">{t("reclaim.sortName")}</option>
                 </select>
               </div>
-            )}
+            </Collapsible>
           </div>
 
           {loadingDetected && detectedItems.length === 0 ? (
@@ -1039,7 +1032,17 @@ export function ReclaimerPage({
                           width: "100%",
                           transform: `translateY(${vRow.start}px)`,
                         }}
-                        onClick={() => toggleSelect(it.mediaKey)}
+                        onClick={() => {
+                          if (shouldSuppressClick()) return;
+                          toggleSelect(it.mediaKey);
+                        }}
+                        {...getCardDragProps({
+                          key: it.mediaKey,
+                          label: it.filename || it.mediaKey,
+                          thumbKey: it.mediaKey,
+                          isVideo: it.isVideo,
+                          takesUpSpace: true,
+                        })}
                         onContextMenu={(e) => {
                           e.preventDefault();
                           e.stopPropagation();
@@ -1918,6 +1921,54 @@ export function ReclaimerPage({
         item={localPreview?.item || null}
         originRect={localPreview?.originRect || null}
         onClose={() => setLocalPreview(null)}
+      />
+
+      <ConfirmDialog
+        open={confirmKind === "trash_detected"}
+        title={t("photos.confirmTrashTitle", { count: selectedKeys.size })}
+        description={t("photos.confirmTrashDesc")}
+        confirmLabel={t("photos.confirmTrashBtn")}
+        cancelLabel={t("common.no")}
+        danger
+        onCancel={() => setConfirmKind(null)}
+        onConfirm={async () => {
+          setConfirmKind(null);
+          const targets = detectedItems.filter((it) => selectedKeys.has(it.mediaKey) && it.dedupKey);
+          if (targets.length === 0) return;
+          setBusy(true);
+          try {
+            await bridge.trashPhotos(
+              targets.map((x) => x.dedupKey),
+              targets.map((x) => x.mediaKey)
+            );
+            onToast?.(t("photos.trashedToast", { count: targets.length }));
+            setSelectedKeys(new Set());
+            await loadDetected(0, false);
+            onChanged();
+          } catch (e) {
+            setError(String(e));
+          } finally {
+            setBusy(false);
+          }
+        }}
+      />
+
+      <CloudActionDock
+        drag={activeDrag}
+        actions={[
+          {
+            id: "reclaim",
+            label: t("drag.reclaim"),
+            icon: <Sparkles className="h-4 w-4" />,
+            tone: "emerald",
+          },
+          {
+            id: "trash",
+            label: t("drag.trash"),
+            icon: <Trash2 className="h-4 w-4" />,
+            tone: "rose",
+          },
+        ]}
       />
     </div>
   );

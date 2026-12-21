@@ -1,6 +1,7 @@
 import { useEffect } from "react";
 import { AlertTriangle, X } from "lucide-react";
 import { useI18n } from "../lib/i18n";
+import { useAnimatedPresence } from "../lib/useAnimatedPresence";
 
 interface ConfirmDialogProps {
   open: boolean;
@@ -24,6 +25,7 @@ export function ConfirmDialog({
   onCancel,
 }: ConfirmDialogProps) {
   const { t } = useI18n();
+  const { mounted, visible } = useAnimatedPresence(open, 190);
 
   useEffect(() => {
     if (!open) return;
@@ -34,17 +36,21 @@ export function ConfirmDialog({
     return () => window.removeEventListener("keydown", onKey);
   }, [open, onCancel]);
 
-  if (!open) return null;
+  if (!mounted) return null;
 
   return (
     <div
-      className="zq-animate-fade fixed inset-0 z-[100] flex items-center justify-center bg-black/75 p-4 backdrop-blur-sm"
+      className={`fixed inset-0 z-[100] flex items-center justify-center bg-black/75 p-4 backdrop-blur-sm transition-opacity duration-[190ms] ease-out ${
+        visible ? "opacity-100" : "opacity-0 pointer-events-none"
+      }`}
       onClick={onCancel}
       role="dialog"
       aria-modal="true"
     >
       <div
-        className="zq-animate-scale w-full max-w-md rounded-2xl border border-zinc-800 bg-zinc-950 p-5 shadow-2xl space-y-4"
+        className={`w-full max-w-md rounded-2xl border border-zinc-800 bg-zinc-950 p-5 shadow-2xl space-y-4 transition-[transform,opacity] duration-[200ms] ease-[cubic-bezier(0.22,1,0.36,1)] ${
+          visible ? "scale-100 translate-y-0 opacity-100" : "scale-95 translate-y-2 opacity-0"
+        }`}
         onClick={(e) => e.stopPropagation()}
       >
         <div className="flex items-start justify-between gap-3">
@@ -65,7 +71,7 @@ export function ConfirmDialog({
           </div>
           <button
             onClick={onCancel}
-            className="rounded-lg p-1 text-zinc-500 hover:bg-zinc-800 hover:text-zinc-200 cursor-pointer"
+            className="rounded-lg p-1 text-zinc-500 hover:bg-zinc-800 hover:text-zinc-200 cursor-pointer zq-press"
           >
             <X className="h-4 w-4" />
           </button>
@@ -74,13 +80,13 @@ export function ConfirmDialog({
         <div className="flex items-center justify-end gap-2 pt-1">
           <button
             onClick={onCancel}
-            className="rounded-xl border border-zinc-700 bg-zinc-900 px-4 py-2 text-xs font-medium text-zinc-200 hover:bg-zinc-800 cursor-pointer"
+            className="rounded-xl border border-zinc-700 bg-zinc-900 px-4 py-2 text-xs font-medium text-zinc-200 hover:bg-zinc-800 cursor-pointer zq-press"
           >
             {cancelLabel || t("common.cancel")}
           </button>
           <button
             onClick={onConfirm}
-            className={`rounded-xl px-4 py-2 text-xs font-semibold cursor-pointer ${
+            className={`rounded-xl px-4 py-2 text-xs font-semibold cursor-pointer zq-press ${
               danger
                 ? "bg-rose-500 text-white hover:bg-rose-400"
                 : "bg-emerald-500 text-zinc-950 hover:bg-emerald-400"

@@ -397,7 +397,7 @@ export function AccountsPage({
   };
 
   return (
-    <div className="h-full overflow-y-auto overscroll-y-contain p-4 pb-[calc(4.5rem+env(safe-area-inset-bottom))] sm:p-6 sm:pb-8 space-y-6">
+    <div className="h-full overflow-y-auto overscroll-y-contain p-4 pb-[calc(1.25rem+env(safe-area-inset-bottom))] sm:p-6 sm:pb-8 space-y-6">
       <div className="flex flex-wrap items-center justify-between gap-4 rounded-2xl border border-zinc-800 bg-zinc-900/60 p-5">
         <div>
           <h2 className="flex items-center gap-2 text-base font-semibold text-zinc-100">

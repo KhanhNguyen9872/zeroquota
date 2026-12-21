@@ -1,4 +1,5 @@
 import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { createPortal } from "react-dom";
 import { AlertTriangle, KeyRound, Loader2, ShieldAlert, UploadCloud, WifiOff, X } from "lucide-react";
 import {
   bridge,
@@ -11,9 +12,11 @@ import {
 import { captureAppError } from "./lib/errorReporter";
 import { formatBytes } from "./lib/format";
 import { useI18n, type Language, type ThemeMode } from "./lib/i18n";
+import { useAnimatedPresence } from "./lib/useAnimatedPresence";
 import type {
   AccountRecord,
   ActiveReclaimSummary,
+  AlbumRecord,
   AppSettings,
   AuthRequiredEvent,
   LiveActivity,
@@ -28,9 +31,8 @@ import type {
   UpdateProgress,
   UploadQueueSnapshot,
 } from "./lib/types";
-import { Sidebar } from "./components/Sidebar";
+import { Sidebar, type SidebarBadges } from "./components/Sidebar";
 import { TopBar } from "./components/TopBar";
-import { MobileBottomNav } from "./components/MobileBottomNav";
 import { ErrorBanner } from "./components/ErrorBanner";
 import { PhotosPage } from "./pages/PhotosPage";
 
@@ -151,12 +153,28 @@ export function App() {
   const [uploadQueue, setUploadQueue] = useState<UploadQueueSnapshot>(EMPTY_QUEUE);
   const [activeReclaim, setActiveReclaim] = useState<ActiveReclaimSummary | null>(null);
   const [cachedTotal, setCachedTotal] = useState<number | null>(null);
+  const [albumsList, setAlbumsList] = useState<AlbumRecord[]>([]);
+  const [trashBadge, setTrashBadge] = useState<{ count: number; hasMore: boolean }>({
+    count: 0,
+    hasMore: false,
+  });
+  const [lockedCount, setLockedCount] = useState(0);
+  const [dupSummary, setDupSummary] = useState<{ count: number; wastedBytes: number }>({
+    count: 0,
+    wastedBytes: 0,
+  });
+  const [syncFoldersMeta, setSyncFoldersMeta] = useState<{ total: number; enabled: number }>({
+    total: 0,
+    enabled: 0,
+  });
+  const trashFetchedForRef = useRef("");
   const syncingRef = useRef(false);
   const autoSyncedEmailsRef = useRef<Set<string>>(new Set());
   const splashDismissedRef = useRef(false);
   const bootStartedAtRef = useRef(Date.now());
   const [refreshSignal, setRefreshSignal] = useState(0);
   const [dragging, setDragging] = useState(false);
+  const dropOverlay = useAnimatedPresence(dragging, 180);
   const [takeoutPrefill, setTakeoutPrefill] = useState("");
   const [toast, setToast] = useState("");
   const toastTimerRef = useRef<number | null>(null);
@@ -252,14 +270,56 @@ export function App() {
         }
       }
       if (accs.some((a) => a.isActive)) {
+        const activeEm = accs.find((a) => a.isActive)?.email || "";
         setSpaceCount(pq.totalSpaceConsuming);
         setSpaceBytes(pq.bytesSpaceConsuming);
         setCachedTotal(allQ.total);
         bridge.getQuotaDetails(false).then(setQuotaDetails).catch(() => {});
+        bridge.listAlbums().then(setAlbumsList).catch(() => {});
+        bridge
+          .listSyncFolders()
+          .then((list) =>
+            setSyncFoldersMeta({
+              total: list.length,
+              enabled: list.filter((f) => f.enabled).length,
+            })
+          )
+          .catch(() => {});
+        bridge
+          .findDuplicatePhotos()
+          .then((res) =>
+            setDupSummary({
+              count: res.totalDuplicateItems,
+              wastedBytes: res.totalWastedBytes,
+            })
+          )
+          .catch(() => {});
+        if (
+          activeEm &&
+          accs.find((a) => a.isActive)?.hasWebSession &&
+          trashFetchedForRef.current !== activeEm.toLowerCase()
+        ) {
+          trashFetchedForRef.current = activeEm.toLowerCase();
+          bridge
+            .listTrashItems(null)
+            .then((tr) =>
+              setTrashBadge({
+                count: tr.items.length,
+                hasMore: Boolean(tr.nextPageId),
+              })
+            )
+            .catch(() => {});
+        }
       } else {
         setSpaceCount(0);
         setSpaceBytes(0);
         setCachedTotal(0);
+        setAlbumsList([]);
+        setTrashBadge({ count: 0, hasMore: false });
+        setLockedCount(0);
+        setDupSummary({ count: 0, wastedBytes: 0 });
+        setSyncFoldersMeta({ total: 0, enabled: 0 });
+        trashFetchedForRef.current = "";
         setQuotaDetails(null);
         setActiveReclaim(null);
         setAuthAlert(null);
@@ -429,7 +489,11 @@ export function App() {
                 return;
               }
               try {
-                const snap = await bridge.enqueueUploads(paths);
+                const targetAlbumTitle =
+                  pageRef.current === "photos" && activeAlbumKeyRef.current
+                    ? albumsRef.current.find((a) => a.albumKey === activeAlbumKeyRef.current)?.title
+                    : undefined;
+                const snap = await bridge.enqueueUploads(paths, targetAlbumTitle);
                 setUploadQueue(snap);
                 showToast(tRef.current("app.queuedItems", { count: snap.total }));
                 setPage("sync");
@@ -518,12 +582,47 @@ export function App() {
     void handleSyncLibrary();
   }, [activeAccount, online, cachedTotal, handleSyncLibrary, showToast]);
 
+  const activeAlbumKeyRef = useRef<string | null>(activeAlbumFilter);
+  activeAlbumKeyRef.current = activeAlbumFilter;
+  const pageRef = useRef<PageId>(page);
+  pageRef.current = page;
+  const albumsRef = useRef<AlbumRecord[]>(albumsList);
+  albumsRef.current = albumsList;
+
+  const sidebarBadges = useMemo<SidebarBadges>(
+    () => ({
+      photosCount: cachedTotal ?? 0,
+      albumsCount: albumsList.length,
+      trashCount: trashBadge.count,
+      trashHasMore: trashBadge.hasMore,
+      lockedCount,
+      duplicateCount: dupSummary.count,
+      duplicateWastedBytes: dupSummary.wastedBytes,
+      spaceConsumingBytes: spaceBytes,
+      syncFolderCount: syncFoldersMeta.total,
+      syncEnabledFolderCount: syncFoldersMeta.enabled,
+      accountsCount: accounts.length,
+      hasAuthAlert: Boolean(authAlert),
+    }),
+    [
+      cachedTotal,
+      albumsList.length,
+      trashBadge,
+      lockedCount,
+      dupSummary,
+      spaceBytes,
+      syncFoldersMeta,
+      accounts.length,
+      authAlert,
+    ]
+  );
+
   const handleBrowserUploadFiles = useCallback(
-    async (files: File[]) => {
+    async (files: File[], album?: string) => {
       if (files.length === 0) return;
       showToast(tRef.current("photos.uploadingBrowserFiles", { count: files.length }));
       try {
-        const snap = await bridge.uploadBrowserFiles(files);
+        const snap = await bridge.uploadBrowserFiles(files, album);
         setUploadQueue(snap);
         showToast(tRef.current("app.queuedItems", { count: files.length }));
         setPage("sync");
@@ -674,6 +773,8 @@ export function App() {
       }}
       onDragOver={(e) => {
         if (!isTauri()) {
+          const hasFiles = Array.from(e.dataTransfer?.types || []).includes("Files");
+          if (!hasFiles) return;
           e.preventDefault();
           setDragging(true);
         }
@@ -683,13 +784,17 @@ export function App() {
       }}
       onDrop={(e) => {
         if (!isTauri()) {
+          const hasFiles = Array.from(e.dataTransfer?.types || []).includes("Files");
+          if (!hasFiles) return;
           e.preventDefault();
           setDragging(false);
           const dropped = e.dataTransfer?.files ? Array.from(e.dataTransfer.files) : [];
           if (dropped.length > 0) {
-            void handleBrowserUploadFiles(dropped);
-          } else {
-            setPage("sync");
+            const targetAlbumTitle =
+              pageRef.current === "photos" && activeAlbumKeyRef.current
+                ? albumsRef.current.find((a) => a.albumKey === activeAlbumKeyRef.current)?.title
+                : undefined;
+            void handleBrowserUploadFiles(dropped, targetAlbumTitle);
           }
         }
       }}
@@ -698,6 +803,7 @@ export function App() {
         active={page}
         onSelect={setPage}
         spaceConsumingCount={spaceCount}
+        badges={sidebarBadges}
         liveActivity={liveActivity}
         webEnabled={Boolean(settings?.webEnabled)}
         autoSyncEnabled={Boolean(settings?.autoSyncEnabled)}
@@ -809,7 +915,7 @@ export function App() {
           </div>
         )}
 
-        {spaceCount > 0 && !bannerDismissed && (
+        {spaceCount > 0 && !bannerDismissed && page !== "reclaimer" && (
           <div className="zq-animate-fade flex items-center justify-between gap-2 sm:gap-3 border-b border-amber-500/30 bg-amber-500/10 px-3 sm:px-5 py-1.5 sm:py-2 text-[11px] sm:text-xs text-amber-200">
             <div className="flex items-center gap-2 min-w-0">
               <AlertTriangle className="h-4 w-4 shrink-0 text-amber-400" />
@@ -863,6 +969,9 @@ export function App() {
                     setActiveAlbumFilter(albumKey);
                     setPage("photos");
                   }}
+                  onUploadFilesToAlbum={(files, albumTitle) =>
+                    void handleBrowserUploadFiles(files, albumTitle)
+                  }
                   onToast={showToast}
                 />
               </KeepAlivePane>
@@ -873,6 +982,9 @@ export function App() {
                   isActive={page === "trash"}
                   activeAccountEmail={activeAccount?.email || ""}
                   refreshSignal={refreshSignal}
+                  onTrashCountChange={(count, hasMore) =>
+                    setTrashBadge({ count, hasMore })
+                  }
                   onChanged={refreshAll}
                   onToast={showToast}
                 />
@@ -884,6 +996,7 @@ export function App() {
                   isActive={page === "locked"}
                   activeAccountEmail={activeAccount?.email || ""}
                   refreshSignal={refreshSignal}
+                  onLockedCountChange={(count) => setLockedCount(count)}
                   onChanged={refreshAll}
                   onToast={showToast}
                 />
@@ -895,6 +1008,9 @@ export function App() {
                   isActive={page === "duplicates"}
                   activeAccountEmail={activeAccount?.email || ""}
                   refreshSignal={refreshSignal}
+                  onDuplicatesSummary={(count, wastedBytes) =>
+                    setDupSummary({ count, wastedBytes })
+                  }
                   onChanged={refreshAll}
                   onToast={showToast}
                 />
@@ -933,8 +1049,6 @@ export function App() {
                   activeAccountEmail={activeAccount?.email}
                   autoSyncEnabled={Boolean(settings?.autoSyncEnabled)}
                   onToggleAutoSync={handleToggleAutoSync}
-                  onSyncLibrary={handleSyncLibrary}
-                  syncing={syncing}
                   sharedQueue={uploadQueue}
                   onQueueChange={setUploadQueue}
                   activeReclaim={activeReclaim}
@@ -991,14 +1105,6 @@ export function App() {
             )}
           </Suspense>
         </main>
-
-        <MobileBottomNav
-          active={page}
-          spaceConsumingCount={spaceCount}
-          liveActivity={liveActivity}
-          onSelect={setPage}
-          onOpenMore={() => setMobileMenuOpen(true)}
-        />
       </div>
 
       <input
@@ -1014,22 +1120,37 @@ export function App() {
         }}
       />
 
-      {dragging && (
-        <div className="pointer-events-none absolute inset-0 z-50 flex flex-col items-center justify-center bg-zinc-950/85 backdrop-blur-sm">
-          <div className="flex flex-col items-center gap-3 rounded-3xl border-2 border-dashed border-emerald-400 bg-emerald-500/10 px-16 py-12">
+      {dropOverlay.mounted && (
+        <div
+          className={`pointer-events-none fixed inset-0 z-[90] flex flex-col items-center justify-center bg-zinc-950/85 backdrop-blur-sm transition-opacity duration-[180ms] ease-out ${
+            dropOverlay.visible ? "opacity-100" : "opacity-0"
+          }`}
+        >
+          <div
+            className={`flex flex-col items-center gap-3 rounded-3xl border-2 border-dashed border-emerald-400 bg-emerald-500/10 px-12 sm:px-16 py-10 sm:py-12 transition-transform duration-[220ms] ease-[cubic-bezier(0.22,1,0.36,1)] ${
+              dropOverlay.visible ? "scale-100" : "scale-95"
+            }`}
+          >
             <UploadCloud className="h-12 w-12 text-emerald-400" />
-            <div className="text-lg font-semibold text-emerald-200">
+            <div className="text-lg font-semibold text-emerald-200 text-center">
               {t("app.dropOverlay")}
             </div>
           </div>
         </div>
       )}
 
-      {toast && (
-        <div className="zq-animate-toast fixed bottom-5 right-5 z-50 rounded-xl border border-emerald-500/40 bg-zinc-900 px-4 py-2.5 text-xs font-medium text-emerald-200 shadow-2xl">
-          {toast}
-        </div>
-      )}
+      {toast &&
+        createPortal(
+          <div
+            role="status"
+            aria-live="polite"
+            onClick={() => setToast("")}
+            className="zq-animate-toast fixed bottom-[calc(1.25rem+env(safe-area-inset-bottom))] right-4 sm:right-5 z-[200] max-w-[calc(100vw-2rem)] sm:max-w-md rounded-xl border border-emerald-500/40 bg-zinc-900/95 px-4 py-2.5 text-xs font-medium text-emerald-200 shadow-2xl backdrop-blur-md break-words cursor-pointer"
+          >
+            {toast}
+          </div>,
+          document.body
+        )}
 
       <ErrorBanner />
 

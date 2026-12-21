@@ -1104,35 +1104,239 @@ async fn finalize_reclaim(
     Ok(res)
 }
 
+fn encode_clipboard_png_and_dibv5(
+    rgba: &[u8],
+    width: u32,
+    height: u32,
+) -> CmdResult<(Vec<u8>, Vec<u8>)> {
+    use image::codecs::png::PngEncoder;
+    use image::{ExtendedColorType, ImageEncoder};
+
+    let expected_len = (width as usize)
+        .checked_mul(height as usize)
+        .and_then(|n| n.checked_mul(4))
+        .ok_or_else(|| "Image dimensions overflow".to_string())?;
+    if rgba.len() != expected_len {
+        return Err(format!(
+            "Invalid RGBA buffer length: got {}, expected {}",
+            rgba.len(),
+            expected_len
+        ));
+    }
+
+    let mut png_bytes = Vec::new();
+    PngEncoder::new(&mut png_bytes)
+        .write_image(rgba, width, height, ExtendedColorType::Rgba8)
+        .map_err(|e| format!("Failed encoding PNG for clipboard: {e}"))?;
+
+    // 124-byte BITMAPV5HEADER with positive height (bottom-up rows) for universal Windows compatibility.
+    const HEADER_SIZE: usize = 124;
+    const BI_BITFIELDS: u32 = 3;
+    const LCS_SRGB: u32 = 0x7352_4742;
+    const LCS_GM_IMAGES: u32 = 4;
+
+    let mut dib = vec![0u8; HEADER_SIZE + expected_len];
+    dib[0..4].copy_from_slice(&(HEADER_SIZE as u32).to_le_bytes()); // bV5Size
+    dib[4..8].copy_from_slice(&(width as i32).to_le_bytes()); // bV5Width
+    dib[8..12].copy_from_slice(&(height as i32).to_le_bytes()); // bV5Height (positive = bottom-up)
+    dib[12..14].copy_from_slice(&1u16.to_le_bytes()); // bV5Planes
+    dib[14..16].copy_from_slice(&32u16.to_le_bytes()); // bV5BitCount
+    dib[16..20].copy_from_slice(&BI_BITFIELDS.to_le_bytes()); // bV5Compression
+    dib[20..24].copy_from_slice(&(expected_len as u32).to_le_bytes()); // bV5SizeImage
+    dib[40..44].copy_from_slice(&0x00FF_0000u32.to_le_bytes()); // bV5RedMask
+    dib[44..48].copy_from_slice(&0x0000_FF00u32.to_le_bytes()); // bV5GreenMask
+    dib[48..52].copy_from_slice(&0x0000_00FFu32.to_le_bytes()); // bV5BlueMask
+    dib[52..56].copy_from_slice(&0xFF00_0000u32.to_le_bytes()); // bV5AlphaMask
+    dib[56..60].copy_from_slice(&LCS_SRGB.to_le_bytes()); // bV5CSType
+    dib[108..112].copy_from_slice(&LCS_GM_IMAGES.to_le_bytes()); // bV5Intent
+
+    let stride = (width as usize) * 4;
+    let dst_pixels = &mut dib[HEADER_SIZE..];
+    for y in 0..height as usize {
+        let src_row = &rgba[y * stride..(y + 1) * stride];
+        let dst_y = (height as usize) - 1 - y;
+        let dst_row = &mut dst_pixels[dst_y * stride..(dst_y + 1) * stride];
+        for (src, dst) in src_row
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .zip(dst_row.as_chunks_mut::<4>().0.iter_mut())
+        {
+            dst[0] = src[2]; // B
+            dst[1] = src[1]; // G
+            dst[2] = src[0]; // R
+            dst[3] = src[3]; // A
+        }
+    }
+
+    Ok((png_bytes, dib))
+}
+
+#[cfg(target_os = "windows")]
+fn set_windows_clipboard_image(
+    owner_hwnd: isize,
+    png_bytes: &[u8],
+    dibv5_bytes: &[u8],
+) -> CmdResult<()> {
+    use windows_sys::Win32::Foundation::{GlobalFree, HANDLE, HWND};
+    use windows_sys::Win32::System::DataExchange::{
+        CloseClipboard, EmptyClipboard, OpenClipboard, RegisterClipboardFormatW, SetClipboardData,
+    };
+    use windows_sys::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GHND};
+
+    struct ClipboardGuard;
+    impl Drop for ClipboardGuard {
+        fn drop(&mut self) {
+            unsafe {
+                let _ = CloseClipboard();
+            }
+        }
+    }
+
+    const CF_DIBV5: u32 = 17;
+    let hwnd = owner_hwnd as HWND;
+
+    let mut opened = false;
+    let mut last_err = String::new();
+    for _ in 0..12 {
+        if unsafe { OpenClipboard(hwnd) } != 0 {
+            opened = true;
+            break;
+        }
+        last_err = std::io::Error::last_os_error().to_string();
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    if !opened {
+        return Err(format!("OpenClipboard failed: {last_err}"));
+    }
+    let _guard = ClipboardGuard;
+
+    if unsafe { EmptyClipboard() } == 0 {
+        return Err(format!(
+            "EmptyClipboard failed: {}",
+            std::io::Error::last_os_error()
+        ));
+    }
+
+    let set_bytes = |format_id: u32, data: &[u8]| -> CmdResult<()> {
+        let hmem = unsafe { GlobalAlloc(GHND, data.len()) };
+        if hmem.is_null() {
+            return Err(format!(
+                "GlobalAlloc failed: {}",
+                std::io::Error::last_os_error()
+            ));
+        }
+        let dst = unsafe { GlobalLock(hmem) } as *mut u8;
+        if dst.is_null() {
+            let err = std::io::Error::last_os_error();
+            unsafe {
+                let _ = GlobalFree(hmem);
+            }
+            return Err(format!("GlobalLock failed: {err}"));
+        }
+        unsafe {
+            std::ptr::copy_nonoverlapping(data.as_ptr(), dst, data.len());
+            let _ = GlobalUnlock(hmem);
+        }
+        let res = unsafe { SetClipboardData(format_id, hmem as HANDLE) };
+        if res.is_null() {
+            let err = std::io::Error::last_os_error();
+            unsafe {
+                let _ = GlobalFree(hmem);
+            }
+            return Err(format!("SetClipboardData failed for format {format_id}: {err}"));
+        }
+        Ok(())
+    };
+
+    let png_name: Vec<u16> = "PNG\0".encode_utf16().collect();
+    let png_format = unsafe { RegisterClipboardFormatW(png_name.as_ptr()) };
+    if png_format != 0 {
+        set_bytes(png_format, png_bytes)?;
+    }
+    set_bytes(CF_DIBV5, dibv5_bytes)?;
+    Ok(())
+}
+
 #[tauri::command]
 async fn copy_image_to_clipboard(
+    app: AppHandle,
     state: State<'_, Arc<AppState>>,
     media_key: String,
 ) -> CmdResult<()> {
     let (bytes, _ct) = state
         .fetch_or_cache_thumb(&media_key, 2048, 2048, false, true)
         .await?;
-    let (rgba, width, height) = tokio::task::spawn_blocking(move || -> CmdResult<(Vec<u8>, usize, usize)> {
-        let img = image::load_from_memory(&bytes)
-            .map_err(|e| format!("Failed decoding image: {e}"))?
-            .to_rgba8();
-        let (w, h) = img.dimensions();
-        Ok((img.into_raw(), w as usize, h as usize))
-    })
-    .await
-    .map_err(|e| e.to_string())??;
-    tokio::task::spawn_blocking(move || -> CmdResult<()> {
-        let mut cb = arboard::Clipboard::new().map_err(|e| e.to_string())?;
-        cb.set_image(arboard::ImageData {
-            width,
-            height,
-            bytes: std::borrow::Cow::Owned(rgba),
+
+    #[cfg(target_os = "windows")]
+    {
+        let (png_bytes, dibv5_bytes) = tokio::task::spawn_blocking(
+            move || -> CmdResult<(Vec<u8>, Vec<u8>)> {
+                let img = image::load_from_memory(&bytes)
+                    .map_err(|e| format!("Failed decoding image: {e}"))?
+                    .to_rgba8();
+                let (w, h) = img.dimensions();
+                let rgba = img.into_raw();
+                encode_clipboard_png_and_dibv5(&rgba, w, h)
+            },
+        )
+        .await
+        .map_err(|e| e.to_string())??;
+
+        let owner_hwnd = app
+            .get_webview_window("main")
+            .and_then(|w| w.hwnd().ok())
+            .map(|h| h.0 as isize)
+            .unwrap_or(0);
+
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        app.run_on_main_thread(move || {
+            let res = set_windows_clipboard_image(owner_hwnd, &png_bytes, &dibv5_bytes);
+            let _ = tx.send(res);
         })
-        .map_err(|e| e.to_string())
-    })
-    .await
-    .map_err(|e| e.to_string())??;
-    Ok(())
+        .map_err(|e| format!("Failed dispatching clipboard write to main thread: {e}"))?;
+
+        rx.await
+            .map_err(|_| "Clipboard write task was cancelled".to_string())?
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = app;
+        let (rgba, width, height) =
+            tokio::task::spawn_blocking(move || -> CmdResult<(Vec<u8>, usize, usize)> {
+                let img = image::load_from_memory(&bytes)
+                    .map_err(|e| format!("Failed decoding image: {e}"))?
+                    .to_rgba8();
+                let (w, h) = img.dimensions();
+                Ok((img.into_raw(), w as usize, h as usize))
+            })
+            .await
+            .map_err(|e| e.to_string())??;
+        tokio::task::spawn_blocking(move || -> CmdResult<()> {
+            let mut last_err = String::new();
+            for attempt in 0..3 {
+                match arboard::Clipboard::new().and_then(|mut cb| {
+                    cb.set_image(arboard::ImageData {
+                        width,
+                        height,
+                        bytes: std::borrow::Cow::Borrowed(&rgba),
+                    })
+                }) {
+                    Ok(()) => return Ok(()),
+                    Err(e) => {
+                        last_err = e.to_string();
+                        if attempt < 2 {
+                            std::thread::sleep(std::time::Duration::from_millis(25));
+                        }
+                    }
+                }
+            }
+            Err(last_err)
+        })
+        .await
+        .map_err(|e| e.to_string())?
+    }
 }
 
 #[tauri::command]
@@ -2084,4 +2288,42 @@ pub fn run() {
         ])
         .run(tauri::generate_context!())
         .expect("error running ZeroQuota Tauri application");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::encode_clipboard_png_and_dibv5;
+
+    #[test]
+    fn test_encode_clipboard_png_and_dibv5() {
+        // 2x2 RGBA:
+        // top row:    red (255,0,0,255), green (0,255,0,255)
+        // bottom row: blue (0,0,255,255), semi-white (200,210,220,128)
+        let rgba = vec![
+            255, 0, 0, 255, 0, 255, 0, 255, // row 0 (top)
+            0, 0, 255, 255, 200, 210, 220, 128, // row 1 (bottom)
+        ];
+        let (png, dib) = encode_clipboard_png_and_dibv5(&rgba, 2, 2).expect("encode ok");
+
+        // PNG signature
+        assert!(png.len() > 8);
+        assert_eq!(&png[..8], &[137, 80, 78, 71, 13, 10, 26, 10]);
+
+        // DIBV5 124-byte header + 16 pixel bytes
+        assert_eq!(dib.len(), 124 + 16);
+        assert_eq!(u32::from_le_bytes(dib[0..4].try_into().unwrap()), 124);
+        assert_eq!(i32::from_le_bytes(dib[4..8].try_into().unwrap()), 2);
+        assert_eq!(i32::from_le_bytes(dib[8..12].try_into().unwrap()), 2);
+        assert_eq!(u16::from_le_bytes(dib[14..16].try_into().unwrap()), 32);
+        assert_eq!(u32::from_le_bytes(dib[16..20].try_into().unwrap()), 3);
+
+        // Positive height -> bottom-up BGRA pixel order
+        let pixels = &dib[124..];
+        // First stored row is source row 1 (bottom): blue, semi-white in BGRA
+        assert_eq!(&pixels[0..4], &[255, 0, 0, 255]);
+        assert_eq!(&pixels[4..8], &[220, 210, 200, 128]);
+        // Second stored row is source row 0 (top): red, green in BGRA
+        assert_eq!(&pixels[8..12], &[0, 0, 255, 255]);
+        assert_eq!(&pixels[12..16], &[0, 255, 0, 255]);
+    }
 }

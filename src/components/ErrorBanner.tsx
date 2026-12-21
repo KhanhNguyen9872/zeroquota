@@ -1,4 +1,5 @@
 import { useEffect, useState } from "react";
+import { createPortal } from "react-dom";
 import { AlertTriangle, Bug, Copy, FolderOpen, X } from "lucide-react";
 import { bridge, isTauri } from "../lib/bridge";
 import { copyTextToClipboard } from "../lib/clipboard";
@@ -23,8 +24,8 @@ export function ErrorBanner() {
 
   if (!error) return null;
 
-  return (
-    <div className="zq-animate-toast fixed bottom-5 left-5 z-[60] w-[calc(100vw-2.5rem)] max-w-md rounded-2xl border border-rose-500/40 bg-zinc-900/95 p-3.5 shadow-2xl backdrop-blur">
+  return createPortal(
+    <div className="zq-animate-toast fixed bottom-[calc(1.25rem+env(safe-area-inset-bottom))] left-4 sm:left-5 z-[195] w-[calc(100vw-2rem)] sm:w-[calc(100vw-2.5rem)] max-w-md rounded-2xl border border-rose-500/40 bg-zinc-900/95 p-3.5 shadow-2xl backdrop-blur">
       <div className="flex items-start gap-2.5">
         <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-rose-400" />
         <div className="min-w-0 flex-1">
@@ -73,6 +74,7 @@ export function ErrorBanner() {
           </div>
         </div>
       </div>
-    </div>
+    </div>,
+    document.body
   );
 }

@@ -3,8 +3,6 @@ import { useVirtualizer } from "@tanstack/react-virtual";
 import {
   Check,
   CheckSquare,
-  ChevronDown,
-  ChevronUp,
   Download,
   Film,
   Image as ImageIcon,
@@ -21,7 +19,8 @@ import { bridge, isTauri } from "../lib/bridge";
 import { formatBytes, formatDate, formatDuration } from "../lib/format";
 import { useI18n } from "../lib/i18n";
 import type { CloudMediaItem, PhotoRecord } from "../lib/types";
-import { isDesktopViewport } from "../lib/viewport";
+import { useCloudDrag } from "../lib/useCloudDrag";
+import { CloudActionDock } from "../components/CloudActionDock";
 import { ConfirmDialog } from "../components/ConfirmDialog";
 import { ContextMenu, type ContextMenuItem, type ContextMenuState } from "../components/ContextMenu";
 import { Lightbox, type LightboxOriginRect } from "../components/Lightbox";
@@ -59,6 +58,7 @@ interface LockedFolderPageProps {
   isActive?: boolean;
   activeAccountEmail: string;
   refreshSignal: number;
+  onLockedCountChange?: (count: number) => void;
   onChanged: () => void;
   onToast?: (msg: string) => void;
 }
@@ -67,6 +67,7 @@ export function LockedFolderPage({
   isActive = true,
   activeAccountEmail,
   refreshSignal,
+  onLockedCountChange,
   onChanged,
   onToast,
 }: LockedFolderPageProps) {
@@ -215,13 +216,44 @@ export function LockedFolderPage({
     }
   };
 
+  const errLower = error.toLowerCase();
   const isAuthHint =
-    error.toLowerCase().includes("401") ||
-    error.toLowerCase().includes("403") ||
-    error.toLowerCase().includes("rapt") ||
-    error.toLowerCase().includes("auth");
+    errLower.includes("401") ||
+    errLower.includes("403") ||
+    errLower.includes("rapt") ||
+    errLower.includes("reauth") ||
+    errLower.includes("auth") ||
+    errLower.includes("session") ||
+    errLower.includes("cookie") ||
+    errLower.includes("denied") ||
+    errLower.includes("permission") ||
+    errLower.includes("unauthorized") ||
+    errLower.includes("forbidden") ||
+    errLower.includes("rejected") ||
+    errLower.includes("dbw5ud");
 
-  const [headerExpanded, setHeaderExpanded] = useState(() => isDesktopViewport());
+  useEffect(() => {
+    onLockedCountChange?.(items.length);
+  }, [items.length, onLockedCountChange]);
+
+  const { activeDrag, getCardDragProps, shouldSuppressClick } = useCloudDrag({
+    enabled: items.length > 0 && !busy,
+    selectedKeys: selected,
+    onSelectKey: (dk) => setSelected(new Set([dk])),
+    onAddSelectedKey: (dk) =>
+      setSelected((prev) => {
+        if (prev.has(dk)) return prev;
+        const next = new Set(prev);
+        next.add(dk);
+        return next;
+      }),
+    onDropAction: (actionId, keys) => {
+      if (keys.length === 0) return;
+      setSelected(new Set(keys));
+      if (actionId === "unlock") setConfirmKind("unlock");
+      else if (actionId === "trash") setConfirmKind("trash");
+    },
+  });
   const gridScrollRef = useRef<HTMLDivElement>(null);
   const [gridWidth, setGridWidth] = useState(960);
 
@@ -256,23 +288,21 @@ export function LockedFolderPage({
   return (
     <div
       ref={gridScrollRef}
-      className="h-full overflow-y-auto overscroll-y-contain p-4 pb-[calc(4.5rem+env(safe-area-inset-bottom))] sm:p-6 sm:pb-8 space-y-4 sm:space-y-5"
+      className="h-full overflow-y-auto overscroll-y-contain p-4 pb-[calc(1.25rem+env(safe-area-inset-bottom))] sm:p-6 sm:pb-8 space-y-4 sm:space-y-5"
     >
-      <div className="rounded-2xl border border-zinc-800 bg-zinc-900/60 p-3.5 sm:p-5 space-y-3">
-        <div className="flex items-center justify-between gap-3">
+      <div className="rounded-2xl border border-zinc-800 bg-zinc-900/60 p-3.5 sm:p-5">
+        <div className="flex flex-wrap items-center justify-between gap-3">
           <div className="flex items-center gap-3 min-w-0">
             <div className="flex h-9 w-9 sm:h-10 sm:w-10 shrink-0 items-center justify-center rounded-xl border border-amber-500/30 bg-amber-500/10 text-amber-400">
               <Lock className="h-4 w-4 sm:h-5 sm:w-5" />
             </div>
             <div className="min-w-0">
               <h2 className="text-base sm:text-lg font-semibold text-zinc-100 truncate">{t("locked.title")}</h2>
-              {headerExpanded && (
-                <p className="mt-0.5 text-xs text-zinc-400">{t("locked.subtitle")}</p>
-              )}
+              <p className="hidden sm:block mt-0.5 text-xs text-zinc-400">{t("locked.subtitle")}</p>
             </div>
           </div>
 
-          <div className="flex items-center gap-1.5 sm:gap-2 shrink-0">
+          <div className="flex items-center gap-2 shrink-0">
             <span className="rounded-lg bg-zinc-900 px-2 py-1 text-[11px] sm:text-xs font-medium text-zinc-300 border border-zinc-800 tabular-nums">
               {t("locked.itemsCount", { count: items.length })}
             </span>
@@ -280,48 +310,13 @@ export function LockedFolderPage({
               onClick={() => void loadPage(null, false)}
               disabled={loading || busy}
               title={t("common.refresh")}
-              className="flex items-center justify-center rounded-xl border border-zinc-700 bg-zinc-900 p-2 text-xs font-medium text-zinc-200 hover:bg-zinc-800 disabled:opacity-50 cursor-pointer"
+              className="flex items-center gap-1.5 rounded-xl border border-zinc-700 bg-zinc-900 px-2.5 sm:px-3 py-2 text-xs font-medium text-zinc-200 hover:bg-zinc-800 disabled:opacity-50 cursor-pointer zq-press"
             >
               <RefreshCw className={`h-3.5 w-3.5 ${loading ? "animate-spin" : ""}`} />
-            </button>
-            <button
-              type="button"
-              onClick={() => setHeaderExpanded((v) => !v)}
-              title={headerExpanded ? t("ui.collapse") : t("ui.expand")}
-              className="flex items-center justify-center rounded-xl border border-zinc-700 bg-zinc-900 p-2 text-zinc-300 hover:bg-zinc-800 cursor-pointer"
-            >
-              {headerExpanded ? (
-                <ChevronUp className="h-3.5 w-3.5" />
-              ) : (
-                <ChevronDown className="h-3.5 w-3.5" />
-              )}
+              <span className="hidden sm:inline">{t("common.refresh")}</span>
             </button>
           </div>
         </div>
-
-        {headerExpanded && (
-          <div className="flex flex-wrap items-center justify-end gap-2 border-t border-zinc-800/70 pt-3 zq-animate-fade">
-            {isTauri() && (
-              <button
-                onClick={() => void handleOpenReauth()}
-                disabled={busy}
-                title={t("locked.verifyDesc")}
-                className="flex items-center gap-1.5 rounded-xl border border-amber-500/40 bg-amber-500/15 px-3 py-2 text-xs font-medium text-amber-200 hover:bg-amber-500/25 disabled:opacity-50 cursor-pointer"
-              >
-                <KeyRound className="h-3.5 w-3.5" />
-                {t("locked.verifyAccount")}
-              </button>
-            )}
-            <button
-              onClick={() => void loadPage(null, false)}
-              disabled={loading || busy}
-              className="flex items-center gap-1.5 rounded-xl border border-zinc-700 bg-zinc-900 px-3 py-2 text-xs font-medium text-zinc-200 hover:bg-zinc-800 disabled:opacity-50 cursor-pointer"
-            >
-              <RefreshCw className={`h-3.5 w-3.5 ${loading ? "animate-spin" : ""}`} />
-              {t("common.refresh")}
-            </button>
-          </div>
-        )}
       </div>
 
       {error && (
@@ -330,10 +325,11 @@ export function LockedFolderPage({
             <div>{error}</div>
             {isAuthHint && <div className="mt-1 text-rose-200/80">{t("locked.reauthHint")}</div>}
           </div>
-          {isTauri() && isAuthHint && (
+          {isTauri() && (
             <button
               onClick={() => void handleOpenReauth()}
-              className="flex items-center gap-1.5 rounded-lg bg-amber-400 px-3 py-1.5 text-xs font-semibold text-zinc-950 hover:bg-amber-300 cursor-pointer shrink-0"
+              title={t("locked.verifyDesc")}
+              className="flex items-center gap-1.5 rounded-lg bg-amber-400 px-3 py-1.5 text-xs font-semibold text-zinc-950 hover:bg-amber-300 cursor-pointer shrink-0 zq-press"
             >
               <KeyRound className="h-3.5 w-3.5" />
               {t("locked.verifyAccount")}
@@ -352,18 +348,19 @@ export function LockedFolderPage({
               <CheckSquare className="h-3.5 w-3.5" />
               {t("reclaim.selectAll")}
             </button>
-            <button
-              onClick={() => setSelected(new Set())}
-              disabled={selected.size === 0}
-              className="flex items-center gap-1.5 rounded-lg border border-zinc-700 bg-zinc-900 px-2.5 py-1 text-zinc-400 hover:bg-zinc-800 hover:text-zinc-200 disabled:opacity-40 cursor-pointer"
-            >
-              <X className="h-3.5 w-3.5" />
-              {t("reclaim.clearSelection")}
-            </button>
             {selected.size > 0 && (
-              <span className="font-medium text-emerald-300">
-                {t("photos.selectedCount", { count: selected.size })}
-              </span>
+              <>
+                <button
+                  onClick={() => setSelected(new Set())}
+                  className="flex items-center gap-1.5 rounded-lg border border-zinc-700 bg-zinc-900 px-2.5 py-1 text-zinc-400 hover:bg-zinc-800 hover:text-zinc-200 cursor-pointer"
+                >
+                  <X className="h-3.5 w-3.5" />
+                  {t("reclaim.clearSelection")}
+                </button>
+                <span className="font-medium text-emerald-300">
+                  {t("photos.selectedCount", { count: selected.size })}
+                </span>
+              </>
             )}
           </div>
           {selected.size > 0 && (
@@ -436,7 +433,16 @@ export function LockedFolderPage({
                         key={it.mediaKey}
                         role="button"
                         tabIndex={0}
+                        {...(dk
+                          ? getCardDragProps({
+                              key: dk,
+                              label: it.timestamp ? formatDate(it.timestamp, lang) : it.mediaKey,
+                              thumbKey: it.mediaKey,
+                              isVideo,
+                            })
+                          : {})}
                         onClick={(e) => {
+                          if (shouldSuppressClick()) return;
                           if (e.shiftKey || e.ctrlKey || e.metaKey || selected.size > 0) {
                             toggleSelect(it.dedupKey);
                           } else {
@@ -633,6 +639,23 @@ export function LockedFolderPage({
       )}
 
       <ContextMenu menu={menu} onClose={() => setMenu(null)} />
+      <CloudActionDock
+        drag={activeDrag}
+        actions={[
+          {
+            id: "unlock",
+            label: t("drag.unlock"),
+            icon: <Unlock className="h-4 w-4" />,
+            tone: "emerald",
+          },
+          {
+            id: "trash",
+            label: t("drag.trash"),
+            icon: <Trash2 className="h-4 w-4" />,
+            tone: "rose",
+          },
+        ]}
+      />
 
       <ConfirmDialog
         open={confirmKind === "unlock"}

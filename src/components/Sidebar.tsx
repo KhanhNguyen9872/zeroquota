@@ -16,13 +16,30 @@ import {
   X,
 } from "lucide-react";
 import logoImg from "../assets/logo.png";
+import { formatBytes } from "../lib/format";
 import { useI18n, type TranslationKey } from "../lib/i18n";
 import type { LiveActivity, PageId, UpdateInfo } from "../lib/types";
+
+export interface SidebarBadges {
+  photosCount?: number;
+  albumsCount?: number;
+  trashCount?: number;
+  trashHasMore?: boolean;
+  lockedCount?: number;
+  duplicateCount?: number;
+  duplicateWastedBytes?: number;
+  spaceConsumingBytes?: number;
+  syncFolderCount?: number;
+  syncEnabledFolderCount?: number;
+  accountsCount?: number;
+  hasAuthAlert?: boolean;
+}
 
 interface SidebarProps {
   active: PageId;
   onSelect: (p: PageId) => void;
   spaceConsumingCount: number;
+  badges?: SidebarBadges;
   liveActivity?: LiveActivity;
   webEnabled: boolean;
   autoSyncEnabled: boolean;
@@ -47,10 +64,18 @@ const NAV_ITEMS: Array<{ id: PageId; labelKey: TranslationKey; icon: typeof Imag
   { id: "settings", labelKey: "nav.settings", icon: Settings },
 ];
 
+function compactCount(n: number): string {
+  if (n >= 10_000) {
+    return `${(n / 1000).toFixed(1).replace(/\.0$/, "")}k`;
+  }
+  return String(n);
+}
+
 export function Sidebar({
   active,
   onSelect,
   spaceConsumingCount,
+  badges,
   liveActivity,
   webEnabled,
   autoSyncEnabled,
@@ -93,22 +118,66 @@ export function Sidebar({
     onCloseMobile();
   };
 
+  const photosCount = badges?.photosCount ?? 0;
+  const albumsCount = badges?.albumsCount ?? 0;
+  const trashCount = badges?.trashCount ?? 0;
+  const trashHasMore = Boolean(badges?.trashHasMore);
+  const lockedCount = badges?.lockedCount ?? 0;
+  const duplicateCount = badges?.duplicateCount ?? 0;
+  const duplicateWastedBytes = badges?.duplicateWastedBytes ?? 0;
+  const spaceConsumingBytes = badges?.spaceConsumingBytes ?? 0;
+  const syncFolderCount = badges?.syncFolderCount ?? 0;
+  const syncEnabledFolderCount = badges?.syncEnabledFolderCount ?? 0;
+  const accountsCount = badges?.accountsCount ?? 0;
+  const hasAuthAlert = Boolean(badges?.hasAuthAlert);
+
+  const getTooltip = (id: PageId, labelKey: TranslationKey): string | undefined => {
+    if (id === "duplicates" && duplicateCount > 0) {
+      return t("sidebar.duplicatesTooltip", {
+        count: duplicateCount,
+        size: formatBytes(duplicateWastedBytes),
+      });
+    }
+    if (id === "trash" && trashCount > 0) {
+      return t("sidebar.trashTooltip", {
+        count: `${trashCount}${trashHasMore ? "+" : ""}`,
+      });
+    }
+    if (id === "reclaimer" && spaceConsumingCount > 0 && spaceConsumingBytes > 0) {
+      return `${t(labelKey)}: ${spaceConsumingCount.toLocaleString()} (${formatBytes(spaceConsumingBytes)})`;
+    }
+    if (id === "sync" && syncFolderCount > 0) {
+      return t("sidebar.syncFoldersTooltip", {
+        enabled: syncEnabledFolderCount,
+        total: syncFolderCount,
+      });
+    }
+    if (id === "accounts" && accountsCount > 0) {
+      return t("sidebar.accountsTooltip", { count: accountsCount });
+    }
+    return rail ? t(labelKey) : undefined;
+  };
+
   return (
     <>
-      {mobileOpen && (
-        <div
-          className="fixed inset-0 z-40 bg-black/60 md:hidden"
-          onClick={onCloseMobile}
-        />
-      )}
+      <div
+        onClick={onCloseMobile}
+        className={`fixed inset-0 z-40 bg-black/60 backdrop-blur-[1px] transition-opacity duration-[250ms] ease-out md:hidden ${
+          mobileOpen ? "opacity-100 pointer-events-auto" : "opacity-0 pointer-events-none"
+        }`}
+      />
       <aside
-        className={`fixed inset-y-0 left-0 z-50 flex h-full w-60 md:static shrink-0 flex-col border-r border-zinc-800/80 bg-zinc-950 ${
-          rail ? "md:w-16 md:px-2" : "md:w-52 lg:w-60 px-3"
-        } py-4 transition-[transform,width] duration-200 md:translate-x-0 ${
+        className={`fixed inset-y-0 left-0 z-50 flex h-dvh md:h-full w-64 md:static shrink-0 flex-col overflow-hidden border-r border-zinc-800/80 bg-zinc-950 ${
+          rail ? "md:w-16 md:px-2" : "md:w-56 lg:w-64 px-3"
+        } py-4 pb-[calc(1rem+env(safe-area-inset-bottom))] md:pb-4 transition-[transform,width] duration-[260ms] ease-[cubic-bezier(0.22,1,0.36,1)] md:translate-x-0 ${
           mobileOpen ? "translate-x-0" : "-translate-x-full"
         }`}
       >
-        <div className={`mb-6 flex items-center ${rail ? "md:flex-col md:gap-2 md:px-0 justify-between px-2" : "justify-between gap-2 px-2"}`}>
+        <div
+          className={`mb-5 shrink-0 flex items-center ${
+            rail ? "md:flex-col md:gap-2 md:px-0 justify-between px-2" : "justify-between gap-2 px-2"
+          }`}
+        >
           <div className={`flex items-center gap-3 min-w-0 ${rail ? "md:justify-center" : ""}`}>
             <img
               src={logoImg}
@@ -124,49 +193,64 @@ export function Sidebar({
             type="button"
             onClick={toggleCollapsed}
             title={rail ? t("ui.expandSidebar") : t("ui.collapseSidebar")}
-            className="hidden md:inline-flex shrink-0 items-center justify-center rounded-lg p-1.5 text-zinc-400 hover:bg-zinc-800 hover:text-zinc-100 cursor-pointer"
+            className="hidden md:inline-flex shrink-0 items-center justify-center rounded-lg p-1.5 text-zinc-400 hover:bg-zinc-800 hover:text-zinc-100 cursor-pointer zq-press"
           >
             {rail ? <PanelLeftOpen className="h-4 w-4" /> : <PanelLeftClose className="h-4 w-4" />}
           </button>
           <button
             onClick={onCloseMobile}
-            className="md:hidden rounded-lg p-1 text-zinc-400 hover:bg-zinc-800 hover:text-zinc-100 cursor-pointer"
+            className="md:hidden rounded-lg p-1 text-zinc-400 hover:bg-zinc-800 hover:text-zinc-100 cursor-pointer zq-press"
           >
             <X className="h-4 w-4" />
           </button>
         </div>
 
-        <nav className="flex-1 space-y-1 overflow-y-auto overscroll-y-contain">
+        <nav className="min-h-0 flex-1 space-y-1 overflow-y-auto overscroll-y-contain pr-0.5">
           {NAV_ITEMS.map(({ id, labelKey, icon: Icon }) => {
             const isActive = active === id;
+            const tooltip = getTooltip(id, labelKey);
             return (
               <button
                 key={id}
                 data-tour={`nav-${id}`}
                 onClick={() => handleSelect(id)}
-                title={rail ? t(labelKey) : undefined}
+                title={tooltip}
                 className={`relative flex w-full items-center ${
-                  rail ? "md:justify-center md:px-0 justify-between px-3" : "justify-between px-3"
-                } rounded-xl py-2.5 text-sm font-medium transition-colors cursor-pointer ${
+                  rail ? "md:justify-center md:px-0 justify-between px-3" : "justify-between gap-2 px-3"
+                } rounded-xl py-2.5 text-sm font-medium transition-colors duration-150 cursor-pointer zq-press ${
                   isActive
                     ? "bg-emerald-500/15 text-emerald-300 border border-emerald-500/30"
                     : "text-zinc-400 hover:bg-zinc-900 hover:text-zinc-200 border border-transparent"
                 }`}
               >
-                <span className="flex items-center gap-2.5 truncate">
+                <span className="flex items-center gap-2.5 min-w-0">
                   <Icon className="h-4 w-4 shrink-0" />
                   <span className={`truncate ${rail ? "md:hidden" : ""}`}>{t(labelKey)}</span>
                 </span>
+
+                {/* Collapsed Rail Indicator Dots */}
                 {rail && (
                   <>
                     {id === "photos" && liveActivity?.librarySyncing && (
                       <span className="hidden md:block absolute right-1.5 top-1.5 h-2 w-2 rounded-full bg-emerald-400 animate-pulse" />
                     )}
+                    {id === "trash" && trashCount > 0 && (
+                      <span className="hidden md:block absolute right-1.5 top-1.5 h-2 w-2 rounded-full bg-rose-400" />
+                    )}
+                    {id === "locked" && lockedCount > 0 && (
+                      <span className="hidden md:block absolute right-1.5 top-1.5 h-2 w-2 rounded-full bg-sky-400" />
+                    )}
+                    {id === "duplicates" && duplicateCount > 0 && (
+                      <span className="hidden md:block absolute right-1.5 top-1.5 h-2 w-2 rounded-full bg-amber-400" />
+                    )}
+                    {id === "accounts" && hasAuthAlert && (
+                      <span className="hidden md:block absolute right-1.5 top-1.5 h-2 w-2 rounded-full bg-rose-400 animate-pulse" />
+                    )}
                     {id === "sync" &&
-                      liveActivity &&
+                      (liveActivity &&
                       ["running", "paused", "waiting_network"].includes(
                         liveActivity.uploadQueue.status
-                      ) && (
+                      ) ? (
                         <span
                           className={`hidden md:block absolute right-1.5 top-1.5 h-2 w-2 rounded-full ${
                             liveActivity.uploadQueue.status === "running"
@@ -174,60 +258,122 @@ export function Sidebar({
                               : "bg-amber-400"
                           }`}
                         />
-                      )}
+                      ) : autoSyncEnabled && syncEnabledFolderCount > 0 ? (
+                        <span className="hidden md:block absolute right-1.5 top-1.5 h-2 w-2 rounded-full bg-emerald-400" />
+                      ) : null)}
                     {id === "reclaimer" &&
                       (spaceConsumingCount > 0 || liveActivity?.activeReclaim) && (
                         <span className="hidden md:block absolute right-1.5 top-1.5 h-2 w-2 rounded-full bg-amber-400" />
                       )}
                   </>
                 )}
-                <span className={rail ? "md:hidden flex items-center" : "flex items-center"}>
-                {id === "photos" && liveActivity?.librarySyncing && (
-                  <Loader2 className="h-3.5 w-3.5 animate-spin text-emerald-400 shrink-0" />
-                )}
-                {id === "sync" &&
-                  liveActivity &&
-                  ["running", "paused", "waiting_network"].includes(
-                    liveActivity.uploadQueue.status
-                  ) && (
-                    <span
-                      className={`flex items-center gap-1 rounded-full px-1.5 py-0.5 text-[10px] font-semibold tabular-nums shrink-0 ${
-                        liveActivity.uploadQueue.status === "running"
-                          ? "bg-emerald-500/20 text-emerald-400"
-                          : "bg-amber-500/20 text-amber-300"
-                      }`}
-                    >
-                      {liveActivity.uploadQueue.status === "running" && (
-                        <Loader2 className="h-2.5 w-2.5 animate-spin" />
-                      )}
-                      {liveActivity.uploadQueue.completed +
-                        liveActivity.uploadQueue.skipped +
-                        liveActivity.uploadQueue.failed}
-                      /{liveActivity.uploadQueue.total}
+
+                {/* Expanded Sidebar Badges */}
+                <span className={rail ? "md:hidden flex items-center shrink-0" : "flex items-center shrink-0"}>
+                  {id === "photos" &&
+                    (liveActivity?.librarySyncing ? (
+                      <Loader2 className="h-3.5 w-3.5 animate-spin text-emerald-400 shrink-0" />
+                    ) : photosCount > 0 ? (
+                      <span className="rounded-full bg-zinc-800/90 px-1.5 py-0.5 text-[10px] font-medium text-zinc-400 tabular-nums">
+                        {compactCount(photosCount)}
+                      </span>
+                    ) : null)}
+
+                  {id === "albums" && albumsCount > 0 && (
+                    <span className="rounded-full bg-zinc-800/90 px-1.5 py-0.5 text-[10px] font-medium text-zinc-400 tabular-nums">
+                      {compactCount(albumsCount)}
                     </span>
                   )}
-                {id === "reclaimer" &&
-                  (liveActivity?.activeReclaim ? (
-                    liveActivity.activeReclaim.status === "await_trash_purge" ? (
-                      <span className="h-2.5 w-2.5 rounded-full bg-amber-400 animate-pulse shrink-0" />
-                    ) : ["running", "reuploading"].includes(
-                        liveActivity.activeReclaim.status
-                      ) ? (
-                      <span className="flex items-center gap-1 rounded-full bg-sky-500/20 px-1.5 py-0.5 text-[10px] font-semibold text-sky-300 tabular-nums shrink-0">
-                        <Loader2 className="h-2.5 w-2.5 animate-spin" />
-                        {liveActivity.activeReclaim.completed}/
-                        {liveActivity.activeReclaim.total}
-                      </span>
-                    ) : spaceConsumingCount > 0 ? (
-                      <span className="rounded-full bg-amber-500/20 px-2 py-0.5 text-[10px] font-semibold text-amber-300 shrink-0">
-                        {spaceConsumingCount}
-                      </span>
-                    ) : null
-                  ) : spaceConsumingCount > 0 ? (
-                    <span className="rounded-full bg-amber-500/20 px-2 py-0.5 text-[10px] font-semibold text-amber-300 shrink-0">
-                      {spaceConsumingCount}
+
+                  {id === "trash" && trashCount > 0 && (
+                    <span className="rounded-full bg-rose-500/20 px-1.5 py-0.5 text-[10px] font-semibold text-rose-300 tabular-nums">
+                      {compactCount(trashCount)}
+                      {trashHasMore ? "+" : ""}
                     </span>
-                  ) : null)}
+                  )}
+
+                  {id === "locked" && lockedCount > 0 && (
+                    <span className="rounded-full bg-sky-500/20 px-1.5 py-0.5 text-[10px] font-semibold text-sky-300 tabular-nums">
+                      {compactCount(lockedCount)}
+                    </span>
+                  )}
+
+                  {id === "duplicates" && duplicateCount > 0 && (
+                    <span className="rounded-full bg-amber-500/20 px-1.5 py-0.5 text-[10px] font-semibold text-amber-300 tabular-nums whitespace-nowrap">
+                      {compactCount(duplicateCount)}
+                      {duplicateWastedBytes > 0 ? ` · ${formatBytes(duplicateWastedBytes)}` : ""}
+                    </span>
+                  )}
+
+                  {id === "sync" &&
+                    (liveActivity &&
+                    ["running", "paused", "waiting_network"].includes(
+                      liveActivity.uploadQueue.status
+                    ) ? (
+                      <span
+                        className={`flex items-center gap-1 rounded-full px-1.5 py-0.5 text-[10px] font-semibold tabular-nums shrink-0 ${
+                          liveActivity.uploadQueue.status === "running"
+                            ? "bg-emerald-500/20 text-emerald-400"
+                            : "bg-amber-500/20 text-amber-300"
+                        }`}
+                      >
+                        {liveActivity.uploadQueue.status === "running" && (
+                          <Loader2 className="h-2.5 w-2.5 animate-spin" />
+                        )}
+                        {liveActivity.uploadQueue.completed +
+                          liveActivity.uploadQueue.skipped +
+                          liveActivity.uploadQueue.failed}
+                        /{liveActivity.uploadQueue.total}
+                      </span>
+                    ) : syncFolderCount > 0 ? (
+                      autoSyncEnabled && syncEnabledFolderCount > 0 ? (
+                        <span className="rounded-full bg-emerald-500/15 px-1.5 py-0.5 text-[10px] font-semibold text-emerald-400 tabular-nums whitespace-nowrap">
+                          {syncEnabledFolderCount} {t("common.on").toUpperCase()}
+                        </span>
+                      ) : (
+                        <span className="rounded-full bg-zinc-800/90 px-1.5 py-0.5 text-[10px] font-medium text-zinc-400 tabular-nums">
+                          {syncFolderCount}
+                        </span>
+                      )
+                    ) : null)}
+
+                  {id === "reclaimer" &&
+                    (liveActivity?.activeReclaim ? (
+                      liveActivity.activeReclaim.status === "await_trash_purge" ? (
+                        <span className="h-2.5 w-2.5 rounded-full bg-amber-400 animate-pulse shrink-0" />
+                      ) : ["running", "reuploading"].includes(
+                          liveActivity.activeReclaim.status
+                        ) ? (
+                        <span className="flex items-center gap-1 rounded-full bg-sky-500/20 px-1.5 py-0.5 text-[10px] font-semibold text-sky-300 tabular-nums shrink-0">
+                          <Loader2 className="h-2.5 w-2.5 animate-spin" />
+                          {liveActivity.activeReclaim.completed}/
+                          {liveActivity.activeReclaim.total}
+                        </span>
+                      ) : spaceConsumingCount > 0 ? (
+                        <span className="rounded-full bg-amber-500/20 px-2 py-0.5 text-[10px] font-semibold text-amber-300 tabular-nums shrink-0">
+                          {compactCount(spaceConsumingCount)}
+                        </span>
+                      ) : null
+                    ) : spaceConsumingCount > 0 ? (
+                      <span className="rounded-full bg-amber-500/20 px-2 py-0.5 text-[10px] font-semibold text-amber-300 tabular-nums shrink-0">
+                        {compactCount(spaceConsumingCount)}
+                      </span>
+                    ) : null)}
+
+                  {id === "accounts" && accountsCount > 0 && (
+                    <span
+                      className={`inline-flex items-center gap-1 rounded-full px-1.5 py-0.5 text-[10px] font-semibold tabular-nums ${
+                        hasAuthAlert
+                          ? "bg-rose-500/20 text-rose-300"
+                          : "bg-zinc-800/90 text-zinc-400"
+                      }`}
+                    >
+                      {hasAuthAlert && (
+                        <span className="h-1.5 w-1.5 rounded-full bg-rose-400 animate-pulse" />
+                      )}
+                      {accountsCount}
+                    </span>
+                  )}
                 </span>
               </button>
             );
@@ -235,7 +381,7 @@ export function Sidebar({
         </nav>
 
         {rail && (
-          <div className="hidden md:flex mt-4 flex-col items-center gap-2">
+          <div className="hidden md:flex shrink-0 mt-4 flex-col items-center gap-2">
             <button
               type="button"
               onClick={() => onToggleAutoSync(!autoSyncEnabled)}
@@ -246,7 +392,7 @@ export function Sidebar({
                     : t("common.on")
                   : t("common.off")
               }`}
-              className={`flex h-9 w-9 items-center justify-center rounded-xl border transition cursor-pointer ${
+              className={`flex h-9 w-9 items-center justify-center rounded-xl border transition cursor-pointer zq-press ${
                 autoSyncEnabled
                   ? "border-emerald-500/40 bg-emerald-500/15 text-emerald-400"
                   : "border-zinc-800 bg-zinc-900 text-zinc-500 hover:text-zinc-200"
@@ -259,7 +405,7 @@ export function Sidebar({
                 type="button"
                 onClick={onOpenUpdate}
                 title={t("update.badgeNew", { version: `v${updateInfo.latestVersion}` })}
-                className="flex h-9 w-9 items-center justify-center rounded-xl border border-emerald-500/40 bg-emerald-500/15 text-emerald-400 hover:bg-emerald-500/25 cursor-pointer"
+                className="flex h-9 w-9 items-center justify-center rounded-xl border border-emerald-500/40 bg-emerald-500/15 text-emerald-400 hover:bg-emerald-500/25 cursor-pointer zq-press"
               >
                 <Sparkles className="h-4 w-4" />
               </button>
@@ -267,12 +413,16 @@ export function Sidebar({
           </div>
         )}
 
-        <div className={`${rail ? "md:hidden" : ""} mt-4 space-y-2 rounded-xl border border-zinc-800/80 bg-zinc-900/60 p-3 text-xs`}>
+        <div
+          className={`${
+            rail ? "md:hidden" : ""
+          } shrink-0 mt-4 space-y-2 rounded-xl border border-zinc-800/80 bg-zinc-900/60 p-3 text-xs`}
+        >
           <button
             type="button"
             onClick={() => onToggleAutoSync(!autoSyncEnabled)}
             title={t("sidebar.toggleSyncTooltip")}
-            className="flex w-full items-center justify-between rounded-lg -mx-1 px-1 py-0.5 hover:bg-zinc-800/70 transition cursor-pointer"
+            className="flex w-full items-center justify-between rounded-lg -mx-1 px-1 py-0.5 hover:bg-zinc-800/70 transition cursor-pointer zq-press"
           >
             <span className="text-zinc-500">{t("sidebar.autoSync")}</span>
             <span
@@ -299,7 +449,7 @@ export function Sidebar({
             <button
               type="button"
               onClick={onOpenUpdate}
-              className="mt-1 flex w-full items-center justify-center gap-1.5 rounded-lg border border-emerald-500/40 bg-emerald-500/15 px-2 py-1.5 text-[11px] font-semibold text-emerald-400 hover:bg-emerald-500/25 transition cursor-pointer"
+              className="mt-1 flex w-full items-center justify-center gap-1.5 rounded-lg border border-emerald-500/40 bg-emerald-500/15 px-2 py-1.5 text-[11px] font-semibold text-emerald-400 hover:bg-emerald-500/25 transition cursor-pointer zq-press"
             >
               <Sparkles className="h-3 w-3" />
               {t("update.badgeNew", { version: `v${updateInfo.latestVersion}` })}

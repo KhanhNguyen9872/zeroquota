@@ -420,9 +420,17 @@ export function LocalMediaModal({
         </div>
       </div>
 
-      {/* Right Info Panel */}
-      {showInfo && (
-        <aside className="zq-animate-panel-in flex w-full lg:w-80 max-h-[45dvh] lg:max-h-full shrink-0 flex-col border-t lg:border-t-0 lg:border-l border-zinc-800 bg-zinc-950 p-4 pb-[calc(1rem+env(safe-area-inset-bottom))] text-xs overflow-y-auto overscroll-y-contain">
+      {/* Right Animated Info Panel */}
+      <aside
+        aria-hidden={!showInfo}
+        onClick={(e) => e.stopPropagation()}
+        className={`shrink-0 overflow-hidden bg-zinc-950 text-xs transition-[max-height,width,opacity,transform] duration-300 ease-[cubic-bezier(0.22,1,0.36,1)] ${
+          showInfo
+            ? "max-h-[45dvh] lg:max-h-full w-full lg:w-80 opacity-100 translate-y-0 lg:translate-y-0 lg:translate-x-0 border-t lg:border-t-0 lg:border-l border-zinc-800"
+            : "max-h-0 lg:max-h-full w-full lg:w-0 opacity-0 translate-y-4 lg:translate-y-0 lg:translate-x-6 border-t-0 lg:border-l-0 pointer-events-none"
+        }`}
+      >
+        <div className="flex h-full max-h-[45dvh] lg:max-h-full w-full lg:w-80 flex-col p-4 pb-[calc(1rem+env(safe-area-inset-bottom))] overflow-y-auto overscroll-y-contain">
           <div className="flex items-center justify-between pb-3 border-b border-zinc-800">
             <div className="flex items-center gap-2 font-semibold text-zinc-100 min-w-0">
               <Info className="h-4 w-4 text-emerald-400 shrink-0" />
@@ -545,14 +553,14 @@ export function LocalMediaModal({
             <button
               type="button"
               onClick={requestClose}
-              className="flex w-full items-center justify-center gap-2 rounded-xl border border-zinc-700 bg-zinc-900 px-3 py-2 text-xs font-medium text-zinc-200 hover:bg-zinc-800 cursor-pointer"
+              className="flex w-full items-center justify-center gap-2 rounded-xl border border-zinc-700 bg-zinc-900 px-3 py-2 text-xs font-medium text-zinc-200 hover:bg-zinc-800 cursor-pointer zq-press"
             >
               <X className="h-3.5 w-3.5" />
               {t("common.close")}
             </button>
           </div>
-        </aside>
-      )}
+        </div>
+      </aside>
 
       <ContextMenu menu={menu} onClose={() => setMenu(null)} />
     </div>,

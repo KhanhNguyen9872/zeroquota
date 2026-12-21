@@ -25,6 +25,7 @@ import {
 } from "lucide-react";
 import { bridge } from "../lib/bridge";
 import { useI18n } from "../lib/i18n";
+import { useAnimatedPresence } from "../lib/useAnimatedPresence";
 import {
   cloneEditState,
   computeAutoEnhance,
@@ -105,6 +106,10 @@ export function PhotoEditorModal({ photo, onClose, onSaved, onToast }: PhotoEdit
 
   const [comparing, setComparing] = useState(false);
   const [saveOpen, setSaveOpen] = useState(false);
+  const savePopover = useAnimatedPresence(saveOpen, 170);
+  const [stageReady, setStageReady] = useState(false);
+  const [closing, setClosing] = useState(false);
+  const closeTimerRef = useRef<number | null>(null);
   const [preserveMetadata, setPreserveMetadata] = useState(true);
   const [exportFormat, setExportFormat] = useState<"jpeg" | "png">("jpeg");
   const [saving, setSaving] = useState(false);
@@ -177,11 +182,33 @@ export function PhotoEditorModal({ photo, onClose, onSaved, onToast }: PhotoEdit
     applyAndCommit(() => cloneEditState(DEFAULT_EDIT_STATE));
   }, [applyAndCommit]);
 
+  const finishClose = useCallback(() => {
+    if (closing) return;
+    setClosing(true);
+    setStageReady(false);
+    closeTimerRef.current = window.setTimeout(() => {
+      closeTimerRef.current = null;
+      onClose();
+    }, 180);
+  }, [closing, onClose]);
+
+  useEffect(() => {
+    let raf2 = 0;
+    const raf1 = requestAnimationFrame(() => {
+      raf2 = requestAnimationFrame(() => setStageReady(true));
+    });
+    return () => {
+      cancelAnimationFrame(raf1);
+      if (raf2) cancelAnimationFrame(raf2);
+      if (closeTimerRef.current !== null) window.clearTimeout(closeTimerRef.current);
+    };
+  }, []);
+
   const requestClose = useCallback(() => {
     if (saving) return;
     if (dirty) setConfirmDiscard(true);
-    else onClose();
-  }, [dirty, saving, onClose]);
+    else finishClose();
+  }, [dirty, saving, finishClose]);
 
   // Load high-res image via fetch -> blob URL so Canvas is never CORS-tainted
   useEffect(() => {
@@ -297,6 +324,7 @@ export function PhotoEditorModal({ photo, onClose, onSaved, onToast }: PhotoEdit
   useEffect(() => {
     if (!sourceImg || !canvasRef.current) return;
     if (rafRef.current !== null) cancelAnimationFrame(rafRef.current);
+    let raf2 = 0;
     rafRef.current = requestAnimationFrame(() => {
       rafRef.current = null;
       const canvas = canvasRef.current;
@@ -311,17 +339,30 @@ export function PhotoEditorModal({ photo, onClose, onSaved, onToast }: PhotoEdit
         compareOriginal: comparing,
       });
       measureCanvas();
+      raf2 = requestAnimationFrame(() => {
+        measureCanvas();
+      });
     });
     return () => {
       if (rafRef.current !== null) cancelAnimationFrame(rafRef.current);
+      if (raf2) cancelAnimationFrame(raf2);
     };
   }, [sourceImg, state, draftStroke, tab, comparing, measureCanvas]);
 
   useEffect(() => {
     const onResize = () => measureCanvas();
     window.addEventListener("resize", onResize);
-    return () => window.removeEventListener("resize", onResize);
-  }, [measureCanvas]);
+    let ro: ResizeObserver | null = null;
+    if (typeof ResizeObserver !== "undefined") {
+      ro = new ResizeObserver(() => measureCanvas());
+      if (stageRef.current) ro.observe(stageRef.current);
+      if (canvasRef.current) ro.observe(canvasRef.current);
+    }
+    return () => {
+      window.removeEventListener("resize", onResize);
+      ro?.disconnect();
+    };
+  }, [measureCanvas, sourceImg]);
 
   // Keyboard shortcuts
   useEffect(() => {
@@ -590,9 +631,15 @@ export function PhotoEditorModal({ photo, onClose, onSaved, onToast }: PhotoEdit
 
   return createPortal(
     <div
-      className="fixed inset-0 z-[70] flex h-[100dvh] w-full flex-col bg-zinc-950 text-zinc-100 select-none"
+      style={{
+        opacity: stageReady && !closing ? 1 : 0,
+        transform: stageReady && !closing ? "scale(1)" : "scale(0.985)",
+      }}
+      className="fixed inset-0 z-[70] flex h-[100dvh] w-full flex-col bg-zinc-950 text-zinc-100 select-none transition-[opacity,transform] duration-[200ms] ease-[cubic-bezier(0.22,1,0.36,1)]"
       role="dialog"
       aria-modal="true"
+      onClick={(e) => e.stopPropagation()}
+      onMouseDown={(e) => e.stopPropagation()}
     >
       {/* Top Studio Toolbar */}
       <div className="flex shrink-0 items-center justify-between gap-2 border-b border-zinc-800/90 bg-zinc-950 px-2.5 sm:px-4 py-2 pt-[max(0.5rem,env(safe-area-inset-top))]">
@@ -633,8 +680,8 @@ export function PhotoEditorModal({ photo, onClose, onSaved, onToast }: PhotoEdit
             type="button"
             onPointerDown={() => setComparing(true)}
             onPointerUp={() => setComparing(false)}
+            onPointerCancel={() => setComparing(false)}
             onPointerLeave={() => setComparing(false)}
-            onClick={() => setComparing((c) => !c)}
             className={`flex items-center gap-1 rounded-lg border px-2.5 py-2 text-xs font-medium transition cursor-pointer ${
               comparing
                 ? "border-emerald-500/60 bg-emerald-500/20 text-emerald-300"
@@ -669,8 +716,12 @@ export function PhotoEditorModal({ photo, onClose, onSaved, onToast }: PhotoEdit
             <span>{t("editor.save")}</span>
           </button>
 
-          {saveOpen && (
-            <div className="fixed sm:absolute inset-x-3 bottom-3 sm:inset-x-auto sm:bottom-auto sm:right-0 sm:top-12 z-[80] w-auto sm:w-80 rounded-2xl border border-zinc-700 bg-zinc-900 p-4 shadow-2xl space-y-3">
+          {savePopover.mounted && (
+            <div
+              className={`fixed sm:absolute inset-x-3 bottom-3 sm:inset-x-auto sm:bottom-auto sm:right-0 sm:top-12 z-[80] w-auto sm:w-80 origin-top-right rounded-2xl border border-zinc-700 bg-zinc-900 p-4 shadow-2xl space-y-3 transition-[opacity,transform] duration-[170ms] ease-[cubic-bezier(0.22,1,0.36,1)] ${
+                savePopover.visible ? "opacity-100 scale-100 translate-y-0" : "opacity-0 scale-95 -translate-y-1 pointer-events-none"
+              }`}
+            >
               <div className="flex items-center justify-between">
                 <h3 className="text-sm font-semibold text-zinc-100">{t("editor.saveTitle")}</h3>
                 <button
@@ -1222,7 +1273,7 @@ export function PhotoEditorModal({ photo, onClose, onSaved, onToast }: PhotoEdit
         onCancel={() => setConfirmDiscard(false)}
         onConfirm={() => {
           setConfirmDiscard(false);
-          onClose();
+          finishClose();
         }}
       />
 

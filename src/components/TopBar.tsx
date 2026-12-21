@@ -249,7 +249,7 @@ export function TopBar({
             onClick={onStartTour}
             title={t("topbar.helpTour")}
             aria-label={t("topbar.helpTour")}
-            className="flex h-8 w-8 items-center justify-center rounded-lg border border-zinc-700 bg-zinc-900 text-zinc-200 hover:bg-zinc-800 hover:text-emerald-400 cursor-pointer"
+            className="hidden sm:flex h-8 w-8 items-center justify-center rounded-lg border border-zinc-700 bg-zinc-900 text-zinc-200 hover:bg-zinc-800 hover:text-emerald-400 cursor-pointer"
           >
             <HelpCircle className="h-3.5 w-3.5" />
           </button>

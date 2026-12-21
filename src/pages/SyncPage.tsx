@@ -76,8 +76,6 @@ interface SyncPageProps {
   activeAccountEmail?: string;
   autoSyncEnabled?: boolean;
   onToggleAutoSync?: (enabled: boolean) => void;
-  onSyncLibrary?: () => void;
-  syncing?: boolean;
   sharedQueue?: UploadQueueSnapshot;
   onQueueChange?: (snap: UploadQueueSnapshot) => void;
   activeReclaim?: ActiveReclaimSummary | null;
@@ -100,8 +98,6 @@ export function SyncPage({
   activeAccountEmail,
   autoSyncEnabled = false,
   onToggleAutoSync,
-  onSyncLibrary,
-  syncing = false,
   sharedQueue,
   onQueueChange,
   activeReclaim,
@@ -257,7 +253,7 @@ export function SyncPage({
   const activeItem = queue.items.find((i) => i.id === queue.currentId) || null;
 
   return (
-    <div className="h-full overflow-y-auto overscroll-y-contain p-4 pb-[calc(4.5rem+env(safe-area-inset-bottom))] sm:p-6 sm:pb-8 space-y-6">
+    <div className="h-full overflow-y-auto overscroll-y-contain p-4 pb-[calc(1.25rem+env(safe-area-inset-bottom))] sm:p-6 sm:pb-8 space-y-6">
       {activeReclaim && ["running", "reuploading", "await_trash_purge"].includes(activeReclaim.status) && (
         <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-sky-500/30 bg-sky-500/10 px-4 py-2.5 text-xs text-sky-200">
           <span className="flex items-center gap-2">
@@ -329,31 +325,6 @@ export function SyncPage({
             <button
               type="button"
               onClick={() =>
-                queue.status === "paused"
-                  ? void bridge
-                      .resumeUploadQueue()
-                      .then(applyQueue)
-                      .catch((e) => setError(String(e)))
-                  : void bridge
-                      .pauseUploadQueue()
-                      .then(applyQueue)
-                      .catch((e) => setError(String(e)))
-              }
-              className="flex items-center gap-1.5 rounded-xl border border-zinc-700 bg-zinc-900 px-3 py-2 text-xs font-medium text-zinc-100 hover:bg-zinc-800 cursor-pointer"
-            >
-              {queue.status === "paused" ? (
-                <>
-                  <Play className="h-3.5 w-3.5 text-emerald-400" /> {t("sync.resumeUploads")}
-                </>
-              ) : (
-                <>
-                  <Pause className="h-3.5 w-3.5 text-amber-400" /> {t("sync.pauseUploads")}
-                </>
-              )}
-            </button>
-            <button
-              type="button"
-              onClick={() =>
                 void bridge
                   .scanAllSyncFolders()
                   .then(applyQueue)
@@ -363,21 +334,6 @@ export function SyncPage({
             >
               <RotateCw className="h-3.5 w-3.5 text-sky-400" /> {t("sync.scanAllNow")}
             </button>
-            {onSyncLibrary && (
-              <button
-                type="button"
-                disabled={syncing}
-                onClick={onSyncLibrary}
-                className="flex items-center gap-1.5 rounded-xl bg-emerald-500 px-3 py-2 text-xs font-semibold text-zinc-950 hover:bg-emerald-400 disabled:opacity-50 cursor-pointer"
-              >
-                {syncing ? (
-                  <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                ) : (
-                  <RotateCw className="h-3.5 w-3.5" />
-                )}
-                {t("sync.syncLibraryNow")}
-              </button>
-            )}
           </div>
         </div>
       </div>

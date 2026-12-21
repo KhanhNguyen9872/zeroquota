@@ -1,4 +1,4 @@
-import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type PointerEvent as ReactPointerEvent } from "react";
 import { useVirtualizer } from "@tanstack/react-virtual";
 import {
   AlertTriangle,
@@ -20,6 +20,7 @@ import {
   Loader2,
   Lock,
   Maximize2,
+  MoreHorizontal,
   RotateCcw,
   Search,
   SlidersHorizontal,
@@ -30,13 +31,15 @@ import { bridge, isTauri } from "../lib/bridge";
 import { copyTextToClipboard } from "../lib/clipboard";
 import { formatBytes, formatDayHeading, formatDuration } from "../lib/format";
 import { useI18n, type Language, type TranslationKey } from "../lib/i18n";
-import { useLongPressContextMenu } from "../lib/touchGestures";
+import { useCloudDrag, type CloudDragItemMeta } from "../lib/useCloudDrag";
 import type { AlbumRecord, PhotoFilter, PhotoRecord } from "../lib/types";
 import { isDesktopViewport } from "../lib/viewport";
 import { Lightbox, type LightboxOriginRect } from "../components/Lightbox";
 import { ConfirmDialog } from "../components/ConfirmDialog";
 import { AddToAlbumModal } from "../components/AddToAlbumModal";
 import { ContextMenu, type ContextMenuState } from "../components/ContextMenu";
+import { CloudActionDock, type CloudDockAction } from "../components/CloudActionDock";
+import { Collapsible } from "../components/Collapsible";
 
 function snapThumbDim(px: number, max = 768): number {
   const scaled = px * 1.5;
@@ -52,6 +55,8 @@ const PhotoTile = memo(function PhotoTile({
   tileHeight,
   isSelected,
   selectMode,
+  getCardDragProps,
+  shouldSuppressClick,
   onOpen,
   onToggleSelect,
   onContextMenu,
@@ -61,6 +66,11 @@ const PhotoTile = memo(function PhotoTile({
   tileHeight: number;
   isSelected: boolean;
   selectMode: boolean;
+  getCardDragProps: (item: CloudDragItemMeta) => {
+    "data-zq-drag-key": string;
+    onPointerDown: (e: ReactPointerEvent<HTMLElement>) => void;
+  };
+  shouldSuppressClick: () => boolean;
   onOpen: (p: PhotoRecord, origin?: LightboxOriginRect) => void;
   onToggleSelect: (mk: string, shiftKey: boolean) => void;
   onContextMenu: (e: { clientX: number; clientY: number; preventDefault?: () => void; stopPropagation?: () => void }, p: PhotoRecord) => void;
@@ -69,11 +79,13 @@ const PhotoTile = memo(function PhotoTile({
   const imgRef = useRef<HTMLImageElement>(null);
   const [loaded, setLoaded] = useState(false);
   const [errored, setErrored] = useState(false);
-  const { handlers: longPressHandlers, wasLongPressed } = useLongPressContextMenu(
-    (x, y) => {
-      onContextMenu({ clientX: x, clientY: y }, photo);
-    }
-  );
+  const dragProps = getCardDragProps({
+    key: photo.mediaKey,
+    label: photo.filename || photo.mediaKey,
+    thumbKey: photo.mediaKey,
+    isVideo: photo.isVideo,
+    takesUpSpace: Boolean(photo.takesUpSpace),
+  });
 
   const reqW = snapThumbDim(tileWidth, 768);
   const reqH = snapThumbDim(tileHeight, 512);
@@ -94,7 +106,7 @@ const PhotoTile = memo(function PhotoTile({
     <div
       style={{ width: `${tileWidth}px`, height: `${tileHeight}px` }}
       onClick={(e) => {
-        if (wasLongPressed()) return;
+        if (shouldSuppressClick()) return;
         if (e.shiftKey || selectMode) {
           onToggleSelect(photo.mediaKey, e.shiftKey);
           return;
@@ -103,8 +115,8 @@ const PhotoTile = memo(function PhotoTile({
         onOpen(photo, { left: r.left, top: r.top, width: r.width, height: r.height });
       }}
       onContextMenu={(e) => onContextMenu(e, photo)}
-      {...longPressHandlers}
-      className={`group relative shrink-0 overflow-hidden bg-zinc-900 cursor-pointer transition-all duration-150 ${
+      {...dragProps}
+      className={`group select-none relative shrink-0 overflow-hidden bg-zinc-900 cursor-pointer transition-all duration-150 ${
         isSelected
           ? "rounded-lg ring-2 ring-emerald-400 scale-[0.94]"
           : photo.takesUpSpace
@@ -1140,6 +1152,77 @@ export function PhotosPage({
     [selected, selectedItems, albumKey, handleOpenPhoto, toggleSelect, onToast, t]
   );
 
+  const { activeDrag, getCardDragProps, shouldSuppressClick } = useCloudDrag({
+    enabled: items.length > 0 && !batchBusy,
+    selectedKeys: selected,
+    onSelectKey: (mk) => {
+      setSelected(new Set([mk]));
+      setLastSelectedKey(mk);
+    },
+    onAddSelectedKey: (mk) =>
+      setSelected((prev) => {
+        if (prev.has(mk)) return prev;
+        const next = new Set(prev);
+        next.add(mk);
+        return next;
+      }),
+    onDropAction: (actionId, keys) => {
+      const targets = items.filter((it) => keys.includes(it.mediaKey));
+      if (targets.length === 0) return;
+      if (actionId === "album") {
+        setAlbumModalKeys(targets.map((x) => x.mediaKey));
+      } else if (actionId === "favorite") {
+        const allFav = targets.every((x) => x.isFavorite);
+        void applyFavorite(targets, !allFav);
+      } else if (actionId === "archive") {
+        const allArch = targets.every((x) => x.isArchived);
+        void applyArchive(targets, !allArch);
+      } else if (actionId === "reclaim") {
+        const sc = targets.filter((x) => x.takesUpSpace);
+        if (sc.length > 0) setConfirmAction({ kind: "reclaim", targets: sc });
+      } else if (actionId === "locked") {
+        setConfirmAction({ kind: "lock", targets });
+      } else if (actionId === "trash") {
+        setConfirmAction({ kind: "trash", targets });
+      } else if (actionId === "more") {
+        openPhotoContextMenu(
+          {
+            clientX: Math.round(window.innerWidth / 2),
+            clientY: Math.round(window.innerHeight - 120),
+          },
+          targets[0]
+        );
+      }
+    },
+  });
+
+  const dragHasSpaceConsuming = useMemo(() => {
+    if (!activeDrag) return false;
+    return items.some((it) => activeDrag.keys.includes(it.mediaKey) && Boolean(it.takesUpSpace));
+  }, [activeDrag, items]);
+
+  const dockActions = useMemo<CloudDockAction[]>(() => {
+    const list: CloudDockAction[] = [
+      { id: "album", label: t("drag.album"), icon: <FolderPlus className="h-4 w-4" />, tone: "sky" },
+      { id: "favorite", label: t("drag.favorite"), icon: <Heart className="h-4 w-4" />, tone: "rose" },
+      { id: "archive", label: t("drag.archive"), icon: <Archive className="h-4 w-4" />, tone: "neutral" },
+    ];
+    if (dragHasSpaceConsuming) {
+      list.push({
+        id: "reclaim",
+        label: t("drag.reclaim"),
+        icon: <Sparkles className="h-4 w-4" />,
+        tone: "emerald",
+      });
+    }
+    list.push(
+      { id: "locked", label: t("drag.locked"), icon: <Lock className="h-4 w-4" />, tone: "amber" },
+      { id: "trash", label: t("drag.trash"), icon: <Trash2 className="h-4 w-4" />, tone: "rose" },
+      { id: "more", label: t("drag.more"), icon: <MoreHorizontal className="h-4 w-4" />, tone: "neutral" }
+    );
+    return list;
+  }, [dragHasSpaceConsuming, t]);
+
   return (
     <div className="flex h-full min-h-0 flex-col">
       {/* Slim Always-Visible Control Strip */}
@@ -1231,28 +1314,16 @@ export function PhotosPage({
             >
               <Search className="h-3.5 w-3.5" />
             </button>
-          ) : (
-            <>
-              {total > 0 && (
-                <span className="hidden sm:inline text-[11px] text-zinc-500 tabular-nums">
-                  {t("photos.itemsCountBadge", { count: total })}
-                </span>
-              )}
-              <button
-                type="button"
-                onClick={() => setToolbarExpanded(false)}
-                className="inline-flex items-center justify-center rounded-lg border border-zinc-800 bg-zinc-900 p-1.5 text-zinc-400 hover:bg-zinc-800 hover:text-zinc-100 cursor-pointer"
-                title={t("ui.collapse")}
-              >
-                <ChevronUp className="h-3.5 w-3.5" />
-              </button>
-            </>
-          )}
+          ) : total > 0 ? (
+            <span className="hidden sm:inline text-[11px] text-zinc-500 tabular-nums">
+              {t("photos.itemsCountBadge", { count: total })}
+            </span>
+          ) : null}
         </div>
       </div>
 
-      {toolbarExpanded && (
-      <div className="flex flex-wrap items-center gap-2 border-b border-zinc-800/80 bg-zinc-950/60 px-3 sm:px-5 py-2.5 sm:py-3 zq-animate-fade">
+      <Collapsible open={toolbarExpanded}>
+      <div className="flex flex-wrap items-center gap-2 border-b border-zinc-800/80 bg-zinc-950/60 px-3 sm:px-5 py-2.5 sm:py-3">
         <div className="flex flex-wrap items-center gap-1.5">
           {MODES.map((m) => {
             const Icon = m.icon;
@@ -1353,10 +1424,10 @@ export function PhotosPage({
           )}
         </div>
       </div>
-      )}
+      </Collapsible>
 
-      {toolbarExpanded && filtersOpen && (
-        <div className="border-b border-zinc-800/80 bg-zinc-950/85 px-3 sm:px-5 py-3 text-xs space-y-3 zq-animate-fade">
+      <Collapsible open={toolbarExpanded && filtersOpen}>
+        <div className="border-b border-zinc-800/80 bg-zinc-950/85 px-3 sm:px-5 py-3 text-xs space-y-3">
           <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-4 xl:grid-cols-5 gap-2.5">
             <label className="space-y-1">
               <span className="text-[10px] uppercase tracking-wide text-zinc-500">{t("photos.filter.mediaType")}</span>
@@ -1548,10 +1619,10 @@ export function PhotosPage({
             </label>
           </div>
         </div>
-      )}
+      </Collapsible>
 
       {selected.size > 0 && (
-        <div className="flex flex-wrap items-center justify-between gap-2 border-b border-emerald-500/30 bg-emerald-500/10 px-4 sm:px-5 py-2 text-xs">
+        <div className="flex flex-wrap items-center justify-between gap-2 border-b border-emerald-500/30 bg-emerald-500/10 px-4 sm:px-5 py-2 text-xs zq-animate-toast">
           <span className="font-medium text-emerald-200">
             {t("photos.selectedCount", { count: selected.size })}
           </span>
@@ -1647,7 +1718,7 @@ export function PhotosPage({
       <div
         ref={parentRef}
         onScroll={handleScroll}
-        className="flex-1 min-h-0 overflow-y-auto overscroll-y-contain px-3 sm:px-5 pt-3 pb-[calc(4.5rem+env(safe-area-inset-bottom))] sm:pb-6"
+        className="flex-1 min-h-0 overflow-y-auto overscroll-y-contain px-3 sm:px-5 pt-3 pb-[calc(1.25rem+env(safe-area-inset-bottom))] sm:pb-6"
       >
         {loading && items.length === 0 ? (
           <div className="space-y-3">
@@ -1736,6 +1807,8 @@ export function PhotosPage({
                           tileHeight={t.height}
                           isSelected={selected.has(t.photo.mediaKey)}
                           selectMode={selectMode || selected.size > 0}
+                          getCardDragProps={getCardDragProps}
+                          shouldSuppressClick={shouldSuppressClick}
                           onOpen={handleOpenPhoto}
                           onToggleSelect={toggleSelect}
                           onContextMenu={openPhotoContextMenu}
@@ -1817,6 +1890,7 @@ export function PhotosPage({
       />
 
       <ContextMenu menu={menu} onClose={() => setMenu(null)} />
+      <CloudActionDock drag={activeDrag} actions={dockActions} />
 
       <ConfirmDialog
         open={confirmAction?.kind === "trash"}

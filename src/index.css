@@ -247,6 +247,34 @@ textarea,
   animation: zq-toast-in 180ms cubic-bezier(0.16, 1, 0.3, 1) both;
 }
 
+@keyframes zq-pulse-ring {
+  0%, 100% {
+    box-shadow: 0 0 0 0 rgba(16, 185, 129, 0.38);
+  }
+  50% {
+    box-shadow: 0 0 0 8px rgba(16, 185, 129, 0);
+  }
+}
+
+.zq-press {
+  transition: transform 150ms cubic-bezier(0.22, 1, 0.36, 1), background-color 150ms ease, border-color 150ms ease, opacity 150ms ease;
+}
+.zq-press:active:not(:disabled) {
+  transform: scale(0.97);
+}
+
+.zq-card-lift {
+  transition: transform 200ms cubic-bezier(0.22, 1, 0.36, 1), border-color 200ms ease, box-shadow 200ms ease;
+}
+
+.zq-dock-spring {
+  transition: transform 240ms cubic-bezier(0.22, 1, 0.36, 1), opacity 200ms ease;
+}
+
+.zq-drop-pulse {
+  animation: zq-pulse-ring 1.3s ease-in-out infinite;
+}
+
 @media (prefers-reduced-motion: reduce) {
   .zq-animate-fade,
   .zq-animate-page,

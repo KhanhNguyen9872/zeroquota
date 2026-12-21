@@ -1,6 +1,7 @@
 import { useEffect, useLayoutEffect, useRef, useState, type ReactNode } from "react";
 import { createPortal } from "react-dom";
 import { useI18n } from "../lib/i18n";
+import { useAnimatedPresence } from "../lib/useAnimatedPresence";
 
 export interface ContextMenuItem {
   id: string;
@@ -29,6 +30,11 @@ export function ContextMenu({
 }) {
   const { t } = useI18n();
   const ref = useRef<HTMLDivElement>(null);
+  const lastMenuRef = useRef<ContextMenuState | null>(null);
+  if (menu) lastMenuRef.current = menu;
+  const activeMenu = menu || lastMenuRef.current;
+  const { mounted, visible } = useAnimatedPresence(Boolean(menu), 180);
+
   const [pos, setPos] = useState<{ left: number; top: number } | null>(null);
   const [isMobile, setIsMobile] = useState(() =>
     typeof window !== "undefined" ? window.innerWidth < 640 : false
@@ -82,12 +88,14 @@ export function ContextMenu({
     };
   }, [menu, onClose, isMobile]);
 
-  if (!menu) return null;
+  if (!mounted || !activeMenu) return null;
 
   if (isMobile) {
     return createPortal(
       <div
-        className="fixed inset-0 z-[75] flex flex-col justify-end bg-black/55 backdrop-blur-[2px] zq-animate-fade"
+        className={`fixed inset-0 z-[75] flex flex-col justify-end bg-black/55 backdrop-blur-[2px] transition-opacity duration-[180ms] ease-out ${
+          visible ? "opacity-100" : "opacity-0 pointer-events-none"
+        }`}
         onClick={onClose}
       >
         <div
@@ -95,16 +103,18 @@ export function ContextMenu({
           role="menu"
           onClick={(e) => e.stopPropagation()}
           onContextMenu={(e) => e.preventDefault()}
-          className="w-full max-h-[80dvh] overflow-y-auto overscroll-y-contain rounded-t-3xl border-t border-zinc-800 bg-zinc-950 pt-2 pb-[calc(0.75rem+env(safe-area-inset-bottom))] shadow-2xl zq-animate-toast"
+          className={`w-full max-h-[80dvh] overflow-y-auto overscroll-y-contain rounded-t-3xl border-t border-zinc-800 bg-zinc-950 pt-2 pb-[calc(0.75rem+env(safe-area-inset-bottom))] shadow-2xl transition-transform duration-[220ms] ease-[cubic-bezier(0.22,1,0.36,1)] ${
+            visible ? "translate-y-0" : "translate-y-full"
+          }`}
         >
           <div className="mx-auto mb-2 h-1 w-10 rounded-full bg-zinc-700" />
-          {menu.header && (
+          {activeMenu.header && (
             <div className="truncate border-b border-zinc-800 px-4 pb-2.5 pt-0.5 text-xs font-semibold text-zinc-300">
-              {menu.header}
+              {activeMenu.header}
             </div>
           )}
           <div className="py-1">
-            {menu.items.map((item) => {
+            {activeMenu.items.map((item) => {
               if (item.separator) {
                 return <div key={item.id} className="my-1 border-t border-zinc-800/90" />;
               }
@@ -139,7 +149,7 @@ export function ContextMenu({
             <button
               type="button"
               onClick={onClose}
-              className="w-full rounded-xl border border-zinc-700 bg-zinc-900 py-2.5 text-sm font-semibold text-zinc-200 active:bg-zinc-800 cursor-pointer"
+              className="w-full rounded-xl border border-zinc-700 bg-zinc-900 py-2.5 text-sm font-semibold text-zinc-200 active:bg-zinc-800 cursor-pointer zq-press"
             >
               {t("contextMenu.cancel")}
             </button>
@@ -156,18 +166,20 @@ export function ContextMenu({
       role="menu"
       onContextMenu={(e) => e.preventDefault()}
       style={{
-        left: `${pos ? pos.left : menu.x}px`,
-        top: `${pos ? pos.top : menu.y}px`,
-        visibility: pos ? "visible" : "hidden",
+        left: `${pos ? pos.left : activeMenu.x}px`,
+        top: `${pos ? pos.top : activeMenu.y}px`,
+        visibility: pos || !menu ? "visible" : "hidden",
       }}
-      className="zq-animate-scale fixed z-[75] min-w-[210px] max-w-[280px] rounded-xl border border-zinc-700/80 bg-zinc-950/95 py-1.5 shadow-2xl backdrop-blur"
+      className={`fixed z-[75] min-w-[210px] max-w-[280px] origin-top-left rounded-xl border border-zinc-700/80 bg-zinc-950/95 py-1.5 shadow-2xl backdrop-blur transition-[transform,opacity] duration-[150ms] ease-[cubic-bezier(0.22,1,0.36,1)] ${
+        visible && menu ? "scale-100 opacity-100" : "scale-95 opacity-0 pointer-events-none"
+      }`}
     >
-      {menu.header && (
+      {activeMenu.header && (
         <div className="truncate border-b border-zinc-800 px-3 pb-1.5 pt-0.5 text-[11px] font-medium text-zinc-400">
-          {menu.header}
+          {activeMenu.header}
         </div>
       )}
-      {menu.items.map((item) => {
+      {activeMenu.items.map((item) => {
         if (item.separator) {
           return <div key={item.id} className="my-1 border-t border-zinc-800/90" />;
         }

@@ -4,7 +4,6 @@ import {
   useRef,
   useState,
   type PointerEvent as ReactPointerEvent,
-  type TouchEvent as ReactTouchEvent,
 } from "react";
 
 export interface Point2D {
@@ -435,97 +434,5 @@ export function useMediaGestures(options: UseMediaGesturesOptions) {
       onPointerUp,
       onPointerCancel,
     },
-  };
-}
-
-export function useLongPressContextMenu(
-  onTrigger: (x: number, y: number) => void,
-  delayMs = 480
-) {
-  const timerRef = useRef<number | null>(null);
-  const startRef = useRef<{ x: number; y: number } | null>(null);
-  const triggeredRef = useRef(false);
-  const onTriggerRef = useRef(onTrigger);
-  onTriggerRef.current = onTrigger;
-
-  const clear = useCallback(() => {
-    if (timerRef.current !== null) {
-      window.clearTimeout(timerRef.current);
-      timerRef.current = null;
-    }
-    startRef.current = null;
-  }, []);
-
-  useEffect(() => clear, [clear]);
-
-  const onTouchStart = useCallback(
-    (e: ReactTouchEvent) => {
-      clear();
-      triggeredRef.current = false;
-      if (e.touches.length !== 1) return;
-      const touch = e.touches[0];
-      const x = touch.clientX;
-      const y = touch.clientY;
-      startRef.current = { x, y };
-      timerRef.current = window.setTimeout(() => {
-        timerRef.current = null;
-        triggeredRef.current = true;
-        try {
-          if (typeof navigator !== "undefined" && typeof navigator.vibrate === "function") {
-            navigator.vibrate(15);
-          }
-        } catch {
-          // Vibration optional
-        }
-        onTriggerRef.current(x, y);
-      }, delayMs);
-    },
-    [clear, delayMs]
-  );
-
-  const onTouchMove = useCallback(
-    (e: ReactTouchEvent) => {
-      if (!startRef.current) return;
-      if (e.touches.length !== 1) {
-        clear();
-        return;
-      }
-      const touch = e.touches[0];
-      if (
-        Math.hypot(
-          touch.clientX - startRef.current.x,
-          touch.clientY - startRef.current.y
-        ) > 10
-      ) {
-        clear();
-      }
-    },
-    [clear]
-  );
-
-  const onTouchEnd = useCallback(() => {
-    clear();
-  }, [clear]);
-
-  const onTouchCancel = useCallback(() => {
-    clear();
-  }, [clear]);
-
-  const wasLongPressed = useCallback(() => {
-    if (triggeredRef.current) {
-      triggeredRef.current = false;
-      return true;
-    }
-    return false;
-  }, []);
-
-  return {
-    handlers: {
-      onTouchStart,
-      onTouchMove,
-      onTouchEnd,
-      onTouchCancel,
-    },
-    wasLongPressed,
   };
 }
