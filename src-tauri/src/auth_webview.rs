@@ -10,6 +10,24 @@ const EMBEDDED_SETUP_URL: &str = "https://accounts.google.com/EmbeddedSetup";
 const PHOTOS_TRASH_URL: &str = "https://photos.google.com/trash";
 const PHOTOS_LOCKED_URL: &str = "https://photos.google.com/lockedfolder";
 
+fn apply_shared_browser_args<'a>(
+    app: &AppHandle,
+    builder: WebviewWindowBuilder<'a, tauri::Wry, AppHandle>,
+) -> WebviewWindowBuilder<'a, tauri::Wry, AppHandle> {
+    if let Some(args) = app
+        .config()
+        .app
+        .windows
+        .first()
+        .and_then(|w| w.additional_browser_args.as_deref())
+        .filter(|s| !s.trim().is_empty())
+    {
+        builder.additional_browser_args(args)
+    } else {
+        builder
+    }
+}
+
 fn build_service_login_url(continue_url: &str, email_hint: Option<&str>) -> Result<tauri::Url, String> {
     let mut params: Vec<(&str, &str)> = vec![("service", "lh2"), ("continue", continue_url)];
     if let Some(em) = email_hint.map(str::trim).filter(|s| !s.is_empty()) {
@@ -81,7 +99,10 @@ pub async fn open_mobile_login_window(
     let blank_url: tauri::Url = "about:blank"
         .parse()
         .map_err(|e| format!("invalid blank url: {e}"))?;
-    let win = WebviewWindowBuilder::new(&app, "google-login", WebviewUrl::External(blank_url))
+    let win = apply_shared_browser_args(
+        &app,
+        WebviewWindowBuilder::new(&app, "google-login", WebviewUrl::External(blank_url)),
+    )
         .title(title)
         .inner_size(460.0, 680.0)
         .incognito(true)
@@ -113,7 +134,10 @@ pub async fn open_trash_window(app: AppHandle, state: Arc<AppState>) -> Result<(
     } else {
         "Empty Trash — Google Photos"
     };
-    WebviewWindowBuilder::new(&app, "google-trash", WebviewUrl::External(url))
+    apply_shared_browser_args(
+        &app,
+        WebviewWindowBuilder::new(&app, "google-trash", WebviewUrl::External(url)),
+    )
         .title(title)
         .inner_size(1024.0, 720.0)
         .center()
@@ -136,7 +160,10 @@ pub async fn open_locked_folder_window(app: AppHandle, state: Arc<AppState>) -> 
     } else {
         "Locked Folder — Google Photos"
     };
-    WebviewWindowBuilder::new(&app, "google-locked", WebviewUrl::External(url))
+    apply_shared_browser_args(
+        &app,
+        WebviewWindowBuilder::new(&app, "google-locked", WebviewUrl::External(url)),
+    )
         .title(title)
         .inner_size(1024.0, 720.0)
         .center()
@@ -186,7 +213,10 @@ pub async fn open_reauth_window(
     let blank_url: tauri::Url = "about:blank"
         .parse()
         .map_err(|e| format!("invalid blank url: {e}"))?;
-    let win = WebviewWindowBuilder::new(&app, "google-reauth", WebviewUrl::External(blank_url))
+    let win = apply_shared_browser_args(
+        &app,
+        WebviewWindowBuilder::new(&app, "google-reauth", WebviewUrl::External(blank_url)),
+    )
         .title(title)
         .inner_size(480.0, 680.0)
         .incognito(true)
