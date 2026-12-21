@@ -186,8 +186,8 @@ export function AccountsPage({
             setError("");
           }
           onChanged();
-        } else if (kind === "auth:complete") {
-          const data = payload as { email?: string };
+        } else if (kind === "auth:complete" || kind === "auth:reverified") {
+          const data = payload as { email?: string; health?: AccountHealthStatus | null };
           setMsg(
             data?.email
               ? t("accounts.msgSignedIn", { email: data.email })
@@ -196,6 +196,13 @@ export function AccountsPage({
           setError("");
           setAddOpen(false);
           onChanged();
+          if (data?.email) {
+            if (data.health) {
+              setHealthMap((prev) => ({ ...prev, [data.email!]: data.health! }));
+            } else {
+              void checkHealth(data.email);
+            }
+          }
         }
       })
       .then((fn) => {

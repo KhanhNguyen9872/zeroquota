@@ -115,7 +115,7 @@ pub async fn open_mobile_login_window(
     win.navigate(url)
         .map_err(|e| format!("failed navigating login window: {e}"))?;
 
-    spawn_cookie_watcher(app, win, state, web_only);
+    spawn_cookie_watcher(app, win, state, web_only, effective_email);
 
     Ok(())
 }
@@ -233,6 +233,107 @@ pub async fn open_reauth_window(
     Ok(())
 }
 
+async fn capture_and_save_web_session(
+    win: &tauri::WebviewWindow,
+    state: &Arc<AppState>,
+    bootstrap_target: &str,
+    proxy: Option<&str>,
+    expected_email: Option<&str>,
+) -> Option<(String, bool)> {
+    let mut merged: BTreeMap<String, String> = BTreeMap::new();
+    for origin in ["https://www.google.com", "https://photos.google.com"] {
+        if let Ok(list) = get_cookies_for_url(win, origin).await {
+            for (k, v) in list {
+                merged.insert(k, v);
+            }
+        }
+    }
+    let has_session = merged.contains_key("SAPISID")
+        || merged.contains_key("__Secure-1PSID")
+        || merged.contains_key("__Secure-3PSID");
+    if !has_session {
+        return None;
+    }
+
+    let cookie_header = merged
+        .iter()
+        .map(|(k, v)| format!("{k}={v}"))
+        .collect::<Vec<_>>()
+        .join("; ");
+
+    let accounts_cookie_header = get_cookies_for_url(win, "https://accounts.google.com")
+        .await
+        .ok()
+        .filter(|v| !v.is_empty())
+        .map(|v| {
+            v.into_iter()
+                .map(|(k, val)| format!("{k}={val}"))
+                .collect::<Vec<_>>()
+                .join("; ")
+        });
+
+    let fife_cookie_header =
+        get_cookies_for_url(win, "https://photos.fife.usercontent.google.com")
+            .await
+            .ok()
+            .filter(|v| !v.is_empty())
+            .map(|v| {
+                v.into_iter()
+                    .map(|(k, val)| format!("{k}={val}"))
+                    .collect::<Vec<_>>()
+                    .join("; ")
+            });
+
+    let client = match GooglePhotosRpcClient::bootstrap_from_cookies_at(
+        &cookie_header,
+        bootstrap_target,
+        proxy,
+    )
+    .await
+    {
+        Ok(c) => c,
+        Err(_) => GooglePhotosRpcClient::bootstrap_from_cookies(&cookie_header, proxy)
+            .await
+            .ok()?,
+    };
+
+    let has_rapt = client
+        .wiz
+        .rapt
+        .as_ref()
+        .is_some_and(|r| !r.trim().is_empty());
+
+    let email = if !client.wiz.account.trim().is_empty() {
+        client.wiz.account.trim().to_string()
+    } else {
+        expected_email.unwrap_or("").trim().to_string()
+    };
+    if email.is_empty() {
+        return None;
+    }
+
+    let _ = state.secrets.save_web_session(
+        &email,
+        &StoredWebSession {
+            cookie_header,
+            wiz: client.wiz.clone(),
+            accounts_cookie_header,
+            fife_cookie_header,
+        },
+    );
+    state.clear_cached_session_client(&email).await;
+    let _ = state.db.upsert_account(&email, None, Some(true), true);
+    if let Ok(q) = client.get_storage_quota().await {
+        let _ = state.db.update_account_quota(
+            &email,
+            q.total_used,
+            q.total_available,
+            q.used_by_gphotos,
+        );
+    }
+    Some((email, has_rapt))
+}
+
 fn spawn_reauth_watcher(
     app: AppHandle,
     win: tauri::WebviewWindow,
@@ -246,14 +347,14 @@ fn spawn_reauth_watcher(
         let mut saw_accounts_challenge = false;
         let mut ticks_on_photos: u32 = 0;
 
-        for tick in 0..450u32 {
+        for tick in 0..800u32 {
             if app.get_webview_window("google-reauth").is_none() {
                 return;
             }
-            tokio::time::sleep(std::time::Duration::from_millis(900)).await;
+            tokio::time::sleep(std::time::Duration::from_millis(500)).await;
 
-            // Allow initial MergeSession redirect chain to land on any password/RAPT prompt first.
-            if tick < 3 {
+            // Brief grace window (~1s) for initial MergeSession redirect chain to start.
+            if tick < 2 {
                 continue;
             }
 
@@ -273,55 +374,12 @@ fn spawn_reauth_watcher(
             }
 
             ticks_on_photos = ticks_on_photos.saturating_add(1);
-            // If we never saw an accounts.google.com challenge, wait a moment so client-side
-            // redirect to ServiceLogin/RAPT has a chance to trigger before capturing.
+            // If Google went straight to photos.google.com without showing any accounts.google.com
+            // prompt, wait ~1.5s (3 ticks) to confirm no client-side redirect to login/RAPT fires,
+            // then capture session, close the window automatically, and trigger live re-check!
             if !saw_accounts_challenge && ticks_on_photos < 3 {
                 continue;
             }
-
-            let mut merged: BTreeMap<String, String> = BTreeMap::new();
-            for origin in ["https://www.google.com", "https://photos.google.com"] {
-                if let Ok(list) = get_cookies_for_url(&win, origin).await {
-                    for (k, v) in list {
-                        merged.insert(k, v);
-                    }
-                }
-            }
-            let has_session = merged.contains_key("SAPISID")
-                || merged.contains_key("__Secure-1PSID")
-                || merged.contains_key("__Secure-3PSID");
-            if !has_session {
-                continue;
-            }
-
-            let cookie_header = merged
-                .iter()
-                .map(|(k, v)| format!("{k}={v}"))
-                .collect::<Vec<_>>()
-                .join("; ");
-
-            let accounts_cookie_header = get_cookies_for_url(&win, "https://accounts.google.com")
-                .await
-                .ok()
-                .filter(|v| !v.is_empty())
-                .map(|v| {
-                    v.into_iter()
-                        .map(|(k, val)| format!("{k}={val}"))
-                        .collect::<Vec<_>>()
-                        .join("; ")
-                });
-
-            let fife_cookie_header =
-                get_cookies_for_url(&win, "https://photos.fife.usercontent.google.com")
-                    .await
-                    .ok()
-                    .filter(|v| !v.is_empty())
-                    .map(|v| {
-                        v.into_iter()
-                            .map(|(k, val)| format!("{k}={val}"))
-                            .collect::<Vec<_>>()
-                            .join("; ")
-                    });
 
             let bootstrap_target = if target_url.contains("lockedfolder") && path.contains("lockedfolder") {
                 target_url.as_str()
@@ -329,64 +387,33 @@ fn spawn_reauth_watcher(
                 cur_url.as_str()
             };
 
-            let client = match GooglePhotosRpcClient::bootstrap_from_cookies_at(
-                &cookie_header,
+            let Some((email, has_rapt)) = capture_and_save_web_session(
+                &win,
+                &state,
                 bootstrap_target,
                 proxy,
+                expected_email.as_deref(),
             )
             .await
-            {
-                Ok(c) => c,
-                Err(_) => match GooglePhotosRpcClient::bootstrap_from_cookies(
-                    &cookie_header,
-                    proxy,
-                )
-                .await
-                {
-                    Ok(c) => c,
-                    Err(_) => continue,
-                },
+            else {
+                continue;
             };
 
-            let has_rapt = client
-                .wiz
-                .rapt
-                .as_ref()
-                .is_some_and(|r| !r.trim().is_empty());
-            let settled_on_target = saw_accounts_challenge || has_rapt || ticks_on_photos >= 5;
-            if !settled_on_target {
-                continue;
-            }
+            delete_all_cookies(&win).await;
+            let _ = win.close();
 
-            let email = if !client.wiz.account.trim().is_empty() {
-                client.wiz.account.trim().to_string()
-            } else {
-                expected_email.clone().unwrap_or_default()
-            };
-            if email.is_empty() {
-                continue;
-            }
-
-            let _ = state.secrets.save_web_session(
-                &email,
-                &StoredWebSession {
-                    cookie_header,
-                    wiz: client.wiz.clone(),
-                    accounts_cookie_header,
-                    fife_cookie_header,
-                },
-            );
-            state.clear_cached_session_client(&email).await;
-            let _ = state.db.upsert_account(&email, None, Some(true), true);
+            // Run live health check right after auto-closing so status updates immediately.
+            let health = state.check_account_health(Some(&email)).await.ok();
             state.emit(
                 "auth:reverified",
                 json!({
                     "email": email,
                     "targetUrl": target_url,
-                    "hasRapt": has_rapt
+                    "hasRapt": has_rapt,
+                    "autoSkippedAuth": !saw_accounts_challenge,
+                    "health": health,
                 }),
             );
-            let _ = win.close();
             return;
         }
     });
@@ -397,160 +424,200 @@ fn spawn_cookie_watcher(
     win: tauri::WebviewWindow,
     state: Arc<AppState>,
     web_only: bool,
+    expected_email: Option<String>,
 ) {
     tokio::spawn(async move {
+        let settings = state.settings();
+        let proxy = (!settings.proxy_url.trim().is_empty()).then_some(settings.proxy_url.as_str());
+
         if !web_only {
-            // 1-shot mobile sign-in: capture oauth_token, close popup immediately, then mint web session.
-            for _ in 0..450 {
+            // 1-shot mobile sign-in / Re-OAuth:
+            // - Primary: capture `oauth_token` on `accounts.google.com`, close popup, link mobile + web.
+            // - Fallback: if Google skips auth and redirects straight to `photos.google.com` /
+            //   `myaccount.google.com` / `www.google.com` with an active session, auto-close and re-check.
+            let mut ticks_bypassed_auth: u32 = 0;
+            for _ in 0..800 {
                 if app.get_webview_window("google-login").is_none() {
                     return;
                 }
-                tokio::time::sleep(std::time::Duration::from_millis(900)).await;
+                tokio::time::sleep(std::time::Duration::from_millis(500)).await;
 
-                let host = win
-                    .url()
-                    .ok()
-                    .and_then(|u| u.host_str().map(|h| h.to_lowercase()))
-                    .unwrap_or_default();
-                if host != "accounts.google.com" {
-                    continue;
-                }
-
-                let Ok(cookies) = get_cookies_for_url(&win, "https://accounts.google.com").await else {
+                let Ok(cur_url) = win.url() else {
                     continue;
                 };
-                let Some((_, tok)) = cookies
-                    .iter()
-                    .find(|(k, v)| k == "oauth_token" && !v.trim().is_empty())
-                    .cloned()
-                else {
-                    continue;
-                };
+                let host = cur_url.host_str().unwrap_or("").to_lowercase();
 
-                // Wipe the consumed one-time oauth_token before closing so adding another account never replays it (HTTP 403)
-                delete_all_cookies(&win).await;
-                let _ = win.close();
-                let _ = app.emit(
-                    "auth:progress",
-                    json!({
-                        "stage": "mobile_connecting",
-                        "message": "Completing sign-in..."
-                    }),
-                );
+                if host == "accounts.google.com" {
+                    ticks_bypassed_auth = 0;
+                    let Ok(cookies) = get_cookies_for_url(&win, "https://accounts.google.com").await else {
+                        continue;
+                    };
+                    let Some((_, tok)) = cookies
+                        .iter()
+                        .find(|(k, v)| k == "oauth_token" && !v.trim().is_empty())
+                        .cloned()
+                    else {
+                        continue;
+                    };
 
-                let settings = state.settings();
-                let proxy = (!settings.proxy_url.trim().is_empty()).then_some(settings.proxy_url.as_str());
+                    // Wipe the consumed one-time oauth_token before closing so adding another account never replays it (HTTP 403)
+                    delete_all_cookies(&win).await;
+                    let _ = win.close();
+                    let _ = app.emit(
+                        "auth:progress",
+                        json!({
+                            "stage": "mobile_connecting",
+                            "message": "Completing sign-in..."
+                        }),
+                    );
 
-                match state.uploader.creds_add_stdin(tok.trim(), proxy).await {
-                    Ok(em) if !em.is_empty() => {
-                        let _ = state.db.upsert_account(&em, Some(true), None, true);
-                        let _ = app.emit(
-                            "auth:progress",
-                            json!({
-                                "stage": "mobile_connected",
+                    match state.uploader.creds_add_stdin(tok.trim(), proxy).await {
+                        Ok(em) if !em.is_empty() => {
+                            let _ = state.db.upsert_account(&em, Some(true), None, true);
+                            let _ = app.emit(
+                                "auth:progress",
+                                json!({
+                                    "stage": "mobile_connected",
+                                    "email": em,
+                                    "message": format!("Connected {em} — linking Photos library...")
+                                }),
+                            );
+                            let has_web = state.link_web_session_from_mobile(&em).await.is_ok();
+                            let health = state.check_account_health(Some(&em)).await.ok();
+                            let payload = json!({
                                 "email": em,
-                                "message": format!("Connected {em} — linking Photos library...")
-                            }),
-                        );
-                        let has_web = state.link_web_session_from_mobile(&em).await.is_ok();
-                        let payload = json!({
-                            "email": em,
-                            "hasMobileAuth": true,
-                            "hasWebSession": has_web
-                        });
-                        state.emit("auth:complete", payload);
+                                "hasMobileAuth": true,
+                                "hasWebSession": has_web,
+                                "health": health,
+                            });
+                            state.emit("auth:complete", payload);
+                        }
+                        Ok(_) => {
+                            let _ = app.emit(
+                                "auth:progress",
+                                json!({
+                                    "stage": "mobile_error",
+                                    "message": "Google sign-in completed but no email was returned."
+                                }),
+                            );
+                        }
+                        Err(e) => {
+                            let _ = app.emit(
+                                "auth:progress",
+                                json!({
+                                    "stage": "mobile_error",
+                                    "message": format!("Sign-in failed: {e}")
+                                }),
+                            );
+                        }
                     }
-                    Ok(_) => {
-                        let _ = app.emit(
-                            "auth:progress",
-                            json!({
-                                "stage": "mobile_error",
-                                "message": "Google sign-in completed but no email was returned."
-                            }),
-                        );
-                    }
-                    Err(e) => {
-                        let _ = app.emit(
-                            "auth:progress",
-                            json!({
-                                "stage": "mobile_error",
-                                "message": format!("Sign-in failed: {e}")
-                            }),
-                        );
-                    }
+                    return;
                 }
-                return;
+
+                // If Google bypassed the login prompt and landed directly on a Google app page
+                // (e.g. photos.google.com / myaccount.google.com / www.google.com) with session cookies:
+                let is_google_dest = host == "photos.google.com"
+                    || host == "myaccount.google.com"
+                    || host == "www.google.com";
+                if !is_google_dest {
+                    ticks_bypassed_auth = 0;
+                    continue;
+                }
+                ticks_bypassed_auth = ticks_bypassed_auth.saturating_add(1);
+                if ticks_bypassed_auth < 3 {
+                    continue;
+                }
+
+                let target_bootstrap = if host == "photos.google.com" {
+                    cur_url.as_str()
+                } else {
+                    "https://photos.google.com/"
+                };
+                if let Some((email, has_rapt)) = capture_and_save_web_session(
+                    &win,
+                    &state,
+                    target_bootstrap,
+                    proxy,
+                    expected_email.as_deref(),
+                )
+                .await
+                {
+                    delete_all_cookies(&win).await;
+                    let _ = win.close();
+                    let health = state.check_account_health(Some(&email)).await.ok();
+                    state.emit(
+                        "auth:reverified",
+                        json!({
+                            "email": email,
+                            "targetUrl": target_bootstrap,
+                            "hasRapt": has_rapt,
+                            "autoSkippedAuth": true,
+                            "health": health,
+                        }),
+                    );
+                    state.emit(
+                        "auth:complete",
+                        json!({
+                            "email": email,
+                            "hasWebSession": true,
+                            "autoSkippedAuth": true,
+                            "health": health,
+                        }),
+                    );
+                    return;
+                }
             }
             return;
         }
 
-        // Fallback web-only sign-in (only reached if silent MergeSession failed)
-        let settings = state.settings();
-        let proxy = (!settings.proxy_url.trim().is_empty()).then_some(settings.proxy_url.as_str());
-        for _ in 0..450 {
+        // Fallback web-only sign-in / Link Library (only reached if silent MergeSession failed)
+        let mut ticks_on_photos: u32 = 0;
+        for _ in 0..800 {
             if app.get_webview_window("google-login").is_none() {
                 break;
             }
-            tokio::time::sleep(std::time::Duration::from_millis(1000)).await;
-            let host = win
-                .url()
-                .ok()
-                .and_then(|u| u.host_str().map(|h| h.to_lowercase()))
-                .unwrap_or_default();
+            tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+            let Ok(cur_url) = win.url() else {
+                continue;
+            };
+            let host = cur_url.host_str().unwrap_or("").to_lowercase();
             if host != "photos.google.com" {
+                ticks_on_photos = 0;
                 continue;
             }
-            let mut merged: BTreeMap<String, String> = BTreeMap::new();
-            if let Ok(www_cookies) = get_cookies_for_url(&win, "https://www.google.com").await {
-                for (k, v) in www_cookies {
-                    merged.insert(k, v);
-                }
-            }
-            if let Ok(photos_cookies) = get_cookies_for_url(&win, "https://photos.google.com").await {
-                for (k, v) in photos_cookies {
-                    merged.insert(k, v);
-                }
-            }
-            let has_session = merged.contains_key("SAPISID")
-                || merged.contains_key("__Secure-1PSID")
-                || merged.contains_key("__Secure-3PSID");
-            if !has_session {
+            ticks_on_photos = ticks_on_photos.saturating_add(1);
+            if ticks_on_photos < 2 {
                 continue;
             }
-            let cookie_header = merged
-                .iter()
-                .map(|(k, v)| format!("{k}={v}"))
-                .collect::<Vec<_>>()
-                .join("; ");
-            if let Ok(client) =
-                GooglePhotosRpcClient::bootstrap_from_cookies(&cookie_header, proxy).await
+            if let Some((email, has_rapt)) = capture_and_save_web_session(
+                &win,
+                &state,
+                cur_url.as_str(),
+                proxy,
+                expected_email.as_deref(),
+            )
+            .await
             {
-                let email = client.wiz.account.trim().to_string();
-                if email.is_empty() {
-                    continue;
-                }
-                let _ = state.secrets.save_web_session(
-                    &email,
-                    &StoredWebSession {
-                        cookie_header,
-                        wiz: client.wiz.clone(),
-                        accounts_cookie_header: None,
-                        fife_cookie_header: None,
-                    },
-                );
-                let _ = state.db.upsert_account(&email, None, Some(true), true);
-                if let Ok(q) = client.get_storage_quota().await {
-                    let _ = state.db.update_account_quota(
-                        &email,
-                        q.total_used,
-                        q.total_available,
-                        q.used_by_gphotos,
-                    );
-                }
-                let payload = json!({ "email": email, "hasWebSession": true });
-                state.emit("auth:complete", payload);
                 delete_all_cookies(&win).await;
                 let _ = win.close();
+                let health = state.check_account_health(Some(&email)).await.ok();
+                state.emit(
+                    "auth:reverified",
+                    json!({
+                        "email": email,
+                        "targetUrl": cur_url.as_str(),
+                        "hasRapt": has_rapt,
+                        "health": health,
+                    }),
+                );
+                state.emit(
+                    "auth:complete",
+                    json!({
+                        "email": email,
+                        "hasWebSession": true,
+                        "health": health,
+                    }),
+                );
                 break;
             }
         }
