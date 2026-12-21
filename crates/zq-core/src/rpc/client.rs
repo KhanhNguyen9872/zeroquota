@@ -72,6 +72,7 @@ pub struct GooglePhotosRpcClient {
     http: reqwest::Client,
     cookie_header: String,
     pub wiz: WizSession,
+    download_limiter: Option<std::sync::Arc<crate::bandwidth::BandwidthLimiter>>,
 }
 
 pub(crate) fn build_batch_media_info_payload(media_keys: &[String]) -> Value {
@@ -113,7 +114,16 @@ impl GooglePhotosRpcClient {
             http: builder.build()?,
             cookie_header,
             wiz,
+            download_limiter: None,
         })
+    }
+
+    pub fn with_download_limiter(
+        mut self,
+        limiter: std::sync::Arc<crate::bandwidth::BandwidthLimiter>,
+    ) -> Self {
+        self.download_limiter = Some(limiter);
+        self
     }
 
     pub fn cookie_header(&self) -> &str {
@@ -151,6 +161,7 @@ impl GooglePhotosRpcClient {
             http,
             cookie_header: cookie_header.to_string(),
             wiz,
+            download_limiter: None,
         })
     }
 
@@ -930,6 +941,9 @@ impl GooglePhotosRpcClient {
         let mut last_emit = 0u64;
         while let Some(chunk) = stream.next().await {
             let bytes = chunk?;
+            if let Some(ref lim) = self.download_limiter {
+                lim.consume(bytes.len()).await;
+            }
             file.write_all(&bytes).await?;
             written += bytes.len() as u64;
             if written.saturating_sub(last_emit) >= 262_144 {

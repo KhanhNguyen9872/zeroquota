@@ -375,6 +375,7 @@ impl ReclaimCloudClient for LiveReclaimCloudClient {
             while let Some(chunk) = stream.next().await {
                 match chunk {
                     Ok(bytes) => {
+                        self.state.bandwidth.download.consume(bytes.len()).await;
                         if let Err(e) = file.write_all(&bytes).await {
                             stream_err = Some(e.into());
                             break;

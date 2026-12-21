@@ -6,6 +6,7 @@ use std::sync::Arc;
 use tokio::io::AsyncWriteExt;
 use tokio::process::Command;
 
+use crate::bandwidth::BandwidthManager;
 use crate::vault::DataVault;
 
 fn no_window_tokio(cmd: &mut Command) -> &mut Command {
@@ -163,6 +164,7 @@ pub struct GotohpSidecarEngine {
     binary_path: PathBuf,
     config_path: PathBuf,
     vault: Option<Arc<DataVault>>,
+    bandwidth: Option<Arc<BandwidthManager>>,
     config_lock: Arc<tokio::sync::Mutex<()>>,
 }
 
@@ -172,6 +174,7 @@ impl GotohpSidecarEngine {
             binary_path,
             config_path,
             vault: None,
+            bandwidth: None,
             config_lock: Arc::new(tokio::sync::Mutex::new(())),
         }
     }
@@ -185,8 +188,14 @@ impl GotohpSidecarEngine {
             binary_path,
             config_path,
             vault: Some(vault),
+            bandwidth: None,
             config_lock: Arc::new(tokio::sync::Mutex::new(())),
         }
+    }
+
+    pub fn with_bandwidth(mut self, bandwidth: Arc<BandwidthManager>) -> Self {
+        self.bandwidth = Some(bandwidth);
+        self
     }
 
     pub fn detect(config_path: PathBuf) -> Option<Self> {
@@ -473,8 +482,12 @@ impl UploadEngine for GotohpSidecarEngine {
             let _cfg_lock = self.config_lock.lock().await;
             self.prepare_config_for_sidecar()?
         };
+        let mut effective_opts = opts.clone();
+        if let Some(ref bw) = self.bandwidth {
+            effective_opts.proxy = bw.effective_upload_proxy(opts.proxy.as_deref()).await;
+        }
         let mut cmd = Command::new(&self.binary_path);
-        cmd.args(build_upload_args(cfg_guard.path(), paths, opts));
+        cmd.args(build_upload_args(cfg_guard.path(), paths, &effective_opts));
         cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
 
         let out = no_window_tokio(&mut cmd).output().await?;

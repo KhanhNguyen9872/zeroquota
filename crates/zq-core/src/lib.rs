@@ -1,5 +1,6 @@
 pub mod account_io;
 pub mod autostart;
+pub mod bandwidth;
 pub mod config;
 pub mod db;
 pub mod dedup;

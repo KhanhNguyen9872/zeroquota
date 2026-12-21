@@ -75,6 +75,8 @@ pub struct AppSettings {
     pub upload_threads: u32,
     pub reclaim_threads: u32,
     pub reclaim_auto_empty_trash: bool,
+    pub download_limit_kbps: u64,
+    pub upload_limit_kbps: u64,
     pub proxy_url: String,
     pub exiftool_path: String,
     pub use_quota: bool,
@@ -134,6 +136,8 @@ impl Default for AppSettings {
             upload_threads: 3,
             reclaim_threads: 6,
             reclaim_auto_empty_trash: false,
+            download_limit_kbps: 0,
+            upload_limit_kbps: 0,
             proxy_url: String::new(),
             exiftool_path: crate::exif::detect_exiftool_path()
                 .map(|p| p.to_string_lossy().to_string())

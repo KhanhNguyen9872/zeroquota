@@ -779,7 +779,18 @@ async fn api_download_original(
             if let Some(len) = resp.content_length() {
                 b = b.header(header::CONTENT_LENGTH, len.to_string());
             }
-            b.body(axum::body::Body::from_stream(resp.bytes_stream()))
+            use futures_util::StreamExt;
+            let dl_lim = state.bandwidth.download.clone();
+            let throttled_stream = resp.bytes_stream().then(move |chunk_res| {
+                let lim = dl_lim.clone();
+                async move {
+                    if let Ok(ref bytes) = chunk_res {
+                        lim.consume(bytes.len()).await;
+                    }
+                    chunk_res
+                }
+            });
+            b.body(axum::body::Body::from_stream(throttled_stream))
                 .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
         }
         Err(e) => (StatusCode::BAD_GATEWAY, Json(ApiError { error: e })).into_response(),

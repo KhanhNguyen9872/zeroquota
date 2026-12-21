@@ -317,6 +317,8 @@ export interface AppSettings {
   uploadThreads: number;
   reclaimThreads?: number;
   reclaimAutoEmptyTrash?: boolean;
+  downloadLimitKbps?: number;
+  uploadLimitKbps?: number;
   proxyUrl: string;
   exiftoolPath: string;
   useQuota: boolean;

@@ -651,6 +651,7 @@ pub struct AppState {
     pub db: Database,
     pub secrets: SecretStore,
     pub vault: Arc<crate::vault::DataVault>,
+    pub bandwidth: Arc<crate::bandwidth::BandwidthManager>,
     pub uploader: Arc<dyn UploadEngine>,
     pub sync_manager: SyncManager,
     pub sync_tx: broadcast::Sender<SyncEvent>,
@@ -688,6 +689,9 @@ impl AppState {
         paths.ensure_dirs()?;
         let vault = Arc::new(crate::vault::DataVault::open(paths.data_dir.clone(), false));
         let db = Database::open_encrypted(&paths.db_path, &vault)?;
+        let mut initial_dl_kbps = 0u64;
+        let mut initial_ul_kbps = 0u64;
+        let mut initial_proxy = String::new();
         let initial_snap = if !vault.is_locked() {
             let _ = db.recover_interrupted_on_boot();
             let saved_queue = db.load_queue_items().unwrap_or_default();
@@ -697,12 +701,20 @@ impl AppState {
             };
             recompute_queue_stats(&mut snap);
             if let Ok(cur_settings) = db.get_settings() {
+                initial_dl_kbps = cur_settings.download_limit_kbps;
+                initial_ul_kbps = cur_settings.upload_limit_kbps;
+                initial_proxy = cur_settings.proxy_url.clone();
                 crate::config::BootPrefs::from_settings(&cur_settings).save(&paths.boot_prefs_path);
             }
             snap
         } else {
             UploadQueueSnapshot::default()
         };
+        let bandwidth = Arc::new(crate::bandwidth::BandwidthManager::new(
+            initial_dl_kbps,
+            initial_ul_kbps,
+            (!initial_proxy.trim().is_empty()).then_some(initial_proxy),
+        ));
         let secrets = SecretStore::new_with_vault(paths.fallback_secrets_path.clone(), vault.clone());
         let sidecar = GotohpSidecarEngine::detect_with_vault(paths.gotohp_config_path.clone(), vault.clone())
             .unwrap_or_else(|| {
@@ -711,7 +723,8 @@ impl AppState {
                     paths.gotohp_config_path.clone(),
                     vault.clone(),
                 )
-            });
+            })
+            .with_bandwidth(bandwidth.clone());
         let uploader: Arc<dyn UploadEngine> = Arc::new(sidecar);
         let (sync_tx, _) = broadcast::channel(128);
         let (events_tx, _) = broadcast::channel(256);
@@ -721,6 +734,7 @@ impl AppState {
             db,
             secrets,
             vault,
+            bandwidth,
             uploader,
             sync_manager: SyncManager::new(),
             sync_tx,
@@ -768,6 +782,7 @@ impl AppState {
             db,
             secrets,
             vault,
+            bandwidth: Arc::new(crate::bandwidth::BandwidthManager::default()),
             uploader,
             sync_manager: SyncManager::new(),
             sync_tx,
@@ -919,6 +934,11 @@ impl AppState {
 
     pub fn persist_settings(&self, settings: &AppSettings) -> Result<(), String> {
         self.db.save_settings(settings).map_err(|e| e.to_string())?;
+        self.bandwidth.apply_settings(
+            settings.download_limit_kbps,
+            settings.upload_limit_kbps,
+            &settings.proxy_url,
+        );
         crate::config::BootPrefs::from_settings(settings).save(&self.paths.boot_prefs_path);
         let _ = self.flush_db_if_dirty(true);
         Ok(())
@@ -1325,7 +1345,9 @@ impl AppState {
             .ok_or_else(|| format!("No web session saved for {email}. Sign in via Google first."))?;
         let settings = self.settings();
         let proxy = (!settings.proxy_url.trim().is_empty()).then_some(settings.proxy_url.as_str());
-        GooglePhotosRpcClient::new(stored.cookie_header, stored.wiz, proxy).map_err(|e| e.to_string())
+        GooglePhotosRpcClient::new(stored.cookie_header, stored.wiz, proxy)
+            .map(|c| c.with_download_limiter(self.bandwidth.download.clone()))
+            .map_err(|e| e.to_string())
     }
 
     /// Runs an RPC operation and, on an expired session / CSRF (`at`) error, silently re-mints
@@ -2455,6 +2477,11 @@ impl AppState {
                 recompute_queue_stats(&mut guard);
             }
             if let Ok(cur_settings) = st.db.get_settings() {
+                st.bandwidth.apply_settings(
+                    cur_settings.download_limit_kbps,
+                    cur_settings.upload_limit_kbps,
+                    &cur_settings.proxy_url,
+                );
                 crate::config::BootPrefs::from_settings(&cur_settings).save(&st.paths.boot_prefs_path);
             }
             Ok(status)
@@ -4978,6 +5005,7 @@ impl AppState {
                     return Err(e.to_string());
                 }
             };
+            self.bandwidth.download.consume(chunk.len()).await;
             if let Err(e) = file.write_all(&chunk).await {
                 drop(file);
                 let _ = std::fs::remove_file(dest_path);
@@ -6714,6 +6742,7 @@ mod tests {
             db: db_b2,
             secrets: secrets_b,
             vault: vault_b.clone(),
+            bandwidth: Arc::new(crate::bandwidth::BandwidthManager::default()),
             uploader: Arc::new(crate::uploader::MockUploadEngine),
             sync_manager: SyncManager::new(),
             sync_tx,

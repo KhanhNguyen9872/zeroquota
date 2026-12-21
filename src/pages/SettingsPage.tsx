@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import { Bug, Check, Copy, FolderOpen, Globe, HardDrive, HelpCircle, Languages, Loader2, Lock, Minus, Moon, Palette, Plus, RefreshCw, RotateCcw, Save, Shield, Smartphone, Sparkles, Sun, Trash2, UploadCloud, Wrench } from "lucide-react";
+import { ArrowDown, ArrowUp, Bug, Check, Copy, FolderOpen, Gauge, Globe, HardDrive, HelpCircle, Languages, Loader2, Lock, Minus, Moon, Palette, Plus, RefreshCw, RotateCcw, Save, Shield, Smartphone, Sparkles, Sun, Trash2, UploadCloud, Wrench } from "lucide-react";
 import { bridge, isTauri } from "../lib/bridge";
 import { copyTextToClipboard } from "../lib/clipboard";
 import { buildBlankBugReportUrl } from "../lib/errorReporter";
@@ -104,6 +104,10 @@ export function SettingsPage({
     accountLabel?: string;
   } | null>(null);
   const [savedMsg, setSavedMsg] = useState("");
+  const [dlUnit, setDlUnit] = useState<"mb" | "kb">("mb");
+  const [ulUnit, setUlUnit] = useState<"mb" | "kb">("mb");
+  const [dlDraft, setDlDraft] = useState<string | null>(null);
+  const [ulDraft, setUlDraft] = useState<string | null>(null);
   const [confirmDeleteHost, setConfirmDeleteHost] = useState(false);
   const [confirmAutoEmptyTrash, setConfirmAutoEmptyTrash] = useState(false);
   const [vaultStatus, setVaultStatus] = useState<VaultStatus | null>(vaultStatusProp ?? null);
@@ -280,6 +284,8 @@ export function SettingsPage({
     const clamped: AppSettings = {
       ...next,
       cacheMaxSizeMb: Math.max(500, Math.min(20480, Number(next.cacheMaxSizeMb) || 5120)),
+      downloadLimitKbps: Math.max(0, Math.round(Number(next.downloadLimitKbps) || 0)),
+      uploadLimitKbps: Math.max(0, Math.round(Number(next.uploadLimitKbps) || 0)),
     };
     setSavingSettings(true);
     try {
@@ -575,6 +581,168 @@ export function SettingsPage({
               className="w-full rounded-lg border border-zinc-800 bg-zinc-900 px-3 py-2 text-zinc-100 outline-none focus:border-emerald-500/50"
             />
           </label>
+        </div>
+
+        {/* Download / Upload Bandwidth Limits */}
+        <div className="pt-4 border-t border-zinc-800/80 space-y-3">
+          <div className="flex items-start gap-2">
+            <Gauge className="h-4 w-4 text-emerald-400 shrink-0 mt-0.5" />
+            <div className="min-w-0">
+              <div className="text-sm font-semibold text-zinc-100">
+                {t("settings.bandwidthTitle")}
+              </div>
+              <p className="text-[11px] text-zinc-500">{t("settings.bandwidthDesc")}</p>
+            </div>
+          </div>
+
+          <div className="grid gap-3 sm:grid-cols-2 text-xs">
+            {(
+              [
+                {
+                  key: "dl" as const,
+                  label: t("settings.downloadLimit"),
+                  icon: ArrowDown,
+                  accentText: "text-sky-400",
+                  accentBadge: "border-sky-500/35 bg-sky-500/15 text-sky-300",
+                  accentPreset: "border-sky-500/60 bg-sky-500/15 text-sky-300",
+                  kbps: Math.max(0, Math.round(Number(form.downloadLimitKbps) || 0)),
+                  unit: dlUnit,
+                  setUnit: (u: "mb" | "kb") => {
+                    setDlUnit(u);
+                    setDlDraft(null);
+                  },
+                  draft: dlDraft,
+                  setDraft: setDlDraft,
+                  onChangeKbps: (v: number) => patchForm({ ...form, downloadLimitKbps: v }),
+                },
+                {
+                  key: "ul" as const,
+                  label: t("settings.uploadLimit"),
+                  icon: ArrowUp,
+                  accentText: "text-amber-400",
+                  accentBadge: "border-amber-500/35 bg-amber-500/15 text-amber-300",
+                  accentPreset: "border-amber-500/60 bg-amber-500/15 text-amber-300",
+                  kbps: Math.max(0, Math.round(Number(form.uploadLimitKbps) || 0)),
+                  unit: ulUnit,
+                  setUnit: (u: "mb" | "kb") => {
+                    setUlUnit(u);
+                    setUlDraft(null);
+                  },
+                  draft: ulDraft,
+                  setDraft: setUlDraft,
+                  onChangeKbps: (v: number) => patchForm({ ...form, uploadLimitKbps: v }),
+                },
+              ] as const
+            ).map((box) => {
+              const Icon = box.icon;
+              const formattedValue =
+                box.kbps === 0
+                  ? ""
+                  : box.unit === "mb"
+                  ? String(Number((box.kbps / 1024).toFixed(2)))
+                  : String(box.kbps);
+              const displayValue = box.draft !== null ? box.draft : formattedValue;
+              const badgeLabel =
+                box.kbps === 0
+                  ? t("settings.bandwidthNoLimit")
+                  : box.kbps >= 1024 && box.kbps % 1024 === 0
+                  ? `${box.kbps / 1024} MB/s`
+                  : box.kbps >= 1024
+                  ? `${(box.kbps / 1024).toFixed(1)} MB/s`
+                  : `${box.kbps} KB/s`;
+              const presets = [
+                { kbps: 0, label: t("settings.bandwidthNoLimit") },
+                { kbps: 1024, label: "1 MB/s" },
+                { kbps: 2048, label: "2 MB/s" },
+                { kbps: 5120, label: "5 MB/s" },
+                { kbps: 10240, label: "10 MB/s" },
+                { kbps: 25600, label: "25 MB/s" },
+              ];
+              return (
+                <div
+                  key={box.key}
+                  className="rounded-xl border border-zinc-800 bg-zinc-900/50 p-3.5 space-y-2.5"
+                >
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="flex items-center gap-1.5 font-medium text-zinc-200">
+                      <Icon className={`h-3.5 w-3.5 ${box.accentText}`} />
+                      {box.label}
+                    </span>
+                    <span
+                      className={`rounded-full border px-2 py-0.5 text-[10px] font-semibold tabular-nums ${
+                        box.kbps === 0
+                          ? "border-emerald-500/35 bg-emerald-500/15 text-emerald-300"
+                          : box.accentBadge
+                      }`}
+                    >
+                      {badgeLabel}
+                    </span>
+                  </div>
+                  <div className="flex items-center gap-1.5">
+                    <input
+                      type="number"
+                      min={0}
+                      step={box.unit === "mb" ? 0.5 : 128}
+                      value={displayValue}
+                      placeholder={t("settings.bandwidthNoLimit")}
+                      onChange={(e) => {
+                        const raw = e.target.value;
+                        box.setDraft(raw);
+                        const trimmed = raw.trim();
+                        if (!trimmed) {
+                          box.onChangeKbps(0);
+                          return;
+                        }
+                        const num = Number(trimmed);
+                        if (!Number.isFinite(num) || num <= 0) {
+                          box.onChangeKbps(0);
+                          return;
+                        }
+                        const nextKbps =
+                          box.unit === "mb" ? Math.round(num * 1024) : Math.round(num);
+                        box.onChangeKbps(Math.min(nextKbps, 10_485_760));
+                      }}
+                      onBlur={() => box.setDraft(null)}
+                      className="min-w-0 flex-1 rounded-lg border border-zinc-800 bg-zinc-950 px-3 py-1.5 text-zinc-100 placeholder-zinc-500 outline-none focus:border-emerald-500/50 tabular-nums"
+                    />
+                    <select
+                      value={box.unit}
+                      onChange={(e) => box.setUnit(e.target.value as "mb" | "kb")}
+                      className="shrink-0 rounded-lg border border-zinc-800 bg-zinc-950 px-2 py-1.5 text-xs text-zinc-200 outline-none focus:border-emerald-500/50 cursor-pointer"
+                    >
+                      <option value="mb">MB/s</option>
+                      <option value="kb">KB/s</option>
+                    </select>
+                  </div>
+                  <div className="flex flex-wrap gap-1.5">
+                    {presets.map((p) => {
+                      const active = box.kbps === p.kbps;
+                      return (
+                        <button
+                          key={p.kbps}
+                          type="button"
+                          onClick={() => {
+                            box.setDraft(null);
+                            box.onChangeKbps(p.kbps);
+                          }}
+                          className={`rounded-md border px-2 py-1 text-[10px] font-medium transition-colors cursor-pointer ${
+                            active
+                              ? p.kbps === 0
+                                ? "border-emerald-500/60 bg-emerald-500/15 text-emerald-300"
+                                : box.accentPreset
+                              : "border-zinc-800 bg-zinc-950 text-zinc-400 hover:text-zinc-200"
+                          }`}
+                        >
+                          {p.label}
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+          <p className="text-[11px] text-zinc-500">{t("settings.bandwidthHint")}</p>
         </div>
       </div>
 
