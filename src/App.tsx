@@ -88,7 +88,7 @@ function pickActiveReclaim(jobs: ReclaimJobRecord[]): ActiveReclaimSummary | nul
 
 function KeepAlivePane({ active, children }: { active: boolean; children: ReactNode }) {
   return (
-    <div className={active ? "h-full zq-animate-page" : "hidden"} aria-hidden={!active}>
+    <div className={active ? "h-full min-h-0 zq-animate-page" : "hidden"} aria-hidden={!active}>
       {children}
     </div>
   );
@@ -601,7 +601,7 @@ export function App() {
 
   return (
     <div
-      className="relative flex h-screen w-screen overflow-hidden bg-zinc-950 text-zinc-100"
+      className="relative flex h-dvh w-full overflow-hidden bg-zinc-950 text-zinc-100"
       onContextMenu={(e) => {
         const el = e.target as HTMLElement | null;
         if (
@@ -650,7 +650,7 @@ export function App() {
         onCloseMobile={() => setMobileMenuOpen(false)}
       />
 
-      <div className="flex min-w-0 flex-1 flex-col">
+      <div className="flex min-h-0 min-w-0 flex-1 flex-col">
         <TopBar
           activeAccount={activeAccount}
           quota={quota}
@@ -747,7 +747,7 @@ export function App() {
         )}
 
         {spaceCount > 0 && !bannerDismissed && (
-          <div className="zq-animate-fade flex items-center justify-between gap-3 border-b border-amber-500/30 bg-amber-500/10 px-5 py-2 text-xs text-amber-200">
+          <div className="zq-animate-fade flex items-center justify-between gap-2 sm:gap-3 border-b border-amber-500/30 bg-amber-500/10 px-3 sm:px-5 py-1.5 sm:py-2 text-[11px] sm:text-xs text-amber-200">
             <div className="flex items-center gap-2 min-w-0">
               <AlertTriangle className="h-4 w-4 shrink-0 text-amber-400" />
               <span className="truncate">

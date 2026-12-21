@@ -2,6 +2,8 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   Check,
   CheckSquare,
+  ChevronDown,
+  ChevronUp,
   Download,
   Film,
   Image as ImageIcon,
@@ -16,6 +18,7 @@ import { bridge, isTauri } from "../lib/bridge";
 import { formatBytes, formatDate, formatDuration } from "../lib/format";
 import { useI18n } from "../lib/i18n";
 import type { CloudMediaItem, PhotoRecord } from "../lib/types";
+import { isDesktopViewport } from "../lib/viewport";
 import { ConfirmDialog } from "../components/ConfirmDialog";
 import { ContextMenu, type ContextMenuItem, type ContextMenuState } from "../components/ContextMenu";
 import { Lightbox, type LightboxOriginRect } from "../components/Lightbox";
@@ -194,40 +197,71 @@ export function TrashPage({
     }
   };
 
+  const [headerExpanded, setHeaderExpanded] = useState(() => isDesktopViewport());
+
   return (
-    <div className="h-full overflow-auto p-4 sm:p-6 space-y-5">
-      <div className="flex flex-wrap items-center justify-between gap-4 rounded-2xl border border-zinc-800 bg-zinc-900/60 p-5">
-        <div className="flex items-start gap-3">
-          <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl border border-rose-500/30 bg-rose-500/10 text-rose-400">
-            <Trash2 className="h-5 w-5" />
+    <div className="h-full overflow-y-auto overscroll-y-contain p-4 pb-[calc(4.5rem+env(safe-area-inset-bottom))] sm:p-6 sm:pb-8 space-y-4 sm:space-y-5">
+      <div className="rounded-2xl border border-zinc-800 bg-zinc-900/60 p-3.5 sm:p-5 space-y-3">
+        <div className="flex items-center justify-between gap-3">
+          <div className="flex items-center gap-3 min-w-0">
+            <div className="flex h-9 w-9 sm:h-10 sm:w-10 shrink-0 items-center justify-center rounded-xl border border-rose-500/30 bg-rose-500/10 text-rose-400">
+              <Trash2 className="h-4 w-4 sm:h-5 sm:w-5" />
+            </div>
+            <div className="min-w-0">
+              <h2 className="text-base sm:text-lg font-semibold text-zinc-100 truncate">{t("trash.title")}</h2>
+              {headerExpanded && (
+                <p className="mt-0.5 text-xs text-zinc-400">{t("trash.subtitle")}</p>
+              )}
+            </div>
           </div>
-          <div>
-            <h2 className="text-lg font-semibold text-zinc-100">{t("trash.title")}</h2>
-            <p className="mt-0.5 text-xs text-zinc-400">{t("trash.subtitle")}</p>
+
+          <div className="flex items-center gap-1.5 sm:gap-2 shrink-0">
+            <span className="rounded-lg bg-zinc-900 px-2 py-1 text-[11px] sm:text-xs font-medium text-zinc-300 border border-zinc-800 tabular-nums">
+              {t("trash.itemsCount", { count: items.length })}
+            </span>
+            <button
+              onClick={() => void loadPage(null, false)}
+              disabled={loading || busy}
+              title={t("common.refresh")}
+              className="flex items-center justify-center rounded-xl border border-zinc-700 bg-zinc-900 p-2 text-xs font-medium text-zinc-200 hover:bg-zinc-800 disabled:opacity-50 cursor-pointer"
+            >
+              <RefreshCw className={`h-3.5 w-3.5 ${loading ? "animate-spin" : ""}`} />
+            </button>
+            <button
+              type="button"
+              onClick={() => setHeaderExpanded((v) => !v)}
+              title={headerExpanded ? t("ui.collapse") : t("ui.expand")}
+              className="flex items-center justify-center rounded-xl border border-zinc-700 bg-zinc-900 p-2 text-zinc-300 hover:bg-zinc-800 cursor-pointer"
+            >
+              {headerExpanded ? (
+                <ChevronUp className="h-3.5 w-3.5" />
+              ) : (
+                <ChevronDown className="h-3.5 w-3.5" />
+              )}
+            </button>
           </div>
         </div>
 
-        <div className="flex flex-wrap items-center gap-2">
-          <span className="rounded-lg bg-zinc-900 px-2.5 py-1.5 text-xs font-medium text-zinc-300 border border-zinc-800">
-            {t("trash.itemsCount", { count: items.length })}
-          </span>
-          <button
-            onClick={() => void loadPage(null, false)}
-            disabled={loading || busy}
-            className="flex items-center gap-1.5 rounded-xl border border-zinc-700 bg-zinc-900 px-3 py-2 text-xs font-medium text-zinc-200 hover:bg-zinc-800 disabled:opacity-50 cursor-pointer"
-          >
-            <RefreshCw className={`h-3.5 w-3.5 ${loading ? "animate-spin" : ""}`} />
-            {t("common.refresh")}
-          </button>
-          <button
-            onClick={() => setConfirmKind("empty")}
-            disabled={busy || loading || items.length === 0}
-            className="flex items-center gap-1.5 rounded-xl bg-rose-500 px-3.5 py-2 text-xs font-semibold text-white hover:bg-rose-400 disabled:opacity-50 cursor-pointer"
-          >
-            <Trash2 className="h-3.5 w-3.5" />
-            {t("trash.emptyTrash")}
-          </button>
-        </div>
+        {headerExpanded && (
+          <div className="flex flex-wrap items-center justify-end gap-2 border-t border-zinc-800/70 pt-3 zq-animate-fade">
+            <button
+              onClick={() => void loadPage(null, false)}
+              disabled={loading || busy}
+              className="flex items-center gap-1.5 rounded-xl border border-zinc-700 bg-zinc-900 px-3 py-2 text-xs font-medium text-zinc-200 hover:bg-zinc-800 disabled:opacity-50 cursor-pointer"
+            >
+              <RefreshCw className={`h-3.5 w-3.5 ${loading ? "animate-spin" : ""}`} />
+              {t("common.refresh")}
+            </button>
+            <button
+              onClick={() => setConfirmKind("empty")}
+              disabled={busy || loading || items.length === 0}
+              className="flex items-center gap-1.5 rounded-xl bg-rose-500 px-3.5 py-2 text-xs font-semibold text-white hover:bg-rose-400 disabled:opacity-50 cursor-pointer"
+            >
+              <Trash2 className="h-3.5 w-3.5" />
+              {t("trash.emptyTrash")}
+            </button>
+          </div>
+        )}
       </div>
 
       {error && (

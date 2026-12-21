@@ -232,7 +232,7 @@ export function SyncPage({
   const activeItem = queue.items.find((i) => i.id === queue.currentId) || null;
 
   return (
-    <div className="h-full overflow-auto p-4 sm:p-6 space-y-6">
+    <div className="h-full overflow-y-auto overscroll-y-contain p-4 pb-[calc(4.5rem+env(safe-area-inset-bottom))] sm:p-6 sm:pb-8 space-y-6">
       {activeReclaim && ["running", "reuploading", "await_trash_purge"].includes(activeReclaim.status) && (
         <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-sky-500/30 bg-sky-500/10 px-4 py-2.5 text-xs text-sky-200">
           <span className="flex items-center gap-2">

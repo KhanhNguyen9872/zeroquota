@@ -3,6 +3,8 @@ import {
   AlertTriangle,
   CheckCircle2,
   CheckSquare,
+  ChevronDown,
+  ChevronUp,
   Copy,
   HardDrive,
   ListChecks,
@@ -12,6 +14,7 @@ import {
   Play,
   RefreshCw,
   Search,
+  SlidersHorizontal,
   Sparkles,
   Square,
   Trash2,
@@ -21,6 +24,7 @@ import { bridge } from "../lib/bridge";
 import { copyTextToClipboard } from "../lib/clipboard";
 import { formatBytes, formatDate } from "../lib/format";
 import { useI18n, type TranslationKey } from "../lib/i18n";
+import { isDesktopViewport } from "../lib/viewport";
 import type {
   LiveActivity,
   PhotoFilter,
@@ -629,60 +633,89 @@ export function ReclaimerPage({
 
   const isRunning =
     activeJob?.status === "running" || activeJob?.status === "reuploading";
+  const [headerExpanded, setHeaderExpanded] = useState(() => isDesktopViewport());
+  const [detectedFilterOpen, setDetectedFilterOpen] = useState(() => isDesktopViewport());
 
   return (
-    <div className="h-full overflow-auto p-4 sm:p-6 space-y-5">
-      <div className="flex flex-wrap items-center justify-between gap-4 rounded-2xl border border-zinc-800 bg-zinc-900/60 p-5">
-        <div>
-          <h2 className="flex items-center gap-2 text-lg font-semibold text-zinc-100">
-            <Sparkles className="h-5 w-5 text-emerald-400 shrink-0" />
-            {t("reclaim.title")}
-          </h2>
-          <p className="mt-0.5 text-xs text-zinc-400">
-            {t("reclaim.subtitle")}
-          </p>
+    <div className="h-full overflow-y-auto overscroll-y-contain p-4 pb-[calc(4.5rem+env(safe-area-inset-bottom))] sm:p-6 sm:pb-8 space-y-4 sm:space-y-5">
+      <div className="rounded-2xl border border-zinc-800 bg-zinc-900/60 p-3.5 sm:p-5 space-y-3">
+        <div className="flex flex-wrap items-center justify-between gap-2.5 sm:gap-4">
+          <div className="min-w-0">
+            <h2 className="flex items-center gap-2 text-base sm:text-lg font-semibold text-zinc-100">
+              <Sparkles className="h-4 w-4 sm:h-5 sm:w-5 text-emerald-400 shrink-0" />
+              <span className="truncate">{t("reclaim.title")}</span>
+            </h2>
+            {headerExpanded && (
+              <p className="mt-0.5 text-xs text-zinc-400">
+                {t("reclaim.subtitle")}
+              </p>
+            )}
+          </div>
+
+          <div className="flex items-center gap-2 sm:gap-3 shrink-0 ml-auto">
+            <div className="text-right">
+              <div className="text-base sm:text-xl font-bold text-amber-300 leading-tight">{formatBytes(spaceConsumingBytes)}</div>
+              <div className="text-[10px] sm:text-[11px] text-zinc-400">
+                {t("reclaim.itemsCount", { count: spaceConsumingCount })}
+              </div>
+            </div>
+            <button
+              type="button"
+              onClick={() => setHeaderExpanded((v) => !v)}
+              className={`inline-flex items-center gap-1 rounded-xl border px-2.5 py-2 text-xs font-medium transition cursor-pointer ${
+                headerExpanded
+                  ? "border-emerald-500/40 bg-emerald-500/15 text-emerald-300"
+                  : "border-zinc-700 bg-zinc-900 text-zinc-300 hover:bg-zinc-800"
+              }`}
+              title={headerExpanded ? t("ui.collapse") : t("ui.options")}
+            >
+              <SlidersHorizontal className="h-3.5 w-3.5" />
+              <span className="hidden sm:inline">{t("ui.options")}</span>
+              {headerExpanded ? (
+                <ChevronUp className="h-3.5 w-3.5" />
+              ) : (
+                <ChevronDown className="h-3.5 w-3.5" />
+              )}
+            </button>
+            <button
+              onClick={() => setConfirmKind("start")}
+              disabled={busy || spaceConsumingCount === 0}
+              className="flex items-center gap-1.5 rounded-xl bg-emerald-500 px-3 sm:px-4 py-2 sm:py-2.5 text-xs sm:text-sm font-semibold text-zinc-950 hover:bg-emerald-400 disabled:opacity-50 cursor-pointer"
+            >
+              <Sparkles className="h-3.5 w-3.5 sm:h-4 sm:w-4" />
+              {selectedStats.count > 0
+                ? t("reclaim.startSelected", { count: selectedStats.count })
+                : t("reclaim.start")}
+            </button>
+          </div>
         </div>
 
-        <div className="flex flex-wrap items-center gap-3 sm:gap-4">
-          <div className="text-right">
-            <div className="text-xl font-bold text-amber-300">{formatBytes(spaceConsumingBytes)}</div>
-            <div className="text-[11px] text-zinc-400">
-              {t("reclaim.itemsCount", { count: spaceConsumingCount })}
-            </div>
-          </div>
-          <label className="flex items-center gap-2 rounded-xl border border-zinc-700 bg-zinc-900 px-3 py-2 text-xs text-zinc-300">
-            <span className="text-zinc-400">{t("reclaim.threads")}</span>
-            <select
-              value={reclaimThreads}
-              onChange={(e) => onChangeReclaimThreads(Number(e.target.value))}
-              className="bg-transparent font-semibold text-zinc-100 focus:outline-none cursor-pointer"
+        {headerExpanded && (
+          <div className="flex flex-wrap items-center justify-end gap-2.5 border-t border-zinc-800/70 pt-3 zq-animate-fade">
+            <label className="flex items-center gap-2 rounded-xl border border-zinc-700 bg-zinc-900 px-3 py-2 text-xs text-zinc-300">
+              <span className="text-zinc-400">{t("reclaim.threads")}</span>
+              <select
+                value={reclaimThreads}
+                onChange={(e) => onChangeReclaimThreads(Number(e.target.value))}
+                className="bg-transparent font-semibold text-zinc-100 focus:outline-none cursor-pointer"
+              >
+                {[1, 2, 4, 6, 8, 12, 16].map((n) => (
+                  <option key={n} value={n} className="bg-zinc-900 text-zinc-100">
+                    {n}
+                  </option>
+                ))}
+              </select>
+            </label>
+            <button
+              onClick={onSyncLibrary}
+              disabled={busy || syncing}
+              className="flex items-center gap-2 rounded-xl border border-zinc-700 bg-zinc-900 px-3.5 py-2 text-xs sm:text-sm font-medium text-zinc-200 hover:bg-zinc-800 disabled:opacity-50 cursor-pointer"
             >
-              {[1, 2, 4, 6, 8, 12, 16].map((n) => (
-                <option key={n} value={n} className="bg-zinc-900 text-zinc-100">
-                  {n}
-                </option>
-              ))}
-            </select>
-          </label>
-          <button
-            onClick={onSyncLibrary}
-            disabled={busy || syncing}
-            className="flex items-center gap-2 rounded-xl border border-zinc-700 bg-zinc-900 px-3.5 py-2.5 text-sm font-medium text-zinc-200 hover:bg-zinc-800 disabled:opacity-50 cursor-pointer"
-          >
-            <RefreshCw className={`h-4 w-4 ${syncing ? "animate-spin" : ""}`} />
-            {syncing ? t("reclaim.scanning") : t("reclaim.scanLibrary")}
-          </button>
-          <button
-            onClick={() => setConfirmKind("start")}
-            disabled={busy || spaceConsumingCount === 0}
-            className="flex items-center gap-2 rounded-xl bg-emerald-500 px-4 py-2.5 text-sm font-semibold text-zinc-950 hover:bg-emerald-400 disabled:opacity-50 cursor-pointer"
-          >
-            <Sparkles className="h-4 w-4" />
-            {selectedStats.count > 0
-              ? t("reclaim.startSelected", { count: selectedStats.count })
-              : t("reclaim.start")}
-          </button>
-        </div>
+              <RefreshCw className={`h-4 w-4 ${syncing ? "animate-spin" : ""}`} />
+              {syncing ? t("reclaim.scanning") : t("reclaim.scanLibrary")}
+            </button>
+          </div>
+        )}
       </div>
 
       {spaceConsumingCount === 0 && usedByGphotos > 0 && (
@@ -748,54 +781,80 @@ export function ReclaimerPage({
 
       {tab === "detected" ? (
         <div className="rounded-2xl border border-zinc-800 bg-zinc-950 p-4 space-y-3">
-          <div className="flex flex-wrap items-center justify-between gap-3">
-            <div className="flex flex-wrap items-center gap-2 flex-1 min-w-[220px]">
-              <div className="relative flex-1 min-w-[180px] max-w-xs">
-                <Search className="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-zinc-500" />
-                <input
-                  value={searchInput}
-                  onChange={(e) => setSearchInput(e.target.value)}
-                  placeholder={t("reclaim.searchPlaceholder")}
-                  className="w-full rounded-lg border border-zinc-800 bg-zinc-900 py-1.5 pl-8 pr-3 text-xs text-zinc-100 placeholder:text-zinc-500 focus:border-emerald-500/50 focus:outline-none"
-                />
+          <div className="space-y-2.5">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <button
+                type="button"
+                onClick={() => setDetectedFilterOpen((v) => !v)}
+                className={`inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1 text-xs font-medium transition cursor-pointer ${
+                  detectedFilterOpen || searchInput.trim() || sortBy !== "largest"
+                    ? "border-emerald-500/40 bg-emerald-500/15 text-emerald-300"
+                    : "border-zinc-800 bg-zinc-900 text-zinc-300 hover:bg-zinc-800"
+                }`}
+              >
+                <SlidersHorizontal className="h-3.5 w-3.5" />
+                <span>{t("ui.searchAndSort")}</span>
+                {(searchInput.trim() || sortBy !== "largest") && (
+                  <span className="h-1.5 w-1.5 rounded-full bg-emerald-400" />
+                )}
+                {detectedFilterOpen ? (
+                  <ChevronUp className="h-3.5 w-3.5" />
+                ) : (
+                  <ChevronDown className="h-3.5 w-3.5" />
+                )}
+              </button>
+
+              <div className="flex flex-wrap items-center gap-2 text-xs">
+                {selectedStats.count > 0 && (
+                  <span className="rounded-lg bg-emerald-500/15 px-2.5 py-1 font-medium text-emerald-300">
+                    {t("reclaim.selectedSummary", {
+                      count: selectedStats.count,
+                      size: formatBytes(selectedStats.bytes),
+                    })}
+                  </span>
+                )}
+                <button
+                  onClick={selectAllLoaded}
+                  disabled={detectedItems.length === 0}
+                  className="flex items-center gap-1.5 rounded-lg border border-zinc-700 bg-zinc-900 px-2.5 py-1 text-zinc-200 hover:bg-zinc-800 disabled:opacity-40 cursor-pointer"
+                >
+                  <CheckSquare className="h-3.5 w-3.5" />
+                  {t("reclaim.selectAll")}
+                </button>
+                <button
+                  onClick={clearSelection}
+                  disabled={selectedStats.count === 0}
+                  className="flex items-center gap-1.5 rounded-lg border border-zinc-700 bg-zinc-900 px-2.5 py-1 text-zinc-400 hover:bg-zinc-800 hover:text-zinc-200 disabled:opacity-40 cursor-pointer"
+                >
+                  <X className="h-3.5 w-3.5" />
+                  {t("reclaim.clearSelection")}
+                </button>
               </div>
-              <select
-                value={sortBy}
-                onChange={(e) => setSortBy(e.target.value as NonNullable<PhotoFilter["sortBy"]>)}
-                className="rounded-lg border border-zinc-800 bg-zinc-900 px-2.5 py-1.5 text-xs text-zinc-200 focus:border-emerald-500/50 focus:outline-none cursor-pointer"
-              >
-                <option value="largest">{t("reclaim.sortLargest")}</option>
-                <option value="newest">{t("reclaim.sortNewest")}</option>
-                <option value="oldest">{t("reclaim.sortOldest")}</option>
-                <option value="name_asc">{t("reclaim.sortName")}</option>
-              </select>
             </div>
-            <div className="flex flex-wrap items-center gap-2 text-xs">
-              {selectedStats.count > 0 && (
-                <span className="rounded-lg bg-emerald-500/15 px-2.5 py-1 font-medium text-emerald-300">
-                  {t("reclaim.selectedSummary", {
-                    count: selectedStats.count,
-                    size: formatBytes(selectedStats.bytes),
-                  })}
-                </span>
-              )}
-              <button
-                onClick={selectAllLoaded}
-                disabled={detectedItems.length === 0}
-                className="flex items-center gap-1.5 rounded-lg border border-zinc-700 bg-zinc-900 px-2.5 py-1 text-zinc-200 hover:bg-zinc-800 disabled:opacity-40 cursor-pointer"
-              >
-                <CheckSquare className="h-3.5 w-3.5" />
-                {t("reclaim.selectAll")}
-              </button>
-              <button
-                onClick={clearSelection}
-                disabled={selectedStats.count === 0}
-                className="flex items-center gap-1.5 rounded-lg border border-zinc-700 bg-zinc-900 px-2.5 py-1 text-zinc-400 hover:bg-zinc-800 hover:text-zinc-200 disabled:opacity-40 cursor-pointer"
-              >
-                <X className="h-3.5 w-3.5" />
-                {t("reclaim.clearSelection")}
-              </button>
-            </div>
+
+            {detectedFilterOpen && (
+              <div className="flex flex-wrap items-center gap-2 zq-animate-fade">
+                <div className="relative flex-1 min-w-[180px] max-w-xs">
+                  <Search className="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-zinc-500" />
+                  <input
+                    value={searchInput}
+                    onChange={(e) => setSearchInput(e.target.value)}
+                    placeholder={t("reclaim.searchPlaceholder")}
+                    className="w-full rounded-lg border border-zinc-800 bg-zinc-900 py-1.5 pl-8 pr-3 text-xs text-zinc-100 placeholder:text-zinc-500 focus:border-emerald-500/50 focus:outline-none"
+                  />
+                </div>
+                <select
+                  value={sortBy}
+                  onChange={(e) => setSortBy(e.target.value as NonNullable<PhotoFilter["sortBy"]>)}
+                  className="rounded-lg border border-zinc-800 bg-zinc-900 px-2.5 py-1.5 text-xs text-zinc-200 focus:border-emerald-500/50 focus:outline-none cursor-pointer"
+                >
+                  <option value="largest">{t("reclaim.sortLargest")}</option>
+                  <option value="newest">{t("reclaim.sortNewest")}</option>
+                  <option value="oldest">{t("reclaim.sortOldest")}</option>
+                  <option value="name_asc">{t("reclaim.sortName")}</option>
+                </select>
+              </div>
+            )}
           </div>
 
           {loadingDetected && detectedItems.length === 0 ? (

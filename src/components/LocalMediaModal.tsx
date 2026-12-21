@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from "react";
+import { createPortal } from "react-dom";
 import {
   AlertTriangle,
   Calendar,
@@ -18,6 +19,8 @@ import { bridge } from "../lib/bridge";
 import { copyTextToClipboard } from "../lib/clipboard";
 import { formatBytes, formatDate } from "../lib/format";
 import { useI18n } from "../lib/i18n";
+import { useMediaGestures } from "../lib/touchGestures";
+import { isDesktopViewport } from "../lib/viewport";
 import { ContextMenu, type ContextMenuState } from "./ContextMenu";
 import type { LightboxOriginRect } from "./Lightbox";
 
@@ -47,14 +50,13 @@ export function LocalMediaModal({
   const { lang, t, tStatus } = useI18n();
   const [stageReady, setStageReady] = useState(false);
   const [closing, setClosing] = useState(false);
-  const [showInfo, setShowInfo] = useState(true);
+  const [showInfo, setShowInfo] = useState(() => isDesktopViewport());
   const [imgFailed, setImgFailed] = useState(false);
   const [videoFailed, setVideoFailed] = useState(false);
   const [copiedPath, setCopiedPath] = useState(false);
   const [zoom, setZoom] = useState(1);
   const [pan, setPan] = useState({ x: 0, y: 0 });
   const [menu, setMenu] = useState<ContextMenuState | null>(null);
-  const dragRef = useRef<{ sx: number; sy: number; px: number; py: number } | null>(null);
   const closeTimerRef = useRef<number | null>(null);
 
   const requestClose = useCallback(() => {
@@ -119,9 +121,32 @@ export function LocalMediaModal({
     return () => window.removeEventListener("keydown", onKey);
   }, [item, requestClose]);
 
+  const hasLocalPath = Boolean(item?.localPath && item.localPath.trim().length > 0);
+  const resetZoom = useCallback(() => {
+    setZoom(1);
+    setPan({ x: 0, y: 0 });
+  }, []);
+  const changeZoom = useCallback((next: number) => {
+    const clamped = Math.min(4, Math.max(1, Math.round(next * 100) / 100));
+    setZoom(clamped);
+    if (clamped <= 1) setPan({ x: 0, y: 0 });
+  }, []);
+
+  const { stageRef, isInteracting, handlers: gestureHandlers } = useMediaGestures({
+    enabled: Boolean(item && !item.isVideo && hasLocalPath && !imgFailed),
+    allowZoom: Boolean(item && !item.isVideo),
+    zoom,
+    pan,
+    minZoom: 1,
+    maxZoom: 4,
+    setZoom: changeZoom,
+    setPan,
+    resetZoom,
+    onSwipeDownClose: requestClose,
+  });
+
   if (!item) return null;
 
-  const hasLocalPath = Boolean(item.localPath && item.localPath.trim().length > 0);
   const fullUrl = hasLocalPath ? bridge.localMediaUrl(item.localPath!, false) : "";
 
   const computeHeroTransform = () => {
@@ -238,9 +263,9 @@ export function LocalMediaModal({
       ? "bg-sky-500/20 text-sky-300 border-sky-500/30"
       : "bg-zinc-800 text-zinc-200 border-zinc-700";
 
-  return (
+  return createPortal(
     <div
-      className={`fixed inset-0 z-50 flex flex-col lg:flex-row bg-zinc-950/95 backdrop-blur-sm transition-opacity duration-200 ${
+      className={`fixed inset-0 z-50 flex h-dvh w-screen flex-col lg:flex-row overflow-hidden bg-zinc-950/95 backdrop-blur-sm transition-opacity duration-200 ${
         stageReady && !closing ? "opacity-100" : "opacity-0"
       }`}
       onClick={(e) => {
@@ -249,7 +274,7 @@ export function LocalMediaModal({
     >
       {/* Main Media Stage */}
       <div
-        className="relative flex flex-1 min-h-0 flex-col overflow-hidden"
+        className="relative flex flex-1 min-h-0 min-w-0 flex-col overflow-hidden"
         onClick={(e) => {
           if (e.target === e.currentTarget) requestClose();
         }}
@@ -330,47 +355,22 @@ export function LocalMediaModal({
 
         {/* Media Viewport */}
         <div
-          className="relative flex flex-1 min-h-0 items-center justify-center p-4 overflow-hidden select-none"
-          onWheel={(e) => {
-            if (item.isVideo || !hasLocalPath || imgFailed) return;
-            e.preventDefault();
-            const delta = e.deltaY < 0 ? 0.25 : -0.25;
-            setZoom((z) => {
-              const next = Math.min(4, Math.max(1, +(z + delta).toFixed(2)));
-              if (next === 1) setPan({ x: 0, y: 0 });
-              return next;
-            });
-          }}
-          onPointerDown={(e) => {
-            if (zoom <= 1 || item.isVideo) return;
-            dragRef.current = { sx: e.clientX, sy: e.clientY, px: pan.x, py: pan.y };
-            (e.currentTarget as HTMLElement).setPointerCapture(e.pointerId);
-          }}
-          onPointerMove={(e) => {
-            if (!dragRef.current) return;
-            setPan({
-              x: dragRef.current.px + (e.clientX - dragRef.current.sx),
-              y: dragRef.current.py + (e.clientY - dragRef.current.sy),
-            });
-          }}
-          onPointerUp={() => {
-            dragRef.current = null;
-          }}
+          ref={stageRef}
+          {...gestureHandlers}
+          className={`relative flex flex-1 min-h-0 min-w-0 items-center justify-center p-3 sm:p-4 overflow-hidden select-none ${
+            !item.isVideo && hasLocalPath && !imgFailed ? "touch-none" : ""
+          }`}
           onDoubleClick={() => {
             if (item.isVideo) return;
-            if (zoom > 1) {
-              setZoom(1);
-              setPan({ x: 0, y: 0 });
-            } else {
-              setZoom(2);
-            }
+            if (zoom > 1) resetZoom();
+            else changeZoom(2);
           }}
           onClick={(e) => {
             if (e.target === e.currentTarget) requestClose();
           }}
         >
           <div
-            className="flex max-h-full max-w-full items-center justify-center transition-[transform,opacity] duration-200 ease-out"
+            className="flex h-full w-full min-h-0 min-w-0 items-center justify-center transition-[transform,opacity] duration-200 ease-out"
             style={{
               transform: computeHeroTransform(),
               opacity: stageReady && !closing ? 1 : 0.35,
@@ -384,7 +384,7 @@ export function LocalMediaModal({
                 playsInline
                 autoPlay
                 onError={() => setVideoFailed(true)}
-                className="max-h-[82vh] max-w-full rounded-xl bg-black shadow-2xl"
+                className="max-h-full max-w-full w-auto h-auto rounded-xl bg-black object-contain shadow-2xl"
               />
             ) : hasLocalPath && !item.isVideo && !imgFailed ? (
               <img
@@ -395,8 +395,9 @@ export function LocalMediaModal({
                 style={{
                   transform: `translate3d(${pan.x}px, ${pan.y}px, 0) scale(${zoom})`,
                   cursor: zoom > 1 ? "grab" : "zoom-in",
+                  transition: isInteracting ? "none" : "transform 140ms cubic-bezier(0.16, 1, 0.3, 1)",
                 }}
-                className="max-h-[82vh] max-w-full rounded-xl object-contain shadow-2xl transition-transform duration-100"
+                className="max-h-full max-w-full rounded-xl object-contain shadow-2xl"
               />
             ) : (
               <div className="flex flex-col items-center justify-center gap-3 rounded-2xl border border-zinc-800 bg-zinc-900/90 px-10 py-12 text-center shadow-xl">
@@ -421,7 +422,7 @@ export function LocalMediaModal({
 
       {/* Right Info Panel */}
       {showInfo && (
-        <aside className="zq-animate-panel-in flex w-full lg:w-80 shrink-0 flex-col border-t lg:border-t-0 lg:border-l border-zinc-800 bg-zinc-950 p-4 text-xs overflow-auto">
+        <aside className="zq-animate-panel-in flex w-full lg:w-80 max-h-[45dvh] lg:max-h-full shrink-0 flex-col border-t lg:border-t-0 lg:border-l border-zinc-800 bg-zinc-950 p-4 pb-[calc(1rem+env(safe-area-inset-bottom))] text-xs overflow-y-auto overscroll-y-contain">
           <div className="flex items-center justify-between pb-3 border-b border-zinc-800">
             <div className="flex items-center gap-2 font-semibold text-zinc-100 min-w-0">
               <Info className="h-4 w-4 text-emerald-400 shrink-0" />
@@ -554,6 +555,7 @@ export function LocalMediaModal({
       )}
 
       <ContextMenu menu={menu} onClose={() => setMenu(null)} />
-    </div>
+    </div>,
+    document.body
   );
 }

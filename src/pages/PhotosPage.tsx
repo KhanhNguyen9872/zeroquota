@@ -1,10 +1,12 @@
-import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type MouseEvent } from "react";
+import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { useVirtualizer } from "@tanstack/react-virtual";
 import {
   AlertTriangle,
   Archive,
   Check,
   CheckSquare,
+  ChevronDown,
+  ChevronUp,
   Copy,
   Download,
   Film,
@@ -26,7 +28,9 @@ import { bridge, isTauri } from "../lib/bridge";
 import { copyTextToClipboard } from "../lib/clipboard";
 import { formatBytes, formatDayHeading, formatDuration } from "../lib/format";
 import { useI18n, type Language, type TranslationKey } from "../lib/i18n";
+import { useLongPressContextMenu } from "../lib/touchGestures";
 import type { AlbumRecord, PhotoFilter, PhotoRecord } from "../lib/types";
+import { isDesktopViewport } from "../lib/viewport";
 import { Lightbox, type LightboxOriginRect } from "../components/Lightbox";
 import { ConfirmDialog } from "../components/ConfirmDialog";
 import { AddToAlbumModal } from "../components/AddToAlbumModal";
@@ -55,12 +59,17 @@ const PhotoTile = memo(function PhotoTile({
   isSelected: boolean;
   onOpen: (p: PhotoRecord, origin?: LightboxOriginRect) => void;
   onToggleSelect: (mk: string, shiftKey: boolean) => void;
-  onContextMenu: (e: MouseEvent, p: PhotoRecord) => void;
+  onContextMenu: (e: { clientX: number; clientY: number; preventDefault?: () => void; stopPropagation?: () => void }, p: PhotoRecord) => void;
 }) {
   const { t } = useI18n();
   const imgRef = useRef<HTMLImageElement>(null);
   const [loaded, setLoaded] = useState(false);
   const [errored, setErrored] = useState(false);
+  const { handlers: longPressHandlers, wasLongPressed } = useLongPressContextMenu(
+    (x, y) => {
+      onContextMenu({ clientX: x, clientY: y }, photo);
+    }
+  );
 
   const reqW = snapThumbDim(tileWidth, 768);
   const reqH = snapThumbDim(tileHeight, 512);
@@ -81,6 +90,7 @@ const PhotoTile = memo(function PhotoTile({
     <div
       style={{ width: `${tileWidth}px`, height: `${tileHeight}px` }}
       onClick={(e) => {
+        if (wasLongPressed()) return;
         if (e.shiftKey) {
           onToggleSelect(photo.mediaKey, true);
           return;
@@ -89,9 +99,12 @@ const PhotoTile = memo(function PhotoTile({
         onOpen(photo, { left: r.left, top: r.top, width: r.width, height: r.height });
       }}
       onContextMenu={(e) => onContextMenu(e, photo)}
+      {...longPressHandlers}
       className={`group relative shrink-0 overflow-hidden bg-zinc-900 cursor-pointer transition-all duration-150 ${
         isSelected
           ? "rounded-lg ring-2 ring-emerald-400 scale-[0.94]"
+          : photo.takesUpSpace
+          ? "rounded-[4px] ring-1 ring-inset ring-amber-400/70 hover:brightness-105"
           : "rounded-[4px] hover:brightness-105"
       }`}
     >
@@ -139,10 +152,12 @@ const PhotoTile = memo(function PhotoTile({
         {photo.takesUpSpace && (
           <span
             title={t("photos.consumesTooltip", { size: formatBytes(photo.spaceTaken || photo.sizeBytes) })}
-            className="flex items-center gap-1 rounded-md bg-amber-500/90 px-1.5 py-0.5 text-[10px] font-semibold text-white"
+            className="flex items-center gap-1 rounded-full bg-amber-500/95 px-2 py-0.5 text-[10px] font-bold text-zinc-950 shadow-md ring-1 ring-black/25 backdrop-blur-sm"
           >
-            <HardDrive className="h-2.5 w-2.5" />
-            {formatBytes(photo.spaceTaken || photo.sizeBytes)}
+            <HardDrive className="h-2.5 w-2.5 shrink-0" />
+            {photo.spaceTaken || photo.sizeBytes
+              ? formatBytes(photo.spaceTaken || photo.sizeBytes)
+              : t("photos.usesQuotaShort")}
           </span>
         )}
         {photo.isFavorite && (
@@ -324,7 +339,9 @@ export function PhotosPage({
   const [debouncedMinW, setDebouncedMinW] = useState("");
   const [minH, setMinH] = useState("");
   const [debouncedMinH, setDebouncedMinH] = useState("");
+  const [toolbarExpanded, setToolbarExpanded] = useState(() => isDesktopViewport());
   const [filtersOpen, setFiltersOpen] = useState(false);
+  const searchInputRef = useRef<HTMLInputElement>(null);
   const [mediaType, setMediaType] = useState<NonNullable<PhotoFilter["mediaType"]>>("");
   const [quality, setQuality] = useState<NonNullable<PhotoFilter["quality"]>>("");
   const [owned, setOwned] = useState<NonNullable<PhotoFilter["owned"]>>("");
@@ -437,6 +454,13 @@ export function PhotosPage({
     excludeArchived,
     noAlbumOnly,
   ]);
+
+  const activeToolbarFilterCount =
+    (mode !== "all" ? 1 : 0) +
+    (sortBy !== "newest" ? 1 : 0) +
+    (albumKey ? 1 : 0) +
+    (search.trim() ? 1 : 0) +
+    activeAdvancedCount;
 
   const hasAnyFilter =
     mode !== "all" ||
@@ -764,6 +788,10 @@ export function PhotosPage({
     () => items.filter((i) => selected.has(i.mediaKey)),
     [items, selected]
   );
+  const selectedSpaceConsuming = useMemo(
+    () => selectedItems.filter((i) => i.takesUpSpace),
+    [selectedItems]
+  );
   const allSelectedFav = selectedItems.length > 0 && selectedItems.every((i) => i.isFavorite);
   const allSelectedArchived = selectedItems.length > 0 && selectedItems.every((i) => i.isArchived);
 
@@ -878,9 +906,12 @@ export function PhotosPage({
   };
 
   const openPhotoContextMenu = useCallback(
-    (e: MouseEvent, photo: PhotoRecord) => {
-      e.preventDefault();
-      e.stopPropagation();
+    (
+      e: { clientX: number; clientY: number; preventDefault?: () => void; stopPropagation?: () => void },
+      photo: PhotoRecord
+    ) => {
+      e.preventDefault?.();
+      e.stopPropagation?.();
       const useSelection = selected.has(photo.mediaKey) && selected.size > 1;
       const targets = useSelection ? selectedItems : [photo];
       const allFav = targets.every((t) => t.isFavorite);
@@ -970,13 +1001,19 @@ export function PhotosPage({
         );
       }
 
-      itemsList.push(
-        {
+      const spaceConsumingTargets = targets.filter((x) => x.takesUpSpace);
+      if (spaceConsumingTargets.length > 0) {
+        itemsList.push({
           id: "reclaim",
-          label: t("photos.reclaimStorage"),
+          label:
+            spaceConsumingTargets.length < targets.length
+              ? `${t("photos.reclaimStorage")} (${spaceConsumingTargets.length})`
+              : t("photos.reclaimStorage"),
           icon: <Sparkles className="h-3.5 w-3.5 text-emerald-400" />,
-          onSelect: () => setConfirmAction({ kind: "reclaim", targets }),
-        },
+          onSelect: () => setConfirmAction({ kind: "reclaim", targets: spaceConsumingTargets }),
+        });
+      }
+      itemsList.push(
         {
           id: "lock",
           label: t("photos.moveToLocked"),
@@ -1006,8 +1043,95 @@ export function PhotosPage({
   );
 
   return (
-    <div className="flex h-full flex-col">
-      <div className="flex flex-wrap items-center gap-2 border-b border-zinc-800/80 bg-zinc-950/60 px-3 sm:px-5 py-2.5 sm:py-3">
+    <div className="flex h-full min-h-0 flex-col">
+      {/* Slim Always-Visible Control Strip */}
+      <div className="flex items-center justify-between gap-2 border-b border-zinc-800/80 bg-zinc-950/75 px-3 sm:px-5 py-1.5">
+        <div className="flex items-center gap-2 min-w-0">
+          <button
+            type="button"
+            onClick={() => setToolbarExpanded((v) => !v)}
+            className={`inline-flex shrink-0 items-center gap-1.5 rounded-lg border px-2.5 py-1 text-xs font-medium transition cursor-pointer ${
+              toolbarExpanded || activeToolbarFilterCount > 0
+                ? "border-emerald-500/40 bg-emerald-500/15 text-emerald-300"
+                : "border-zinc-800 bg-zinc-900 text-zinc-300 hover:bg-zinc-800"
+            }`}
+          >
+            <SlidersHorizontal className="h-3.5 w-3.5 shrink-0" />
+            <span>{t("ui.searchAndFilters")}</span>
+            {activeToolbarFilterCount > 0 && (
+              <span className="rounded-full bg-emerald-500 px-1.5 text-[10px] font-bold text-zinc-950">
+                {activeToolbarFilterCount}
+              </span>
+            )}
+            {toolbarExpanded ? (
+              <ChevronUp className="h-3.5 w-3.5 shrink-0" />
+            ) : (
+              <ChevronDown className="h-3.5 w-3.5 shrink-0" />
+            )}
+          </button>
+
+          {!toolbarExpanded && mode !== "all" && (
+            <span className="truncate rounded-md bg-zinc-900 border border-zinc-800 px-2 py-0.5 text-[11px] text-zinc-300">
+              {t(MODES.find((m) => m.id === mode)?.labelKey || "photos.mode.all")}
+            </span>
+          )}
+          {!toolbarExpanded && search.trim() && (
+            <span className="truncate max-w-[110px] sm:max-w-[180px] rounded-md bg-zinc-900 border border-zinc-800 px-2 py-0.5 text-[11px] text-zinc-300">
+              “{search.trim()}”
+            </span>
+          )}
+          {!toolbarExpanded && total > 0 && mode === "all" && !search.trim() && (
+            <span className="truncate text-[11px] text-zinc-500 tabular-nums">
+              {t("photos.itemsCountBadge", { count: total })}
+            </span>
+          )}
+          {!toolbarExpanded && hasAnyFilter && (
+            <button
+              type="button"
+              onClick={resetAllFilters}
+              className="inline-flex shrink-0 items-center justify-center rounded-lg border border-zinc-800 bg-zinc-900 p-1.5 text-zinc-400 hover:text-zinc-100 hover:bg-zinc-800 cursor-pointer"
+              title={t("photos.resetFilters")}
+            >
+              <RotateCcw className="h-3.5 w-3.5" />
+            </button>
+          )}
+        </div>
+
+        <div className="flex items-center gap-1.5 shrink-0">
+          {!toolbarExpanded ? (
+            <button
+              type="button"
+              onClick={() => {
+                setToolbarExpanded(true);
+                window.setTimeout(() => searchInputRef.current?.focus(), 40);
+              }}
+              className="inline-flex items-center justify-center rounded-lg border border-zinc-800 bg-zinc-900 p-1.5 text-zinc-300 hover:bg-zinc-800 cursor-pointer"
+              title={t("photos.searchPlaceholder")}
+            >
+              <Search className="h-3.5 w-3.5" />
+            </button>
+          ) : (
+            <>
+              {total > 0 && (
+                <span className="hidden sm:inline text-[11px] text-zinc-500 tabular-nums">
+                  {t("photos.itemsCountBadge", { count: total })}
+                </span>
+              )}
+              <button
+                type="button"
+                onClick={() => setToolbarExpanded(false)}
+                className="inline-flex items-center justify-center rounded-lg border border-zinc-800 bg-zinc-900 p-1.5 text-zinc-400 hover:bg-zinc-800 hover:text-zinc-100 cursor-pointer"
+                title={t("ui.collapse")}
+              >
+                <ChevronUp className="h-3.5 w-3.5" />
+              </button>
+            </>
+          )}
+        </div>
+      </div>
+
+      {toolbarExpanded && (
+      <div className="flex flex-wrap items-center gap-2 border-b border-zinc-800/80 bg-zinc-950/60 px-3 sm:px-5 py-2.5 sm:py-3 zq-animate-fade">
         <div className="flex flex-wrap items-center gap-1.5">
           {MODES.map((m) => {
             const Icon = m.icon;
@@ -1068,6 +1192,7 @@ export function PhotosPage({
           <div className="relative">
             <Search className="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-zinc-500" />
             <input
+              ref={searchInputRef}
               value={search}
               onChange={(e) => setSearch(e.target.value)}
               onKeyDown={(e) => e.key === "Enter" && loadPage(0, false)}
@@ -1107,8 +1232,9 @@ export function PhotosPage({
           )}
         </div>
       </div>
+      )}
 
-      {filtersOpen && (
+      {toolbarExpanded && filtersOpen && (
         <div className="border-b border-zinc-800/80 bg-zinc-950/85 px-3 sm:px-5 py-3 text-xs space-y-3 zq-animate-fade">
           <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-4 xl:grid-cols-5 gap-2.5">
             <label className="space-y-1">
@@ -1341,13 +1467,18 @@ export function PhotosPage({
                 <FolderMinus className="h-3.5 w-3.5" /> {t("photos.remove")}
               </button>
             )}
-            <button
-              disabled={batchBusy}
-              onClick={() => setConfirmAction({ kind: "reclaim", targets: selectedItems })}
-              className="flex items-center gap-1.5 rounded-lg bg-emerald-500 px-2.5 py-1 font-semibold text-zinc-950 hover:bg-emerald-400 disabled:opacity-50 cursor-pointer"
-            >
-              <Sparkles className="h-3.5 w-3.5" /> {t("photos.reclaimStorage")}
-            </button>
+            {selectedSpaceConsuming.length > 0 && (
+              <button
+                disabled={batchBusy}
+                onClick={() => setConfirmAction({ kind: "reclaim", targets: selectedSpaceConsuming })}
+                className="flex items-center gap-1.5 rounded-lg bg-emerald-500 px-2.5 py-1 font-semibold text-zinc-950 hover:bg-emerald-400 disabled:opacity-50 cursor-pointer"
+              >
+                <Sparkles className="h-3.5 w-3.5" />{" "}
+                {selectedSpaceConsuming.length < selectedItems.length
+                  ? `${t("photos.reclaimStorage")} (${selectedSpaceConsuming.length})`
+                  : t("photos.reclaimStorage")}
+              </button>
+            )}
             <button
               disabled={batchBusy}
               onClick={() => setConfirmAction({ kind: "lock", targets: selectedItems })}
@@ -1375,7 +1506,7 @@ export function PhotosPage({
       <div
         ref={parentRef}
         onScroll={handleScroll}
-        className="flex-1 overflow-auto px-3 sm:px-5 py-3"
+        className="flex-1 min-h-0 overflow-y-auto overscroll-y-contain px-3 sm:px-5 pt-3 pb-[calc(4.5rem+env(safe-area-inset-bottom))] sm:pb-6"
       >
         {loading && items.length === 0 ? (
           <div className="space-y-3">

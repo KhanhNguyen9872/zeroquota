@@ -205,7 +205,7 @@ export function SettingsPage({
   };
 
   return (
-    <div className="h-full overflow-auto p-4 sm:p-6 space-y-6">
+    <div className="h-full overflow-y-auto overscroll-y-contain p-4 pb-[calc(4.5rem+env(safe-area-inset-bottom))] sm:p-6 sm:pb-8 space-y-6">
       {/* Appearance & Language */}
       <div className="rounded-2xl border border-zinc-800 bg-zinc-950 p-5 space-y-4">
         <div className="flex items-center gap-2 pb-2 border-b border-zinc-800/80">

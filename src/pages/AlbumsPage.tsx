@@ -1,11 +1,14 @@
 import { useEffect, useRef, useState, type MouseEvent } from "react";
 import {
+  ChevronDown,
+  ChevronUp,
   Copy,
   Folder,
   FolderOpen,
   MoreVertical,
   Plus,
   Search,
+  SlidersHorizontal,
   Trash2,
   Users,
 } from "lucide-react";
@@ -13,6 +16,7 @@ import { bridge } from "../lib/bridge";
 import { copyTextToClipboard } from "../lib/clipboard";
 import { useI18n } from "../lib/i18n";
 import type { AlbumRecord } from "../lib/types";
+import { isDesktopViewport } from "../lib/viewport";
 import { ConfirmDialog } from "../components/ConfirmDialog";
 import { ContextMenu, type ContextMenuState } from "../components/ContextMenu";
 
@@ -187,45 +191,68 @@ export function AlbumsPage({ activeAccountEmail = "", refreshSignal, onOpenAlbum
   const filtered = albums.filter((a) =>
     a.title.toLowerCase().includes(search.trim().toLowerCase())
   );
+  const [controlsExpanded, setControlsExpanded] = useState(() => isDesktopViewport());
 
   return (
-    <div className="h-full overflow-auto p-4 sm:p-6 space-y-5">
-      <div className="flex flex-wrap items-center justify-between gap-3">
-        <div>
-          <h2 className="flex items-center gap-2 text-base font-semibold text-zinc-100">
-            <Folder className="h-4 w-4 text-emerald-400" />
-            {t("albums.title")}
-          </h2>
-          <p className="text-xs text-zinc-500">
-            {t("albums.subtitle", { count: albums.length })}
-          </p>
-        </div>
-
-        <div className="flex flex-wrap items-center gap-2">
-          <div className="relative">
-            <Search className="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-zinc-500" />
-            <input
-              value={search}
-              onChange={(e) => setSearch(e.target.value)}
-              placeholder={t("albums.searchPlaceholder")}
-              className="w-44 rounded-lg border border-zinc-800 bg-zinc-900 py-1.5 pl-8 pr-2.5 text-xs text-zinc-200 placeholder-zinc-500 outline-none focus:border-emerald-500/50"
-            />
+    <div className="h-full overflow-y-auto overscroll-y-contain p-4 pb-[calc(4.5rem+env(safe-area-inset-bottom))] sm:p-6 sm:pb-8 space-y-4 sm:space-y-5">
+      <div className="space-y-3">
+        <div className="flex items-center justify-between gap-3">
+          <div className="min-w-0">
+            <h2 className="flex items-center gap-2 text-base font-semibold text-zinc-100">
+              <Folder className="h-4 w-4 text-emerald-400 shrink-0" />
+              <span className="truncate">{t("albums.title")}</span>
+            </h2>
+            <p className="text-xs text-zinc-500">
+              {t("albums.subtitle", { count: albums.length })}
+            </p>
           </div>
-          <input
-            value={newTitle}
-            onChange={(e) => setNewTitle(e.target.value)}
-            onKeyDown={(e) => e.key === "Enter" && handleCreate()}
-            placeholder={t("albums.newNamePlaceholder")}
-            className="w-40 rounded-lg border border-zinc-800 bg-zinc-900 px-2.5 py-1.5 text-xs text-zinc-200 placeholder-zinc-500 outline-none focus:border-emerald-500/50"
-          />
+
           <button
-            onClick={handleCreate}
-            disabled={creating || !newTitle.trim()}
-            className="flex items-center gap-1.5 rounded-lg bg-emerald-500 px-3 py-1.5 text-xs font-semibold text-zinc-950 hover:bg-emerald-400 disabled:opacity-50 cursor-pointer"
+            type="button"
+            onClick={() => setControlsExpanded((v) => !v)}
+            className={`inline-flex shrink-0 items-center gap-1.5 rounded-lg border px-2.5 py-1.5 text-xs font-medium transition cursor-pointer ${
+              controlsExpanded || search.trim()
+                ? "border-emerald-500/40 bg-emerald-500/15 text-emerald-300"
+                : "border-zinc-800 bg-zinc-900 text-zinc-300 hover:bg-zinc-800"
+            }`}
           >
-            <Plus className="h-3.5 w-3.5" /> {t("common.create")}
+            <SlidersHorizontal className="h-3.5 w-3.5 shrink-0" />
+            <span>{t("ui.searchAndCreate")}</span>
+            {controlsExpanded ? (
+              <ChevronUp className="h-3.5 w-3.5 shrink-0" />
+            ) : (
+              <ChevronDown className="h-3.5 w-3.5 shrink-0" />
+            )}
           </button>
         </div>
+
+        {controlsExpanded && (
+          <div className="flex flex-wrap items-center gap-2 zq-animate-fade">
+            <div className="relative flex-1 min-w-[150px] sm:flex-initial">
+              <Search className="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-zinc-500" />
+              <input
+                value={search}
+                onChange={(e) => setSearch(e.target.value)}
+                placeholder={t("albums.searchPlaceholder")}
+                className="w-full sm:w-44 rounded-lg border border-zinc-800 bg-zinc-900 py-1.5 pl-8 pr-2.5 text-xs text-zinc-200 placeholder-zinc-500 outline-none focus:border-emerald-500/50"
+              />
+            </div>
+            <input
+              value={newTitle}
+              onChange={(e) => setNewTitle(e.target.value)}
+              onKeyDown={(e) => e.key === "Enter" && handleCreate()}
+              placeholder={t("albums.newNamePlaceholder")}
+              className="flex-1 min-w-[140px] sm:flex-initial sm:w-40 rounded-lg border border-zinc-800 bg-zinc-900 px-2.5 py-1.5 text-xs text-zinc-200 placeholder-zinc-500 outline-none focus:border-emerald-500/50"
+            />
+            <button
+              onClick={handleCreate}
+              disabled={creating || !newTitle.trim()}
+              className="flex items-center gap-1.5 rounded-lg bg-emerald-500 px-3 py-1.5 text-xs font-semibold text-zinc-950 hover:bg-emerald-400 disabled:opacity-50 cursor-pointer"
+            >
+              <Plus className="h-3.5 w-3.5" /> {t("common.create")}
+            </button>
+          </div>
+        )}
       </div>
 
       {loading && albums.length === 0 ? (

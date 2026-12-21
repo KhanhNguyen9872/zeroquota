@@ -1,3 +1,4 @@
+import { useState } from "react";
 import {
   Folder,
   FolderSync,
@@ -5,6 +6,8 @@ import {
   Loader2,
   Lock,
   PackageOpen,
+  PanelLeftClose,
+  PanelLeftOpen,
   Settings,
   Sparkles,
   Trash2,
@@ -57,6 +60,31 @@ export function Sidebar({
   onCloseMobile,
 }: SidebarProps) {
   const { t } = useI18n();
+  const [collapsed, setCollapsed] = useState<boolean>(() => {
+    try {
+      const saved = localStorage.getItem("zq_sidebar_collapsed");
+      if (saved === "1") return true;
+      if (saved === "0") return false;
+    } catch {
+      // ignore
+    }
+    return typeof window !== "undefined" ? window.innerWidth < 1024 : false;
+  });
+
+  const toggleCollapsed = () => {
+    setCollapsed((prev) => {
+      const next = !prev;
+      try {
+        localStorage.setItem("zq_sidebar_collapsed", next ? "1" : "0");
+      } catch {
+        // ignore
+      }
+      return next;
+    });
+  };
+
+  // On mobile (< md), the slide-over drawer always shows full text labels
+  const rail = collapsed && !mobileOpen;
 
   const handleSelect = (p: PageId) => {
     onSelect(p);
@@ -72,22 +100,32 @@ export function Sidebar({
         />
       )}
       <aside
-        className={`fixed inset-y-0 left-0 z-50 flex h-full w-60 md:static md:w-52 lg:w-60 shrink-0 flex-col border-r border-zinc-800/80 bg-zinc-950 px-3 py-4 transition-transform duration-200 md:translate-x-0 ${
+        className={`fixed inset-y-0 left-0 z-50 flex h-full w-60 md:static shrink-0 flex-col border-r border-zinc-800/80 bg-zinc-950 ${
+          rail ? "md:w-16 md:px-2" : "md:w-52 lg:w-60 px-3"
+        } py-4 transition-[transform,width] duration-200 md:translate-x-0 ${
           mobileOpen ? "translate-x-0" : "-translate-x-full"
         }`}
       >
-        <div className="mb-6 flex items-center justify-between gap-3 px-2">
-          <div className="flex items-center gap-3">
+        <div className={`mb-6 flex items-center ${rail ? "md:flex-col md:gap-2 md:px-0 justify-between px-2" : "justify-between gap-2 px-2"}`}>
+          <div className={`flex items-center gap-3 min-w-0 ${rail ? "md:justify-center" : ""}`}>
             <img
               src={logoImg}
               alt="ZeroQuota"
               className="h-9 w-9 shrink-0 rounded-xl shadow-sm object-cover"
             />
-            <div>
+            <div className={rail ? "md:hidden" : ""}>
               <div className="text-sm font-semibold tracking-tight text-zinc-100">ZeroQuota</div>
               <div className="text-[11px] text-zinc-500">{t("sidebar.subtitle")}</div>
             </div>
           </div>
+          <button
+            type="button"
+            onClick={toggleCollapsed}
+            title={rail ? t("ui.expandSidebar") : t("ui.collapseSidebar")}
+            className="hidden md:inline-flex shrink-0 items-center justify-center rounded-lg p-1.5 text-zinc-400 hover:bg-zinc-800 hover:text-zinc-100 cursor-pointer"
+          >
+            {rail ? <PanelLeftOpen className="h-4 w-4" /> : <PanelLeftClose className="h-4 w-4" />}
+          </button>
           <button
             onClick={onCloseMobile}
             className="md:hidden rounded-lg p-1 text-zinc-400 hover:bg-zinc-800 hover:text-zinc-100 cursor-pointer"
@@ -96,14 +134,17 @@ export function Sidebar({
           </button>
         </div>
 
-        <nav className="flex-1 space-y-1">
+        <nav className="flex-1 space-y-1 overflow-y-auto overscroll-y-contain">
           {NAV_ITEMS.map(({ id, labelKey, icon: Icon }) => {
             const isActive = active === id;
             return (
               <button
                 key={id}
                 onClick={() => handleSelect(id)}
-                className={`flex w-full items-center justify-between rounded-xl px-3 py-2.5 text-sm font-medium transition-colors cursor-pointer ${
+                title={rail ? t(labelKey) : undefined}
+                className={`relative flex w-full items-center ${
+                  rail ? "md:justify-center md:px-0 justify-between px-3" : "justify-between px-3"
+                } rounded-xl py-2.5 text-sm font-medium transition-colors cursor-pointer ${
                   isActive
                     ? "bg-emerald-500/15 text-emerald-300 border border-emerald-500/30"
                     : "text-zinc-400 hover:bg-zinc-900 hover:text-zinc-200 border border-transparent"
@@ -111,8 +152,33 @@ export function Sidebar({
               >
                 <span className="flex items-center gap-2.5 truncate">
                   <Icon className="h-4 w-4 shrink-0" />
-                  <span className="truncate">{t(labelKey)}</span>
+                  <span className={`truncate ${rail ? "md:hidden" : ""}`}>{t(labelKey)}</span>
                 </span>
+                {rail && (
+                  <>
+                    {id === "photos" && liveActivity?.librarySyncing && (
+                      <span className="hidden md:block absolute right-1.5 top-1.5 h-2 w-2 rounded-full bg-emerald-400 animate-pulse" />
+                    )}
+                    {id === "sync" &&
+                      liveActivity &&
+                      ["running", "paused", "waiting_network"].includes(
+                        liveActivity.uploadQueue.status
+                      ) && (
+                        <span
+                          className={`hidden md:block absolute right-1.5 top-1.5 h-2 w-2 rounded-full ${
+                            liveActivity.uploadQueue.status === "running"
+                              ? "bg-emerald-400 animate-pulse"
+                              : "bg-amber-400"
+                          }`}
+                        />
+                      )}
+                    {id === "reclaimer" &&
+                      (spaceConsumingCount > 0 || liveActivity?.activeReclaim) && (
+                        <span className="hidden md:block absolute right-1.5 top-1.5 h-2 w-2 rounded-full bg-amber-400" />
+                      )}
+                  </>
+                )}
+                <span className={rail ? "md:hidden flex items-center" : "flex items-center"}>
                 {id === "photos" && liveActivity?.librarySyncing && (
                   <Loader2 className="h-3.5 w-3.5 animate-spin text-emerald-400 shrink-0" />
                 )}
@@ -159,12 +225,46 @@ export function Sidebar({
                       {spaceConsumingCount}
                     </span>
                   ) : null)}
+                </span>
               </button>
             );
           })}
         </nav>
 
-        <div className="mt-4 space-y-2 rounded-xl border border-zinc-800/80 bg-zinc-900/60 p-3 text-xs">
+        {rail && (
+          <div className="hidden md:flex mt-4 flex-col items-center gap-2">
+            <button
+              type="button"
+              onClick={() => onToggleAutoSync(!autoSyncEnabled)}
+              title={`${t("sidebar.autoSync")}: ${
+                autoSyncEnabled
+                  ? syncRunning
+                    ? t("sidebar.watching")
+                    : t("common.on")
+                  : t("common.off")
+              }`}
+              className={`flex h-9 w-9 items-center justify-center rounded-xl border transition cursor-pointer ${
+                autoSyncEnabled
+                  ? "border-emerald-500/40 bg-emerald-500/15 text-emerald-400"
+                  : "border-zinc-800 bg-zinc-900 text-zinc-500 hover:text-zinc-200"
+              }`}
+            >
+              <FolderSync className={`h-4 w-4 ${syncRunning && autoSyncEnabled ? "animate-pulse" : ""}`} />
+            </button>
+            {updateInfo?.hasUpdate && onOpenUpdate && (
+              <button
+                type="button"
+                onClick={onOpenUpdate}
+                title={t("update.badgeNew", { version: `v${updateInfo.latestVersion}` })}
+                className="flex h-9 w-9 items-center justify-center rounded-xl border border-emerald-500/40 bg-emerald-500/15 text-emerald-400 hover:bg-emerald-500/25 cursor-pointer"
+              >
+                <Sparkles className="h-4 w-4" />
+              </button>
+            )}
+          </div>
+        )}
+
+        <div className={`${rail ? "md:hidden" : ""} mt-4 space-y-2 rounded-xl border border-zinc-800/80 bg-zinc-900/60 p-3 text-xs`}>
           <button
             type="button"
             onClick={() => onToggleAutoSync(!autoSyncEnabled)}

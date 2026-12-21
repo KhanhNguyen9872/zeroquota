@@ -55,6 +55,16 @@ const EN = {
   "common.edit": "Edit",
   "common.unknown": "Unknown",
 
+  // Collapsible UI
+  "ui.expand": "Expand",
+  "ui.collapse": "Collapse",
+  "ui.searchAndFilters": "Search & Filters",
+  "ui.searchAndCreate": "Search & New",
+  "ui.searchAndSort": "Search & Sort",
+  "ui.options": "Options",
+  "ui.collapseSidebar": "Collapse sidebar",
+  "ui.expandSidebar": "Expand sidebar",
+
   // Sidebar
   "nav.photos": "Photos",
   "nav.albums": "Albums",
@@ -123,6 +133,8 @@ const EN = {
   "photos.mode.missing_exif": "Missing EXIF",
   "photos.allAlbums": "All Albums",
   "photos.notInAnyAlbum": "Not in any album",
+  "photos.usesQuotaShort": "Uses quota",
+  "photos.itemsCountBadge": "{count} items",
   "photos.minMb": "Min MB",
   "photos.maxMb": "Max MB",
   "photos.searchPlaceholder": "Search filename...",
@@ -825,6 +837,16 @@ const VI: Record<TranslationKey, string> = {
   "common.edit": "Sửa",
   "common.unknown": "Không rõ",
 
+  // Collapsible UI
+  "ui.expand": "Mở rộng",
+  "ui.collapse": "Thu gọn",
+  "ui.searchAndFilters": "Tìm kiếm & Bộ lọc",
+  "ui.searchAndCreate": "Tìm & Tạo mới",
+  "ui.searchAndSort": "Tìm & Sắp xếp",
+  "ui.options": "Tùy chọn",
+  "ui.collapseSidebar": "Thu gọn thanh bên",
+  "ui.expandSidebar": "Mở rộng thanh bên",
+
   // Sidebar
   "nav.photos": "Ảnh",
   "nav.albums": "Album",
@@ -893,6 +915,8 @@ const VI: Record<TranslationKey, string> = {
   "photos.mode.missing_exif": "Thiếu EXIF",
   "photos.allAlbums": "Tất cả album",
   "photos.notInAnyAlbum": "Chưa thuộc album nào",
+  "photos.usesQuotaShort": "Tốn dung lượng",
+  "photos.itemsCountBadge": "{count} mục",
   "photos.minMb": "MB tối thiểu",
   "photos.maxMb": "MB tối đa",
   "photos.searchPlaceholder": "Tìm tên tệp...",

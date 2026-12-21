@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
+import { createPortal } from "react-dom";
 import {
   AlignLeft,
   Archive,
@@ -40,7 +41,9 @@ import { bridge, isTauri } from "../lib/bridge";
 import { copyTextToClipboard } from "../lib/clipboard";
 import { formatBytes, formatDate, formatDuration } from "../lib/format";
 import { useI18n } from "../lib/i18n";
+import { useMediaGestures } from "../lib/touchGestures";
 import type { PhotoRecord, RichMediaDetails } from "../lib/types";
+import { isDesktopViewport } from "../lib/viewport";
 import { ConfirmDialog } from "./ConfirmDialog";
 import { AddToAlbumModal } from "./AddToAlbumModal";
 import { ContextMenu, type ContextMenuState } from "./ContextMenu";
@@ -105,7 +108,7 @@ export function Lightbox({
   const [videoLoading, setVideoLoading] = useState(false);
   const [videoError, setVideoError] = useState("");
   const [videoRetryNonce, setVideoRetryNonce] = useState(0);
-  const [showInfo, setShowInfo] = useState(true);
+  const [showInfo, setShowInfo] = useState(() => isDesktopViewport());
   const [confirmKind, setConfirmKind] = useState<null | "trash" | "reclaim" | "restore" | "delete" | "unlock">(null);
   const [menu, setMenu] = useState<ContextMenuState | null>(null);
   const [stageReady, setStageReady] = useState(false);
@@ -179,13 +182,6 @@ export function Lightbox({
   // Zoom & Pan state
   const [zoom, setZoom] = useState(1);
   const [pan, setPan] = useState({ x: 0, y: 0 });
-  const draggingRef = useRef<{ active: boolean; startX: number; startY: number; origX: number; origY: number }>({
-    active: false,
-    startX: 0,
-    startY: 0,
-    origX: 0,
-    origY: 0,
-  });
 
   const hasPrev = currentIndex > 0;
   const hasNext = currentIndex < photos.length - 1;
@@ -361,6 +357,32 @@ export function Lightbox({
     }
   }, [photo, fullLoaded, currentIndex, photos]);
 
+  const isVideoNow = photo ? (details?.isVideo ?? photo.isVideo) : false;
+  const { stageRef, isInteracting, handlers: gestureHandlers } = useMediaGestures({
+    enabled: Boolean(photo && !(isVideoNow && playingVideo)),
+    allowZoom: !isVideoNow,
+    zoom,
+    pan,
+    minZoom: 1,
+    maxZoom: 5,
+    setZoom: changeZoom,
+    setPan,
+    resetZoom,
+    onSwipePrev: hasPrev
+      ? () => {
+          setNavDir("prev");
+          onNavigate(currentIndex - 1);
+        }
+      : undefined,
+    onSwipeNext: hasNext
+      ? () => {
+          setNavDir("next");
+          onNavigate(currentIndex + 1);
+        }
+      : undefined,
+    onSwipeDownClose: requestClose,
+  });
+
   if (!photo) return null;
 
   const fullUrl = photoFullUrl;
@@ -378,19 +400,6 @@ export function Lightbox({
   const isVideo = details?.isVideo ?? photo.isVideo;
   const mp = width > 0 && height > 0 ? ((width * height) / 1_000_000).toFixed(1) : null;
   const hasDims = width > 0 && height > 0;
-  const ar = hasDims ? width / height : 1;
-  const photoFrameStyle = hasDims
-    ? {
-        width: `min(100%, ${width}px, calc(85vh * ${ar}))`,
-        aspectRatio: `${width} / ${height}`,
-      }
-    : undefined;
-  const videoPosterStyle = hasDims
-    ? {
-        width: `min(100%, ${width}px, calc(75vh * ${ar}))`,
-        aspectRatio: `${width} / ${height}`,
-      }
-    : undefined;
   const effectiveDedupKey = details?.dedupKey || photo.dedupKey;
 
   const handleDownload = async () => {
@@ -450,168 +459,296 @@ export function Lightbox({
     }
   };
 
-  const onWheelViewport = (e: React.WheelEvent) => {
-    if (isVideo) return;
-    e.preventDefault();
-    const delta = e.deltaY < 0 ? 0.25 : -0.25;
-    changeZoom(zoom + delta);
-  };
-
-  const onMouseDownImage = (e: React.MouseEvent) => {
-    if (zoom <= 1) return;
-    e.preventDefault();
-    draggingRef.current = {
-      active: true,
-      startX: e.clientX,
-      startY: e.clientY,
-      origX: pan.x,
-      origY: pan.y,
-    };
-  };
-
-  const onMouseMoveViewport = (e: React.MouseEvent) => {
-    if (!draggingRef.current.active) return;
-    setPan({
-      x: draggingRef.current.origX + (e.clientX - draggingRef.current.startX),
-      y: draggingRef.current.origY + (e.clientY - draggingRef.current.startY),
-    });
-  };
-
-  const stopDragging = () => {
-    draggingRef.current.active = false;
-  };
-
-  return (
+  return createPortal(
     <div
       style={{
         opacity: stageReady && !closing ? 1 : 0,
         transition: closing ? "opacity 170ms ease-in" : "opacity 190ms ease-out",
       }}
-      className="fixed inset-0 z-50 flex flex-col lg:flex-row bg-zinc-950/95 backdrop-blur-sm"
+      className="fixed inset-0 z-50 flex h-dvh w-screen flex-col lg:flex-row overflow-hidden bg-zinc-950/95 backdrop-blur-sm"
       onClick={requestClose}
     >
-      {/* Media Viewport */}
+      {/* Media Stage: 3-row flex layout (Header bar + Media canvas + Bottom control bar) */}
       <div
-        className="relative flex flex-1 min-h-0 items-center justify-center p-4 sm:p-8 overflow-hidden select-none"
+        className="flex flex-1 min-h-0 min-w-0 flex-col overflow-hidden select-none"
         onClick={(e) => e.stopPropagation()}
-        onContextMenu={(e) => {
-          e.preventDefault();
-          e.stopPropagation();
-          const itemsList = [];
-          if (!isVideo) {
+      >
+        {/* Row 1: Dedicated Non-Overlapping Top Header Bar */}
+        <div className="shrink-0 z-20 flex items-center justify-between gap-2 border-b border-zinc-800/80 bg-zinc-950/95 px-2.5 sm:px-4 py-2">
+          <div className="flex items-center gap-1.5 sm:gap-2 min-w-0">
+            <div className="shrink-0 rounded-lg border border-zinc-800 bg-zinc-900/90 px-2 py-1 text-[11px] font-medium text-zinc-300 tabular-nums">
+              {currentIndex + 1} / {photos.length}
+            </div>
+            {takesUpSpace && (
+              <span
+                title={t("photos.consumesTooltip", { size: formatBytes(spaceTaken) })}
+                className="inline-flex shrink-0 items-center gap-1 rounded-full border border-amber-500/40 bg-amber-500/20 px-2 py-0.5 text-[11px] font-semibold text-amber-300"
+              >
+                <HardDrive className="h-3 w-3 shrink-0" />
+                <span>{spaceTaken > 0 ? formatBytes(spaceTaken) : t("photos.usesQuotaShort")}</span>
+              </span>
+            )}
+            <span className="hidden md:inline truncate text-xs text-zinc-400" title={filename}>
+              {filename}
+            </span>
+          </div>
+
+          <div className="flex items-center gap-1 sm:gap-1.5 shrink-0 overflow-x-auto">
+            {mode === "library" && takesUpSpace && onReclaim && (
+              <button
+                type="button"
+                onClick={() => setConfirmKind("reclaim")}
+                className="inline-flex shrink-0 items-center gap-1 rounded-lg bg-emerald-500 px-2 py-1.5 sm:px-2.5 sm:py-2 text-[11px] sm:text-xs font-semibold text-zinc-950 hover:bg-emerald-400 cursor-pointer"
+                title={t("photos.reclaimStorage")}
+              >
+                <Sparkles className="h-3.5 w-3.5 sm:h-4 sm:w-4" />
+                <span className="hidden sm:inline">{t("photos.reclaimStorage")}</span>
+              </button>
+            )}
+            {mode === "library" && (
+              <>
+                <button
+                  onClick={toggleFavorite}
+                  className={`rounded-lg border p-2 transition cursor-pointer shrink-0 ${
+                    isFav
+                      ? "border-rose-500/40 bg-rose-500/20 text-rose-400"
+                      : "border-zinc-700 bg-zinc-900/80 text-zinc-200 hover:bg-zinc-800"
+                  }`}
+                  title={t("lightbox.favoriteKey")}
+                >
+                  <Heart className={`h-4 w-4 ${isFav ? "fill-current" : ""}`} />
+                </button>
+                <button
+                  onClick={toggleArchive}
+                  className={`rounded-lg border p-2 transition cursor-pointer shrink-0 ${
+                    isArch
+                      ? "border-amber-500/40 bg-amber-500/20 text-amber-300"
+                      : "border-zinc-700 bg-zinc-900/80 text-zinc-200 hover:bg-zinc-800"
+                  }`}
+                  title={isArch ? t("photos.unarchive") : t("photos.archive")}
+                >
+                  <Archive className="h-4 w-4" />
+                </button>
+                <button
+                  onClick={() => setAlbumModalOpen(true)}
+                  className="rounded-lg border border-zinc-700 bg-zinc-900/80 p-2 text-zinc-200 hover:bg-zinc-800 cursor-pointer shrink-0"
+                  title={t("photos.addToAlbum")}
+                >
+                  <FolderPlus className="h-4 w-4" />
+                </button>
+              </>
+            )}
+            {mode === "trash" && onRestore && (
+              <button
+                onClick={() => setConfirmKind("restore")}
+                className="rounded-lg border border-emerald-500/40 bg-emerald-500/15 p-2 text-emerald-300 hover:bg-emerald-500/25 cursor-pointer shrink-0"
+                title={t("trash.restoreSelected")}
+              >
+                <RotateCcw className="h-4 w-4" />
+              </button>
+            )}
+            {mode === "trash" && onDeletePermanent && (
+              <button
+                onClick={() => setConfirmKind("delete")}
+                className="rounded-lg border border-rose-500/40 bg-rose-500/15 p-2 text-rose-300 hover:bg-rose-500/25 cursor-pointer shrink-0"
+                title={t("trash.deleteSelected")}
+              >
+                <Trash2 className="h-4 w-4" />
+              </button>
+            )}
+            {mode === "locked" && onUnlock && (
+              <button
+                onClick={() => setConfirmKind("unlock")}
+                className="rounded-lg border border-emerald-500/40 bg-emerald-500/15 p-2 text-emerald-300 hover:bg-emerald-500/25 cursor-pointer shrink-0"
+                title={t("locked.unlockSelected")}
+              >
+                <Unlock className="h-4 w-4" />
+              </button>
+            )}
+            {!isVideo && (
+              <button
+                onClick={() => void handleCopyImage()}
+                className="rounded-lg border border-zinc-700 bg-zinc-900/80 p-2 text-zinc-200 hover:bg-zinc-800 cursor-pointer shrink-0"
+                title={`${t("photos.copyImage")} (Ctrl+C)`}
+              >
+                <ImageIcon className="h-4 w-4" />
+              </button>
+            )}
+            <button
+              onClick={handleDownload}
+              disabled={downloading}
+              className="rounded-lg border border-zinc-700 bg-zinc-900/80 p-2 text-zinc-200 hover:bg-zinc-800 disabled:opacity-50 cursor-pointer shrink-0"
+              title={t("photos.downloadOriginal")}
+            >
+              {downloading ? (
+                <Loader2 className="h-4 w-4 animate-spin text-emerald-400" />
+              ) : (
+                <Download className="h-4 w-4" />
+              )}
+            </button>
+            <button
+              onClick={() => setShowInfo((s) => !s)}
+              className={`rounded-lg border p-2 text-xs transition cursor-pointer shrink-0 ${
+                showInfo
+                  ? "bg-emerald-500/20 text-emerald-300 border-emerald-500/40"
+                  : "bg-zinc-900/80 text-zinc-300 border-zinc-700 hover:bg-zinc-800"
+              }`}
+              title={t("lightbox.toggleInfo")}
+            >
+              <Info className="h-4 w-4" />
+            </button>
+            <button
+              onClick={requestClose}
+              className="rounded-lg border border-zinc-700 bg-zinc-900/80 p-2 text-zinc-200 hover:bg-zinc-800 cursor-pointer shrink-0"
+              title={t("lightbox.close")}
+            >
+              <X className="h-4 w-4" />
+            </button>
+          </div>
+        </div>
+
+        {/* Row 2: Dedicated Media Canvas */}
+        <div
+          ref={stageRef}
+          {...gestureHandlers}
+          className={`relative flex flex-1 min-h-0 min-w-0 w-full items-center justify-center overflow-hidden p-2 sm:p-5 ${
+            !isVideo || !playingVideo ? "touch-none" : ""
+          } ${!isVideo && zoom > 1 ? "cursor-grab active:cursor-grabbing" : ""}`}
+          onContextMenu={(e) => {
+            e.preventDefault();
+            e.stopPropagation();
+            const itemsList = [];
+            if (!isVideo) {
+              itemsList.push(
+                {
+                  id: "zoom-in",
+                  label: t("lightbox.zoomIn"),
+                  shortcut: "+",
+                  icon: <ZoomIn className="h-3.5 w-3.5" />,
+                  disabled: zoom >= 5,
+                  onSelect: () => changeZoom(zoom + 0.5),
+                },
+                {
+                  id: "zoom-out",
+                  label: t("lightbox.zoomOut"),
+                  shortcut: "-",
+                  icon: <ZoomOut className="h-3.5 w-3.5" />,
+                  disabled: zoom <= 1,
+                  onSelect: () => changeZoom(zoom - 0.5),
+                },
+                {
+                  id: "zoom-fit",
+                  label: t("lightbox.resetZoom"),
+                  shortcut: "0",
+                  icon: <Maximize2 className="h-3.5 w-3.5" />,
+                  disabled: zoom <= 1,
+                  onSelect: resetZoom,
+                },
+                { id: "sep-zoom", separator: true }
+              );
+            }
+            if (mode === "library") {
+              itemsList.push(
+                {
+                  id: "fav",
+                  label: isFav ? t("photos.unfavorite") : t("photos.favorite"),
+                  shortcut: "F",
+                  icon: <Heart className={`h-3.5 w-3.5 ${isFav ? "fill-rose-400 text-rose-400" : ""}`} />,
+                  onSelect: () => void toggleFavorite(),
+                },
+                {
+                  id: "arch",
+                  label: isArch ? t("photos.unarchive") : t("photos.archive"),
+                  icon: <Archive className="h-3.5 w-3.5" />,
+                  onSelect: () => void toggleArchive(),
+                },
+                {
+                  id: "album",
+                  label: t("photos.addToAlbum"),
+                  icon: <FolderPlus className="h-3.5 w-3.5" />,
+                  onSelect: () => setAlbumModalOpen(true),
+                }
+              );
+            }
+            if (!isVideo) {
+              itemsList.push({
+                id: "copy-image",
+                label: t("photos.copyImage"),
+                shortcut: "Ctrl+C",
+                icon: <ImageIcon className="h-3.5 w-3.5" />,
+                onSelect: () => void handleCopyImage(),
+              });
+            }
             itemsList.push(
               {
-                id: "zoom-in",
-                label: t("lightbox.zoomIn"),
-                shortcut: "+",
-                icon: <ZoomIn className="h-3.5 w-3.5" />,
-                disabled: zoom >= 5,
-                onSelect: () => changeZoom(zoom + 0.5),
+                id: "dl",
+                label: t("photos.downloadOriginal"),
+                icon: <Download className="h-3.5 w-3.5" />,
+                onSelect: () => void handleDownload(),
               },
               {
-                id: "zoom-out",
-                label: t("lightbox.zoomOut"),
-                shortcut: "-",
-                icon: <ZoomOut className="h-3.5 w-3.5" />,
-                disabled: zoom <= 1,
-                onSelect: () => changeZoom(zoom - 0.5),
+                id: "info",
+                label: showInfo ? t("lightbox.hideInfo") : t("lightbox.showInfo"),
+                shortcut: "I",
+                icon: <Info className="h-3.5 w-3.5" />,
+                onSelect: () => setShowInfo((s) => !s),
               },
               {
-                id: "zoom-fit",
-                label: t("lightbox.resetZoom"),
-                shortcut: "0",
-                icon: <Maximize2 className="h-3.5 w-3.5" />,
-                disabled: zoom <= 1,
-                onSelect: resetZoom,
+                id: "copy-name",
+                label: t("photos.copyFilename"),
+                icon: <Copy className="h-3.5 w-3.5" />,
+                onSelect: () => {
+                  void copyTextToClipboard(filename);
+                  onToast?.(t("photos.copiedFilename"));
+                },
               },
-              { id: "sep-zoom", separator: true }
+              { id: "sep-trash", separator: true }
             );
-          }
-          if (mode === "library") {
-            itemsList.push(
-              {
-                id: "fav",
-                label: isFav ? t("photos.unfavorite") : t("photos.favorite"),
-                shortcut: "F",
-                icon: <Heart className={`h-3.5 w-3.5 ${isFav ? "fill-rose-400 text-rose-400" : ""}`} />,
-                onSelect: () => void toggleFavorite(),
-              },
-              {
-                id: "arch",
-                label: isArch ? t("photos.unarchive") : t("photos.archive"),
-                icon: <Archive className="h-3.5 w-3.5" />,
-                onSelect: () => void toggleArchive(),
-              },
-              {
-                id: "album",
-                label: t("photos.addToAlbum"),
-                icon: <FolderPlus className="h-3.5 w-3.5" />,
-                onSelect: () => setAlbumModalOpen(true),
+            if (mode === "library" && takesUpSpace && onReclaim) {
+              itemsList.push({
+                id: "reclaim",
+                label: t("photos.reclaimStorage"),
+                icon: <Sparkles className="h-3.5 w-3.5 text-emerald-400" />,
+                onSelect: () => setConfirmKind("reclaim"),
+              });
+            }
+            if (mode === "trash") {
+              if (onRestore) {
+                itemsList.push({
+                  id: "restore",
+                  label: t("trash.restoreSelected"),
+                  icon: <RotateCcw className="h-3.5 w-3.5" />,
+                  onSelect: () => setConfirmKind("restore"),
+                });
               }
-            );
-          }
-          if (!isVideo) {
-            itemsList.push({
-              id: "copy-image",
-              label: t("photos.copyImage"),
-              shortcut: "Ctrl+C",
-              icon: <ImageIcon className="h-3.5 w-3.5" />,
-              onSelect: () => void handleCopyImage(),
-            });
-          }
-          itemsList.push(
-            {
-              id: "dl",
-              label: t("photos.downloadOriginal"),
-              icon: <Download className="h-3.5 w-3.5" />,
-              onSelect: () => void handleDownload(),
-            },
-            {
-              id: "info",
-              label: showInfo ? t("lightbox.hideInfo") : t("lightbox.showInfo"),
-              shortcut: "I",
-              icon: <Info className="h-3.5 w-3.5" />,
-              onSelect: () => setShowInfo((s) => !s),
-            },
-            {
-              id: "copy-name",
-              label: t("photos.copyFilename"),
-              icon: <Copy className="h-3.5 w-3.5" />,
-              onSelect: () => {
-                void copyTextToClipboard(filename);
-                onToast?.(t("photos.copiedFilename"));
-              },
-            },
-            { id: "sep-trash", separator: true }
-          );
-          if (mode === "trash") {
-            if (onRestore) {
-              itemsList.push({
-                id: "restore",
-                label: t("trash.restoreSelected"),
-                icon: <RotateCcw className="h-3.5 w-3.5" />,
-                onSelect: () => setConfirmKind("restore"),
-              });
-            }
-            if (onDeletePermanent) {
-              itemsList.push({
-                id: "delete-perm",
-                label: t("trash.deleteSelected"),
-                icon: <Trash2 className="h-3.5 w-3.5" />,
-                danger: true,
-                onSelect: () => setConfirmKind("delete"),
-              });
-            }
-          } else if (mode === "locked") {
-            if (onUnlock) {
-              itemsList.push({
-                id: "unlock",
-                label: t("locked.unlockSelected"),
-                icon: <Unlock className="h-3.5 w-3.5" />,
-                onSelect: () => setConfirmKind("unlock"),
-              });
-            }
-            if (onTrash) {
+              if (onDeletePermanent) {
+                itemsList.push({
+                  id: "delete-perm",
+                  label: t("trash.deleteSelected"),
+                  icon: <Trash2 className="h-3.5 w-3.5" />,
+                  danger: true,
+                  onSelect: () => setConfirmKind("delete"),
+                });
+              }
+            } else if (mode === "locked") {
+              if (onUnlock) {
+                itemsList.push({
+                  id: "unlock",
+                  label: t("locked.unlockSelected"),
+                  icon: <Unlock className="h-3.5 w-3.5" />,
+                  onSelect: () => setConfirmKind("unlock"),
+                });
+              }
+              if (onTrash) {
+                itemsList.push({
+                  id: "trash",
+                  label: t("photos.moveToTrash"),
+                  icon: <Trash2 className="h-3.5 w-3.5" />,
+                  danger: true,
+                  onSelect: () => setConfirmKind("trash"),
+                });
+              }
+            } else if (onTrash) {
               itemsList.push({
                 id: "trash",
                 label: t("photos.moveToTrash"),
@@ -620,218 +757,91 @@ export function Lightbox({
                 onSelect: () => setConfirmKind("trash"),
               });
             }
-          } else if (onTrash) {
-            itemsList.push({
-              id: "trash",
-              label: t("photos.moveToTrash"),
-              icon: <Trash2 className="h-3.5 w-3.5" />,
-              danger: true,
-              onSelect: () => setConfirmKind("trash"),
-            });
-          }
-          setMenu({ x: e.clientX, y: e.clientY, header: filename, items: itemsList });
-        }}
-        onWheel={onWheelViewport}
-        onMouseMove={onMouseMoveViewport}
-        onMouseUp={stopDragging}
-        onMouseLeave={stopDragging}
-      >
-        {/* Top-right Action Bar */}
-        <div className="absolute right-3 top-3 z-30 flex items-center gap-1.5">
-          {mode === "library" && (
-            <>
-              <button
-                onClick={toggleFavorite}
-                className={`rounded-lg border p-2 transition cursor-pointer ${
-                  isFav
-                    ? "border-rose-500/40 bg-rose-500/20 text-rose-400"
-                    : "border-zinc-700 bg-zinc-900/80 text-zinc-200 hover:bg-zinc-800"
-                }`}
-                title={t("lightbox.favoriteKey")}
-              >
-                <Heart className={`h-4 w-4 ${isFav ? "fill-current" : ""}`} />
-              </button>
-              <button
-                onClick={toggleArchive}
-                className={`rounded-lg border p-2 transition cursor-pointer ${
-                  isArch
-                    ? "border-amber-500/40 bg-amber-500/20 text-amber-300"
-                    : "border-zinc-700 bg-zinc-900/80 text-zinc-200 hover:bg-zinc-800"
-                }`}
-                title={isArch ? t("photos.unarchive") : t("photos.archive")}
-              >
-                <Archive className="h-4 w-4" />
-              </button>
-              <button
-                onClick={() => setAlbumModalOpen(true)}
-                className="rounded-lg border border-zinc-700 bg-zinc-900/80 p-2 text-zinc-200 hover:bg-zinc-800 cursor-pointer"
-                title={t("photos.addToAlbum")}
-              >
-                <FolderPlus className="h-4 w-4" />
-              </button>
-            </>
-          )}
-          {mode === "trash" && onRestore && (
+            setMenu({ x: e.clientX, y: e.clientY, header: filename, items: itemsList });
+          }}
+        >
+          {/* Desktop Prev / Next Navigation (mobile arrows live in dedicated bottom bar) */}
+          {hasPrev && (
             <button
-              onClick={() => setConfirmKind("restore")}
-              className="rounded-lg border border-emerald-500/40 bg-emerald-500/15 p-2 text-emerald-300 hover:bg-emerald-500/25 cursor-pointer"
-              title={t("trash.restoreSelected")}
+              onClick={() => {
+                setNavDir("prev");
+                onNavigate(currentIndex - 1);
+              }}
+              className="hidden sm:flex absolute left-3 top-1/2 z-20 -translate-y-1/2 items-center justify-center rounded-full border border-zinc-700/80 bg-zinc-900/75 p-2.5 text-zinc-100 backdrop-blur hover:bg-zinc-800 cursor-pointer"
+              title={t("lightbox.prev")}
             >
-              <RotateCcw className="h-4 w-4" />
+              <ChevronLeft className="h-5 w-5" />
             </button>
           )}
-          {mode === "trash" && onDeletePermanent && (
+          {hasNext && (
             <button
-              onClick={() => setConfirmKind("delete")}
-              className="rounded-lg border border-rose-500/40 bg-rose-500/15 p-2 text-rose-300 hover:bg-rose-500/25 cursor-pointer"
-              title={t("trash.deleteSelected")}
+              onClick={() => {
+                setNavDir("next");
+                onNavigate(currentIndex + 1);
+              }}
+              className="hidden sm:flex absolute right-3 top-1/2 z-20 -translate-y-1/2 items-center justify-center rounded-full border border-zinc-700/80 bg-zinc-900/75 p-2.5 text-zinc-100 backdrop-blur hover:bg-zinc-800 cursor-pointer"
+              title={t("lightbox.next")}
             >
-              <Trash2 className="h-4 w-4" />
+              <ChevronRight className="h-5 w-5" />
             </button>
           )}
-          {mode === "locked" && onUnlock && (
-            <button
-              onClick={() => setConfirmKind("unlock")}
-              className="rounded-lg border border-emerald-500/40 bg-emerald-500/15 p-2 text-emerald-300 hover:bg-emerald-500/25 cursor-pointer"
-              title={t("locked.unlockSelected")}
-            >
-              <Unlock className="h-4 w-4" />
-            </button>
-          )}
-          {!isVideo && (
-            <button
-              onClick={() => void handleCopyImage()}
-              className="rounded-lg border border-zinc-700 bg-zinc-900/80 p-2 text-zinc-200 hover:bg-zinc-800 cursor-pointer"
-              title={`${t("photos.copyImage")} (Ctrl+C)`}
-            >
-              <ImageIcon className="h-4 w-4" />
-            </button>
-          )}
-          <button
-            onClick={handleDownload}
-            disabled={downloading}
-            className="rounded-lg border border-zinc-700 bg-zinc-900/80 p-2 text-zinc-200 hover:bg-zinc-800 disabled:opacity-50 cursor-pointer"
-            title={t("photos.downloadOriginal")}
-          >
-            {downloading ? (
-              <Loader2 className="h-4 w-4 animate-spin text-emerald-400" />
-            ) : (
-              <Download className="h-4 w-4" />
-            )}
-          </button>
-          <button
-            onClick={() => setShowInfo((s) => !s)}
-            className={`rounded-lg border p-2 text-xs transition cursor-pointer ${
-              showInfo
-                ? "bg-emerald-500/20 text-emerald-300 border-emerald-500/40"
-                : "bg-zinc-900/80 text-zinc-300 border-zinc-700 hover:bg-zinc-800"
-            }`}
-            title={t("lightbox.toggleInfo")}
-          >
-            <Info className="h-4 w-4" />
-          </button>
-          <button
-            onClick={requestClose}
-            className="rounded-lg border border-zinc-700 bg-zinc-900/80 p-2 text-zinc-200 hover:bg-zinc-800 cursor-pointer"
-            title={t("lightbox.close")}
-          >
-            <X className="h-4 w-4" />
-          </button>
-        </div>
 
-        {/* Counter badge top-left */}
-        <div className="absolute left-3 top-3 z-20 rounded-lg border border-zinc-800 bg-zinc-900/80 px-2.5 py-1 text-[11px] text-zinc-300 backdrop-blur">
-          {currentIndex + 1} / {photos.length}
-        </div>
-
-        {/* Prev / Next Navigation */}
-        {hasPrev && (
-          <button
-            onClick={() => {
-              setNavDir("prev");
-              onNavigate(currentIndex - 1);
-            }}
-            className="absolute left-3 top-1/2 z-20 -translate-y-1/2 rounded-full border border-zinc-700/80 bg-zinc-900/75 p-2.5 text-zinc-100 backdrop-blur hover:bg-zinc-800 cursor-pointer"
-            title={t("lightbox.prev")}
-          >
-            <ChevronLeft className="h-5 w-5" />
-          </button>
-        )}
-        {hasNext && (
-          <button
-            onClick={() => {
-              setNavDir("next");
-              onNavigate(currentIndex + 1);
-            }}
-            className="absolute right-3 top-1/2 z-20 -translate-y-1/2 rounded-full border border-zinc-700/80 bg-zinc-900/75 p-2.5 text-zinc-100 backdrop-blur hover:bg-zinc-800 cursor-pointer"
-            title={t("lightbox.next")}
-          >
-            <ChevronRight className="h-5 w-5" />
-          </button>
-        )}
-
-        {isVideo ? (
-          playingVideo ? (
-            <div className="relative flex items-center justify-center max-h-full max-w-full">
-              <video
-                key={`${photo.mediaKey}-${videoRetryNonce}`}
-                src={videoRetryNonce > 0 ? `${videoUrl}${videoUrl.includes("?") ? "&" : "?"}retry=${videoRetryNonce}` : videoUrl}
-                controls
-                autoPlay
-                playsInline
-                preload="metadata"
-                onLoadedData={() => setVideoLoading(false)}
-                onCanPlay={() => setVideoLoading(false)}
-                onPlaying={() => setVideoLoading(false)}
-                onError={() => {
-                  setVideoLoading(false);
-                  setVideoError(t("lightbox.videoError"));
-                }}
-                className="max-h-[85vh] max-w-full rounded-lg shadow-2xl bg-black"
-              />
-              {videoLoading && !videoError && (
-                <div className="pointer-events-none absolute bottom-14 left-1/2 -translate-x-1/2 flex items-center gap-1.5 rounded-full border border-white/15 bg-black/80 px-3 py-1.5 text-[11px] text-white backdrop-blur">
-                  <Loader2 className="h-3.5 w-3.5 animate-spin text-emerald-400" />
-                  {t("lightbox.buffering")}
-                </div>
-              )}
-              {videoError && (
-                <div className="absolute inset-0 flex flex-col items-center justify-center gap-3 rounded-lg bg-zinc-950/90 p-6 text-center backdrop-blur-sm">
-                  <Film className="h-8 w-8 text-rose-400" />
-                  <p className="text-sm font-medium text-zinc-100">{videoError}</p>
-                  <div className="flex flex-wrap items-center justify-center gap-2">
-                    <button
-                      onClick={() => {
-                        setVideoError("");
-                        setVideoLoading(true);
-                        setVideoRetryNonce((n) => n + 1);
-                      }}
-                      className="rounded-lg bg-emerald-500 px-3 py-1.5 text-xs font-semibold text-zinc-950 hover:bg-emerald-400 cursor-pointer"
-                    >
-                      {t("common.retry")}
-                    </button>
-                    <button
-                      onClick={() => void handleDownload()}
-                      className="flex items-center gap-1.5 rounded-lg border border-zinc-700 bg-zinc-800 px-3 py-1.5 text-xs font-medium text-zinc-200 hover:bg-zinc-700 cursor-pointer"
-                    >
-                      <Download className="h-3.5 w-3.5" /> {t("photos.downloadOriginal")}
-                    </button>
+          {isVideo ? (
+            playingVideo ? (
+              <div className="relative flex h-full w-full min-h-0 min-w-0 items-center justify-center">
+                <video
+                  key={`${photo.mediaKey}-${videoRetryNonce}`}
+                  src={videoRetryNonce > 0 ? `${videoUrl}${videoUrl.includes("?") ? "&" : "?"}retry=${videoRetryNonce}` : videoUrl}
+                  controls
+                  autoPlay
+                  playsInline
+                  preload="metadata"
+                  onLoadedData={() => setVideoLoading(false)}
+                  onCanPlay={() => setVideoLoading(false)}
+                  onPlaying={() => setVideoLoading(false)}
+                  onError={() => {
+                    setVideoLoading(false);
+                    setVideoError(t("lightbox.videoError"));
+                  }}
+                  className="max-h-full max-w-full w-auto h-auto rounded-lg shadow-2xl bg-black object-contain"
+                />
+                {videoLoading && !videoError && (
+                  <div className="pointer-events-none absolute bottom-14 left-1/2 -translate-x-1/2 flex items-center gap-1.5 rounded-full border border-white/15 bg-black/80 px-3 py-1.5 text-[11px] text-white backdrop-blur">
+                    <Loader2 className="h-3.5 w-3.5 animate-spin text-emerald-400" />
+                    {t("lightbox.buffering")}
                   </div>
-                </div>
-              )}
-            </div>
-          ) : (
-            <div className="flex h-full w-full items-center justify-center">
-              <div
-                style={videoPosterStyle}
-                className={`relative flex items-center justify-center overflow-hidden rounded-xl shadow-2xl ${
-                  hasDims ? "max-h-[75vh]" : "min-h-[220px] min-w-[300px] max-h-[75vh] max-w-full"
-                } ${!previewUrl || previewErrored ? "border border-zinc-800 bg-zinc-900/90" : ""}`}
-              >
+                )}
+                {videoError && (
+                  <div className="absolute inset-0 flex flex-col items-center justify-center gap-3 rounded-lg bg-zinc-950/90 p-6 text-center backdrop-blur-sm">
+                    <Film className="h-8 w-8 text-rose-400" />
+                    <p className="text-sm font-medium text-zinc-100">{videoError}</p>
+                    <div className="flex flex-wrap items-center justify-center gap-2">
+                      <button
+                        onClick={() => {
+                          setVideoError("");
+                          setVideoLoading(true);
+                          setVideoRetryNonce((n) => n + 1);
+                        }}
+                        className="rounded-lg bg-emerald-500 px-3 py-1.5 text-xs font-semibold text-zinc-950 hover:bg-emerald-400 cursor-pointer"
+                      >
+                        {t("common.retry")}
+                      </button>
+                      <button
+                        onClick={() => void handleDownload()}
+                        className="flex items-center gap-1.5 rounded-lg border border-zinc-700 bg-zinc-800 px-3 py-1.5 text-xs font-medium text-zinc-200 hover:bg-zinc-700 cursor-pointer"
+                      >
+                        <Download className="h-3.5 w-3.5" /> {t("photos.downloadOriginal")}
+                      </button>
+                    </div>
+                  </div>
+                )}
+              </div>
+            ) : (
+              <div className="relative flex h-full w-full min-h-0 min-w-0 items-center justify-center">
                 {previewUrl && !previewErrored ? (
-                  <>
+                  <div className="relative flex h-full w-full min-h-0 min-w-0 items-center justify-center">
                     {!previewLoaded && (
-                      <div className="absolute inset-0 flex items-center justify-center zq-skeleton">
+                      <div className="absolute flex h-56 w-72 max-h-full max-w-full items-center justify-center rounded-xl border border-zinc-800 zq-skeleton">
                         <Loader2 className="h-6 w-6 animate-spin text-emerald-400 opacity-70" />
                       </div>
                     )}
@@ -842,13 +852,13 @@ export function Lightbox({
                       draggable={false}
                       onLoad={() => setPreviewLoaded(true)}
                       onError={() => setPreviewErrored(true)}
-                      className={`h-full w-full object-contain transition-opacity duration-200 ${
+                      className={`max-h-full max-w-full rounded-xl object-contain shadow-2xl transition-opacity duration-200 ${
                         previewLoaded ? "opacity-100" : "opacity-0"
                       }`}
                     />
-                  </>
+                  </div>
                 ) : (
-                  <div className="flex h-full w-full items-center justify-center text-zinc-500">
+                  <div className="flex h-56 w-72 max-h-full max-w-full items-center justify-center rounded-xl border border-zinc-800 bg-zinc-900/90 text-zinc-500 shadow-2xl">
                     <Film className="h-12 w-12 opacity-40" />
                   </div>
                 )}
@@ -864,102 +874,151 @@ export function Lightbox({
                   <Play className="h-7 w-7 fill-current ml-0.5" />
                 </button>
               </div>
-            </div>
-          )
-        ) : (
-          <div
-            style={stageOpenStyle}
-            className="flex h-full w-full items-center justify-center"
-          >
+            )
+          ) : (
             <div
-              key={photo.mediaKey}
-              className={`flex h-full w-full items-center justify-center ${
-                navDir === "next" ? "zq-slide-next" : navDir === "prev" ? "zq-slide-prev" : ""
-              }`}
+              style={stageOpenStyle}
+              className="flex h-full w-full min-h-0 min-w-0 items-center justify-center"
             >
               <div
-                style={photoFrameStyle}
-              className={`relative flex items-center justify-center max-h-[85vh] max-w-full ${
-                !hasDims && !fullLoaded && !previewLoaded ? "min-h-[220px] min-w-[260px]" : ""
-              } ${zoom > 1 ? "cursor-grab active:cursor-grabbing" : "cursor-zoom-in"}`}
-              onMouseDown={onMouseDownImage}
-              onDoubleClick={() => (zoom > 1 ? resetZoom() : changeZoom(2.5))}
-            >
-              {!fullLoaded && (!previewUrl || previewErrored || !previewLoaded) && (
-                <div className="absolute inset-0 flex items-center justify-center rounded-lg border border-zinc-800/80 shadow-xl zq-skeleton">
-                  <Loader2 className="h-7 w-7 animate-spin text-emerald-400" />
-                </div>
-              )}
-              {!fullLoaded && previewUrl && !previewErrored && (
-                <img
-                  ref={previewImgRef}
-                  src={previewUrl}
-                  alt={filename}
-                  draggable={false}
-                  onLoad={() => setPreviewLoaded(true)}
-                  onError={() => setPreviewErrored(true)}
-                  className={`h-full w-full rounded-lg object-contain shadow-2xl transition-opacity duration-150 ${
-                    previewLoaded ? "opacity-100" : "opacity-0"
-                  }`}
-                />
-              )}
-              <img
-                ref={fullImgRef}
-                src={fullUrl}
-                alt={filename}
-                draggable={false}
-                onLoad={() => setFullLoaded(true)}
-                style={{
-                  transform: `translate(${pan.x}px, ${pan.y}px) scale(${zoom})`,
-                  transition: draggingRef.current.active
-                    ? "none"
-                    : "transform 160ms cubic-bezier(0.16, 1, 0.3, 1)",
-                }}
-                className={`h-full w-full rounded-lg object-contain shadow-2xl transition-opacity duration-200 ${
-                  fullLoaded ? "opacity-100" : "opacity-0 absolute inset-0"
+                key={photo.mediaKey}
+                className={`flex h-full w-full min-h-0 min-w-0 items-center justify-center ${
+                  navDir === "next" ? "zq-slide-next" : navDir === "prev" ? "zq-slide-prev" : ""
                 }`}
-              />
-              {!fullLoaded && previewLoaded && !previewErrored && (
-                <div className="absolute bottom-3 left-1/2 -translate-x-1/2 flex items-center gap-1.5 rounded-full border border-zinc-700/80 bg-zinc-900/90 px-3 py-1 text-[11px] text-zinc-100 shadow-lg backdrop-blur">
-                  <Loader2 className="h-3 w-3 animate-spin text-emerald-400" />
-                  {t("lightbox.loadingFull")}
+              >
+                <div
+                  className={`relative flex h-full w-full min-h-0 min-w-0 items-center justify-center ${
+                    zoom > 1 ? "cursor-grab active:cursor-grabbing" : "cursor-zoom-in"
+                  }`}
+                  onDoubleClick={() => (zoom > 1 ? resetZoom() : changeZoom(2.5))}
+                >
+                  {!fullLoaded && (!previewUrl || previewErrored || !previewLoaded) && (
+                    <div
+                      className={`absolute flex items-center justify-center rounded-lg border border-zinc-800/80 shadow-xl zq-skeleton ${
+                        hasDims ? "h-64 w-64" : "h-56 w-64"
+                      } max-h-full max-w-full`}
+                    >
+                      <Loader2 className="h-7 w-7 animate-spin text-emerald-400" />
+                    </div>
+                  )}
+                  {!fullLoaded && previewUrl && !previewErrored && (
+                    <img
+                      ref={previewImgRef}
+                      src={previewUrl}
+                      alt={filename}
+                      draggable={false}
+                      onLoad={() => setPreviewLoaded(true)}
+                      onError={() => setPreviewErrored(true)}
+                      className={`max-h-full max-w-full rounded-lg object-contain shadow-2xl transition-opacity duration-150 ${
+                        previewLoaded ? "opacity-100" : "opacity-0"
+                      }`}
+                    />
+                  )}
+                  <img
+                    ref={fullImgRef}
+                    src={fullUrl}
+                    alt={filename}
+                    draggable={false}
+                    onLoad={() => setFullLoaded(true)}
+                    style={{
+                      transform: `translate3d(${pan.x}px, ${pan.y}px, 0) scale(${zoom})`,
+                      transition: isInteracting
+                        ? "none"
+                        : "transform 160ms cubic-bezier(0.16, 1, 0.3, 1)",
+                    }}
+                    className={`max-h-full max-w-full rounded-lg object-contain shadow-2xl transition-opacity duration-200 ${
+                      fullLoaded ? "opacity-100" : "opacity-0 pointer-events-none absolute inset-0 m-auto"
+                    }`}
+                  />
+                  {!fullLoaded && previewLoaded && !previewErrored && (
+                    <div className="pointer-events-none absolute bottom-3 left-1/2 -translate-x-1/2 flex items-center gap-1.5 rounded-full border border-zinc-700/80 bg-zinc-900/90 px-3 py-1 text-[11px] text-zinc-100 shadow-lg backdrop-blur">
+                      <Loader2 className="h-3 w-3 animate-spin text-emerald-400" />
+                      {t("lightbox.loadingFull")}
+                    </div>
+                  )}
                 </div>
-              )}
+              </div>
             </div>
-            </div>
-          </div>
-        )}
+          )}
+        </div>
 
-        {/* Zoom Controls Pill (Photos) */}
-        {!isVideo && (
-          <div className="absolute bottom-4 left-1/2 z-20 -translate-x-1/2 flex items-center gap-1 rounded-full border border-zinc-700/80 bg-zinc-900/85 px-2 py-1 text-xs text-zinc-200 backdrop-blur shadow-xl">
-            <button
-              onClick={() => changeZoom(zoom - 0.5)}
-              disabled={zoom <= 1}
-              className="rounded-full p-1.5 hover:bg-zinc-800 disabled:opacity-40 cursor-pointer"
-              title={`${t("lightbox.zoomOut")} (-)`}
-            >
-              <ZoomOut className="h-3.5 w-3.5" />
-            </button>
-            <span className="w-12 text-center text-[11px] font-medium tabular-nums">
-              {Math.round(zoom * 100)}%
-            </span>
-            <button
-              onClick={() => changeZoom(zoom + 0.5)}
-              disabled={zoom >= 5}
-              className="rounded-full p-1.5 hover:bg-zinc-800 disabled:opacity-40 cursor-pointer"
-              title={`${t("lightbox.zoomIn")} (+)`}
-            >
-              <ZoomIn className="h-3.5 w-3.5" />
-            </button>
-            <button
-              onClick={resetZoom}
-              disabled={zoom <= 1}
-              className="rounded-full px-2 py-1 text-[11px] text-zinc-400 hover:bg-zinc-800 hover:text-zinc-100 disabled:opacity-40 cursor-pointer flex items-center gap-1"
-              title={t("lightbox.resetZoom")}
-            >
-              <Maximize2 className="h-3 w-3" /> {t("lightbox.fit")}
-            </button>
+        {/* Row 3: Dedicated Non-Overlapping Bottom Control Bar */}
+        {(!isVideo || photos.length > 1) && (
+          <div
+            className={`${
+              isVideo ? "flex sm:hidden" : "flex"
+            } shrink-0 z-20 items-center justify-between sm:justify-center gap-2 border-t border-zinc-800/80 bg-zinc-950/95 px-3 py-2 pb-[calc(0.5rem+env(safe-area-inset-bottom))]`}
+          >
+            {photos.length > 1 ? (
+              <button
+                type="button"
+                disabled={!hasPrev}
+                onClick={() => {
+                  setNavDir("prev");
+                  onNavigate(currentIndex - 1);
+                }}
+                className="flex sm:hidden items-center justify-center rounded-full border border-zinc-700/80 bg-zinc-900 p-2 text-zinc-100 hover:bg-zinc-800 disabled:opacity-35 cursor-pointer shrink-0"
+                title={t("lightbox.prev")}
+              >
+                <ChevronLeft className="h-4 w-4" />
+              </button>
+            ) : (
+              <span className="sm:hidden w-8" />
+            )}
+
+            {!isVideo ? (
+              <div className="flex items-center gap-1 rounded-full border border-zinc-700/80 bg-zinc-900/90 px-2 py-1 text-xs text-zinc-200 shadow-sm">
+                <button
+                  onClick={() => changeZoom(zoom - 0.5)}
+                  disabled={zoom <= 1}
+                  className="rounded-full p-1.5 hover:bg-zinc-800 disabled:opacity-40 cursor-pointer"
+                  title={`${t("lightbox.zoomOut")} (-)`}
+                >
+                  <ZoomOut className="h-3.5 w-3.5" />
+                </button>
+                <span className="w-12 text-center text-[11px] font-medium tabular-nums">
+                  {Math.round(zoom * 100)}%
+                </span>
+                <button
+                  onClick={() => changeZoom(zoom + 0.5)}
+                  disabled={zoom >= 5}
+                  className="rounded-full p-1.5 hover:bg-zinc-800 disabled:opacity-40 cursor-pointer"
+                  title={`${t("lightbox.zoomIn")} (+)`}
+                >
+                  <ZoomIn className="h-3.5 w-3.5" />
+                </button>
+                <button
+                  onClick={resetZoom}
+                  disabled={zoom <= 1}
+                  className="rounded-full px-2 py-1 text-[11px] text-zinc-400 hover:bg-zinc-800 hover:text-zinc-100 disabled:opacity-40 cursor-pointer flex items-center gap-1"
+                  title={t("lightbox.resetZoom")}
+                >
+                  <Maximize2 className="h-3 w-3" /> {t("lightbox.fit")}
+                </button>
+              </div>
+            ) : (
+              <div className="flex items-center gap-1.5 rounded-full border border-zinc-800 bg-zinc-900/80 px-3 py-1 text-[11px] text-zinc-300">
+                <Film className="h-3.5 w-3.5 text-sky-400" />
+                <span>{formatDuration(details?.durationMs || photo.durationMs)}</span>
+              </div>
+            )}
+
+            {photos.length > 1 ? (
+              <button
+                type="button"
+                disabled={!hasNext}
+                onClick={() => {
+                  setNavDir("next");
+                  onNavigate(currentIndex + 1);
+                }}
+                className="flex sm:hidden items-center justify-center rounded-full border border-zinc-700/80 bg-zinc-900 p-2 text-zinc-100 hover:bg-zinc-800 disabled:opacity-35 cursor-pointer shrink-0"
+                title={t("lightbox.next")}
+              >
+                <ChevronRight className="h-4 w-4" />
+              </button>
+            ) : (
+              <span className="sm:hidden w-8" />
+            )}
           </div>
         )}
       </div>
@@ -967,16 +1026,26 @@ export function Lightbox({
       {/* Rich Info Panel */}
       {showInfo && (
         <div
-          className="zq-animate-panel-in flex w-full lg:w-88 max-h-[45vh] lg:max-h-full shrink-0 flex-col border-t lg:border-t-0 lg:border-l border-zinc-800 bg-zinc-950 p-4 sm:p-5 overflow-y-auto"
+          className="zq-animate-panel-in flex w-full lg:w-88 max-h-[45dvh] lg:max-h-full shrink-0 flex-col border-t lg:border-t-0 lg:border-l border-zinc-800 bg-zinc-950 p-4 pb-[calc(1.25rem+env(safe-area-inset-bottom))] sm:p-5 overflow-y-auto overscroll-y-contain"
           onClick={(e) => e.stopPropagation()}
         >
           <div className="mb-4 flex items-center justify-between gap-2">
             <h3 className="text-sm font-semibold text-zinc-100 truncate" title={filename}>
               {filename}
             </h3>
-            {loadingDetails && (
-              <Loader2 className="h-3.5 w-3.5 animate-spin text-emerald-400 shrink-0" />
-            )}
+            <div className="flex items-center gap-1.5 shrink-0">
+              {loadingDetails && (
+                <Loader2 className="h-3.5 w-3.5 animate-spin text-emerald-400 shrink-0" />
+              )}
+              <button
+                type="button"
+                onClick={() => setShowInfo(false)}
+                className="lg:hidden rounded-lg p-1 text-zinc-400 hover:bg-zinc-800 hover:text-zinc-100 cursor-pointer"
+                title={t("lightbox.hideInfo")}
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
           </div>
 
           <div className="space-y-3 text-xs">
@@ -1366,6 +1435,7 @@ export function Lightbox({
           onUnlock?.(photo);
         }}
       />
-    </div>
+    </div>,
+    document.body
   );
 }
