@@ -163,6 +163,7 @@ pub trait ReclaimCloudClient: Send + Sync {
         ts_sec: i64,
         tz_sec: i64,
     ) -> Result<(), ReclaimError>;
+    async fn move_to_locked_folder(&self, dedup_keys: &[String]) -> Result<(), ReclaimError>;
 }
 
 pub struct LiveReclaimCloudClient {
@@ -210,6 +211,16 @@ impl ReclaimCloudClient for LiveReclaimCloudClient {
                     "=d"
                 };
                 return Ok(format!("{thumb}{suf}"));
+            }
+        }
+        if let Some(eph) = self.state.ephemeral_thumb_url(media_key).await {
+            if !eph.contains('=') {
+                let suf = if info.duration.unwrap_or(0) > 0 {
+                    "=dv"
+                } else {
+                    "=d"
+                };
+                return Ok(format!("{eph}{suf}"));
             }
         }
         Err(ReclaimError::SafetyViolation(format!(
@@ -435,6 +446,17 @@ impl ReclaimCloudClient for LiveReclaimCloudClient {
             })
             .await
             .map_err(|m| rpc_api_err("DaSgWe", m))
+    }
+
+    async fn move_to_locked_folder(&self, dedup_keys: &[String]) -> Result<(), ReclaimError> {
+        let dks = dedup_keys.to_vec();
+        self.state
+            .rpc_with_refresh(&self.email, move |rpc| {
+                let dks = dks.clone();
+                async move { rpc.move_to_locked_folder(&dks).await }
+            })
+            .await
+            .map_err(|m| rpc_api_err("StLnCe", m))
     }
 }
 
@@ -1723,6 +1745,18 @@ pub async fn run_reclaim_finalize(
                                     }
                                 };
                                 tokio::join!(fav_fut, arch_fut, desc_fut, ts_fut);
+                                if item.is_locked {
+                                    if let Err(e) = cloud
+                                        .move_to_locked_folder(std::slice::from_ref(&new_dk))
+                                        .await
+                                    {
+                                        tracing::warn!(
+                                            "re-lock failed for {} (item uploaded zero-quota safely): {}",
+                                            new_dk,
+                                            e
+                                        );
+                                    }
+                                }
                             }
                         }
 
@@ -1936,6 +1970,7 @@ mod tests {
         restored_archived: Mutex<Vec<String>>,
         restored_descriptions: Mutex<Vec<(String, String)>>,
         restored_timestamps: Mutex<Vec<(String, i64, i64)>>,
+        restored_locked: Mutex<Vec<String>>,
         trash_empty: AtomicBool,
     }
 
@@ -2030,6 +2065,13 @@ mod tests {
                 .push((dedup_key.to_string(), ts_sec, tz_sec));
             Ok(())
         }
+        async fn move_to_locked_folder(&self, dedup_keys: &[String]) -> Result<(), ReclaimError> {
+            self.restored_locked
+                .lock()
+                .unwrap()
+                .extend_from_slice(dedup_keys);
+            Ok(())
+        }
     }
 
     #[tokio::test]
@@ -2082,6 +2124,7 @@ mod tests {
             restored_archived: Mutex::new(Vec::new()),
             restored_descriptions: Mutex::new(Vec::new()),
             restored_timestamps: Mutex::new(Vec::new()),
+            restored_locked: Mutex::new(Vec::new()),
             trash_empty: AtomicBool::new(false),
         };
         let pause = Arc::new(AtomicBool::new(false));
@@ -2177,6 +2220,7 @@ mod tests {
             restored_archived: Mutex::new(Vec::new()),
             restored_descriptions: Mutex::new(Vec::new()),
             restored_timestamps: Mutex::new(Vec::new()),
+            restored_locked: Mutex::new(Vec::new()),
             trash_empty: AtomicBool::new(false),
         };
         let pause = Arc::new(AtomicBool::new(false));
@@ -2222,6 +2266,7 @@ mod tests {
             restored_archived: Mutex::new(Vec::new()),
             restored_descriptions: Mutex::new(Vec::new()),
             restored_timestamps: Mutex::new(Vec::new()),
+            restored_locked: Mutex::new(Vec::new()),
             trash_empty: AtomicBool::new(true),
         };
         let pause = Arc::new(AtomicBool::new(false));
@@ -2368,6 +2413,9 @@ mod tests {
                 self.restored_ts.fetch_add(1, Ordering::Relaxed);
                 Ok(())
             }
+            async fn move_to_locked_folder(&self, _dedup_keys: &[String]) -> Result<(), ReclaimError> {
+                Ok(())
+            }
         }
 
         let db = Database::open_in_memory().unwrap();
@@ -2466,6 +2514,7 @@ mod tests {
             restored_archived: Mutex::new(Vec::new()),
             restored_descriptions: Mutex::new(Vec::new()),
             restored_timestamps: Mutex::new(Vec::new()),
+            restored_locked: Mutex::new(Vec::new()),
             trash_empty: AtomicBool::new(false),
         };
         let pause = Arc::new(AtomicBool::new(false));
@@ -2559,6 +2608,7 @@ mod tests {
             restored_archived: Mutex::new(Vec::new()),
             restored_descriptions: Mutex::new(Vec::new()),
             restored_timestamps: Mutex::new(Vec::new()),
+            restored_locked: Mutex::new(Vec::new()),
             trash_empty: AtomicBool::new(true),
         };
         let pause = Arc::new(AtomicBool::new(false));
@@ -2721,6 +2771,9 @@ mod tests {
             ) -> Result<(), ReclaimError> {
                 Ok(())
             }
+            async fn move_to_locked_folder(&self, _dedup_keys: &[String]) -> Result<(), ReclaimError> {
+                Ok(())
+            }
         }
 
         let db = Database::open_in_memory().unwrap();
@@ -2870,6 +2923,7 @@ mod tests {
             restored_archived: Mutex::new(Vec::new()),
             restored_descriptions: Mutex::new(Vec::new()),
             restored_timestamps: Mutex::new(Vec::new()),
+            restored_locked: Mutex::new(Vec::new()),
             trash_empty: AtomicBool::new(true),
         };
         let done = run_reclaim_finalize(
@@ -2891,5 +2945,84 @@ mod tests {
         let after = db.list_reclaim_items(&job.id).unwrap();
         assert_eq!(after.iter().find(|i| i.media_key == "mk_uploaded").unwrap().state, "done");
         assert_eq!(after.iter().find(|i| i.media_key == "mk_skipped").unwrap().state, "skipped");
+    }
+
+    #[tokio::test]
+    async fn test_reclaimer_restores_locked_folder_flag() {
+        let db = Database::open_in_memory().unwrap();
+        db.upsert_account("op@gmail.com", Some(true), Some(true), true)
+            .unwrap();
+        let seed = PhotoRecord {
+            account_email: "op@gmail.com".into(),
+            media_key: "lock_mk".into(),
+            dedup_key: "lock_dk".into(),
+            filename: "secret.jpg".into(),
+            thumb_url: String::new(),
+            res_width: 1000,
+            res_height: 800,
+            timestamp_ms: 1_700_000_000_000,
+            timezone_offset_ms: 25_200_000,
+            creation_timestamp_ms: 1_700_000_000_000,
+            size_bytes: 13,
+            takes_up_space: Some(true),
+            space_taken: 13,
+            is_original_quality: Some(true),
+            is_archived: false,
+            is_favorite: false,
+            is_video: false,
+            duration_ms: 0,
+            is_live_photo: false,
+            is_owned: true,
+            sha1_hex: None,
+            dhash_hex: None,
+            albums: Vec::new(),
+        };
+        let job = db
+            .create_reclaim_job_with_locked("op@gmail.com", &[seed], true)
+            .unwrap();
+        let items = db.list_reclaim_items(&job.id).unwrap();
+        assert!(items[0].is_locked);
+
+        let tmp = tempfile::tempdir().unwrap();
+        let local_file = tmp.path().join("secret.jpg");
+        std::fs::write(&local_file, [0xFFu8, 0xD8, 0xFF, 0xE0, 0x00, 0x10, b'J', b'F', b'I', b'F', 0, 1]).unwrap();
+        db.update_reclaim_item(
+            items[0].id,
+            "await_trash_purge",
+            Some(&local_file.to_string_lossy()),
+            Some("deadbeef"),
+            None,
+            None,
+        )
+        .unwrap();
+
+        let cloud = MockCloud {
+            trashed: Mutex::new(Vec::new()),
+            permanently_deleted: Mutex::new(Vec::new()),
+            restored_albums: Mutex::new(Vec::new()),
+            restored_favorites: Mutex::new(Vec::new()),
+            restored_archived: Mutex::new(Vec::new()),
+            restored_descriptions: Mutex::new(Vec::new()),
+            restored_timestamps: Mutex::new(Vec::new()),
+            restored_locked: Mutex::new(Vec::new()),
+            trash_empty: AtomicBool::new(true),
+        };
+        let uploader = MockUploadEngine;
+        let done = run_reclaim_finalize(
+            &db,
+            &cloud,
+            &uploader,
+            &job.id,
+            true,
+            &UploadOptions::default(),
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(AtomicBool::new(false)),
+            2,
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(done.status, "done");
+        assert_eq!(cloud.restored_locked.lock().unwrap().len(), 1);
     }
 }

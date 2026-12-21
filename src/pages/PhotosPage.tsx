@@ -1,4 +1,4 @@
-import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type PointerEvent as ReactPointerEvent } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useVirtualizer } from "@tanstack/react-virtual";
 import {
   AlertTriangle,
@@ -29,9 +29,15 @@ import {
 } from "lucide-react";
 import { bridge, isTauri } from "../lib/bridge";
 import { copyTextToClipboard } from "../lib/clipboard";
-import { formatBytes, formatDayHeading, formatDuration } from "../lib/format";
-import { useI18n, type Language, type TranslationKey } from "../lib/i18n";
-import { useCloudDrag, type CloudDragItemMeta } from "../lib/useCloudDrag";
+import { formatBytes } from "../lib/format";
+import { useI18n, type TranslationKey } from "../lib/i18n";
+import {
+  HEADER_HEIGHT,
+  packJustifiedRows,
+  ROW_GAP,
+  targetRowHeightFor,
+} from "../lib/justifiedLayout";
+import { useCloudDrag } from "../lib/useCloudDrag";
 import type { AlbumRecord, PhotoFilter, PhotoRecord } from "../lib/types";
 import { isDesktopViewport } from "../lib/viewport";
 import { Lightbox, type LightboxOriginRect } from "../components/Lightbox";
@@ -40,170 +46,7 @@ import { AddToAlbumModal } from "../components/AddToAlbumModal";
 import { ContextMenu, type ContextMenuState } from "../components/ContextMenu";
 import { CloudActionDock, type CloudDockAction } from "../components/CloudActionDock";
 import { Collapsible } from "../components/Collapsible";
-
-function snapThumbDim(px: number, max = 384): number {
-  const dpr = typeof window !== "undefined" ? Math.min(window.devicePixelRatio || 1, 1.5) : 1;
-  const scaled = px * dpr;
-  if (scaled <= 220) return 220;
-  if (scaled <= 320) return 320;
-  return max;
-}
-
-const PhotoTile = memo(function PhotoTile({
-  photo,
-  tileWidth,
-  tileHeight,
-  isSelected,
-  selectMode,
-  getCardDragProps,
-  shouldSuppressClick,
-  onOpen,
-  onToggleSelect,
-  onContextMenu,
-}: {
-  photo: PhotoRecord;
-  tileWidth: number;
-  tileHeight: number;
-  isSelected: boolean;
-  selectMode: boolean;
-  getCardDragProps: (item: CloudDragItemMeta) => {
-    "data-zq-drag-key": string;
-    onPointerDown: (e: ReactPointerEvent<HTMLElement>) => void;
-  };
-  shouldSuppressClick: () => boolean;
-  onOpen: (p: PhotoRecord, origin?: LightboxOriginRect) => void;
-  onToggleSelect: (mk: string, shiftKey: boolean) => void;
-  onContextMenu: (e: { clientX: number; clientY: number; preventDefault?: () => void; stopPropagation?: () => void }, p: PhotoRecord) => void;
-}) {
-  const { t } = useI18n();
-  const imgRef = useRef<HTMLImageElement>(null);
-  const [loaded, setLoaded] = useState(false);
-  const [errored, setErrored] = useState(false);
-  const dragProps = getCardDragProps({
-    key: photo.mediaKey,
-    label: photo.filename || photo.mediaKey,
-    thumbKey: photo.mediaKey,
-    isVideo: photo.isVideo,
-    takesUpSpace: Boolean(photo.takesUpSpace),
-  });
-
-  const reqW = snapThumbDim(tileWidth, 384);
-  const reqH = snapThumbDim(tileHeight, 320);
-  const thumbSrc = photo.thumbUrl
-    ? bridge.thumbProxyUrl(photo.mediaKey, reqW, reqH, false, false)
-    : "";
-
-  useLayoutEffect(() => {
-    setErrored(false);
-    if (imgRef.current?.complete && imgRef.current.naturalWidth > 0) {
-      setLoaded(true);
-    } else {
-      setLoaded(false);
-    }
-  }, [photo.mediaKey, thumbSrc]);
-
-  useEffect(() => {
-    const img = imgRef.current;
-    return () => {
-      if (img) {
-        img.src = "";
-        img.removeAttribute("src");
-      }
-    };
-  }, [thumbSrc, errored]);
-
-  return (
-    <div
-      style={{ width: `${tileWidth}px`, height: `${tileHeight}px` }}
-      onClick={(e) => {
-        if (shouldSuppressClick()) return;
-        if (e.shiftKey || selectMode) {
-          onToggleSelect(photo.mediaKey, e.shiftKey);
-          return;
-        }
-        const r = e.currentTarget.getBoundingClientRect();
-        onOpen(photo, { left: r.left, top: r.top, width: r.width, height: r.height });
-      }}
-      onContextMenu={(e) => onContextMenu(e, photo)}
-      {...dragProps}
-      className={`group select-none relative shrink-0 overflow-hidden bg-zinc-900 cursor-pointer transition-all duration-150 ${
-        isSelected
-          ? "rounded-lg ring-2 ring-emerald-400 scale-[0.94]"
-          : photo.takesUpSpace
-          ? "rounded-[4px] ring-1 ring-inset ring-amber-400/70 hover:brightness-105"
-          : "rounded-[4px] hover:brightness-105"
-      }`}
-    >
-      {thumbSrc && !errored ? (
-        <>
-          {!loaded && <div className="absolute inset-0 zq-skeleton" />}
-          <img
-            ref={imgRef}
-            src={thumbSrc}
-            alt={photo.filename}
-            loading="lazy"
-            decoding="async"
-            onLoad={() => setLoaded(true)}
-            onError={() => setErrored(true)}
-            className={`h-full w-full object-cover transition-opacity duration-200 ${
-              loaded ? "opacity-100" : "opacity-0"
-            }`}
-          />
-        </>
-      ) : (
-        <div className="flex h-full flex-col items-center justify-center gap-1.5 text-zinc-600 p-2 text-center">
-          <ImageIcon className="h-5 w-5 opacity-60" />
-          <span className="max-w-full truncate text-[10px]">
-            {photo.filename || t("photos.noPreview")}
-          </span>
-        </div>
-      )}
-
-      <button
-        onClick={(e) => {
-          e.stopPropagation();
-          onToggleSelect(photo.mediaKey, e.shiftKey);
-        }}
-        title={t("photos.selectTooltip")}
-        className={`absolute left-2 top-2 flex h-5 w-5 items-center justify-center rounded-full border transition cursor-pointer ${
-          isSelected
-            ? "border-emerald-400 bg-emerald-400 text-zinc-950"
-            : selectMode
-            ? "border-white/80 bg-black/45 text-transparent opacity-95"
-            : "border-white/70 bg-black/45 text-transparent opacity-0 group-hover:opacity-100"
-        }`}
-      >
-        <Check className="h-3 w-3" />
-      </button>
-
-      <div className="absolute right-2 top-2 flex items-center gap-1">
-        {photo.takesUpSpace && (
-          <span
-            title={t("photos.consumesTooltip", { size: formatBytes(photo.spaceTaken || photo.sizeBytes) })}
-            className="flex items-center gap-1 rounded-full bg-amber-500/95 px-2 py-0.5 text-[10px] font-bold text-zinc-950 shadow-md ring-1 ring-black/25 backdrop-blur-sm"
-          >
-            <HardDrive className="h-2.5 w-2.5 shrink-0" />
-            {photo.spaceTaken || photo.sizeBytes
-              ? formatBytes(photo.spaceTaken || photo.sizeBytes)
-              : t("photos.usesQuotaShort")}
-          </span>
-        )}
-        {photo.isFavorite && (
-          <span className="rounded-md bg-black/60 p-1 text-rose-400">
-            <Heart className="h-3 w-3 fill-current" />
-          </span>
-        )}
-      </div>
-
-      {photo.isVideo && (
-        <div className="absolute bottom-2 right-2 flex items-center gap-1 rounded-md bg-black/70 px-1.5 py-0.5 text-[10px] font-medium text-white">
-          <Film className="h-2.5 w-2.5" />
-          {formatDuration(photo.durationMs)}
-        </div>
-      )}
-    </div>
-  );
-});
+import { JustifiedMediaTile } from "../components/JustifiedMediaTile";
 
 interface PhotosPageProps {
   isActive?: boolean;
@@ -229,138 +72,6 @@ const MODES: Array<{
   { id: "archived", labelKey: "photos.mode.archived", icon: Archive },
   { id: "missing_exif", labelKey: "photos.mode.missing_exif", icon: AlertTriangle },
 ];
-
-const ROW_GAP = 4;
-const HEADER_HEIGHT = 44;
-
-function photoAspect(p: PhotoRecord): number {
-  if (p.resWidth > 0 && p.resHeight > 0) {
-    return Math.min(3.2, Math.max(0.35, p.resWidth / p.resHeight));
-  }
-  return 1.0;
-}
-
-function targetRowHeightFor(width: number): number {
-  if (width >= 1200) return 205;
-  if (width >= 760) return 175;
-  return 135;
-}
-
-type JustifiedTile = {
-  photo: PhotoRecord;
-  width: number;
-  height: number;
-};
-
-type GridRow =
-  | { type: "header"; label: string; dayKeys: string[] }
-  | { type: "row"; height: number; tiles: JustifiedTile[] };
-
-function packJustifiedRows(
-  items: PhotoRecord[],
-  containerWidth: number,
-  lang: Language,
-  singleGroupLabel?: string
-): GridRow[] {
-  const grouped: GridRow[] = [];
-  if (items.length === 0 || containerWidth <= 0) return grouped;
-
-  const targetH = targetRowHeightFor(containerWidth);
-  const days: Array<{ label: string; photos: PhotoRecord[] }> = [];
-  if (singleGroupLabel) {
-    days.push({ label: singleGroupLabel, photos: items });
-  } else {
-    let currentLabel = "";
-    let currentPhotos: PhotoRecord[] = [];
-    for (const p of items) {
-      const label = formatDayHeading(p.timestampMs, lang);
-      if (label !== currentLabel) {
-        if (currentPhotos.length > 0) {
-          days.push({ label: currentLabel, photos: currentPhotos });
-        }
-        currentLabel = label;
-        currentPhotos = [p];
-      } else {
-        currentPhotos.push(p);
-      }
-    }
-    if (currentPhotos.length > 0) {
-      days.push({ label: currentLabel, photos: currentPhotos });
-    }
-  }
-
-  for (const day of days) {
-    grouped.push({
-      type: "header",
-      label: day.label,
-      dayKeys: day.photos.map((p) => p.mediaKey),
-    });
-
-    let buf: Array<{ photo: PhotoRecord; aspect: number }> = [];
-    let sumAspect = 0;
-
-    const flush = (justify: boolean) => {
-      if (buf.length === 0) return;
-      const gapsTotal = ROW_GAP * (buf.length - 1);
-      const avail = Math.max(120, containerWidth - gapsTotal);
-      let rowH = targetH;
-      if (justify) {
-        rowH = Math.round(
-          Math.min(targetH * 1.38, Math.max(targetH * 0.68, avail / Math.max(0.1, sumAspect)))
-        );
-      } else if (sumAspect * rowH > avail) {
-        rowH = Math.max(48, Math.floor(avail / Math.max(0.1, sumAspect)));
-      }
-      const tiles: JustifiedTile[] = buf.map(({ photo, aspect }) => ({
-        photo,
-        width: Math.max(40, Math.round(aspect * rowH)),
-        height: rowH,
-      }));
-      let used = tiles.reduce((acc, t) => acc + t.width, 0) + gapsTotal;
-      if (used > containerWidth && tiles.length > 0) {
-        const innerUsed = Math.max(1, used - gapsTotal);
-        const scale = Math.max(0.1, avail / innerUsed);
-        rowH = Math.max(44, Math.floor(rowH * scale));
-        for (const t of tiles) {
-          t.width = Math.max(36, Math.floor(t.width * scale));
-          t.height = rowH;
-        }
-        used = tiles.reduce((acc, t) => acc + t.width, 0) + gapsTotal;
-        let overflow = used - containerWidth;
-        if (overflow > 0) {
-          let widest = tiles[0];
-          for (const t of tiles) {
-            if (t.width > widest.width) widest = t;
-          }
-          widest.width = Math.max(24, widest.width - overflow);
-        }
-      } else if (justify && tiles.length > 0) {
-        const diff = containerWidth - used;
-        if (Math.abs(diff) <= tiles.length * 4 + 8) {
-          tiles[tiles.length - 1].width = Math.max(40, tiles[tiles.length - 1].width + diff);
-        }
-      }
-      grouped.push({ type: "row", height: rowH, tiles });
-      buf = [];
-      sumAspect = 0;
-    };
-
-    for (const p of day.photos) {
-      const aspect = photoAspect(p);
-      buf.push({ photo: p, aspect });
-      sumAspect += aspect;
-      const estWidth = sumAspect * targetH + ROW_GAP * (buf.length - 1);
-      if (estWidth >= containerWidth || buf.length >= 10) {
-        flush(true);
-      }
-    }
-    if (buf.length > 0) {
-      const estWidth = sumAspect * targetH + ROW_GAP * (buf.length - 1);
-      flush(estWidth >= containerWidth * 0.82);
-    }
-  }
-  return grouped;
-}
 
 export function PhotosPage({
   isActive = true,
@@ -1811,7 +1522,7 @@ export function PhotosPage({
                       style={{ gap: `${ROW_GAP}px`, height: `${row.height}px` }}
                     >
                       {row.tiles.map((t) => (
-                        <PhotoTile
+                        <JustifiedMediaTile
                           key={t.photo.mediaKey}
                           photo={t.photo}
                           tileWidth={t.width}
@@ -1842,13 +1553,6 @@ export function PhotosPage({
           <span className="flex items-center gap-1.5 text-zinc-400">
             <Loader2 className="h-3 w-3 animate-spin" /> {t("photos.loadingMore")}
           </span>
-        ) : items.length < total ? (
-          <button
-            onClick={() => loadPage(items.length, true)}
-            className="text-emerald-400 hover:text-emerald-300 cursor-pointer"
-          >
-            {t("photos.loadNext", { count: Math.min(PAGE_SIZE, total - items.length) })}
-          </button>
         ) : null}
       </div>
 

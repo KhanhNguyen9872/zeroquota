@@ -138,16 +138,7 @@ async fn list_trash_items(
     state: State<'_, Arc<AppState>>,
     page_id: Option<String>,
 ) -> CmdResult<zq_core::rpc::types::TrashPage> {
-    let email = state.active_email()?;
-    let pid = page_id.filter(|s| !s.trim().is_empty());
-    let page = state
-        .rpc_with_refresh(&email, move |rpc| {
-            let pid = pid.clone();
-            async move { rpc.get_trash_items(pid.as_deref()).await }
-        })
-        .await?;
-    state.register_ephemeral_thumbs(&email, &page.items).await;
-    Ok(page)
+    state.list_trash_page_enriched(page_id).await
 }
 
 #[tauri::command]
@@ -242,16 +233,7 @@ async fn list_locked_folder_items(
     state: State<'_, Arc<AppState>>,
     page_id: Option<String>,
 ) -> CmdResult<zq_core::rpc::types::LockedFolderPage> {
-    let email = state.active_email()?;
-    let pid = page_id.filter(|s| !s.trim().is_empty());
-    let page = state
-        .rpc_with_refresh(&email, move |rpc| {
-            let pid = pid.clone();
-            async move { rpc.get_locked_folder_items(pid.as_deref()).await }
-        })
-        .await?;
-    state.register_ephemeral_thumbs(&email, &page.items).await;
-    Ok(page)
+    state.list_locked_folder_page_enriched(page_id).await
 }
 
 #[tauri::command]
@@ -1079,6 +1061,14 @@ async fn start_reclaim(
 }
 
 #[tauri::command]
+async fn start_locked_reclaim(
+    state: State<'_, Arc<AppState>>,
+    media_keys: Option<Vec<String>>,
+) -> CmdResult<ReclaimJobRecord> {
+    state.inner().start_locked_folder_reclaim(media_keys).await
+}
+
+#[tauri::command]
 fn pause_reclaim(state: State<'_, Arc<AppState>>) {
     state.reclaim_pause.store(true, Ordering::Relaxed);
 }
@@ -1704,6 +1694,66 @@ async fn get_app_metrics(
 }
 
 #[tauri::command]
+fn get_vault_status(state: State<'_, Arc<AppState>>) -> CmdResult<zq_core::vault::VaultStatus> {
+    Ok(state.vault.status())
+}
+
+#[tauri::command]
+async fn unlock_vault(
+    state: State<'_, Arc<AppState>>,
+    password: String,
+) -> CmdResult<zq_core::vault::VaultStatus> {
+    let st = state.inner().clone();
+    tokio::task::spawn_blocking(move || st.vault.unlock(&password))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+fn lock_vault(state: State<'_, Arc<AppState>>) -> CmdResult<zq_core::vault::VaultStatus> {
+    state.vault.lock()
+}
+
+#[tauri::command]
+async fn enable_vault_password(
+    state: State<'_, Arc<AppState>>,
+    password: String,
+) -> CmdResult<zq_core::vault::VaultStatus> {
+    let st = state.inner().clone();
+    tokio::task::spawn_blocking(move || st.vault.enable_password(&password))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn change_vault_password(
+    state: State<'_, Arc<AppState>>,
+    current_password: String,
+    new_password: String,
+) -> CmdResult<zq_core::vault::VaultStatus> {
+    let st = state.inner().clone();
+    tokio::task::spawn_blocking(move || st.vault.change_password(&current_password, &new_password))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn disable_vault_password(
+    state: State<'_, Arc<AppState>>,
+    password: String,
+) -> CmdResult<zq_core::vault::VaultStatus> {
+    let st = state.inner().clone();
+    tokio::task::spawn_blocking(move || st.vault.disable_password(&password))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn reset_vault(state: State<'_, Arc<AppState>>) -> CmdResult<zq_core::vault::VaultStatus> {
+    state.inner().reset_vault_and_cache().await
+}
+
+#[tauri::command]
 async fn save_edited_photo(
     state: State<'_, Arc<AppState>>,
     source_media_key: String,
@@ -1920,6 +1970,15 @@ pub fn run() {
         .plugin(tauri_plugin_shell::init())
         .register_asynchronous_uri_scheme_protocol("zqthumb", move |_ctx, request, responder| {
             let st = thumb_state.clone();
+            if st.vault.is_locked() {
+                responder.respond(
+                    http::Response::builder()
+                        .status(423)
+                        .body(Vec::new())
+                        .unwrap(),
+                );
+                return;
+            }
             let raw_key = request.uri().path().trim_start_matches('/').to_string();
             let query = request.uri().query().unwrap_or("").to_string();
 
@@ -2029,6 +2088,15 @@ pub fn run() {
                 return;
             }
             let st = media_state.clone();
+            if st.vault.is_locked() {
+                responder.respond(
+                    http::Response::builder()
+                        .status(423)
+                        .body(Vec::new())
+                        .unwrap(),
+                );
+                return;
+            }
             let raw_key = request.uri().path().trim_start_matches('/').to_string();
             let range = request
                 .headers()
@@ -2086,6 +2154,15 @@ pub fn run() {
         })
         .setup(move |app| {
             boot_state.set_runtime_handle(tauri::async_runtime::handle().inner().clone());
+            if !boot_state.vault.is_locked() {
+                let st_enc = boot_state.clone();
+                tauri::async_runtime::spawn(async move {
+                    let _ = tokio::task::spawn_blocking(move || {
+                        let _ = st_enc.migrate_plaintext_cache_to_encrypted();
+                    })
+                    .await;
+                });
+            }
             let boot_settings = boot_state.settings();
             if let Some(main_win) = app.get_webview_window("main") {
                 let bg = if boot_settings.theme.eq_ignore_ascii_case("dark") {
@@ -2322,6 +2399,7 @@ pub fn run() {
             get_reclaim_staging_stats,
             cleanup_reclaim_staging,
             start_reclaim,
+            start_locked_reclaim,
             pause_reclaim,
             stop_reclaim,
             resume_reclaim,
@@ -2344,6 +2422,13 @@ pub fn run() {
             save_settings,
             tools_status,
             get_app_metrics,
+            get_vault_status,
+            unlock_vault,
+            lock_vault,
+            enable_vault_password,
+            change_vault_password,
+            disable_vault_password,
+            reset_vault,
             get_app_version,
             check_for_updates,
             download_and_install_update,

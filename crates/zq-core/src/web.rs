@@ -140,10 +140,28 @@ async fn bearer_auth(
         .query()
         .and_then(|q| q.split('&').find_map(|kv| kv.strip_prefix("token=")))
         .unwrap_or("");
-    if auth_header == format!("Bearer {token}") || query_token == token {
-        return next.run(req).await;
+    let authorized = if token.is_empty() {
+        is_loopback_host(&settings.web_host)
+    } else {
+        auth_header == format!("Bearer {token}") || query_token == token
+    };
+    if !authorized {
+        return (StatusCode::UNAUTHORIZED, Json(ApiError { error: "unauthorized".into() })).into_response();
     }
-    (StatusCode::UNAUTHORIZED, Json(ApiError { error: "unauthorized".into() })).into_response()
+    let path = req.uri().path();
+    if state.vault.is_locked()
+        && !matches!(
+            path,
+            "/api/health"
+                | "/api/metrics"
+                | "/api/vault/status"
+                | "/api/vault/unlock"
+                | "/api/vault/reset"
+        )
+    {
+        return (StatusCode::LOCKED, Json(ApiError { error: "vault_locked".into() })).into_response();
+    }
+    next.run(req).await
 }
 
 pub fn build_router(state: Arc<AppState>, dist_dir: Option<PathBuf>) -> Router {
@@ -151,6 +169,13 @@ pub fn build_router(state: Arc<AppState>, dist_dir: Option<PathBuf>) -> Router {
         .route("/health", get(api_health))
         .route("/network/status", get(api_network_status))
         .route("/metrics", get(api_get_metrics))
+        .route("/vault/status", get(api_vault_status))
+        .route("/vault/unlock", post(api_vault_unlock))
+        .route("/vault/lock", post(api_vault_lock))
+        .route("/vault/password/enable", post(api_vault_enable_password))
+        .route("/vault/password/change", post(api_vault_change_password))
+        .route("/vault/password/disable", post(api_vault_disable_password))
+        .route("/vault/reset", post(api_vault_reset))
         .route("/accounts", get(api_list_accounts).post(api_add_account_manual))
         .route("/accounts/health", get(api_check_account_health))
         .route("/accounts/active", post(api_set_active_account))
@@ -204,6 +229,7 @@ pub fn build_router(state: Arc<AppState>, dist_dir: Option<PathBuf>) -> Router {
         .route("/reclaimer/jobs", get(api_list_reclaim_jobs).delete(api_clear_reclaim_jobs))
         .route("/reclaimer/jobs/{job_id}", delete(api_delete_reclaim_job))
         .route("/reclaimer/start", post(api_reclaim_start))
+        .route("/reclaimer/start-locked", post(api_reclaim_start_locked))
         .route("/reclaimer/pause", post(api_reclaim_pause))
         .route("/reclaimer/resume", post(api_reclaim_resume))
         .route("/reclaimer/stop", post(api_reclaim_stop))
@@ -325,6 +351,90 @@ async fn api_get_metrics(State(state): State<Arc<AppState>>) -> impl IntoRespons
         .await
         .unwrap_or_default();
     Json(metrics)
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct VaultPasswordReq {
+    password: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct VaultChangePasswordReq {
+    current_password: String,
+    new_password: String,
+}
+
+async fn api_vault_status(State(state): State<Arc<AppState>>) -> impl IntoResponse {
+    Json(state.vault.status())
+}
+
+async fn api_vault_unlock(
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<VaultPasswordReq>,
+) -> impl IntoResponse {
+    let st = state.clone();
+    match tokio::task::spawn_blocking(move || st.vault.unlock(&req.password)).await {
+        Ok(Ok(status)) => Json(status).into_response(),
+        Ok(Err(e)) => bad_req(e).into_response(),
+        Err(e) => internal_err(e.to_string()).into_response(),
+    }
+}
+
+async fn api_vault_lock(State(state): State<Arc<AppState>>) -> impl IntoResponse {
+    match state.vault.lock() {
+        Ok(status) => Json(status).into_response(),
+        Err(e) => bad_req(e).into_response(),
+    }
+}
+
+async fn api_vault_enable_password(
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<VaultPasswordReq>,
+) -> impl IntoResponse {
+    let st = state.clone();
+    match tokio::task::spawn_blocking(move || st.vault.enable_password(&req.password)).await {
+        Ok(Ok(status)) => Json(status).into_response(),
+        Ok(Err(e)) => bad_req(e).into_response(),
+        Err(e) => internal_err(e.to_string()).into_response(),
+    }
+}
+
+async fn api_vault_change_password(
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<VaultChangePasswordReq>,
+) -> impl IntoResponse {
+    let st = state.clone();
+    match tokio::task::spawn_blocking(move || {
+        st.vault
+            .change_password(&req.current_password, &req.new_password)
+    })
+    .await
+    {
+        Ok(Ok(status)) => Json(status).into_response(),
+        Ok(Err(e)) => bad_req(e).into_response(),
+        Err(e) => internal_err(e.to_string()).into_response(),
+    }
+}
+
+async fn api_vault_disable_password(
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<VaultPasswordReq>,
+) -> impl IntoResponse {
+    let st = state.clone();
+    match tokio::task::spawn_blocking(move || st.vault.disable_password(&req.password)).await {
+        Ok(Ok(status)) => Json(status).into_response(),
+        Ok(Err(e)) => bad_req(e).into_response(),
+        Err(e) => internal_err(e.to_string()).into_response(),
+    }
+}
+
+async fn api_vault_reset(State(state): State<Arc<AppState>>) -> impl IntoResponse {
+    match state.reset_vault_and_cache().await {
+        Ok(status) => Json(status).into_response(),
+        Err(e) => internal_err(e).into_response(),
+    }
 }
 
 async fn api_list_accounts(State(state): State<Arc<AppState>>) -> impl IntoResponse {
@@ -1074,22 +1184,8 @@ async fn api_list_trash_items(
     State(state): State<Arc<AppState>>,
     Query(q): Query<PageIdQuery>,
 ) -> impl IntoResponse {
-    let email = match state.active_email() {
-        Ok(e) => e,
-        Err(e) => return bad_req(e).into_response(),
-    };
-    let pid = q.page_id.filter(|s| !s.trim().is_empty());
-    match state
-        .rpc_with_refresh(&email, move |rpc| {
-            let p = pid.clone();
-            async move { rpc.get_trash_items(p.as_deref()).await }
-        })
-        .await
-    {
-        Ok(page) => {
-            state.register_ephemeral_thumbs(&email, &page.items).await;
-            Json(page).into_response()
-        }
+    match state.list_trash_page_enriched(q.page_id).await {
+        Ok(page) => Json(page).into_response(),
         Err(e) => internal_err(e).into_response(),
     }
 }
@@ -1200,22 +1296,8 @@ async fn api_list_locked_folder_items(
     State(state): State<Arc<AppState>>,
     Query(q): Query<PageIdQuery>,
 ) -> impl IntoResponse {
-    let email = match state.active_email() {
-        Ok(e) => e,
-        Err(e) => return bad_req(e).into_response(),
-    };
-    let pid = q.page_id.filter(|s| !s.trim().is_empty());
-    match state
-        .rpc_with_refresh(&email, move |rpc| {
-            let p = pid.clone();
-            async move { rpc.get_locked_folder_items(p.as_deref()).await }
-        })
-        .await
-    {
-        Ok(page) => {
-            state.register_ephemeral_thumbs(&email, &page.items).await;
-            Json(page).into_response()
-        }
+    match state.list_locked_folder_page_enriched(q.page_id).await {
+        Ok(page) => Json(page).into_response(),
         Err(e) => internal_err(e).into_response(),
     }
 }
@@ -1678,6 +1760,17 @@ async fn api_reclaim_start(
         return bad_req(e).into_response();
     }
     Json(job).into_response()
+}
+
+async fn api_reclaim_start_locked(
+    State(state): State<Arc<AppState>>,
+    body: Option<Json<ReclaimStartReq>>,
+) -> impl IntoResponse {
+    let keys = body.and_then(|Json(r)| r.media_keys);
+    match state.start_locked_folder_reclaim(keys).await {
+        Ok(job) => Json(job).into_response(),
+        Err(e) => bad_req(e).into_response(),
+    }
 }
 
 async fn api_reclaim_pause(State(state): State<Arc<AppState>>) -> impl IntoResponse {

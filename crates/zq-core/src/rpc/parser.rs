@@ -93,6 +93,7 @@ pub fn parse_library_item(item: &Value) -> MediaItem {
         duration,
         is_live_photo: Some(is_live),
         is_owned: Some(is_owned(item)),
+        ..Default::default()
     }
 }
 

@@ -30,10 +30,12 @@ import type {
   UpdateInfo,
   UpdateProgress,
   UploadQueueSnapshot,
+  VaultStatus,
 } from "./lib/types";
 import { Sidebar, type SidebarBadges } from "./components/Sidebar";
 import { TopBar } from "./components/TopBar";
 import { ErrorBanner } from "./components/ErrorBanner";
+import { VaultLockScreen } from "./components/VaultLockScreen";
 import { PhotosPage } from "./pages/PhotosPage";
 
 const QuotaModal = lazy(() =>
@@ -148,6 +150,7 @@ export function App() {
     typeof navigator !== "undefined" ? navigator.onLine : true
   );
   const [authAlert, setAuthAlert] = useState<AuthRequiredEvent | null>(null);
+  const [vaultStatus, setVaultStatus] = useState<VaultStatus | null>(null);
   const [syncing, setSyncing] = useState(false);
   const [syncLabel, setSyncLabel] = useState("");
   const [uploadQueue, setUploadQueue] = useState<UploadQueueSnapshot>(EMPTY_QUEUE);
@@ -372,6 +375,13 @@ export function App() {
       : () => {};
 
     refreshAll();
+    bridge
+      .getVaultStatus()
+      .then((vs) => {
+        setVaultStatus(vs);
+        if (vs.locked) dismissSplash();
+      })
+      .catch(() => {});
     const splashFailsafe = window.setTimeout(() => dismissSplash(), 3500);
     bridge.toolsStatus().then(setTools).catch(() => {});
     bridge.getNetworkStatus().then(setOnline).catch(() => {});
@@ -855,6 +865,13 @@ export function App() {
         }}
         mobileOpen={mobileMenuOpen}
         onCloseMobile={() => setMobileMenuOpen(false)}
+        canLockVault={Boolean(vaultStatus?.hasPassword && !vaultStatus.locked)}
+        onLockVault={() => {
+          void bridge
+            .lockVault()
+            .then((s) => setVaultStatus(s))
+            .catch((e) => showToast(String(e)));
+        }}
       />
 
       <div className="flex min-h-0 min-w-0 flex-1 flex-col">
@@ -1002,6 +1019,7 @@ export function App() {
             {mountedPages.has("albums") && (
               <KeepAlivePane active={page === "albums"}>
                 <AlbumsPage
+                  isActive={page === "albums"}
                   activeAccountEmail={activeAccount?.email || ""}
                   refreshSignal={refreshSignal}
                   onOpenAlbum={(albumKey) => {
@@ -1011,6 +1029,8 @@ export function App() {
                   onUploadFilesToAlbum={(files, albumTitle) =>
                     void handleBrowserUploadFiles(files, albumTitle)
                   }
+                  onOpenReclaimer={() => setPage("reclaimer")}
+                  onChanged={refreshAll}
                   onToast={showToast}
                 />
               </KeepAlivePane>
@@ -1034,6 +1054,7 @@ export function App() {
                   activeAccountEmail={activeAccount?.email || ""}
                   refreshSignal={refreshSignal}
                   onLockedCountChange={handleLockedCountChange}
+                  onOpenReclaimer={() => setPage("reclaimer")}
                   onChanged={refreshAll}
                   onToast={showToast}
                 />
@@ -1071,6 +1092,7 @@ export function App() {
                   }}
                   onSyncLibrary={handleSyncLibrary}
                   onOpenTrash={() => setPage("trash")}
+                  onOpenLockedFolder={() => setPage("locked")}
                   onOpenSync={() => setPage("sync")}
                   onToast={showToast}
                   refreshSignal={refreshSignal}
@@ -1133,6 +1155,8 @@ export function App() {
                   onCheckUpdates={() => handleCheckForUpdates(false)}
                   onStartTour={() => setTourOpen(true)}
                   onOpenWizard={() => setWizardOpen(true)}
+                  vaultStatus={vaultStatus}
+                  onVaultStatusChange={setVaultStatus}
                 />
               </KeepAlivePane>
             )}
@@ -1186,6 +1210,17 @@ export function App() {
         )}
 
       <ErrorBanner />
+
+      {vaultStatus?.locked && (
+        <VaultLockScreen
+          status={vaultStatus}
+          onUnlocked={(next) => {
+            setVaultStatus(next);
+            setRefreshSignal((n) => n + 1);
+            void refreshAll();
+          }}
+        />
+      )}
 
       <Suspense fallback={null}>
         {webTokenModalOpen && (

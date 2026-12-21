@@ -15,6 +15,7 @@ pub mod sync_engine;
 pub mod takeout;
 pub mod updater;
 pub mod uploader;
+pub mod vault;
 pub mod web;
 pub mod weblogin;
 

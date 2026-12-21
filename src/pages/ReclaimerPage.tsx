@@ -10,6 +10,7 @@ import {
   HardDrive,
   ListChecks,
   Loader2,
+  Lock,
   Maximize2,
   Pause,
   Play,
@@ -83,6 +84,7 @@ interface ReclaimerPageProps {
   onChangeReclaimThreads: (threads: number) => void;
   onSyncLibrary: () => void;
   onOpenTrash: () => void;
+  onOpenLockedFolder?: () => void;
   onOpenSync?: () => void;
   onToast?: (msg: string) => void;
   refreshSignal: number;
@@ -135,6 +137,7 @@ export function ReclaimerPage({
   onChangeReclaimThreads,
   onSyncLibrary,
   onOpenTrash,
+  onOpenLockedFolder,
   onOpenSync,
   onToast,
   refreshSignal,
@@ -229,6 +232,23 @@ export function ReclaimerPage({
   useEffect(() => {
     void loadDetected(0, false);
   }, [refreshSignal, spaceConsumingCount, sortBy, debouncedSearch]);
+
+  const handleStartLockedReclaim = async () => {
+    setBusy(true);
+    setError("");
+    try {
+      const job = await bridge.startLockedReclaim();
+      setTab("jobs");
+      setActiveJobId(job.id);
+      onToast?.(t("locked.reclaimStartedToast", { count: job.totalItems }));
+      await loadJobs();
+      onChanged();
+    } catch (e) {
+      setError(e instanceof Error ? e.message : String(e));
+    } finally {
+      setBusy(false);
+    }
+  };
 
   const loadJobs = async () => {
     const list = await bridge.listReclaimJobs();
@@ -865,14 +885,34 @@ export function ReclaimerPage({
               </div>
             </div>
           </div>
-          <button
-            onClick={onSyncLibrary}
-            disabled={busy || syncing}
-            className="flex shrink-0 items-center gap-1.5 rounded-lg bg-amber-400 px-3 py-1.5 text-xs font-semibold text-zinc-950 hover:bg-amber-300 disabled:opacity-50 cursor-pointer"
-          >
-            <RefreshCw className={`h-3.5 w-3.5 ${syncing ? "animate-spin" : ""}`} />
-            {syncing ? t("reclaim.scanning") : t("reclaim.scanNow")}
-          </button>
+          <div className="flex flex-wrap items-center gap-2 shrink-0">
+            <button
+              type="button"
+              onClick={() => void handleStartLockedReclaim()}
+              disabled={busy}
+              className="flex shrink-0 items-center gap-1.5 rounded-lg border border-amber-500/40 bg-amber-500/15 px-3 py-1.5 text-xs font-semibold text-amber-200 hover:bg-amber-500/25 disabled:opacity-50 cursor-pointer"
+            >
+              <Lock className="h-3.5 w-3.5" />
+              {t("reclaim.reclaimLockedBtn")}
+            </button>
+            {onOpenLockedFolder && (
+              <button
+                type="button"
+                onClick={onOpenLockedFolder}
+                className="flex shrink-0 items-center gap-1.5 rounded-lg border border-zinc-700 bg-zinc-900 px-3 py-1.5 text-xs font-medium text-zinc-200 hover:bg-zinc-800 cursor-pointer"
+              >
+                {t("reclaim.openLockedBtn")}
+              </button>
+            )}
+            <button
+              onClick={onSyncLibrary}
+              disabled={busy || syncing}
+              className="flex shrink-0 items-center gap-1.5 rounded-lg bg-amber-400 px-3 py-1.5 text-xs font-semibold text-zinc-950 hover:bg-amber-300 disabled:opacity-50 cursor-pointer"
+            >
+              <RefreshCw className={`h-3.5 w-3.5 ${syncing ? "animate-spin" : ""}`} />
+              {syncing ? t("reclaim.scanning") : t("reclaim.scanNow")}
+            </button>
+          </div>
         </div>
       )}
 
@@ -1004,6 +1044,14 @@ export function ReclaimerPage({
             <>
               <div
                 ref={detectedScrollRef}
+                onScroll={() => {
+                  const el = detectedScrollRef.current;
+                  if (!el || loadingDetected) return;
+                  if (detectedItems.length >= detectedTotal) return;
+                  if (el.scrollHeight - el.scrollTop - el.clientHeight < 400) {
+                    void loadDetected(detectedItems.length, true);
+                  }
+                }}
                 className="h-[520px] overflow-auto rounded-xl border border-zinc-800"
               >
                 <div className="sticky top-0 z-10 flex items-center justify-between gap-2 border-b border-zinc-800 bg-zinc-900 px-3 py-2 text-[11px] font-medium uppercase text-zinc-500">
@@ -1180,15 +1228,11 @@ export function ReclaimerPage({
                 <span>
                   {t("reclaim.showingOf", { shown: detectedItems.length, total: detectedTotal })}
                 </span>
-                {detectedItems.length < detectedTotal && (
-                  <button
-                    onClick={() => void loadDetected(detectedItems.length, true)}
-                    disabled={loadingDetected}
-                    className="flex items-center gap-1.5 rounded-lg border border-zinc-700 bg-zinc-900 px-3 py-1.5 text-zinc-200 hover:bg-zinc-800 disabled:opacity-50 cursor-pointer"
-                  >
-                    {loadingDetected && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
-                    {t("reclaim.loadMore")}
-                  </button>
+                {loadingDetected && detectedItems.length < detectedTotal && (
+                  <span className="flex items-center gap-1.5 text-zinc-400">
+                    <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                    {t("locked.autoLoadingMore")}
+                  </span>
                 )}
               </div>
             </>
@@ -1732,8 +1776,11 @@ export function ReclaimerPage({
                               alt={it.filename || it.mediaKey}
                             />
                             <div className="min-w-0 flex-1 space-y-0.5">
-                              <div className="truncate font-medium text-zinc-100">
-                                {it.filename || it.mediaKey}
+                              <div className="flex items-center gap-1.5 truncate font-medium text-zinc-100">
+                                {it.isLocked && (
+                                  <Lock className="h-3 w-3 shrink-0 text-amber-400" />
+                                )}
+                                <span className="truncate">{it.filename || it.mediaKey}</span>
                               </div>
                               <div className="flex flex-wrap items-center gap-x-2 text-[10px]">
                                 <span className="text-zinc-400">{formatBytes(it.sizeBytes)}</span>
@@ -1766,8 +1813,11 @@ export function ReclaimerPage({
                                 size="sm"
                                 alt={it.filename || it.mediaKey}
                               />
-                              <span className="truncate font-medium">
-                                {it.filename || it.mediaKey}
+                              <span className="flex items-center gap-1.5 truncate font-medium">
+                                {it.isLocked && (
+                                  <Lock className="h-3 w-3 shrink-0 text-amber-400" />
+                                )}
+                                <span className="truncate">{it.filename || it.mediaKey}</span>
                               </span>
                             </div>
                             <div className="text-zinc-400">{formatBytes(it.sizeBytes)}</div>

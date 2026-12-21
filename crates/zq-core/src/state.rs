@@ -513,6 +513,7 @@ pub struct AppState {
     pub paths: AppPaths,
     pub db: Database,
     pub secrets: SecretStore,
+    pub vault: Arc<crate::vault::DataVault>,
     pub uploader: Arc<dyn UploadEngine>,
     pub sync_manager: SyncManager,
     pub sync_tx: broadcast::Sender<SyncEvent>,
@@ -555,6 +556,7 @@ impl AppState {
         };
         recompute_queue_stats(&mut initial_snap);
         let secrets = SecretStore::new(paths.fallback_secrets_path.clone());
+        let vault = Arc::new(crate::vault::DataVault::open(paths.data_dir.clone(), false));
         let sidecar = GotohpSidecarEngine::detect(paths.gotohp_config_path.clone())
             .unwrap_or_else(|| {
                 GotohpSidecarEngine::new(
@@ -570,6 +572,7 @@ impl AppState {
             paths,
             db,
             secrets,
+            vault,
             uploader,
             sync_manager: SyncManager::new(),
             sync_tx,
@@ -604,12 +607,14 @@ impl AppState {
     pub fn for_tests(paths: AppPaths, db: Database, uploader: Arc<dyn UploadEngine>) -> Arc<Self> {
         let _ = paths.ensure_dirs();
         let secrets = SecretStore::file_only_for_tests(paths.fallback_secrets_path.clone());
+        let vault = Arc::new(crate::vault::DataVault::open(paths.data_dir.clone(), true));
         let (sync_tx, _) = broadcast::channel(64);
         let (events_tx, _) = broadcast::channel(64);
         Arc::new(Self {
             paths,
             db,
             secrets,
+            vault,
             uploader,
             sync_manager: SyncManager::new(),
             sync_tx,
@@ -1557,16 +1562,18 @@ impl AppState {
             sanitize_thumb_key(media_key)
         ));
         let offline = self.is_offline.load(Ordering::Relaxed);
-        if let Ok(raw) = tokio::fs::read_to_string(&disk_path).await {
-            if let Ok(entry) =
-                serde_json::from_str::<CachedJsonEntry<crate::rpc::types::RichMediaDetails>>(&raw)
-            {
-                if offline || now - entry.cached_at_ms < DISK_PHOTO_DETAILS_TTL_MS {
-                    self.photo_details_cache
-                        .lock()
-                        .await
-                        .insert(cache_key, (entry.cached_at_ms, entry.data.clone()));
-                    return Ok(entry.data);
+        if let Ok(raw_bytes) = tokio::fs::read(&disk_path).await {
+            if let Ok(plain) = self.vault.decrypt_or_plain(&raw_bytes) {
+                if let Ok(entry) =
+                    serde_json::from_slice::<CachedJsonEntry<crate::rpc::types::RichMediaDetails>>(&plain)
+                {
+                    if offline || now - entry.cached_at_ms < DISK_PHOTO_DETAILS_TTL_MS {
+                        self.photo_details_cache
+                            .lock()
+                            .await
+                            .insert(cache_key, (entry.cached_at_ms, entry.data.clone()));
+                        return Ok(entry.data);
+                    }
                 }
             }
         }
@@ -1595,12 +1602,14 @@ impl AppState {
         }
         let meta_dir = self.metadata_cache_dir();
         let _ = tokio::fs::create_dir_all(&meta_dir).await;
-        if let Ok(payload) = serde_json::to_string(&CachedJsonEntry {
+        if let Ok(payload) = serde_json::to_vec(&CachedJsonEntry {
             cached_at_ms: now,
             data: details.clone(),
         }) {
-            if tokio::fs::write(&disk_path, payload).await.is_ok() {
-                self.note_cache_write();
+            if let Ok(enc) = self.vault.encrypt_bytes(&payload) {
+                if tokio::fs::write(&disk_path, enc).await.is_ok() {
+                    self.note_cache_write();
+                }
             }
         }
         Ok(details)
@@ -1869,6 +1878,257 @@ impl AppState {
         }
     }
 
+    pub async fn reset_vault_and_cache(&self) -> Result<crate::vault::VaultStatus, String> {
+        let _ = self.clear_cache(Some("all")).await;
+        self.vault.reset()
+    }
+
+    /// Walks the unified cache directory and transparently encrypts any legacy plaintext files
+    /// in place (atomically via `.enc.tmp` rename) using the active vault key.
+    pub fn migrate_plaintext_cache_to_encrypted(&self) -> usize {
+        if self.vault.is_locked() {
+            return 0;
+        }
+        const MAX_MIGRATE_BYTES: u64 = 64 * 1024 * 1024;
+        let root = self.active_cache_dir();
+        let mut migrated = 0usize;
+        for sub in ["thumbs", "media", "metadata"] {
+            let dir = root.join(sub);
+            let Ok(entries) = std::fs::read_dir(&dir) else {
+                continue;
+            };
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if path.extension().and_then(|s| s.to_str()) == Some("tmp") {
+                    continue;
+                }
+                let Ok(meta) = entry.metadata() else {
+                    continue;
+                };
+                if !meta.is_file() || meta.len() == 0 || meta.len() > MAX_MIGRATE_BYTES {
+                    continue;
+                }
+                let Ok(raw) = std::fs::read(&path) else {
+                    continue;
+                };
+                if crate::vault::DataVault::is_encrypted_blob(&raw) {
+                    continue;
+                }
+                if let Ok(enc) = self.vault.encrypt_bytes(&raw) {
+                    let tmp = path.with_extension("enc.tmp");
+                    if std::fs::write(&tmp, enc).is_ok() && std::fs::rename(&tmp, &path).is_ok() {
+                        migrated += 1;
+                    } else {
+                        let _ = std::fs::remove_file(&tmp);
+                    }
+                }
+            }
+        }
+        migrated
+    }
+
+    pub async fn ephemeral_thumb_url(&self, media_key: &str) -> Option<String> {
+        self.ephemeral_thumbs
+            .lock()
+            .await
+            .get(media_key)
+            .map(|(_, url)| url.clone())
+    }
+
+    pub async fn enrich_cloud_media_items(
+        &self,
+        email: &str,
+        items: &mut [crate::rpc::types::MediaItem],
+    ) {
+        if items.is_empty() {
+            return;
+        }
+        let keys: Vec<String> = items
+            .iter()
+            .map(|it| it.media_key.clone())
+            .filter(|k| !k.is_empty())
+            .collect();
+        let mut info_map: HashMap<String, crate::rpc::types::BulkMediaInfo> = HashMap::new();
+        for chunk in keys.chunks(100) {
+            let req = chunk.to_vec();
+            if let Ok(infos) = self
+                .rpc_with_refresh(email, move |rpc| {
+                    let k = req.clone();
+                    async move { rpc.get_batch_media_info(&k).await }
+                })
+                .await
+            {
+                for info in infos {
+                    info_map.insert(info.media_key.clone(), info);
+                }
+            }
+        }
+        for it in items.iter_mut() {
+            if let Some(info) = info_map.remove(&it.media_key) {
+                if it.file_name.is_none() {
+                    it.file_name = info.file_name.filter(|s| !s.trim().is_empty());
+                }
+                if it.description_full.is_none() {
+                    it.description_full = info.description_full.filter(|s| !s.trim().is_empty());
+                }
+                if it.size.is_none() {
+                    it.size = info.size;
+                }
+                if it.takes_up_space.is_none() {
+                    it.takes_up_space = info.takes_up_space;
+                }
+                if it.space_taken.is_none() {
+                    it.space_taken = info.space_taken;
+                }
+                if it.is_original_quality.is_none() {
+                    it.is_original_quality = info.is_original_quality;
+                }
+                if it.timezone_offset.is_none() {
+                    it.timezone_offset = info.timezone_offset;
+                }
+                if it.timestamp.is_none() {
+                    it.timestamp = info.timestamp.or(info.creation_timestamp);
+                }
+            }
+        }
+    }
+
+    pub async fn list_trash_page_enriched(
+        &self,
+        page_id: Option<String>,
+    ) -> Result<crate::rpc::types::TrashPage, String> {
+        let email = self.active_email()?;
+        let pid = page_id.filter(|s| !s.trim().is_empty());
+        let mut page = self
+            .rpc_with_refresh(&email, move |rpc| {
+                let p = pid.clone();
+                async move { rpc.get_trash_items(p.as_deref()).await }
+            })
+            .await?;
+        self.register_ephemeral_thumbs(&email, &page.items).await;
+        self.enrich_cloud_media_items(&email, &mut page.items).await;
+        Ok(page)
+    }
+
+    pub async fn list_locked_folder_page_enriched(
+        &self,
+        page_id: Option<String>,
+    ) -> Result<crate::rpc::types::LockedFolderPage, String> {
+        let email = self.active_email()?;
+        let pid = page_id.filter(|s| !s.trim().is_empty());
+        let mut page = self
+            .rpc_with_refresh(&email, move |rpc| {
+                let p = pid.clone();
+                async move { rpc.get_locked_folder_items(p.as_deref()).await }
+            })
+            .await?;
+        self.register_ephemeral_thumbs(&email, &page.items).await;
+        self.enrich_cloud_media_items(&email, &mut page.items).await;
+        Ok(page)
+    }
+
+    pub async fn start_locked_folder_reclaim(
+        self: &Arc<Self>,
+        media_keys: Option<Vec<String>>,
+    ) -> Result<crate::db::ReclaimJobRecord, String> {
+        let email = self.active_email()?;
+        if self
+            .secrets
+            .load_web_session(&email)
+            .map_err(|e| e.to_string())?
+            .is_none()
+        {
+            return Err(format!("No web session saved for {email}. Sign in via Google first."));
+        }
+
+        let mut all_items: Vec<crate::rpc::types::MediaItem> = Vec::new();
+        let mut page_id: Option<String> = None;
+        let mut visited = std::collections::HashSet::<String>::new();
+        for _ in 0..200 {
+            if let Some(ref pid) = page_id {
+                if !visited.insert(pid.clone()) {
+                    break;
+                }
+            }
+            let pid_req = page_id.clone();
+            let page = self
+                .rpc_with_refresh(&email, move |rpc| {
+                    let p = pid_req.clone();
+                    async move { rpc.get_locked_folder_items(p.as_deref()).await }
+                })
+                .await?;
+            all_items.extend(page.items);
+            page_id = page.next_page_id.filter(|s| !s.is_empty());
+            if page_id.is_none() {
+                break;
+            }
+        }
+
+        if let Some(ref keys) = media_keys {
+            if !keys.is_empty() {
+                let allow: std::collections::HashSet<&str> =
+                    keys.iter().map(|s| s.as_str()).collect();
+                all_items.retain(|it| allow.contains(it.media_key.as_str()));
+            }
+        }
+        if all_items.is_empty() {
+            return Err("No items found in Locked Folder.".to_string());
+        }
+
+        self.register_ephemeral_thumbs(&email, &all_items).await;
+        self.enrich_cloud_media_items(&email, &mut all_items).await;
+
+        let seeds: Vec<crate::db::PhotoRecord> = all_items
+            .into_iter()
+            .filter(|it| it.takes_up_space != Some(false))
+            .map(|it| {
+                let is_video = it.duration.unwrap_or(0) > 0;
+                let ext = if is_video { "mp4" } else { "jpg" };
+                let filename = it
+                    .file_name
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or_else(|| format!("{}.{ext}", it.media_key));
+                let size_bytes = it.size.unwrap_or(0);
+                let space_taken = it.space_taken.unwrap_or(size_bytes);
+                crate::db::PhotoRecord {
+                    account_email: email.clone(),
+                    media_key: it.media_key,
+                    dedup_key: it.dedup_key.unwrap_or_default(),
+                    filename,
+                    thumb_url: it.thumb.unwrap_or_default(),
+                    res_width: it.res_width.unwrap_or(0),
+                    res_height: it.res_height.unwrap_or(0),
+                    timestamp_ms: it.timestamp.or(it.creation_timestamp).unwrap_or(0),
+                    timezone_offset_ms: it.timezone_offset.unwrap_or(25_200_000),
+                    creation_timestamp_ms: it.creation_timestamp.or(it.timestamp).unwrap_or(0),
+                    size_bytes,
+                    takes_up_space: it.takes_up_space.or(Some(true)),
+                    space_taken,
+                    is_original_quality: it.is_original_quality,
+                    is_archived: false,
+                    is_favorite: false,
+                    is_video,
+                    duration_ms: it.duration.unwrap_or(0),
+                    is_live_photo: false,
+                    is_owned: true,
+                    sha1_hex: None,
+                    dhash_hex: None,
+                    albums: Vec::new(),
+                }
+            })
+            .collect();
+
+        if seeds.is_empty() {
+            return Err("No space-consuming items found in Locked Folder.".to_string());
+        }
+        let job = self
+            .db
+            .create_reclaim_job_with_locked(&email, &seeds, true)
+            .map_err(|e| e.to_string())?;
+        self.spawn_reclaim_job(job.id.clone(), false, false)?;
+        Ok(job)
+    }
+
     pub async fn register_ephemeral_thumbs(
         &self,
         email: &str,
@@ -1899,6 +2159,9 @@ impl AppState {
         crop: bool,
         full: bool,
     ) -> Result<(Vec<u8>, String), String> {
+        if self.vault.is_locked() {
+            return Err("Vault is locked".into());
+        }
         let decoded = urlencoding::decode(raw_media_key)
             .map(|s| s.into_owned())
             .unwrap_or_else(|_| raw_media_key.to_string());
@@ -1923,10 +2186,12 @@ impl AppState {
             target_dir.join(format!("{safe_key}_{cw}x{ch}_{suffix}.bin"))
         };
 
-        if let Ok(bytes) = tokio::fs::read(&cache_path).await {
-            let mime = sniff_image_mime(&bytes);
-            if !bytes.is_empty() && mime != "application/octet-stream" {
-                return Ok((bytes, mime.to_string()));
+        if let Ok(raw_bytes) = tokio::fs::read(&cache_path).await {
+            if let Ok(bytes) = self.vault.decrypt_or_plain(&raw_bytes) {
+                let mime = sniff_image_mime(&bytes);
+                if !bytes.is_empty() && mime != "application/octet-stream" {
+                    return Ok((bytes, mime.to_string()));
+                }
             }
             // Corrupt/poisoned cache entry — delete and re-fetch
             let _ = tokio::fs::remove_file(&cache_path).await;
@@ -1947,10 +2212,12 @@ impl AppState {
             };
             if let Some(wait_notify) = existing {
                 wait_notify.notified().await;
-                if let Ok(bytes) = tokio::fs::read(&cache_path).await {
-                    let mime = sniff_image_mime(&bytes);
-                    if !bytes.is_empty() && mime != "application/octet-stream" {
-                        return Ok((bytes, mime.to_string()));
+                if let Ok(raw_bytes) = tokio::fs::read(&cache_path).await {
+                    if let Ok(bytes) = self.vault.decrypt_or_plain(&raw_bytes) {
+                        let mime = sniff_image_mime(&bytes);
+                        if !bytes.is_empty() && mime != "application/octet-stream" {
+                            return Ok((bytes, mime.to_string()));
+                        }
                     }
                 }
                 continue;
@@ -2066,8 +2333,10 @@ impl AppState {
             if !bytes.is_empty() && mime != "application/octet-stream" {
                 if !full || bytes.len() <= MAX_CACHE_SINGLE_PHOTO_BYTES {
                     let _ = tokio::fs::create_dir_all(&target_dir).await;
-                    if tokio::fs::write(&cache_path, &bytes).await.is_ok() {
-                        self.note_cache_write();
+                    if let Ok(enc) = self.vault.encrypt_bytes(&bytes) {
+                        if tokio::fs::write(&cache_path, enc).await.is_ok() {
+                            self.note_cache_write();
+                        }
                     }
                 }
                 return Ok((bytes, mime.to_string()));
@@ -2192,6 +2461,9 @@ impl AppState {
         raw_media_key: &str,
         range_header: Option<&str>,
     ) -> Result<(u16, String, Option<String>, Option<String>, Vec<u8>), String> {
+        if self.vault.is_locked() {
+            return Err("Vault is locked".into());
+        }
         let decoded = urlencoding::decode(raw_media_key)
             .map(|s| s.into_owned())
             .unwrap_or_else(|_| raw_media_key.to_string());
@@ -2204,19 +2476,24 @@ impl AppState {
         let chunk_bin_path = media_dir.join(format!("v_{safe_key}_{range_tag}.bin"));
         let chunk_meta_path = media_dir.join(format!("v_{safe_key}_{range_tag}.meta"));
         if !safe_key.is_empty() {
-            if let (Ok(meta_raw), Ok(bytes)) = (
-                tokio::fs::read_to_string(&chunk_meta_path).await,
+            if let (Ok(meta_raw), Ok(bin_raw)) = (
+                tokio::fs::read(&chunk_meta_path).await,
                 tokio::fs::read(&chunk_bin_path).await,
             ) {
-                if !bytes.is_empty() {
-                    if let Ok(meta) = serde_json::from_str::<CachedVideoChunkMeta>(&meta_raw) {
-                        return Ok((
-                            meta.status,
-                            meta.content_type,
-                            meta.content_range,
-                            meta.accept_ranges,
-                            bytes,
-                        ));
+                if let (Ok(meta_plain), Ok(bytes)) = (
+                    self.vault.decrypt_or_plain(&meta_raw),
+                    self.vault.decrypt_or_plain(&bin_raw),
+                ) {
+                    if !bytes.is_empty() {
+                        if let Ok(meta) = serde_json::from_slice::<CachedVideoChunkMeta>(&meta_plain) {
+                            return Ok((
+                                meta.status,
+                                meta.content_type,
+                                meta.content_range,
+                                meta.accept_ranges,
+                                bytes,
+                            ));
+                        }
                     }
                 }
             }
@@ -2296,11 +2573,16 @@ impl AppState {
                         content_range: content_range.clone(),
                         accept_ranges: accept_ranges.clone(),
                     };
-                    if let Ok(meta_json) = serde_json::to_string(&meta) {
-                        if tokio::fs::write(&chunk_bin_path, &bytes).await.is_ok()
-                            && tokio::fs::write(&chunk_meta_path, meta_json).await.is_ok()
-                        {
-                            self.note_cache_write();
+                    if let Ok(meta_json) = serde_json::to_vec(&meta) {
+                        if let (Ok(enc_bin), Ok(enc_meta)) = (
+                            self.vault.encrypt_bytes(&bytes),
+                            self.vault.encrypt_bytes(&meta_json),
+                        ) {
+                            if tokio::fs::write(&chunk_bin_path, enc_bin).await.is_ok()
+                                && tokio::fs::write(&chunk_meta_path, enc_meta).await.is_ok()
+                            {
+                                self.note_cache_write();
+                            }
                         }
                     }
                 }
@@ -2480,12 +2762,14 @@ impl AppState {
                 }
             }
             let offline = self.is_offline.load(Ordering::Relaxed);
-            if let Ok(raw) = tokio::fs::read_to_string(&quota_disk_path).await {
-                if let Ok(entry) = serde_json::from_str::<CachedJsonEntry<QuotaDetails>>(&raw) {
-                    if offline || now - entry.cached_at_ms < DISK_QUOTA_DETAILS_TTL_MS {
-                        *self.quota_details_cache.lock().await =
-                            Some((email.clone(), entry.cached_at_ms, entry.data.clone()));
-                        return Ok(entry.data);
+            if let Ok(raw_bytes) = tokio::fs::read(&quota_disk_path).await {
+                if let Ok(plain) = self.vault.decrypt_or_plain(&raw_bytes) {
+                    if let Ok(entry) = serde_json::from_slice::<CachedJsonEntry<QuotaDetails>>(&plain) {
+                        if offline || now - entry.cached_at_ms < DISK_QUOTA_DETAILS_TTL_MS {
+                            *self.quota_details_cache.lock().await =
+                                Some((email.clone(), entry.cached_at_ms, entry.data.clone()));
+                            return Ok(entry.data);
+                        }
                     }
                 }
             }
@@ -2506,12 +2790,14 @@ impl AppState {
                 );
                 *self.quota_details_cache.lock().await = Some((email.clone(), now, details.clone()));
                 let _ = tokio::fs::create_dir_all(&self.metadata_cache_dir()).await;
-                if let Ok(payload) = serde_json::to_string(&CachedJsonEntry {
+                if let Ok(payload) = serde_json::to_vec(&CachedJsonEntry {
                     cached_at_ms: now,
                     data: details.clone(),
                 }) {
-                    if tokio::fs::write(&quota_disk_path, payload).await.is_ok() {
-                        self.note_cache_write();
+                    if let Ok(enc) = self.vault.encrypt_bytes(&payload) {
+                        if tokio::fs::write(&quota_disk_path, enc).await.is_ok() {
+                            self.note_cache_write();
+                        }
                     }
                 }
                 return Ok(details);

@@ -35,6 +35,18 @@ pub struct MediaItem {
     pub duration: Option<i64>,
     pub is_live_photo: Option<bool>,
     pub is_owned: Option<bool>,
+    #[serde(default)]
+    pub file_name: Option<String>,
+    #[serde(default)]
+    pub description_full: Option<String>,
+    #[serde(default)]
+    pub size: Option<i64>,
+    #[serde(default)]
+    pub takes_up_space: Option<bool>,
+    #[serde(default)]
+    pub space_taken: Option<i64>,
+    #[serde(default)]
+    pub is_original_quality: Option<bool>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]

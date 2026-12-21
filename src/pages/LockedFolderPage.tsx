@@ -5,46 +5,58 @@ import {
   CheckSquare,
   Download,
   Film,
+  HardDrive,
   Image as ImageIcon,
   KeyRound,
   Loader2,
   Lock,
   Maximize2,
   RefreshCw,
+  Search,
+  Sparkles,
   Trash2,
   Unlock,
   X,
 } from "lucide-react";
 import { bridge, isTauri } from "../lib/bridge";
-import { formatBytes, formatDate, formatDuration } from "../lib/format";
+import { formatBytes, formatDate } from "../lib/format";
 import { useI18n } from "../lib/i18n";
+import {
+  HEADER_HEIGHT,
+  packJustifiedRows,
+  ROW_GAP,
+  targetRowHeightFor,
+} from "../lib/justifiedLayout";
 import type { CloudMediaItem, PhotoRecord } from "../lib/types";
 import { useCloudDrag } from "../lib/useCloudDrag";
 import { CloudActionDock } from "../components/CloudActionDock";
 import { ConfirmDialog } from "../components/ConfirmDialog";
 import { ContextMenu, type ContextMenuItem, type ContextMenuState } from "../components/ContextMenu";
+import { JustifiedMediaTile } from "../components/JustifiedMediaTile";
 import { Lightbox, type LightboxOriginRect } from "../components/Lightbox";
 
 function lockedItemToPhotoRecord(item: CloudMediaItem, accountEmail: string): PhotoRecord {
   const ts = item.timestamp ?? item.creationTimestamp ?? 0;
+  const isVideo = (item.duration ?? 0) > 0;
+  const sz = item.size ?? 0;
   return {
     accountEmail,
     mediaKey: item.mediaKey,
     dedupKey: item.dedupKey || "",
-    filename: item.mediaKey,
+    filename: item.fileName || item.mediaKey,
     thumbUrl: item.thumb || "",
     resWidth: item.resWidth ?? 0,
     resHeight: item.resHeight ?? 0,
     timestampMs: ts,
     timezoneOffsetMs: item.timezoneOffset ?? 0,
     creationTimestampMs: item.creationTimestamp ?? ts,
-    sizeBytes: 0,
-    takesUpSpace: null,
-    spaceTaken: 0,
-    isOriginalQuality: null,
+    sizeBytes: sz,
+    takesUpSpace: item.takesUpSpace ?? null,
+    spaceTaken: item.spaceTaken ?? sz,
+    isOriginalQuality: item.isOriginalQuality ?? null,
     isArchived: false,
     isFavorite: false,
-    isVideo: (item.duration ?? 0) > 0,
+    isVideo,
     durationMs: item.duration ?? 0,
     isLivePhoto: false,
     isOwned: true,
@@ -59,15 +71,19 @@ interface LockedFolderPageProps {
   activeAccountEmail: string;
   refreshSignal: number;
   onLockedCountChange?: (count: number) => void;
+  onOpenReclaimer?: () => void;
   onChanged: () => void;
   onToast?: (msg: string) => void;
 }
+
+type LockedFilterMode = "all" | "space" | "photos" | "videos";
 
 export function LockedFolderPage({
   isActive = true,
   activeAccountEmail,
   refreshSignal,
   onLockedCountChange,
+  onOpenReclaimer,
   onChanged,
   onToast,
 }: LockedFolderPageProps) {
@@ -75,53 +91,101 @@ export function LockedFolderPage({
   const [items, setItems] = useState<CloudMediaItem[]>([]);
   const [nextPageId, setNextPageId] = useState<string | null>(null);
   const [loading, setLoading] = useState(false);
+  const [loadingMore, setLoadingMore] = useState(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
+  const [filterMode, setFilterMode] = useState<LockedFilterMode>("all");
+  const [search, setSearch] = useState("");
+  const [selectMode, setSelectMode] = useState(false);
   const [selected, setSelected] = useState<Set<string>>(new Set());
-  const [brokenThumbs, setBrokenThumbs] = useState<Set<string>>(new Set());
-  const [confirmKind, setConfirmKind] = useState<null | "unlock" | "trash">(null);
+  const [confirmKind, setConfirmKind] = useState<null | "unlock" | "trash" | "reclaim_selected" | "reclaim_all">(null);
+  const [reclaimTargetKeys, setReclaimTargetKeys] = useState<string[]>([]);
   const [lightboxIdx, setLightboxIdx] = useState<number | null>(null);
   const [lightboxOrigin, setLightboxOrigin] = useState<LightboxOriginRect | null>(null);
   const [menu, setMenu] = useState<ContextMenuState | null>(null);
   const loadedKeyRef = useRef("");
+  const loadingMoreRef = useRef(false);
+  const gridScrollRef = useRef<HTMLDivElement>(null);
+  const [containerWidth, setContainerWidth] = useState(960);
 
-  const photoRecords = useMemo(
+  const allPhotoRecords = useMemo(
     () => items.map((it) => lockedItemToPhotoRecord(it, activeAccountEmail)),
     [items, activeAccountEmail]
   );
 
-  const handleDownloadSingle = async (item: CloudMediaItem) => {
-    if (!isTauri()) {
-      window.open(bridge.originalDownloadUrl(item.mediaKey), "_blank", "noopener,noreferrer");
-      return;
+  const filteredRecords = useMemo(() => {
+    const q = search.trim().toLowerCase();
+    return allPhotoRecords.filter((p) => {
+      if (filterMode === "space" && !p.takesUpSpace) return false;
+      if (filterMode === "photos" && p.isVideo) return false;
+      if (filterMode === "videos" && !p.isVideo) return false;
+      if (q && !p.filename.toLowerCase().includes(q)) return false;
+      return true;
+    });
+  }, [allPhotoRecords, filterMode, search]);
+
+  const spaceStats = useMemo(() => {
+    let count = 0;
+    let bytes = 0;
+    for (const p of allPhotoRecords) {
+      if (p.takesUpSpace) {
+        count += 1;
+        bytes += p.spaceTaken || p.sizeBytes || 0;
+      }
     }
-    const dest = await bridge.saveFile(item.mediaKey);
-    if (!dest) return;
-    try {
-      const bytes = await bridge.downloadPhotoOriginal(item.mediaKey, dest);
-      onToast?.(t("lightbox.downloadedTo", { size: formatBytes(bytes), dest }));
-    } catch (e) {
-      onToast?.(t("photos.downloadFailed", { error: String(e) }));
-    }
-  };
+    return { count, bytes };
+  }, [allPhotoRecords]);
+
+  const handleDownloadSingle = useCallback(
+    async (photo: PhotoRecord) => {
+      if (!isTauri()) {
+        window.open(bridge.originalDownloadUrl(photo.mediaKey), "_blank", "noopener,noreferrer");
+        return;
+      }
+      const dest = await bridge.saveFile(photo.filename || photo.mediaKey);
+      if (!dest) return;
+      try {
+        const bytes = await bridge.downloadPhotoOriginal(photo.mediaKey, dest);
+        onToast?.(t("lightbox.downloadedTo", { size: formatBytes(bytes), dest }));
+      } catch (e) {
+        onToast?.(t("photos.downloadFailed", { error: String(e) }));
+      }
+    },
+    [onToast, t]
+  );
 
   const loadPage = useCallback(
     async (pageId?: string | null, append = false) => {
       if (!activeAccountEmail) return;
-      setLoading(true);
+      if (append) {
+        if (loadingMoreRef.current) return;
+        loadingMoreRef.current = true;
+        setLoadingMore(true);
+      } else {
+        setLoading(true);
+      }
       setError("");
       try {
         const res = await bridge.listLockedFolderItems(pageId);
-        setItems((prev) => (append ? [...prev, ...res.items] : res.items));
+        setItems((prev) => {
+          if (!append) return res.items;
+          const seen = new Set(prev.map((x) => x.mediaKey));
+          const merged = [...prev];
+          for (const it of res.items) {
+            if (!seen.has(it.mediaKey)) merged.push(it);
+          }
+          return merged;
+        });
         setNextPageId(res.nextPageId || null);
         if (!append) {
           setSelected(new Set());
-          setBrokenThumbs(new Set());
         }
       } catch (e) {
         setError(e instanceof Error ? e.message : String(e));
       } finally {
         setLoading(false);
+        setLoadingMore(false);
+        loadingMoreRef.current = false;
       }
     },
     [activeAccountEmail]
@@ -134,6 +198,16 @@ export function LockedFolderPage({
     loadedKeyRef.current = key;
     void loadPage(null, false);
   }, [isActive, activeAccountEmail, refreshSignal, loadPage]);
+
+  // Auto-load next page if current items do not yet fill the viewport
+  useEffect(() => {
+    if (!isActive || !nextPageId || loading || loadingMore) return;
+    const el = gridScrollRef.current;
+    if (!el) return;
+    if (el.scrollHeight <= el.clientHeight + 240) {
+      void loadPage(nextPageId, true);
+    }
+  }, [isActive, items.length, nextPageId, loading, loadingMore, loadPage]);
 
   useEffect(() => {
     let disposed = false;
@@ -166,19 +240,39 @@ export function LockedFolderPage({
     }
   };
 
-  const toggleSelect = (dedupKey: string | null) => {
-    if (!dedupKey) return;
+  const toggleSelect = useCallback((key: string) => {
+    if (!key) return;
     setSelected((prev) => {
       const next = new Set(prev);
-      if (next.has(dedupKey)) next.delete(dedupKey);
-      else next.add(dedupKey);
+      if (next.has(key)) next.delete(key);
+      else next.add(key);
       return next;
     });
-  };
+  }, []);
+
+  const toggleDaySelect = useCallback((dayKeys: string[]) => {
+    setSelected((prev) => {
+      const next = new Set(prev);
+      const allSelected = dayKeys.length > 0 && dayKeys.every((k) => next.has(k));
+      if (allSelected) {
+        for (const k of dayKeys) next.delete(k);
+      } else {
+        for (const k of dayKeys) next.add(k);
+      }
+      return next;
+    });
+  }, []);
 
   const selectAll = () => {
-    setSelected(new Set(items.map((i) => i.dedupKey).filter((k): k is string => Boolean(k))));
+    setSelected(
+      new Set(filteredRecords.map((p) => p.dedupKey).filter((k): k is string => Boolean(k)))
+    );
   };
+
+  const selectedRecords = useMemo(
+    () => allPhotoRecords.filter((p) => p.dedupKey && selected.has(p.dedupKey)),
+    [allPhotoRecords, selected]
+  );
 
   const handleUnlock = async () => {
     const keys = Array.from(selected);
@@ -201,9 +295,7 @@ export function LockedFolderPage({
   const handleTrash = async () => {
     const keys = Array.from(selected);
     if (keys.length === 0) return;
-    const mks = items
-      .filter((i) => i.dedupKey && selected.has(i.dedupKey))
-      .map((i) => i.mediaKey);
+    const mks = selectedRecords.map((p) => p.mediaKey);
     setBusy(true);
     setError("");
     try {
@@ -212,6 +304,24 @@ export function LockedFolderPage({
       setSelected(new Set());
       await loadPage(null, false);
       onChanged();
+    } catch (e) {
+      setError(e instanceof Error ? e.message : String(e));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleStartLockedReclaim = async (mediaKeys?: string[]) => {
+    setBusy(true);
+    setError("");
+    try {
+      const job = await bridge.startLockedReclaim(
+        mediaKeys && mediaKeys.length > 0 ? mediaKeys : undefined
+      );
+      onToast?.(t("locked.reclaimStartedToast", { count: job.totalItems }));
+      setSelected(new Set());
+      onChanged();
+      onOpenReclaimer?.();
     } catch (e) {
       setError(e instanceof Error ? e.message : String(e));
     } finally {
@@ -240,7 +350,7 @@ export function LockedFolderPage({
   }, [items.length, onLockedCountChange]);
 
   const { activeDrag, getCardDragProps, shouldSuppressClick } = useCloudDrag({
-    enabled: items.length > 0 && !busy,
+    enabled: filteredRecords.length > 0 && !busy,
     selectedKeys: selected,
     onSelectKey: (dk) => setSelected(new Set([dk])),
     onAddSelectedKey: (dk) =>
@@ -255,75 +365,285 @@ export function LockedFolderPage({
       setSelected(new Set(keys));
       if (actionId === "unlock") setConfirmKind("unlock");
       else if (actionId === "trash") setConfirmKind("trash");
+      else if (actionId === "reclaim") {
+        const mks = allPhotoRecords
+          .filter((p) => p.dedupKey && keys.includes(p.dedupKey))
+          .map((p) => p.mediaKey);
+        setReclaimTargetKeys(mks);
+        setConfirmKind("reclaim_selected");
+      }
     },
   });
-  const gridScrollRef = useRef<HTMLDivElement>(null);
-  const [gridWidth, setGridWidth] = useState(960);
 
   useEffect(() => {
     const el = gridScrollRef.current;
     if (!el) return;
     const update = () => {
-      if (el.clientWidth > 0) setGridWidth(el.clientWidth);
+      if (el.clientWidth <= 0) return;
+      const pad = window.innerWidth >= 640 ? 40 : 24;
+      setContainerWidth(Math.max(260, el.clientWidth - pad));
     };
     update();
     const ro = new ResizeObserver(update);
     ro.observe(el);
     return () => ro.disconnect();
-  }, [items.length > 0]);
+  }, []);
 
-  const colCount =
-    gridWidth >= 1280 ? 7 : gridWidth >= 1024 ? 6 : gridWidth >= 768 ? 4 : gridWidth >= 640 ? 3 : 2;
-  const gapPx = 12;
-  const tilePx = Math.max(96, Math.floor((gridWidth - gapPx * (colCount - 1)) / colCount));
-  const rowCount = Math.ceil(items.length / colCount);
-  const gridVirtualizer = useVirtualizer({
-    count: rowCount,
+  const rows = useMemo(
+    () =>
+      packJustifiedRows(
+        filteredRecords,
+        containerWidth,
+        lang,
+        undefined,
+        (p) => p.dedupKey || p.mediaKey
+      ),
+    [filteredRecords, containerWidth, lang]
+  );
+
+  const virtualizer = useVirtualizer({
+    count: rows.length,
     getScrollElement: () => gridScrollRef.current,
-    estimateSize: () => tilePx + gapPx,
-    overscan: 3,
+    estimateSize: (idx) => {
+      const r = rows[idx];
+      if (!r) return 180;
+      return r.type === "header" ? HEADER_HEIGHT : r.height + ROW_GAP;
+    },
+    overscan: 1,
   });
 
   useEffect(() => {
-    gridVirtualizer.measure();
-  }, [tilePx, colCount, gridVirtualizer]);
+    if (isActive && containerWidth > 0) {
+      virtualizer.measure();
+    }
+  }, [rows, containerWidth, isActive, virtualizer]);
+
+  const handleScroll = () => {
+    const el = gridScrollRef.current;
+    if (!el || loading || loadingMore || !nextPageId) return;
+    if (el.scrollHeight - el.scrollTop - el.clientHeight < 600) {
+      void loadPage(nextPageId, true);
+    }
+  };
+
+  const getPreviewUrl = useCallback(
+    (p: PhotoRecord) =>
+      p.thumbUrl ? bridge.thumbProxyUrl(p.mediaKey, 384, 320, false, false) : "",
+    []
+  );
+
+  const handleOpenPhoto = useCallback(
+    (p: PhotoRecord, origin?: LightboxOriginRect) => {
+      const idx = filteredRecords.findIndex((x) => x.mediaKey === p.mediaKey);
+      if (idx !== -1) {
+        setLightboxOrigin(origin ?? null);
+        setLightboxIdx(idx);
+      }
+    },
+    [filteredRecords]
+  );
+
+  const openItemContextMenu = useCallback(
+    (
+      e: { clientX: number; clientY: number; preventDefault?: () => void; stopPropagation?: () => void },
+      p: PhotoRecord
+    ) => {
+      e.preventDefault?.();
+      e.stopPropagation?.();
+      const dk = p.dedupKey;
+      const ctxItems: ContextMenuItem[] = [
+        {
+          id: "open",
+          label: t("lightbox.openItem"),
+          icon: <Maximize2 className="h-3.5 w-3.5" />,
+          onSelect: () => handleOpenPhoto(p),
+        },
+      ];
+      if (!p.isVideo) {
+        ctxItems.push({
+          id: "copy-image",
+          label: t("photos.copyImage"),
+          icon: <ImageIcon className="h-3.5 w-3.5" />,
+          onSelect: () => {
+            onToast?.(t("photos.copyingImage"));
+            bridge
+              .copyImageToClipboard(p.mediaKey)
+              .then(() => onToast?.(t("photos.copiedImage")))
+              .catch((err) => onToast?.(t("photos.copyImageFailed", { error: String(err) })));
+          },
+        });
+      }
+      ctxItems.push({
+        id: "dl",
+        label: t("photos.downloadOriginal"),
+        icon: <Download className="h-3.5 w-3.5" />,
+        onSelect: () => void handleDownloadSingle(p),
+      });
+      if (p.takesUpSpace !== false) {
+        ctxItems.push({
+          id: "reclaim",
+          label: t("photos.reclaimStorage"),
+          icon: <Sparkles className="h-3.5 w-3.5 text-emerald-400" />,
+          onSelect: () => {
+            setReclaimTargetKeys([p.mediaKey]);
+            setConfirmKind("reclaim_selected");
+          },
+        });
+      }
+      if (dk) {
+        ctxItems.push(
+          { id: "sep", separator: true },
+          {
+            id: "unlock",
+            label: t("locked.unlockSelected"),
+            icon: <Unlock className="h-3.5 w-3.5" />,
+            onSelect: () => {
+              setSelected(new Set([dk]));
+              setConfirmKind("unlock");
+            },
+          },
+          {
+            id: "trash",
+            label: t("photos.moveToTrash"),
+            icon: <Trash2 className="h-3.5 w-3.5" />,
+            danger: true,
+            onSelect: () => {
+              setSelected(new Set([dk]));
+              setConfirmKind("trash");
+            },
+          }
+        );
+      }
+      setMenu({
+        x: e.clientX,
+        y: e.clientY,
+        header: p.filename || (p.timestampMs ? formatDate(p.timestampMs, lang) : t("locked.title")),
+        items: ctxItems,
+      });
+    },
+    [handleDownloadSingle, handleOpenPhoto, lang, onToast, t]
+  );
 
   return (
-    <div
-      ref={gridScrollRef}
-      className="h-full overflow-y-auto overflow-x-hidden overscroll-y-contain p-4 pb-[calc(1.25rem+env(safe-area-inset-bottom))] sm:p-6 sm:pb-8 space-y-4 sm:space-y-5"
-    >
-      <div className="rounded-2xl border border-zinc-800 bg-zinc-900/60 p-3.5 sm:p-5">
-        <div className="flex flex-wrap items-center justify-between gap-3">
-          <div className="flex items-center gap-3 min-w-0">
-            <div className="flex h-9 w-9 sm:h-10 sm:w-10 shrink-0 items-center justify-center rounded-xl border border-amber-500/30 bg-amber-500/10 text-amber-400">
-              <Lock className="h-4 w-4 sm:h-5 sm:w-5" />
+    <div className="flex h-full min-h-0 flex-col overflow-hidden">
+      <div className="shrink-0 space-y-2.5 border-b border-zinc-800/80 bg-zinc-950/80 px-3 sm:px-5 py-3">
+        <div className="flex flex-wrap items-center justify-between gap-2.5">
+          <div className="flex items-center gap-2.5 min-w-0">
+            <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl border border-amber-500/30 bg-amber-500/10 text-amber-400">
+              <Lock className="h-4 w-4" />
             </div>
             <div className="min-w-0">
-              <h2 className="text-base sm:text-lg font-semibold text-zinc-100 truncate">{t("locked.title")}</h2>
-              <p className="hidden sm:block mt-0.5 text-xs text-zinc-400">{t("locked.subtitle")}</p>
+              <div className="flex items-center gap-2">
+                <h2 className="text-sm sm:text-base font-semibold text-zinc-100 truncate">
+                  {t("locked.title")}
+                </h2>
+                <span className="rounded-md bg-zinc-900 px-1.5 py-0.5 text-[10px] font-medium text-zinc-300 border border-zinc-800 tabular-nums shrink-0">
+                  {items.length}
+                  {nextPageId ? "+" : ""}
+                </span>
+                {spaceStats.bytes > 0 && (
+                  <span className="hidden sm:inline-flex items-center gap-1 rounded-full border border-amber-500/35 bg-amber-500/15 px-2 py-0.5 text-[10px] font-semibold text-amber-300 shrink-0">
+                    <HardDrive className="h-2.5 w-2.5" />
+                    {t("locked.spaceUsingSummary", { size: formatBytes(spaceStats.bytes) })}
+                  </span>
+                )}
+              </div>
+              <p className="hidden sm:block text-[11px] text-zinc-500 truncate">
+                {t("locked.subtitle")}
+              </p>
             </div>
           </div>
 
-          <div className="flex items-center gap-2 shrink-0">
-            <span className="rounded-lg bg-zinc-900 px-2 py-1 text-[11px] sm:text-xs font-medium text-zinc-300 border border-zinc-800 tabular-nums">
-              {t("locked.itemsCount", { count: items.length })}
-            </span>
+          <div className="flex flex-wrap items-center gap-1.5 sm:gap-2 shrink-0">
             <button
+              type="button"
               onClick={() => void loadPage(null, false)}
               disabled={loading || busy}
               title={t("common.refresh")}
-              className="flex items-center gap-1.5 rounded-xl border border-zinc-700 bg-zinc-900 px-2.5 sm:px-3 py-2 text-xs font-medium text-zinc-200 hover:bg-zinc-800 disabled:opacity-50 cursor-pointer zq-press"
+              className="flex items-center gap-1.5 rounded-lg border border-zinc-700 bg-zinc-900 px-2.5 py-1.5 text-xs font-medium text-zinc-200 hover:bg-zinc-800 disabled:opacity-50 cursor-pointer zq-press"
             >
               <RefreshCw className={`h-3.5 w-3.5 ${loading ? "animate-spin" : ""}`} />
               <span className="hidden sm:inline">{t("common.refresh")}</span>
+            </button>
+            <button
+              type="button"
+              disabled={busy || items.length === 0}
+              onClick={() => {
+                setReclaimTargetKeys([]);
+                setConfirmKind("reclaim_all");
+              }}
+              className="flex items-center gap-1.5 rounded-lg bg-emerald-500 px-2.5 sm:px-3 py-1.5 text-xs font-semibold text-zinc-950 hover:bg-emerald-400 disabled:opacity-50 cursor-pointer zq-press"
+            >
+              <Sparkles className="h-3.5 w-3.5" />
+              <span>{t("locked.reclaimAll")}</span>
+            </button>
+          </div>
+        </div>
+
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div className="flex flex-wrap items-center gap-1.5">
+            {(
+              [
+                { id: "all", label: t("locked.filterAll"), icon: ImageIcon },
+                { id: "space", label: t("locked.filterSpace"), icon: HardDrive },
+                { id: "photos", label: t("locked.filterPhotos"), icon: ImageIcon },
+                { id: "videos", label: t("locked.filterVideos"), icon: Film },
+              ] as const
+            ).map(({ id, label, icon: Icon }) => (
+              <button
+                key={id}
+                type="button"
+                onClick={() => setFilterMode(id)}
+                className={`inline-flex items-center gap-1 rounded-lg border px-2 py-1 text-[11px] font-medium transition cursor-pointer ${
+                  filterMode === id
+                    ? "border-emerald-500/40 bg-emerald-500/15 text-emerald-300"
+                    : "border-zinc-800 bg-zinc-900 text-zinc-400 hover:text-zinc-200"
+                }`}
+              >
+                <Icon className="h-3 w-3 shrink-0" />
+                {label}
+              </button>
+            ))}
+          </div>
+
+          <div className="flex items-center gap-1.5 min-w-0 flex-1 sm:flex-initial justify-end">
+            <div className="relative min-w-0 flex-1 sm:flex-initial">
+              <Search className="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-zinc-500" />
+              <input
+                value={search}
+                onChange={(e) => setSearch(e.target.value)}
+                placeholder={t("locked.searchPlaceholder")}
+                className="w-full sm:w-44 rounded-lg border border-zinc-800 bg-zinc-900 py-1 pl-8 pr-2.5 text-xs text-zinc-200 placeholder-zinc-500 outline-none focus:border-emerald-500/50"
+              />
+            </div>
+            <button
+              type="button"
+              onClick={() => {
+                if (selectMode) {
+                  setSelectMode(false);
+                  setSelected(new Set());
+                } else {
+                  setSelectMode(true);
+                }
+              }}
+              className={`inline-flex shrink-0 items-center gap-1 rounded-lg border px-2 py-1 text-[11px] font-medium transition cursor-pointer ${
+                selectMode || selected.size > 0
+                  ? "border-emerald-500/50 bg-emerald-500/15 text-emerald-300"
+                  : "border-zinc-800 bg-zinc-900 text-zinc-300 hover:bg-zinc-800"
+              }`}
+              title={selectMode ? t("photos.exitSelectMode") : t("photos.selectMode")}
+            >
+              <CheckSquare className="h-3.5 w-3.5" />
+              <span className="hidden sm:inline">
+                {selectMode ? t("photos.exitSelectMode") : t("photos.selectMode")}
+              </span>
             </button>
           </div>
         </div>
       </div>
 
       {error && (
-        <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-rose-500/30 bg-rose-500/10 p-3 text-xs text-rose-300">
+        <div className="shrink-0 mx-3 sm:mx-5 mt-3 flex flex-wrap items-center justify-between gap-3 rounded-xl border border-rose-500/30 bg-rose-500/10 p-3 text-xs text-rose-300">
           <div>
             <div>{error}</div>
             {isAuthHint && <div className="mt-1 text-rose-200/80">{t("locked.reauthHint")}</div>}
@@ -341,272 +661,202 @@ export function LockedFolderPage({
         </div>
       )}
 
-      {items.length > 0 && (
-        <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-zinc-800 bg-zinc-950 px-3.5 py-2.5 text-xs">
+      {selected.size > 0 && (
+        <div className="shrink-0 flex flex-wrap items-center justify-between gap-2 border-b border-emerald-500/30 bg-emerald-500/10 px-4 sm:px-5 py-2 text-xs zq-animate-toast">
           <div className="flex items-center gap-2">
             <button
+              type="button"
               onClick={selectAll}
-              className="flex items-center gap-1.5 rounded-lg border border-zinc-700 bg-zinc-900 px-2.5 py-1 text-zinc-200 hover:bg-zinc-800 cursor-pointer"
+              className="inline-flex items-center gap-1 rounded-lg border border-zinc-700 bg-zinc-900 px-2 py-1 text-zinc-200 hover:bg-zinc-800 cursor-pointer"
             >
-              <CheckSquare className="h-3.5 w-3.5" />
-              {t("reclaim.selectAll")}
+              <CheckSquare className="h-3 w-3" /> {t("reclaim.selectAll")}
             </button>
-            {selected.size > 0 && (
-              <>
-                <button
-                  onClick={() => setSelected(new Set())}
-                  className="flex items-center gap-1.5 rounded-lg border border-zinc-700 bg-zinc-900 px-2.5 py-1 text-zinc-400 hover:bg-zinc-800 hover:text-zinc-200 cursor-pointer"
-                >
-                  <X className="h-3.5 w-3.5" />
-                  {t("reclaim.clearSelection")}
-                </button>
-                <span className="font-medium text-emerald-300">
-                  {t("photos.selectedCount", { count: selected.size })}
-                </span>
-              </>
-            )}
+            <span className="font-medium text-emerald-200">
+              {t("photos.selectedCount", { count: selected.size })}
+            </span>
           </div>
-          {selected.size > 0 && (
-            <div className="flex items-center gap-2">
-              <button
-                onClick={() => setConfirmKind("unlock")}
-                disabled={busy}
-                className="flex items-center gap-1.5 rounded-lg bg-emerald-500 px-3 py-1.5 font-semibold text-zinc-950 hover:bg-emerald-400 disabled:opacity-50 cursor-pointer"
-              >
-                <Unlock className="h-3.5 w-3.5" />
-                {t("locked.unlockSelected")}
-              </button>
-              <button
-                onClick={() => setConfirmKind("trash")}
-                disabled={busy}
-                className="flex items-center gap-1.5 rounded-lg border border-rose-500/40 bg-rose-500/15 px-3 py-1.5 font-medium text-rose-200 hover:bg-rose-500/25 disabled:opacity-50 cursor-pointer"
-              >
-                <Trash2 className="h-3.5 w-3.5" />
-                {t("photos.moveToTrash")}
-              </button>
-            </div>
-          )}
+          <div className="flex flex-wrap items-center gap-1.5 sm:gap-2">
+            <button
+              type="button"
+              disabled={busy}
+              onClick={() => {
+                setReclaimTargetKeys(selectedRecords.map((p) => p.mediaKey));
+                setConfirmKind("reclaim_selected");
+              }}
+              className="flex items-center gap-1.5 rounded-lg bg-emerald-500 px-2.5 py-1 font-semibold text-zinc-950 hover:bg-emerald-400 disabled:opacity-50 cursor-pointer"
+            >
+              <Sparkles className="h-3.5 w-3.5" />
+              {t("locked.reclaimSelected", { count: selected.size })}
+            </button>
+            <button
+              type="button"
+              disabled={busy}
+              onClick={() => setConfirmKind("unlock")}
+              className="flex items-center gap-1.5 rounded-lg border border-zinc-700 bg-zinc-900 px-2.5 py-1 font-medium text-zinc-200 hover:bg-zinc-800 disabled:opacity-50 cursor-pointer"
+            >
+              <Unlock className="h-3.5 w-3.5" />
+              {t("locked.unlockSelected")}
+            </button>
+            <button
+              type="button"
+              disabled={busy}
+              onClick={() => setConfirmKind("trash")}
+              className="flex items-center gap-1.5 rounded-lg border border-rose-500/40 bg-rose-500/15 px-2.5 py-1 font-medium text-rose-200 hover:bg-rose-500/25 disabled:opacity-50 cursor-pointer"
+            >
+              <Trash2 className="h-3.5 w-3.5" />
+              {t("photos.moveToTrash")}
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                setSelected(new Set());
+                setSelectMode(false);
+              }}
+              className="px-2 py-1 text-zinc-400 hover:text-zinc-100 cursor-pointer"
+            >
+              <X className="h-3.5 w-3.5" />
+            </button>
+          </div>
         </div>
       )}
 
-      {loading && items.length === 0 ? (
-        <div className="flex items-center justify-center py-20">
-          <Loader2 className="h-6 w-6 animate-spin text-emerald-400" />
-        </div>
-      ) : items.length === 0 ? (
-        <div className="rounded-2xl border border-zinc-800 bg-zinc-950 py-20 text-center space-y-2">
-          <Lock className="mx-auto h-8 w-8 text-zinc-600" />
-          <div className="text-sm font-medium text-zinc-300">{t("locked.emptyTitle")}</div>
-          <p className="text-xs text-zinc-500">{t("locked.emptyDesc")}</p>
-        </div>
-      ) : (
-        <>
-          <div
-            style={{
-              height: `${gridVirtualizer.getTotalSize()}px`,
-              width: "100%",
-              position: "relative",
-            }}
-          >
-            {gridVirtualizer.getVirtualItems().map((vRow) => {
-              const startIdx = vRow.index * colCount;
-              const slice = items.slice(startIdx, startIdx + colCount);
+      <div
+        ref={gridScrollRef}
+        onScroll={handleScroll}
+        className="flex-1 min-h-0 overflow-y-auto overflow-x-hidden overscroll-y-contain px-3 sm:px-5 pt-3 pb-[calc(1.25rem+env(safe-area-inset-bottom))] sm:pb-6"
+      >
+        {loading && items.length === 0 ? (
+          <div className="space-y-3">
+            <div className="h-4 w-28 rounded zq-skeleton" />
+            {[
+              [1.5, 0.75, 1.33, 1.2],
+              [0.8, 1.77, 1.0, 1.4],
+            ].map((ratios, rIdx) => {
+              const sum = ratios.reduce((a, b) => a + b, 0);
               return (
                 <div
-                  key={vRow.index}
+                  key={rIdx}
+                  className="flex gap-1"
+                  style={{ height: `${targetRowHeightFor(containerWidth)}px` }}
+                >
+                  {ratios.map((ratio, cIdx) => (
+                    <div
+                      key={cIdx}
+                      className="h-full rounded-[4px] zq-skeleton"
+                      style={{ flexGrow: ratio / sum }}
+                    />
+                  ))}
+                </div>
+              );
+            })}
+          </div>
+        ) : filteredRecords.length === 0 ? (
+          <div className="flex h-64 flex-col items-center justify-center gap-2 text-center">
+            <Lock className="h-8 w-8 text-zinc-600" />
+            <div className="text-sm font-medium text-zinc-300">{t("locked.emptyTitle")}</div>
+            <p className="text-xs text-zinc-500">{t("locked.emptyDesc")}</p>
+          </div>
+        ) : (
+          <div
+            style={{
+              height: `${virtualizer.getTotalSize()}px`,
+              position: "relative",
+              width: "100%",
+            }}
+          >
+            {virtualizer.getVirtualItems().map((vItem) => {
+              const row = rows[vItem.index];
+              if (!row) return null;
+              return (
+                <div
+                  key={vItem.key}
                   style={{
                     position: "absolute",
                     top: 0,
                     left: 0,
                     width: "100%",
-                    transform: `translateY(${vRow.start}px)`,
-                    display: "grid",
-                    gridTemplateColumns: `repeat(${colCount}, minmax(0, 1fr))`,
-                    gap: `${gapPx}px`,
+                    height: `${vItem.size}px`,
+                    transform: `translateY(${vItem.start}px)`,
                   }}
                 >
-                  {slice.map((it, offset) => {
-                    const idx = startIdx + offset;
-                    const dk = it.dedupKey || "";
-                    const checked = dk !== "" && selected.has(dk);
-                    const isVideo = (it.duration ?? 0) > 0;
-                    const thumbBroken = brokenThumbs.has(it.mediaKey);
-                    return (
-                      <div
-                        key={it.mediaKey}
-                        role="button"
-                        tabIndex={0}
-                        {...(dk
-                          ? getCardDragProps({
-                              key: dk,
-                              label: it.timestamp ? formatDate(it.timestamp, lang) : it.mediaKey,
-                              thumbKey: it.mediaKey,
-                              isVideo,
-                            })
-                          : {})}
-                        onClick={(e) => {
-                          if (shouldSuppressClick()) return;
-                          if (e.shiftKey || e.ctrlKey || e.metaKey || selected.size > 0) {
-                            toggleSelect(it.dedupKey);
-                          } else {
-                            const r = e.currentTarget.getBoundingClientRect();
-                            setLightboxOrigin({ left: r.left, top: r.top, width: r.width, height: r.height });
-                            setLightboxIdx(idx);
-                          }
-                        }}
-                        onKeyDown={(e) => {
-                          if (e.key === "Enter" || e.key === " ") {
-                            e.preventDefault();
-                            setLightboxIdx(idx);
-                          }
-                        }}
-                        onContextMenu={(e) => {
-                          e.preventDefault();
-                          e.stopPropagation();
-                          const ctxItems: ContextMenuItem[] = [
-                            {
-                              id: "open",
-                              label: t("lightbox.openItem"),
-                              icon: <Maximize2 className="h-3.5 w-3.5" />,
-                              onSelect: () => setLightboxIdx(idx),
-                            },
-                          ];
-                          if (!isVideo) {
-                            ctxItems.push({
-                              id: "copy-image",
-                              label: t("photos.copyImage"),
-                              icon: <ImageIcon className="h-3.5 w-3.5" />,
-                              onSelect: () => {
-                                onToast?.(t("photos.copyingImage"));
-                                bridge
-                                  .copyImageToClipboard(it.mediaKey)
-                                  .then(() => onToast?.(t("photos.copiedImage")))
-                                  .catch((err) => onToast?.(t("photos.copyImageFailed", { error: String(err) })));
-                              },
-                            });
-                          }
-                          ctxItems.push({
-                            id: "dl",
-                            label: t("photos.downloadOriginal"),
-                            icon: <Download className="h-3.5 w-3.5" />,
-                            onSelect: () => void handleDownloadSingle(it),
-                          });
-                          if (dk) {
-                            ctxItems.push(
-                              { id: "sep", separator: true },
-                              {
-                                id: "unlock",
-                                label: t("locked.unlockSelected"),
-                                icon: <Unlock className="h-3.5 w-3.5" />,
-                                onSelect: () => {
-                                  setSelected(new Set([dk]));
-                                  setConfirmKind("unlock");
-                                },
-                              },
-                              {
-                                id: "trash",
-                                label: t("photos.moveToTrash"),
-                                icon: <Trash2 className="h-3.5 w-3.5" />,
-                                danger: true,
-                                onSelect: () => {
-                                  setSelected(new Set([dk]));
-                                  setConfirmKind("trash");
-                                },
-                              }
-                            );
-                          }
-                          setMenu({
-                            x: e.clientX,
-                            y: e.clientY,
-                            header: it.timestamp ? formatDate(it.timestamp, lang) : t("locked.title"),
-                            items: ctxItems,
-                          });
-                        }}
-                        className={`group relative aspect-square overflow-hidden rounded-xl border text-left transition cursor-pointer ${
-                          checked
-                            ? "border-emerald-400 ring-2 ring-emerald-400/40"
-                            : "border-zinc-800 bg-zinc-900 hover:border-zinc-600"
-                        }`}
-                      >
-                        {!thumbBroken ? (
-                          <img
-                            src={bridge.thumbProxyUrl(it.mediaKey, 384, 384, true, false)}
-                            alt=""
-                            loading="lazy"
-                            onError={() =>
-                              setBrokenThumbs((prev) => {
-                                if (prev.has(it.mediaKey)) return prev;
-                                const next = new Set(prev);
-                                next.add(it.mediaKey);
-                                return next;
-                              })
-                            }
-                            className="h-full w-full object-cover"
-                          />
-                        ) : (
-                          <div className="flex h-full w-full flex-col items-center justify-center gap-1.5 bg-zinc-900 px-2 text-center text-zinc-400">
-                            <Lock className="h-6 w-6 text-amber-400/80" />
-                            <span className="text-[10px] font-medium truncate max-w-full">
-                              {isVideo ? "Video" : "Photo"}
-                            </span>
-                          </div>
-                        )}
-                        <button
-                          type="button"
-                          aria-label={t("reclaim.selectAll")}
-                          onClick={(e) => {
-                            e.stopPropagation();
-                            toggleSelect(it.dedupKey);
-                          }}
-                          className={`absolute left-2 top-2 flex h-5 w-5 items-center justify-center rounded-full border transition cursor-pointer ${
-                            checked
-                              ? "border-emerald-400 bg-emerald-500 text-zinc-950"
-                              : "border-white/60 bg-black/40 text-transparent group-hover:text-white/60"
-                          }`}
-                        >
-                          <Check className="h-3 w-3" />
-                        </button>
-                        {isVideo && (
-                          <span className="absolute right-2 top-2 flex items-center gap-1 rounded bg-black/70 px-1.5 py-0.5 text-[10px] font-medium text-white">
-                            <Film className="h-2.5 w-2.5" />
-                            {formatDuration(it.duration ?? 0)}
+                  {row.type === "header" ? (
+                    (() => {
+                      const allDaySelected =
+                        row.dayKeys.length > 0 && row.dayKeys.every((k) => selected.has(k));
+                      return (
+                        <div className="group/day flex h-full items-center gap-2 pt-3 pb-1 text-sm font-medium text-zinc-200">
+                          <button
+                            type="button"
+                            onClick={() => toggleDaySelect(row.dayKeys)}
+                            title={allDaySelected ? t("photos.deselectDay") : t("photos.selectDay")}
+                            className={`flex h-5 w-5 items-center justify-center rounded-full border transition cursor-pointer ${
+                              allDaySelected
+                                ? "border-emerald-400 bg-emerald-400 text-zinc-950"
+                                : "border-zinc-600 bg-transparent text-zinc-500 hover:border-zinc-300 hover:text-zinc-200"
+                            }`}
+                          >
+                            <Check className="h-3 w-3" />
+                          </button>
+                          <span>{row.label}</span>
+                          <span className="text-[11px] font-normal text-zinc-500">
+                            ({row.dayKeys.length})
                           </span>
-                        )}
-                        {it.timestamp && (
-                          <div className="absolute inset-x-0 bottom-0 bg-gradient-to-t from-black/80 to-transparent px-2 pb-1.5 pt-4 text-[10px] text-zinc-200 truncate">
-                            {formatDate(it.timestamp, lang)}
-                          </div>
-                        )}
-                      </div>
-                    );
-                  })}
+                        </div>
+                      );
+                    })()
+                  ) : (
+                    <div
+                      className="flex"
+                      style={{ gap: `${ROW_GAP}px`, height: `${row.height}px` }}
+                    >
+                      {row.tiles.map((tile) => {
+                        const actionKey = tile.photo.dedupKey || tile.photo.mediaKey;
+                        return (
+                          <JustifiedMediaTile
+                            key={tile.photo.mediaKey}
+                            photo={tile.photo}
+                            tileWidth={tile.width}
+                            tileHeight={tile.height}
+                            isSelected={selected.has(actionKey)}
+                            selectMode={selectMode || selected.size > 0}
+                            fallbackKind="locked"
+                            dragKey={actionKey}
+                            getCardDragProps={getCardDragProps}
+                            shouldSuppressClick={shouldSuppressClick}
+                            onOpen={handleOpenPhoto}
+                            onToggleSelect={toggleSelect}
+                            onContextMenu={openItemContextMenu}
+                          />
+                        );
+                      })}
+                    </div>
+                  )}
                 </div>
               );
             })}
           </div>
+        )}
+      </div>
 
-          {nextPageId && (
-            <div className="flex justify-center pt-2">
-              <button
-                onClick={() => void loadPage(nextPageId, true)}
-                disabled={loading}
-                className="flex items-center gap-2 rounded-xl border border-zinc-700 bg-zinc-900 px-4 py-2 text-xs font-medium text-zinc-200 hover:bg-zinc-800 disabled:opacity-50 cursor-pointer"
-              >
-                {loading && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
-                {t("reclaim.loadMore")}
-              </button>
-            </div>
-          )}
-        </>
-      )}
+      <div className="shrink-0 flex items-center justify-between border-t border-zinc-800/80 px-4 sm:px-5 py-1.5 text-[11px] text-zinc-500">
+        <span>
+          {t("locked.itemsCount", { count: filteredRecords.length })}
+          {nextPageId ? "+" : ""}
+        </span>
+        {loadingMore && (
+          <span className="flex items-center gap-1.5 text-zinc-400">
+            <Loader2 className="h-3 w-3 animate-spin" /> {t("locked.autoLoadingMore")}
+          </span>
+        )}
+      </div>
 
-      {lightboxIdx !== null && photoRecords[lightboxIdx] && (
+      {lightboxIdx !== null && filteredRecords[lightboxIdx] && (
         <Lightbox
-          photos={photoRecords}
+          photos={filteredRecords}
           currentIndex={lightboxIdx}
           mode="locked"
           originRect={lightboxOrigin}
-          getPreviewUrl={(p) => bridge.thumbProxyUrl(p.mediaKey, 384, 384, true, false)}
+          getPreviewUrl={getPreviewUrl}
           onNavigate={setLightboxIdx}
           onClose={() => setLightboxIdx(null)}
           onChanged={() => {
@@ -614,6 +864,10 @@ export function LockedFolderPage({
             onChanged();
           }}
           onToast={onToast}
+          onReclaim={async (p) => {
+            setLightboxIdx(null);
+            await handleStartLockedReclaim([p.mediaKey]);
+          }}
           onUnlock={async (p) => {
             if (!p.dedupKey) return;
             try {
@@ -646,10 +900,16 @@ export function LockedFolderPage({
         drag={activeDrag}
         actions={[
           {
+            id: "reclaim",
+            label: t("drag.reclaim"),
+            icon: <Sparkles className="h-4 w-4" />,
+            tone: "emerald",
+          },
+          {
             id: "unlock",
             label: t("drag.unlock"),
             icon: <Unlock className="h-4 w-4" />,
-            tone: "emerald",
+            tone: "sky",
           },
           {
             id: "trash",
@@ -666,11 +926,10 @@ export function LockedFolderPage({
         description={t("locked.confirmUnlockDesc")}
         confirmLabel={t("locked.unlockSelected")}
         cancelLabel={t("common.no")}
-        danger={false}
         onCancel={() => setConfirmKind(null)}
-        onConfirm={async () => {
+        onConfirm={() => {
           setConfirmKind(null);
-          await handleUnlock();
+          void handleUnlock();
         }}
       />
 
@@ -682,9 +941,25 @@ export function LockedFolderPage({
         cancelLabel={t("common.no")}
         danger
         onCancel={() => setConfirmKind(null)}
-        onConfirm={async () => {
+        onConfirm={() => {
           setConfirmKind(null);
-          await handleTrash();
+          void handleTrash();
+        }}
+      />
+
+      <ConfirmDialog
+        open={confirmKind === "reclaim_selected" || confirmKind === "reclaim_all"}
+        title={t("locked.confirmReclaimTitle", {
+          count: confirmKind === "reclaim_all" ? items.length : reclaimTargetKeys.length,
+        })}
+        description={t("locked.confirmReclaimDesc")}
+        confirmLabel={t("photos.confirmReclaimBtn")}
+        cancelLabel={t("common.no")}
+        onCancel={() => setConfirmKind(null)}
+        onConfirm={() => {
+          const keys = confirmKind === "reclaim_all" ? undefined : reclaimTargetKeys;
+          setConfirmKind(null);
+          void handleStartLockedReclaim(keys);
         }}
       />
     </div>

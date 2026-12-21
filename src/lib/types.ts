@@ -205,6 +205,7 @@ export interface ReclaimItemRecord {
   isVideo: boolean;
   isFavorite: boolean;
   isArchived: boolean;
+  isLocked?: boolean;
   description: string;
   localPath: string | null;
   localSha1: string | null;
@@ -435,6 +436,12 @@ export interface CloudMediaItem {
   duration: number | null;
   isLivePhoto: boolean | null;
   isOwned: boolean | null;
+  fileName?: string | null;
+  descriptionFull?: string | null;
+  size?: number | null;
+  takesUpSpace?: boolean | null;
+  spaceTaken?: number | null;
+  isOriginalQuality?: boolean | null;
 }
 
 export interface TrashPageResult {
@@ -510,6 +517,16 @@ export interface DuplicateScanResult {
   totalDuplicateItems: number;
   totalWastedBytes: number;
   scannedItems: number;
+}
+
+export interface VaultStatus {
+  initialized: boolean;
+  mode: "basic" | "password" | string;
+  locked: boolean;
+  hasPassword: boolean;
+  cipher: string;
+  kdf: string;
+  createdAtMs: number;
 }
 
 export interface AppResourceMetrics {

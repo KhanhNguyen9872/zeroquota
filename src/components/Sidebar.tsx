@@ -52,6 +52,8 @@ interface SidebarProps {
   onOpenUpdate?: () => void;
   mobileOpen: boolean;
   onCloseMobile: () => void;
+  canLockVault?: boolean;
+  onLockVault?: () => void;
 }
 
 const NAV_ITEMS: Array<{ id: PageId; labelKey: TranslationKey; icon: typeof Images }> = [
@@ -88,6 +90,8 @@ export function Sidebar({
   onOpenUpdate,
   mobileOpen,
   onCloseMobile,
+  canLockVault,
+  onLockVault,
 }: SidebarProps) {
   const { t } = useI18n();
   const [collapsed, setCollapsed] = useState<boolean>(() => {
@@ -492,6 +496,16 @@ export function Sidebar({
                 <Cpu className="h-4 w-4" />
               </div>
             )}
+            {canLockVault && onLockVault && (
+              <button
+                type="button"
+                onClick={onLockVault}
+                title={t("sidebar.lockApp")}
+                className="flex h-9 w-9 items-center justify-center rounded-xl border border-zinc-800 bg-zinc-900 text-amber-400 hover:bg-zinc-800 cursor-pointer zq-press"
+              >
+                <Lock className="h-4 w-4" />
+              </button>
+            )}
             {updateInfo?.hasUpdate && onOpenUpdate && (
               <button
                 type="button"
@@ -551,6 +565,16 @@ export function Sidebar({
                 <span className={ramColor}>{formatBytes(metrics.memoryBytes)}</span>
               </span>
             </div>
+          )}
+          {canLockVault && onLockVault && (
+            <button
+              type="button"
+              onClick={onLockVault}
+              className="mt-1 flex w-full items-center justify-center gap-1.5 rounded-lg border border-amber-500/30 bg-amber-500/10 px-2 py-1.5 text-[11px] font-medium text-amber-300 hover:bg-amber-500/20 transition cursor-pointer zq-press"
+            >
+              <Lock className="h-3 w-3" />
+              {t("sidebar.lockApp")}
+            </button>
           )}
           {updateInfo?.hasUpdate && onOpenUpdate && (
             <button

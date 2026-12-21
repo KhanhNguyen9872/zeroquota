@@ -198,6 +198,8 @@ pub struct ReclaimItemRecord {
     pub is_video: bool,
     pub is_favorite: bool,
     pub is_archived: bool,
+    #[serde(default)]
+    pub is_locked: bool,
     pub description: String,
     pub local_path: Option<String>,
     pub local_sha1: Option<String>,
@@ -428,6 +430,7 @@ impl Database {
                 is_video INTEGER NOT NULL DEFAULT 0,
                 is_favorite INTEGER NOT NULL DEFAULT 0,
                 is_archived INTEGER NOT NULL DEFAULT 0,
+                is_locked INTEGER NOT NULL DEFAULT 0,
                 description TEXT NOT NULL DEFAULT '',
                 local_path TEXT,
                 local_sha1 TEXT,
@@ -465,6 +468,7 @@ impl Database {
             "ALTER TABLE reclaim_items ADD COLUMN is_video INTEGER NOT NULL DEFAULT 0",
             "ALTER TABLE reclaim_items ADD COLUMN is_favorite INTEGER NOT NULL DEFAULT 0",
             "ALTER TABLE reclaim_items ADD COLUMN is_archived INTEGER NOT NULL DEFAULT 0",
+            "ALTER TABLE reclaim_items ADD COLUMN is_locked INTEGER NOT NULL DEFAULT 0",
             "ALTER TABLE reclaim_items ADD COLUMN description TEXT NOT NULL DEFAULT ''",
             "ALTER TABLE sync_history ADD COLUMN account_email TEXT NOT NULL DEFAULT ''",
             "ALTER TABLE upload_queue ADD COLUMN account_email TEXT NOT NULL DEFAULT ''",
@@ -2374,6 +2378,15 @@ impl Database {
     // ---------------- Reclaimer ----------------
 
     pub fn create_reclaim_job(&self, account_email: &str, items: &[PhotoRecord]) -> Result<ReclaimJobRecord, DbError> {
+        self.create_reclaim_job_with_locked(account_email, items, false)
+    }
+
+    pub fn create_reclaim_job_with_locked(
+        &self,
+        account_email: &str,
+        items: &[PhotoRecord],
+        is_locked: bool,
+    ) -> Result<ReclaimJobRecord, DbError> {
         let id = uuid::Uuid::new_v4().to_string();
         let now = Self::now_ms();
         let mut conn = self.conn.lock().unwrap();
@@ -2387,9 +2400,9 @@ impl Database {
             let mut stmt = tx.prepare(
                 "INSERT INTO reclaim_items (
                     job_id, media_key, dedup_key, filename, timestamp_ms, timezone_offset_ms,
-                    size_bytes, album_keys_json, is_video, is_favorite, is_archived, description,
+                    size_bytes, album_keys_json, is_video, is_favorite, is_archived, is_locked, description,
                     state, updated_at
-                ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,'','pending',?12)",
+                ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,'','pending',?13)",
             )?;
             for item in items {
                 let albums_json = serde_json::to_string(&item.albums)?;
@@ -2405,6 +2418,7 @@ impl Database {
                     item.is_video as i64,
                     item.is_favorite as i64,
                     item.is_archived as i64,
+                    is_locked as i64,
                     now,
                 ])?;
             }
@@ -2577,7 +2591,7 @@ impl Database {
         let mut stmt = conn.prepare(
             "SELECT id, job_id, media_key, dedup_key, filename, timestamp_ms, timezone_offset_ms,
                     size_bytes, album_keys_json, is_video, is_favorite, is_archived, description,
-                    local_path, local_sha1, state, new_media_key, error, updated_at
+                    local_path, local_sha1, state, new_media_key, error, updated_at, is_locked
              FROM reclaim_items WHERE job_id = ?1 ORDER BY id ASC",
         )?;
         let rows = stmt.query_map(params![job_id], |r| {
@@ -2596,6 +2610,7 @@ impl Database {
                 is_video: r.get::<_, i64>(9)? != 0,
                 is_favorite: r.get::<_, i64>(10)? != 0,
                 is_archived: r.get::<_, i64>(11)? != 0,
+                is_locked: r.get::<_, Option<i64>>(19)?.unwrap_or(0) != 0,
                 description: r.get::<_, Option<String>>(12)?.unwrap_or_default(),
                 local_path: r.get(13)?,
                 local_sha1: r.get(14)?,
@@ -2905,6 +2920,7 @@ mod tests {
                 duration: None,
                 is_live_photo: Some(false),
                 is_owned: Some(true),
+                ..Default::default()
             },
             MediaItem {
                 media_key: "mk2".into(),
@@ -2920,6 +2936,7 @@ mod tests {
                 duration: Some(12_000),
                 is_live_photo: Some(false),
                 is_owned: Some(true),
+                ..Default::default()
             },
         ];
         db.upsert_media_items("user@gmail.com", &items).unwrap();

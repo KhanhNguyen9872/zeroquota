@@ -595,7 +595,7 @@ export function Lightbox({
       },
       { id: "sep-trash", separator: true }
     );
-    if (mode === "library" && takesUpSpace && onReclaim) {
+    if (((mode === "library" && takesUpSpace) || (mode === "locked" && takesUpSpace !== false)) && onReclaim) {
       itemsList.push({
         id: "reclaim",
         label: t("photos.reclaimStorage"),
@@ -689,7 +689,7 @@ export function Lightbox({
           </div>
 
           <div className="flex items-center gap-1 sm:gap-1.5 shrink-0">
-            {mode === "library" && takesUpSpace && onReclaim && (
+            {((mode === "library" && takesUpSpace) || (mode === "locked" && takesUpSpace !== false)) && onReclaim && (
               <button
                 type="button"
                 onClick={() => setConfirmKind("reclaim")}
@@ -1131,6 +1131,12 @@ export function Lightbox({
           </div>
 
           <div className="space-y-3 text-xs">
+            {mode === "locked" && (
+              <div className="inline-flex items-center gap-1.5 rounded-full border border-amber-500/30 bg-amber-500/10 px-2.5 py-1 text-[11px] font-medium text-amber-300">
+                <ShieldCheck className="h-3.5 w-3.5" />
+                {t("nav.locked")}
+              </div>
+            )}
             <div
               className={`flex items-center gap-2 rounded-xl border p-3 ${
                 takesUpSpace

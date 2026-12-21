@@ -27,6 +27,7 @@ import type {
   UpdateInfo,
   UploadQueueSnapshot,
   UploadSummary,
+  VaultStatus,
 } from "./types";
 
 declare global {
@@ -925,6 +926,59 @@ export const bridge = {
 
   getAppMetrics: (): Promise<AppResourceMetrics> =>
     isTauri() ? tauriInvoke("get_app_metrics") : apiFetch("/api/metrics"),
+
+  getVaultStatus: (): Promise<VaultStatus> =>
+    isTauri() ? tauriInvoke("get_vault_status") : apiFetch("/api/vault/status"),
+
+  unlockVault: (password: string): Promise<VaultStatus> =>
+    isTauri()
+      ? tauriInvoke("unlock_vault", { password })
+      : apiFetch("/api/vault/unlock", {
+          method: "POST",
+          body: JSON.stringify({ password }),
+        }),
+
+  lockVault: (): Promise<VaultStatus> =>
+    isTauri()
+      ? tauriInvoke("lock_vault")
+      : apiFetch("/api/vault/lock", { method: "POST" }),
+
+  enableVaultPassword: (password: string): Promise<VaultStatus> =>
+    isTauri()
+      ? tauriInvoke("enable_vault_password", { password })
+      : apiFetch("/api/vault/password/enable", {
+          method: "POST",
+          body: JSON.stringify({ password }),
+        }),
+
+  changeVaultPassword: (currentPassword: string, newPassword: string): Promise<VaultStatus> =>
+    isTauri()
+      ? tauriInvoke("change_vault_password", { currentPassword, newPassword })
+      : apiFetch("/api/vault/password/change", {
+          method: "POST",
+          body: JSON.stringify({ currentPassword, newPassword }),
+        }),
+
+  disableVaultPassword: (password: string): Promise<VaultStatus> =>
+    isTauri()
+      ? tauriInvoke("disable_vault_password", { password })
+      : apiFetch("/api/vault/password/disable", {
+          method: "POST",
+          body: JSON.stringify({ password }),
+        }),
+
+  resetVault: (): Promise<VaultStatus> =>
+    isTauri()
+      ? tauriInvoke("reset_vault")
+      : apiFetch("/api/vault/reset", { method: "POST" }),
+
+  startLockedReclaim: (mediaKeys?: string[]): Promise<ReclaimJobRecord> =>
+    isTauri()
+      ? tauriInvoke("start_locked_reclaim", { mediaKeys: mediaKeys || null })
+      : apiFetch("/api/reclaimer/start-locked", {
+          method: "POST",
+          body: JSON.stringify({ mediaKeys }),
+        }),
 
   getCacheStats: (): Promise<CacheStats> =>
     isTauri() ? tauriInvoke("get_cache_stats") : apiFetch("/api/cache/stats"),
