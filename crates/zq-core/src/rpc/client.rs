@@ -45,7 +45,6 @@ impl RpcError {
                 [
                     "no wrb.fr envelope",
                     "malformed wrb.fr",
-                    "missing payload",
                     "http 401",
                     "http 403",
                 ]
@@ -822,33 +821,93 @@ impl GooglePhotosRpcClient {
         Ok(parser::parse_locked_folder_page(&val))
     }
 
+    /// Moves items from normal library (`source-path=/`) into Locked Folder (`StLnCe`).
+    /// Deduplicates keys and automatically bisects on non-retryable batch rejections (e.g. Google
+    /// API error 5 when 1 key in a batch is already locked/deleted).
+    /// Returns `(relocked_count, not_found_keys)` where `not_found_keys` are single keys confirmed
+    /// as `code=5 (NOT_FOUND)` in normal library (already locked or deleted).
+    pub async fn move_to_locked_folder_detailed(
+        &self,
+        dedup_keys: &[String],
+    ) -> Result<(usize, Vec<String>), RpcError> {
+        let mut unique: Vec<String> = Vec::with_capacity(dedup_keys.len());
+        let mut seen = std::collections::HashSet::new();
+        for dk in dedup_keys {
+            let trimmed = dk.trim();
+            if !trimmed.is_empty() && seen.insert(trimmed.to_string()) {
+                unique.push(trimmed.to_string());
+            }
+        }
+        if unique.is_empty() {
+            return Ok((0, Vec::new()));
+        }
+
+        let mut total_ok = 0usize;
+        let mut not_found = Vec::new();
+        for batch in unique.chunks(100) {
+            let mut stack: Vec<Vec<String>> = vec![batch.to_vec()];
+            let mut last_err: Option<RpcError> = None;
+            while let Some(chunk) = stack.pop() {
+                match self
+                    .call_rpc_with_source_path("StLnCe", build_move_to_locked_payload(&chunk), "/")
+                    .await
+                {
+                    Ok(_) => total_ok += chunk.len(),
+                    Err(e @ RpcError::Api { retryable: false, code, .. }) => {
+                        if chunk.len() == 1 {
+                            if code == Some(5) {
+                                not_found.push(chunk[0].clone());
+                            } else {
+                                last_err = Some(e);
+                            }
+                        } else {
+                            let mid = chunk.len() / 2;
+                            stack.push(chunk[mid..].to_vec());
+                            stack.push(chunk[..mid].to_vec());
+                        }
+                    }
+                    Err(e) => return Err(e),
+                }
+            }
+            if total_ok == 0 && not_found.is_empty() {
+                if let Some(err) = last_err {
+                    return Err(err);
+                }
+            }
+        }
+        Ok((total_ok, not_found))
+    }
+
     pub async fn move_to_locked_folder(&self, dedup_keys: &[String]) -> Result<(), RpcError> {
-        if dedup_keys.is_empty() {
-            return Ok(());
-        }
-        for chunk in dedup_keys.chunks(100) {
-            let chunk_vec = chunk.to_vec();
-            self.call_rpc_with_source_path(
-                "StLnCe",
-                build_move_to_locked_payload(&chunk_vec),
-                "/lockedfolder",
-            )
-            .await?;
-        }
+        let _ = self.move_to_locked_folder_detailed(dedup_keys).await?;
         Ok(())
     }
 
     pub async fn remove_from_locked_folder(&self, dedup_keys: &[String]) -> Result<(), RpcError> {
-        if dedup_keys.is_empty() {
+        let mut unique: Vec<String> = Vec::with_capacity(dedup_keys.len());
+        let mut seen = std::collections::HashSet::new();
+        for dk in dedup_keys {
+            let trimmed = dk.trim();
+            if !trimmed.is_empty() && seen.insert(trimmed.to_string()) {
+                unique.push(trimmed.to_string());
+            }
+        }
+        if unique.is_empty() {
             return Ok(());
         }
-        for chunk in dedup_keys.chunks(100) {
-            let chunk_vec = chunk.to_vec();
-            self.call_rpc_with_source_path(
-                "Pp2Xxe",
-                build_remove_from_locked_payload(&chunk_vec),
-                "/lockedfolder",
-            )
+        for batch in unique.chunks(100) {
+            Self::apply_batch_with_bisection(batch, |chunk| {
+                let this = self.clone();
+                async move {
+                    this.call_rpc_with_source_path(
+                        "Pp2Xxe",
+                        build_remove_from_locked_payload(&chunk),
+                        "/lockedfolder",
+                    )
+                    .await?;
+                    Ok(())
+                }
+            })
             .await?;
         }
         Ok(())

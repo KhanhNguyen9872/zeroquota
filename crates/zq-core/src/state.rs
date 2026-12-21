@@ -3273,6 +3273,8 @@ impl AppState {
     }
 
     /// Moves any crash-journaled `locked_probe_pending` dedup keys back into Locked Folder (`StLnCe`).
+    /// Individual keys that return Google API error 5 (`NOT_FOUND` in normal library) are already
+    /// back in Locked Folder or deleted, so they are cleanly cleared from the pending journal.
     pub async fn recover_pending_relock(&self) -> Result<PendingRelockResult, String> {
         let email = self.active_email()?;
         let pending = self
@@ -3294,14 +3296,15 @@ impl AppState {
             let res = self
                 .rpc_with_refresh(&email, move |rpc| {
                     let d = chunk_vec.clone();
-                    async move { rpc.move_to_locked_folder(&d).await }
+                    async move { rpc.move_to_locked_folder_detailed(&d).await }
                 })
                 .await;
             match res {
-                Ok(()) => {
+                Ok((ok_cnt, _not_found)) => {
+                    // Both re-locked keys and `code=5 (NOT_FOUND)` keys are no longer in normal library.
                     let _ = self.db.remove_pending_relock(&email, chunk);
                     let _ = self.db.flush_encrypted(&self.vault, true);
-                    relocked += chunk.len();
+                    relocked += ok_cnt;
                 }
                 Err(e) => {
                     last_err = Some(e);
@@ -3310,17 +3313,148 @@ impl AppState {
             }
         }
         let remaining = self.db.count_pending_relock(&email).unwrap_or(0);
-        if relocked > 0 {
-            self.emit(
-                "locked:relock_recovered",
-                json!({ "relocked": relocked, "remaining": remaining }),
-            );
-        }
+        self.emit(
+            "locked:relock_recovered",
+            json!({ "relocked": relocked, "remaining": remaining }),
+        );
         Ok(PendingRelockResult {
             relocked,
             remaining,
             error: last_err,
         })
+    }
+
+    /// Resolves real quota metadata (`takes_up_space`, `space_taken`, `file_name`, `size`) and
+    /// active normal-library `media_key`s for a freshly unlocked micro-batch using `swbisb`
+    /// (`dedup_key` hash -> normal `media_key`) + `EWgK9e`, with an `EzkLib` fallback for any lag.
+    async fn resolve_unlocked_batch_quota(
+        &self,
+        email: &str,
+        items: &mut [crate::rpc::types::MediaItem],
+        batch_idxs: &[usize],
+    ) -> HashMap<usize, String> {
+        let mut active_normal_mk: HashMap<usize, String> = HashMap::new();
+
+        for pass in 0..2u8 {
+            if pass == 1 {
+                tokio::time::sleep(Duration::from_millis(450)).await;
+            }
+            let missing_idxs: Vec<usize> = batch_idxs
+                .iter()
+                .copied()
+                .filter(|&i| !active_normal_mk.contains_key(&i))
+                .collect();
+            if missing_idxs.is_empty() {
+                break;
+            }
+
+            let mut dk_to_idxs: HashMap<String, Vec<usize>> = HashMap::new();
+            let mut hash_to_idxs: HashMap<String, Vec<usize>> = HashMap::new();
+            let mut hashes_b64: Vec<String> = Vec::new();
+            let mut seen_hashes = std::collections::HashSet::new();
+
+            for &i in &missing_idxs {
+                if let Some(ref dk) = items[i].dedup_key {
+                    let trimmed = dk.trim();
+                    if trimmed.is_empty() {
+                        continue;
+                    }
+                    let std_b64 = dedup_key_to_standard_b64(trimmed);
+                    dk_to_idxs.entry(trimmed.to_string()).or_default().push(i);
+                    hash_to_idxs.entry(std_b64.clone()).or_default().push(i);
+                    if seen_hashes.insert(std_b64.clone()) {
+                        hashes_b64.push(std_b64);
+                    }
+                }
+            }
+            if hashes_b64.is_empty() {
+                break;
+            }
+
+            let mut new_mk_to_idxs: HashMap<String, Vec<usize>> = HashMap::new();
+            let mut new_mks: Vec<String> = Vec::new();
+
+            // Primary: swbisb maps dedup_key SHA1 hash -> new normal-library media_key in 1 RPC.
+            let req_hashes = hashes_b64.clone();
+            if let Ok(matches) = self
+                .rpc_with_refresh(email, move |rpc| {
+                    let h = req_hashes.clone();
+                    async move { rpc.get_remote_matches_by_hash(&h).await }
+                })
+                .await
+            {
+                for m in matches {
+                    let target_idxs = m
+                        .dedup_key
+                        .as_deref()
+                        .and_then(|dk| dk_to_idxs.get(dk.trim()))
+                        .or_else(|| hash_to_idxs.get(&m.hash))
+                        .or_else(|| {
+                            let norm = dedup_key_to_standard_b64(&m.hash);
+                            hash_to_idxs.get(&norm)
+                        });
+                    if let (Some(idxs), Some(nmk)) = (target_idxs, m.media_key) {
+                        if !nmk.is_empty() {
+                            if !new_mk_to_idxs.contains_key(&nmk) {
+                                new_mks.push(nmk.clone());
+                            }
+                            new_mk_to_idxs
+                                .entry(nmk)
+                                .or_default()
+                                .extend(idxs.iter().copied());
+                        }
+                    }
+                }
+            }
+
+            // Secondary on pass 1: check EzkLib page 1 for any freshly unlocked item missed by swbisb.
+            if pass == 1 && new_mks.len() < hashes_b64.len() {
+                if let Ok(page) = self
+                    .rpc_with_refresh(email, |rpc| async move {
+                        rpc.get_items_by_uploaded_date(None).await
+                    })
+                    .await
+                {
+                    for it in page.items {
+                        if let Some(dk) = it.dedup_key.as_deref().map(str::trim) {
+                            if let Some(idxs) = dk_to_idxs.get(dk) {
+                                if !it.media_key.is_empty()
+                                    && !new_mk_to_idxs.contains_key(&it.media_key)
+                                {
+                                    new_mks.push(it.media_key.clone());
+                                    new_mk_to_idxs
+                                        .entry(it.media_key)
+                                        .or_default()
+                                        .extend(idxs.iter().copied());
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            if !new_mks.is_empty() {
+                let req_mks = new_mks.clone();
+                if let Ok(infos) = self
+                    .rpc_with_refresh(email, move |rpc| {
+                        let k = req_mks.clone();
+                        async move { rpc.get_batch_media_info(&k).await }
+                    })
+                    .await
+                {
+                    for info in infos {
+                        if let Some(idxs) = new_mk_to_idxs.get(&info.media_key) {
+                            for &idx in idxs {
+                                Self::apply_bulk_info_to_item(&mut items[idx], &info);
+                                active_normal_mk.insert(idx, info.media_key.clone());
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        active_normal_mk
     }
 
     /// Crash-safe micro-batch quota scanner for Locked Folder:
@@ -3417,7 +3551,7 @@ impl AppState {
             });
         }
 
-        const PROBE_BATCH_SIZE: usize = 20;
+        const PROBE_BATCH_SIZE: usize = 25;
         let mut checked = 0usize;
         let mut matched = 0usize;
         let mut stopped = false;
@@ -3429,15 +3563,16 @@ impl AppState {
                 break;
             }
 
-            let batch_dks: Vec<String> = batch_idxs
-                .iter()
-                .filter_map(|&i| snap.items[i].dedup_key.clone())
-                .filter(|s| !s.trim().is_empty())
-                .collect();
-            let batch_mks: Vec<String> = batch_idxs
-                .iter()
-                .map(|&i| snap.items[i].media_key.clone())
-                .collect();
+            let mut seen_dks = std::collections::HashSet::new();
+            let mut batch_dks: Vec<String> = Vec::with_capacity(batch_idxs.len());
+            for &i in batch_idxs {
+                if let Some(ref dk) = snap.items[i].dedup_key {
+                    let t = dk.trim();
+                    if !t.is_empty() && seen_dks.insert(t.to_string()) {
+                        batch_dks.push(t.to_string());
+                    }
+                }
+            }
 
             if batch_dks.is_empty() {
                 continue;
@@ -3472,8 +3607,6 @@ impl AppState {
                 .await;
 
             if let Err(err) = unlock_res {
-                // If Google explicitly rejected auth/RAPT before mutating state, clean the journal;
-                // otherwise keep keys in journal so recovery can safely verify re-lock.
                 if let Some((kind, _)) = classify_auth_or_account_error(&err, None) {
                     if matches!(kind, "rapt_required" | "session_expired") {
                         let _ = self.db.remove_pending_relock(&email, &batch_dks);
@@ -3494,7 +3627,7 @@ impl AppState {
                 return Err(err);
             }
 
-            // 3. Query quota while temporarily unlocked (~0.5–1.5s exposure window)
+            // 3. Query quota while temporarily unlocked via swbisb -> EWgK9e (+ EzkLib fallback)
             self.emit(
                 "locked:probe_progress",
                 json!({
@@ -3508,125 +3641,11 @@ impl AppState {
                 }),
             );
 
-            tokio::time::sleep(Duration::from_millis(250)).await;
-
-            // Resolve metadata via EWgK9e (direct media_key) + swbisb (dedup_key hash -> new media_key)
-            let mut batch_matched = 0usize;
-            for pass in 0..2u8 {
-                if pass == 1 {
-                    tokio::time::sleep(Duration::from_millis(550)).await;
-                }
-
-                // Pass A: Direct EWgK9e on original media_keys for any not-yet-matched in this batch
-                let unresolved_idxs: Vec<usize> = batch_idxs
-                    .iter()
-                    .copied()
-                    .filter(|&i| snap.items[i].takes_up_space.is_none() || (rescan_all && pass == 0))
-                    .collect();
-                if unresolved_idxs.is_empty() {
-                    break;
-                }
-
-                let direct_mks: Vec<String> = unresolved_idxs
-                    .iter()
-                    .map(|&i| snap.items[i].media_key.clone())
-                    .collect();
-                if let Ok(infos) = self
-                    .rpc_with_refresh(&email, move |rpc| {
-                        let k = direct_mks.clone();
-                        async move { rpc.get_batch_media_info(&k).await }
-                    })
-                    .await
-                {
-                    let info_map: HashMap<String, crate::rpc::types::BulkMediaInfo> = infos
-                        .into_iter()
-                        .filter(|b| !b.media_key.is_empty())
-                        .map(|b| (b.media_key.clone(), b))
-                        .collect();
-                    for &i in &unresolved_idxs {
-                        if let Some(info) = info_map.get(&snap.items[i].media_key) {
-                            Self::apply_bulk_info_to_item(&mut snap.items[i], info);
-                            if info.takes_up_space.is_some() {
-                                batch_matched += 1;
-                            }
-                        }
-                    }
-                }
-
-                // Pass B: For items where Google rotated media_key upon Pp2Xxe unlock,
-                // map dedup_key -> new normal media_key via `swbisb`, then fetch `EWgK9e`.
-                let still_missing: Vec<usize> = batch_idxs
-                    .iter()
-                    .copied()
-                    .filter(|&i| snap.items[i].takes_up_space.is_none())
-                    .collect();
-                if !still_missing.is_empty() {
-                    let mut hash_to_idx: HashMap<String, usize> = HashMap::new();
-                    let mut dk_to_idx: HashMap<String, usize> = HashMap::new();
-                    let mut hashes_b64: Vec<String> = Vec::with_capacity(still_missing.len());
-                    for &i in &still_missing {
-                        if let Some(ref dk) = snap.items[i].dedup_key {
-                            let std_b64 = dedup_key_to_standard_b64(dk);
-                            dk_to_idx.insert(dk.clone(), i);
-                            hash_to_idx.insert(std_b64.clone(), i);
-                            hashes_b64.push(std_b64);
-                        }
-                    }
-                    if !hashes_b64.is_empty() {
-                        let req_hashes = hashes_b64.clone();
-                        if let Ok(matches) = self
-                            .rpc_with_refresh(&email, move |rpc| {
-                                let h = req_hashes.clone();
-                                async move { rpc.get_remote_matches_by_hash(&h).await }
-                            })
-                            .await
-                        {
-                            let mut new_mk_to_idx: HashMap<String, usize> = HashMap::new();
-                            let mut new_mks: Vec<String> = Vec::new();
-                            for m in matches {
-                                let target_idx = m
-                                    .dedup_key
-                                    .as_deref()
-                                    .and_then(|dk| dk_to_idx.get(dk).copied())
-                                    .or_else(|| hash_to_idx.get(&m.hash).copied())
-                                    .or_else(|| {
-                                        let norm = dedup_key_to_standard_b64(&m.hash);
-                                        hash_to_idx.get(&norm).copied()
-                                    });
-                                if let (Some(idx), Some(nmk)) = (target_idx, m.media_key) {
-                                    if !nmk.is_empty() && new_mk_to_idx.insert(nmk.clone(), idx).is_none() {
-                                        new_mks.push(nmk);
-                                    }
-                                }
-                            }
-                            if !new_mks.is_empty() {
-                                let req_mks = new_mks.clone();
-                                if let Ok(infos) = self
-                                    .rpc_with_refresh(&email, move |rpc| {
-                                        let k = req_mks.clone();
-                                        async move { rpc.get_batch_media_info(&k).await }
-                                    })
-                                    .await
-                                {
-                                    for info in infos {
-                                        if let Some(&idx) = new_mk_to_idx.get(&info.media_key) {
-                                            let was_none = snap.items[idx].takes_up_space.is_none();
-                                            Self::apply_bulk_info_to_item(&mut snap.items[idx], &info);
-                                            if was_none && info.takes_up_space.is_some() {
-                                                batch_matched += 1;
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-
-                if batch_matched >= batch_mks.len() || batch_matched > 0 {
-                    break;
-                }
-            }
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            let resolved = self
+                .resolve_unlocked_batch_quota(&email, &mut snap.items, batch_idxs)
+                .await;
+            let batch_matched = resolved.len();
 
             // 4. GUARANTEED Re-lock (StLnCe) with 3 retries + backoff BEFORE touching any next batch
             self.emit(
@@ -4042,7 +4061,7 @@ impl AppState {
             return Err("All Locked Folder items are already zero-quota (0 items use storage).".to_string());
         }
 
-        const BATCH_SIZE: usize = 20;
+        const BATCH_SIZE: usize = 25;
         let mut checked = 0usize;
         let mut skipped_zero_quota = 0usize;
         let mut space_items: Vec<crate::rpc::types::MediaItem> = Vec::new();
@@ -4056,11 +4075,16 @@ impl AppState {
                 return Err("Smart Reclaim stopped by user. All items have been safely moved back to Locked Folder.".to_string());
             }
 
-            let batch_dks: Vec<String> = batch_idxs
-                .iter()
-                .filter_map(|&i| snap.items[i].dedup_key.clone())
-                .filter(|s| !s.trim().is_empty())
-                .collect();
+            let mut seen_dks = std::collections::HashSet::new();
+            let mut batch_dks: Vec<String> = Vec::with_capacity(batch_idxs.len());
+            for &i in batch_idxs {
+                if let Some(ref dk) = snap.items[i].dedup_key {
+                    let t = dk.trim();
+                    if !t.is_empty() && seen_dks.insert(t.to_string()) {
+                        batch_dks.push(t.to_string());
+                    }
+                }
+            }
             if batch_dks.is_empty() {
                 continue;
             }
@@ -4104,7 +4128,7 @@ impl AppState {
                 return Err(err);
             }
 
-            // 3. Query quota & active normal media_key while unlocked
+            // 3. Query quota & active normal media_key while unlocked via swbisb -> EWgK9e (+ EzkLib fallback)
             self.emit(
                 "locked:probe_progress",
                 json!({
@@ -4119,105 +4143,10 @@ impl AppState {
                 }),
             );
 
-            tokio::time::sleep(Duration::from_millis(250)).await;
-            let mut active_normal_mk: HashMap<usize, String> = HashMap::new();
-
-            for pass in 0..2u8 {
-                if pass == 1 {
-                    tokio::time::sleep(Duration::from_millis(550)).await;
-                }
-                let direct_mks: Vec<String> = batch_idxs
-                    .iter()
-                    .map(|&i| snap.items[i].media_key.clone())
-                    .collect();
-                if let Ok(infos) = self
-                    .rpc_with_refresh(&email, move |rpc| {
-                        let k = direct_mks.clone();
-                        async move { rpc.get_batch_media_info(&k).await }
-                    })
-                    .await
-                {
-                    let info_map: HashMap<String, crate::rpc::types::BulkMediaInfo> = infos
-                        .into_iter()
-                        .filter(|b| !b.media_key.is_empty())
-                        .map(|b| (b.media_key.clone(), b))
-                        .collect();
-                    for &i in batch_idxs {
-                        if let Some(info) = info_map.get(&snap.items[i].media_key) {
-                            Self::apply_bulk_info_to_item(&mut snap.items[i], info);
-                            active_normal_mk.insert(i, info.media_key.clone());
-                        }
-                    }
-                }
-
-                let still_missing: Vec<usize> = batch_idxs
-                    .iter()
-                    .copied()
-                    .filter(|&i| !active_normal_mk.contains_key(&i))
-                    .collect();
-                if !still_missing.is_empty() {
-                    let mut hash_to_idx: HashMap<String, usize> = HashMap::new();
-                    let mut dk_to_idx: HashMap<String, usize> = HashMap::new();
-                    let mut hashes_b64: Vec<String> = Vec::with_capacity(still_missing.len());
-                    for &i in &still_missing {
-                        if let Some(ref dk) = snap.items[i].dedup_key {
-                            let std_b64 = dedup_key_to_standard_b64(dk);
-                            dk_to_idx.insert(dk.clone(), i);
-                            hash_to_idx.insert(std_b64.clone(), i);
-                            hashes_b64.push(std_b64);
-                        }
-                    }
-                    if !hashes_b64.is_empty() {
-                        let req_hashes = hashes_b64.clone();
-                        if let Ok(matches) = self
-                            .rpc_with_refresh(&email, move |rpc| {
-                                let h = req_hashes.clone();
-                                async move { rpc.get_remote_matches_by_hash(&h).await }
-                            })
-                            .await
-                        {
-                            let mut new_mk_to_idx: HashMap<String, usize> = HashMap::new();
-                            let mut new_mks: Vec<String> = Vec::new();
-                            for m in matches {
-                                let target_idx = m
-                                    .dedup_key
-                                    .as_deref()
-                                    .and_then(|dk| dk_to_idx.get(dk).copied())
-                                    .or_else(|| hash_to_idx.get(&m.hash).copied())
-                                    .or_else(|| {
-                                        let norm = dedup_key_to_standard_b64(&m.hash);
-                                        hash_to_idx.get(&norm).copied()
-                                    });
-                                if let (Some(idx), Some(nmk)) = (target_idx, m.media_key) {
-                                    if !nmk.is_empty() && new_mk_to_idx.insert(nmk.clone(), idx).is_none() {
-                                        new_mks.push(nmk);
-                                    }
-                                }
-                            }
-                            if !new_mks.is_empty() {
-                                let req_mks = new_mks.clone();
-                                if let Ok(infos) = self
-                                    .rpc_with_refresh(&email, move |rpc| {
-                                        let k = req_mks.clone();
-                                        async move { rpc.get_batch_media_info(&k).await }
-                                    })
-                                    .await
-                                {
-                                    for info in infos {
-                                        if let Some(&idx) = new_mk_to_idx.get(&info.media_key) {
-                                            Self::apply_bulk_info_to_item(&mut snap.items[idx], &info);
-                                            active_normal_mk.insert(idx, info.media_key.clone());
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-                if !active_normal_mk.is_empty() {
-                    break;
-                }
-            }
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            let active_normal_mk = self
+                .resolve_unlocked_batch_quota(&email, &mut snap.items, batch_idxs)
+                .await;
 
             // 4. Split: zero-quota -> re-lock & skip immediately; space-consuming -> queue for reclaim!
             let mut to_relock_skip: Vec<String> = Vec::new();
