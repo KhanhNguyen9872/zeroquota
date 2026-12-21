@@ -30,6 +30,15 @@ export function AddToAlbumModal({
     bridge.listAlbums().then(setAlbums).catch(() => {});
   }, [open]);
 
+  useEffect(() => {
+    if (!open || busy) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") onClose();
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [open, busy, onClose]);
+
   if (!open) return null;
 
   const addExisting = async (album: AlbumRecord) => {

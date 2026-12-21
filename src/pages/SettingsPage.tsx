@@ -688,6 +688,7 @@ export function SettingsPage({
               onClick={() => setClearScopeConfirm("thumbs")}
               className="inline-flex items-center gap-1 rounded-lg border border-zinc-700 bg-zinc-900 px-2.5 py-1.5 text-[11px] font-medium text-zinc-300 hover:bg-zinc-800 cursor-pointer"
             >
+              <Trash2 className="h-3 w-3 text-zinc-400" />
               {t("settings.clearThumbs")}
             </button>
           )}
@@ -697,6 +698,7 @@ export function SettingsPage({
               onClick={() => setClearScopeConfirm("media")}
               className="inline-flex items-center gap-1 rounded-lg border border-zinc-700 bg-zinc-900 px-2.5 py-1.5 text-[11px] font-medium text-zinc-300 hover:bg-zinc-800 cursor-pointer"
             >
+              <Trash2 className="h-3 w-3 text-zinc-400" />
               {t("settings.clearMedia")}
             </button>
           )}
@@ -706,6 +708,7 @@ export function SettingsPage({
               onClick={() => setClearScopeConfirm("metadata")}
               className="inline-flex items-center gap-1 rounded-lg border border-zinc-700 bg-zinc-900 px-2.5 py-1.5 text-[11px] font-medium text-zinc-300 hover:bg-zinc-800 cursor-pointer"
             >
+              <Trash2 className="h-3 w-3 text-zinc-400" />
               {t("settings.clearMetadata")}
             </button>
           )}

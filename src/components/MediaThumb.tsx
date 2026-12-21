@@ -25,6 +25,7 @@ export function MediaThumb({
 }: MediaThumbProps) {
   const [cloudFailed, setCloudFailed] = useState(false);
   const [localFailed, setLocalFailed] = useState(false);
+  const [loaded, setLoaded] = useState(false);
 
   useEffect(() => {
     setCloudFailed(false);
@@ -48,6 +49,10 @@ export function MediaThumb({
     sourceKind = "local";
   }
 
+  useEffect(() => {
+    setLoaded(false);
+  }, [src]);
+
   const sizeClass = size === "md" ? "h-10 w-10" : "h-9 w-9";
   const interactiveClass = onClick
     ? "cursor-pointer transition hover:ring-2 hover:ring-emerald-400/60"
@@ -56,23 +61,30 @@ export function MediaThumb({
   const content = (
     <>
       {src ? (
-        <img
-          src={src}
-          alt={alt}
-          loading="lazy"
-          decoding="async"
-          onError={() => {
-            if (sourceKind === "cloud") setCloudFailed(true);
-            else if (sourceKind === "local") setLocalFailed(true);
-          }}
-          className="h-full w-full object-cover"
-        />
+        <>
+          {!loaded && <div className="absolute inset-0 zq-skeleton" />}
+          <img
+            src={src}
+            alt={alt}
+            loading="lazy"
+            decoding="async"
+            onLoad={() => setLoaded(true)}
+            onError={() => {
+              setLoaded(false);
+              if (sourceKind === "cloud") setCloudFailed(true);
+              else if (sourceKind === "local") setLocalFailed(true);
+            }}
+            className={`h-full w-full object-cover transition-opacity duration-200 ${
+              loaded ? "opacity-100" : "opacity-0"
+            }`}
+          />
+        </>
       ) : isVideo ? (
         <Film className="h-4 w-4 text-sky-400" />
       ) : (
         <ImageIcon className="h-4 w-4 text-zinc-500" />
       )}
-      {isVideo && src && (
+      {isVideo && src && loaded && (
         <span className="pointer-events-none absolute bottom-0.5 right-0.5 rounded bg-black/75 p-0.5 text-sky-300">
           <Film className="h-2.5 w-2.5" />
         </span>

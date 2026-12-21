@@ -12,6 +12,8 @@ pub enum DbError {
     Sqlite(#[from] rusqlite::Error),
     #[error("json error: {0}")]
     Json(#[from] serde_json::Error),
+    #[error("{0}")]
+    Invalid(String),
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1770,6 +1772,24 @@ impl Database {
         Ok(out)
     }
 
+    /// Removes a single Sync Activity history row (never touches cloud or local files).
+    pub fn delete_sync_history_entry(&self, id: i64) -> Result<bool, DbError> {
+        let conn = self.conn.lock().unwrap();
+        let affected = conn.execute("DELETE FROM sync_history WHERE id = ?1", params![id])?;
+        Ok(affected > 0)
+    }
+
+    /// Clears Sync Activity history rows for an account (or all if omitted).
+    pub fn clear_sync_history(&self, account_email: Option<&str>) -> Result<usize, DbError> {
+        let conn = self.conn.lock().unwrap();
+        let affected = if let Some(email) = account_email.filter(|s| !s.trim().is_empty()) {
+            conn.execute("DELETE FROM sync_history WHERE account_email = ?1", params![email])?
+        } else {
+            conn.execute("DELETE FROM sync_history", [])?
+        };
+        Ok(affected)
+    }
+
     // ---------------- Reclaimer ----------------
 
     pub fn create_reclaim_job(&self, account_email: &str, items: &[PhotoRecord]) -> Result<ReclaimJobRecord, DbError> {
@@ -1909,6 +1929,66 @@ impl Database {
             }
         }
         Ok(out)
+    }
+
+    /// Deletes a single reclaim job and its item records from SQLite ONLY (never touches staging files on disk).
+    /// Refuses active jobs (`running` / `reuploading`).
+    pub fn delete_reclaim_job(&self, job_id: &str) -> Result<bool, DbError> {
+        let mut conn = self.conn.lock().unwrap();
+        let status: Option<String> = conn
+            .query_row(
+                "SELECT status FROM reclaim_jobs WHERE id = ?1",
+                params![job_id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let Some(st) = status else {
+            return Ok(false);
+        };
+        if matches!(st.as_str(), "running" | "reuploading") {
+            return Err(DbError::Invalid(
+                "Cannot delete an active reclaim job. Stop it first.".into(),
+            ));
+        }
+        let tx = conn.transaction()?;
+        tx.execute("DELETE FROM reclaim_items WHERE job_id = ?1", params![job_id])?;
+        let affected = tx.execute("DELETE FROM reclaim_jobs WHERE id = ?1", params![job_id])?;
+        tx.commit()?;
+        Ok(affected > 0)
+    }
+
+    /// Clears all non-active reclaim jobs and their items from SQLite ONLY (never touches staging files on disk).
+    pub fn clear_reclaim_jobs(&self, account_email: Option<&str>) -> Result<usize, DbError> {
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction()?;
+        let affected = if let Some(email) = account_email.filter(|s| !s.trim().is_empty()) {
+            tx.execute(
+                "DELETE FROM reclaim_items WHERE job_id IN (
+                    SELECT id FROM reclaim_jobs
+                    WHERE account_email = ?1 AND status NOT IN ('running', 'reuploading')
+                )",
+                params![email],
+            )?;
+            tx.execute(
+                "DELETE FROM reclaim_jobs
+                 WHERE account_email = ?1 AND status NOT IN ('running', 'reuploading')",
+                params![email],
+            )?
+        } else {
+            tx.execute(
+                "DELETE FROM reclaim_items WHERE job_id IN (
+                    SELECT id FROM reclaim_jobs
+                    WHERE status NOT IN ('running', 'reuploading')
+                )",
+                [],
+            )?;
+            tx.execute(
+                "DELETE FROM reclaim_jobs WHERE status NOT IN ('running', 'reuploading')",
+                [],
+            )?
+        };
+        tx.commit()?;
+        Ok(affected)
     }
 
     pub fn list_reclaim_items(&self, job_id: &str) -> Result<Vec<ReclaimItemRecord>, DbError> {
@@ -2181,6 +2261,24 @@ impl Database {
             }
         }
         Ok(out)
+    }
+
+    /// Deletes a single Takeout run record from history.
+    pub fn delete_takeout_run(&self, id: &str) -> Result<bool, DbError> {
+        let conn = self.conn.lock().unwrap();
+        let affected = conn.execute("DELETE FROM takeout_runs WHERE id = ?1", params![id])?;
+        Ok(affected > 0)
+    }
+
+    /// Clears Takeout run history for an account (or all if omitted).
+    pub fn clear_takeout_runs(&self, account_email: Option<&str>) -> Result<usize, DbError> {
+        let conn = self.conn.lock().unwrap();
+        let affected = if let Some(email) = account_email.filter(|s| !s.trim().is_empty()) {
+            conn.execute("DELETE FROM takeout_runs WHERE account_email = ?1", params![email])?
+        } else {
+            conn.execute("DELETE FROM takeout_runs", [])?
+        };
+        Ok(affected)
     }
 }
 
@@ -2618,5 +2716,71 @@ mod tests {
         assert_eq!(db.get_space_consuming_stats(Some("op@gmail.com")).unwrap(), (0, 0));
         // Other account untouched
         assert_eq!(db.list_space_consuming_media_keys("other@gmail.com").unwrap(), vec!["m3".to_string()]);
+    }
+
+    #[test]
+    fn test_delete_and_clear_job_and_history_records() {
+        let db = Database::open_in_memory().unwrap();
+        {
+            let conn = db.conn.lock().unwrap();
+            conn.execute(
+                "INSERT INTO reclaim_jobs (id, account_email, status, total_items, completed_items, failed_items, bytes_reclaimed, created_at, updated_at)
+                 VALUES ('j-run', 'op@gmail.com', 'running', 1, 0, 0, 0, 1000, 1000),
+                        ('j-done', 'op@gmail.com', 'done', 1, 1, 0, 500, 2000, 2000),
+                        ('j-stop', 'op@gmail.com', 'stopped', 1, 0, 0, 0, 3000, 3000),
+                        ('j-other', 'other@gmail.com', 'done', 1, 1, 0, 100, 4000, 4000)",
+                [],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO reclaim_items (job_id, media_key, dedup_key, filename, timestamp_ms, timezone_offset_ms, size_bytes, state, updated_at)
+                 VALUES ('j-done', 'mk1', 'dk1', 'a.jpg', 1000, 0, 500, 'done', 1000),
+                        ('j-stop', 'mk2', 'dk2', 'b.jpg', 1000, 0, 200, 'pending', 1000),
+                        ('j-run', 'mk3', 'dk3', 'c.jpg', 1000, 0, 300, 'downloading', 1000)",
+                [],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO sync_history (account_email, folder_id, file_path, sha1_hex, status, uploaded_at)
+                 VALUES ('op@gmail.com', 'f1', 'a.jpg', 's1', 'uploaded', 1000),
+                        ('op@gmail.com', 'f1', 'b.jpg', 's2', 'uploaded', 2000),
+                        ('other@gmail.com', 'f2', 'c.jpg', 's3', 'uploaded', 3000)",
+                [],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO takeout_runs (id, account_email, source_path, status, total_media, created_at)
+                 VALUES ('t1', 'op@gmail.com', 'z1.zip', 'done', 5, 1000),
+                        ('t2', 'op@gmail.com', 'z2.zip', 'done', 3, 2000),
+                        ('t3', 'other@gmail.com', 'z3.zip', 'done', 2, 3000)",
+                [],
+            )
+            .unwrap();
+        }
+
+        // Active reclaim job must be refused
+        assert!(db.delete_reclaim_job("j-run").is_err());
+        assert!(db.delete_reclaim_job("j-done").unwrap());
+        assert!(db.list_reclaim_items("j-done").unwrap().is_empty());
+        assert_eq!(db.clear_reclaim_jobs(Some("op@gmail.com")).unwrap(), 1);
+        assert!(db.list_reclaim_items("j-stop").unwrap().is_empty());
+        let remaining_jobs = db.list_reclaim_jobs(None).unwrap();
+        assert_eq!(remaining_jobs.len(), 2);
+        assert!(remaining_jobs.iter().any(|j| j.id == "j-run"));
+        assert!(remaining_jobs.iter().any(|j| j.id == "j-other"));
+
+        // Sync history delete & clear
+        let sh = db.list_sync_history(Some("op@gmail.com"), 10).unwrap();
+        assert_eq!(sh.len(), 2);
+        assert!(db.delete_sync_history_entry(sh[0].id).unwrap());
+        assert_eq!(db.clear_sync_history(Some("op@gmail.com")).unwrap(), 1);
+        assert!(db.list_sync_history(Some("op@gmail.com"), 10).unwrap().is_empty());
+        assert_eq!(db.list_sync_history(Some("other@gmail.com"), 10).unwrap().len(), 1);
+
+        // Takeout run delete & clear
+        assert!(db.delete_takeout_run("t1").unwrap());
+        assert_eq!(db.clear_takeout_runs(Some("op@gmail.com")).unwrap(), 1);
+        assert!(db.list_takeout_runs(Some("op@gmail.com")).unwrap().is_empty());
+        assert_eq!(db.list_takeout_runs(Some("other@gmail.com")).unwrap().len(), 1);
     }
 }

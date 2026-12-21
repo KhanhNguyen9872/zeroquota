@@ -1,9 +1,11 @@
 import { useEffect, useState } from "react";
-import { History, PackageOpen, Search, Upload } from "lucide-react";
+import { Copy, FolderOpen, History, PackageOpen, Search, Trash2, Upload } from "lucide-react";
 import { bridge } from "../lib/bridge";
 import { formatDate } from "../lib/format";
 import { useI18n } from "../lib/i18n";
 import type { TakeoutReport, TakeoutRunRecord } from "../lib/types";
+import { ConfirmDialog } from "../components/ConfirmDialog";
+import { ContextMenu, type ContextMenuState } from "../components/ContextMenu";
 
 interface TakeoutPageProps {
   initialPath?: string;
@@ -17,6 +19,9 @@ export function TakeoutPage({ initialPath, refreshSignal = 0 }: TakeoutPageProps
   const [runs, setRuns] = useState<TakeoutRunRecord[]>([]);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
+  const [menu, setMenu] = useState<ContextMenuState | null>(null);
+  const [pendingDeleteRun, setPendingDeleteRun] = useState<TakeoutRunRecord | null>(null);
+  const [confirmClearAll, setConfirmClearAll] = useState(false);
 
   useEffect(() => {
     if (initialPath) setSourcePath(initialPath);
@@ -72,8 +77,9 @@ export function TakeoutPage({ initialPath, refreshSignal = 0 }: TakeoutPageProps
           />
           <button
             onClick={pickZip}
-            className="rounded-xl border border-zinc-700 bg-zinc-900 px-3 py-2 text-xs font-medium text-zinc-200 hover:bg-zinc-800 cursor-pointer"
+            className="flex items-center gap-1.5 rounded-xl border border-zinc-700 bg-zinc-900 px-3 py-2 text-xs font-medium text-zinc-200 hover:bg-zinc-800 cursor-pointer"
           >
+            <FolderOpen className="h-3.5 w-3.5" />
             {t("common.browse")}
           </button>
           <button
@@ -116,10 +122,22 @@ export function TakeoutPage({ initialPath, refreshSignal = 0 }: TakeoutPageProps
       )}
 
       <div className="rounded-2xl border border-zinc-800 bg-zinc-950 p-5">
-        <h3 className="mb-3 flex items-center gap-2 text-sm font-semibold text-zinc-100">
-          <History className="h-4 w-4 text-emerald-400" />
-          {t("takeout.history")}
-        </h3>
+        <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
+          <h3 className="flex items-center gap-2 text-sm font-semibold text-zinc-100">
+            <History className="h-4 w-4 text-emerald-400" />
+            {t("takeout.history")}
+          </h3>
+          {runs.length > 0 && (
+            <button
+              type="button"
+              onClick={() => setConfirmClearAll(true)}
+              className="flex items-center gap-1.5 rounded-lg border border-zinc-700 bg-zinc-900 px-2.5 py-1 text-[11px] font-medium text-zinc-300 hover:bg-zinc-800 hover:text-rose-300 cursor-pointer"
+            >
+              <Trash2 className="h-3 w-3" />
+              {t("takeout.clearHistory")}
+            </button>
+          )}
+        </div>
         {runs.length === 0 ? (
           <p className="text-xs text-zinc-500">{t("takeout.noImports")}</p>
         ) : (
@@ -133,17 +151,61 @@ export function TakeoutPage({ initialPath, refreshSignal = 0 }: TakeoutPageProps
                   <th className="px-3 py-2">{t("takeout.colDuplicates")}</th>
                   <th className="px-3 py-2">{t("takeout.colUploaded")}</th>
                   <th className="px-3 py-2">{t("takeout.colDate")}</th>
+                  <th className="w-10 px-2 py-2" />
                 </tr>
               </thead>
               <tbody className="divide-y divide-zinc-800/80">
                 {runs.map((r) => (
-                  <tr key={r.id}>
-                    <td className="px-3 py-2 text-zinc-300 truncate max-w-[260px]">{r.sourcePath}</td>
+                  <tr
+                    key={r.id}
+                    onContextMenu={(e) => {
+                      e.preventDefault();
+                      e.stopPropagation();
+                      setMenu({
+                        x: e.clientX,
+                        y: e.clientY,
+                        header: r.sourcePath.split(/[/\\]/).filter(Boolean).pop() || r.sourcePath,
+                        items: [
+                          {
+                            id: "copy-src",
+                            label: t("takeout.copySourcePath"),
+                            icon: <Copy className="h-3.5 w-3.5" />,
+                            onSelect: () =>
+                              void navigator.clipboard.writeText(r.sourcePath).catch(() => {}),
+                          },
+                          { id: "sep-t", separator: true },
+                          {
+                            id: "del-run",
+                            label: t("takeout.deleteRun"),
+                            icon: <Trash2 className="h-3.5 w-3.5" />,
+                            danger: true,
+                            onSelect: () => setPendingDeleteRun(r),
+                          },
+                        ],
+                      });
+                    }}
+                    className="hover:bg-zinc-900/40 transition"
+                  >
+                    <td className="px-3 py-2 text-zinc-300 truncate max-w-[260px]" title={r.sourcePath}>
+                      {r.sourcePath}
+                    </td>
                     <td className="px-3 py-2 text-zinc-200">{tStatus(r.status)}</td>
                     <td className="px-3 py-2 text-zinc-400">{r.totalMedia}</td>
                     <td className="px-3 py-2 text-zinc-400">{r.dupesSkipped}</td>
                     <td className="px-3 py-2 text-emerald-400">{r.uploaded}</td>
-                    <td className="px-3 py-2 text-zinc-500">{formatDate(r.createdAt, lang)}</td>
+                    <td className="px-3 py-2 text-zinc-500 whitespace-nowrap">
+                      {formatDate(r.createdAt, lang)}
+                    </td>
+                    <td className="px-2 py-2 text-right">
+                      <button
+                        type="button"
+                        title={t("takeout.deleteRun")}
+                        onClick={() => setPendingDeleteRun(r)}
+                        className="rounded-lg p-1 text-zinc-500 hover:bg-zinc-800 hover:text-rose-400 cursor-pointer"
+                      >
+                        <Trash2 className="h-3.5 w-3.5" />
+                      </button>
+                    </td>
                   </tr>
                 ))}
               </tbody>
@@ -151,6 +213,50 @@ export function TakeoutPage({ initialPath, refreshSignal = 0 }: TakeoutPageProps
           </div>
         )}
       </div>
+
+      <ContextMenu menu={menu} onClose={() => setMenu(null)} />
+
+      <ConfirmDialog
+        open={pendingDeleteRun !== null}
+        title={t("takeout.confirmDeleteRunTitle")}
+        description={t("takeout.confirmDeleteRunDesc", {
+          path: pendingDeleteRun?.sourcePath || "",
+        })}
+        confirmLabel={t("takeout.deleteRun")}
+        cancelLabel={t("common.no")}
+        danger
+        onCancel={() => setPendingDeleteRun(null)}
+        onConfirm={async () => {
+          const target = pendingDeleteRun;
+          setPendingDeleteRun(null);
+          if (!target) return;
+          try {
+            await bridge.deleteTakeoutRun(target.id);
+            await loadRuns();
+          } catch (e) {
+            setError(e instanceof Error ? e.message : String(e));
+          }
+        }}
+      />
+
+      <ConfirmDialog
+        open={confirmClearAll}
+        title={t("takeout.confirmClearHistoryTitle")}
+        description={t("takeout.confirmClearHistoryDesc", { count: runs.length })}
+        confirmLabel={t("takeout.clearHistory")}
+        cancelLabel={t("common.no")}
+        danger
+        onCancel={() => setConfirmClearAll(false)}
+        onConfirm={async () => {
+          setConfirmClearAll(false);
+          try {
+            await bridge.clearTakeoutRuns();
+            await loadRuns();
+          } catch (e) {
+            setError(e instanceof Error ? e.message : String(e));
+          }
+        }}
+      />
     </div>
   );
 }

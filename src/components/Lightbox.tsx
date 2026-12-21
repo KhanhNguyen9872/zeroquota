@@ -1208,7 +1208,7 @@ export function Lightbox({
 
             <div className="break-all rounded-xl border border-zinc-800 bg-zinc-900/40 p-2.5 font-mono text-[10px] text-zinc-500">
               <div className="mb-1.5 flex items-center gap-1.5 font-sans text-[10.5px] font-medium text-zinc-400">
-                <KeyRound className="h-3 w-3" /> Identifiers
+                <KeyRound className="h-3 w-3" /> {t("lightbox.identifiers")}
               </div>
               <div>mediaKey: {photo.mediaKey}</div>
               {effectiveDedupKey && <div className="mt-1">dedupKey: {effectiveDedupKey}</div>}

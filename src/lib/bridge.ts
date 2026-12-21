@@ -415,6 +415,20 @@ export const bridge = {
   listReclaimJobs: (): Promise<ReclaimJobRecord[]> =>
     isTauri() ? tauriInvoke("list_reclaim_jobs") : apiFetch("/api/reclaimer/jobs"),
 
+  deleteReclaimJob: (jobId: string): Promise<boolean> =>
+    isTauri()
+      ? tauriInvoke("delete_reclaim_job", { jobId })
+      : apiFetch<{ deleted: boolean }>(`/api/reclaimer/jobs/${encodeURIComponent(jobId)}`, {
+          method: "DELETE",
+        }).then((r) => r.deleted),
+
+  clearReclaimJobs: (): Promise<number> =>
+    isTauri()
+      ? tauriInvoke("clear_reclaim_jobs")
+      : apiFetch<{ deleted: number }>("/api/reclaimer/jobs", {
+          method: "DELETE",
+        }).then((r) => r.deleted),
+
   listReclaimItems: (jobId: string): Promise<ReclaimItemRecord[]> =>
     isTauri()
       ? tauriInvoke("list_reclaim_items", { jobId })
@@ -499,8 +513,36 @@ export const bridge = {
   listSyncHistory: (): Promise<SyncHistoryRecord[]> =>
     isTauri() ? tauriInvoke("list_sync_history") : apiFetch("/api/sync/history"),
 
+  deleteSyncHistoryEntry: (id: number): Promise<boolean> =>
+    isTauri()
+      ? tauriInvoke("delete_sync_history_entry", { id })
+      : apiFetch<{ deleted: boolean }>(`/api/sync/history/${id}`, {
+          method: "DELETE",
+        }).then((r) => r.deleted),
+
+  clearSyncHistory: (): Promise<number> =>
+    isTauri()
+      ? tauriInvoke("clear_sync_history")
+      : apiFetch<{ deleted: number }>("/api/sync/history", {
+          method: "DELETE",
+        }).then((r) => r.deleted),
+
   listTakeoutRuns: (): Promise<TakeoutRunRecord[]> =>
     isTauri() ? tauriInvoke("list_takeout_runs") : apiFetch("/api/takeout/runs"),
+
+  deleteTakeoutRun: (id: string): Promise<boolean> =>
+    isTauri()
+      ? tauriInvoke("delete_takeout_run", { id })
+      : apiFetch<{ deleted: boolean }>(`/api/takeout/runs/${encodeURIComponent(id)}`, {
+          method: "DELETE",
+        }).then((r) => r.deleted),
+
+  clearTakeoutRuns: (): Promise<number> =>
+    isTauri()
+      ? tauriInvoke("clear_takeout_runs")
+      : apiFetch<{ deleted: number }>("/api/takeout/runs", {
+          method: "DELETE",
+        }).then((r) => r.deleted),
 
   importTakeout: (sourcePath: string, dryRun = false): Promise<TakeoutReport> =>
     isTauri()

@@ -950,6 +950,23 @@ fn list_reclaim_jobs(state: State<'_, Arc<AppState>>) -> CmdResult<Vec<ReclaimJo
 }
 
 #[tauri::command]
+fn delete_reclaim_job(state: State<'_, Arc<AppState>>, job_id: String) -> CmdResult<bool> {
+    let deleted = state.db.delete_reclaim_job(&job_id).map_err(|e| e.to_string())?;
+    if deleted {
+        state.emit("reclaim:updated", json!({ "jobId": job_id, "deleted": true }));
+    }
+    Ok(deleted)
+}
+
+#[tauri::command]
+fn clear_reclaim_jobs(state: State<'_, Arc<AppState>>) -> CmdResult<usize> {
+    let email = state.active_email().ok();
+    let deleted = state.db.clear_reclaim_jobs(email.as_deref()).map_err(|e| e.to_string())?;
+    state.emit("reclaim:updated", json!({ "cleared": deleted }));
+    Ok(deleted)
+}
+
+#[tauri::command]
 fn list_reclaim_items(state: State<'_, Arc<AppState>>, job_id: String) -> CmdResult<Vec<ReclaimItemRecord>> {
     state.db.list_reclaim_items(&job_id).map_err(|e| e.to_string())
 }
@@ -1450,9 +1467,31 @@ fn list_sync_history(state: State<'_, Arc<AppState>>) -> CmdResult<Vec<SyncHisto
 }
 
 #[tauri::command]
+fn delete_sync_history_entry(state: State<'_, Arc<AppState>>, id: i64) -> CmdResult<bool> {
+    state.db.delete_sync_history_entry(id).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn clear_sync_history(state: State<'_, Arc<AppState>>) -> CmdResult<usize> {
+    let email = state.active_email().ok();
+    state.db.clear_sync_history(email.as_deref()).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
 fn list_takeout_runs(state: State<'_, Arc<AppState>>) -> CmdResult<Vec<TakeoutRunRecord>> {
     let email = state.active_email().ok();
     state.db.list_takeout_runs(email.as_deref()).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn delete_takeout_run(state: State<'_, Arc<AppState>>, id: String) -> CmdResult<bool> {
+    state.db.delete_takeout_run(&id).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn clear_takeout_runs(state: State<'_, Arc<AppState>>) -> CmdResult<usize> {
+    let email = state.active_email().ok();
+    state.db.clear_takeout_runs(email.as_deref()).map_err(|e| e.to_string())
 }
 
 #[tauri::command]
@@ -2209,6 +2248,8 @@ pub fn run() {
             stop_upload_queue,
             clear_upload_queue,
             list_reclaim_jobs,
+            delete_reclaim_job,
+            clear_reclaim_jobs,
             list_reclaim_items,
             get_reclaim_staging_stats,
             cleanup_reclaim_staging,
@@ -2225,7 +2266,11 @@ pub fn run() {
             scan_all_sync_folders,
             set_auto_sync,
             list_sync_history,
+            delete_sync_history_entry,
+            clear_sync_history,
             list_takeout_runs,
+            delete_takeout_run,
+            clear_takeout_runs,
             import_takeout,
             get_settings,
             save_settings,

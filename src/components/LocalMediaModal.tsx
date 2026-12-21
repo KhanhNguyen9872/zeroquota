@@ -17,6 +17,7 @@ import {
 import { bridge } from "../lib/bridge";
 import { formatBytes, formatDate } from "../lib/format";
 import { useI18n } from "../lib/i18n";
+import { ContextMenu, type ContextMenuState } from "./ContextMenu";
 import type { LightboxOriginRect } from "./Lightbox";
 
 export interface LocalMediaPreviewItem {
@@ -51,6 +52,7 @@ export function LocalMediaModal({
   const [copiedPath, setCopiedPath] = useState(false);
   const [zoom, setZoom] = useState(1);
   const [pan, setPan] = useState({ x: 0, y: 0 });
+  const [menu, setMenu] = useState<ContextMenuState | null>(null);
   const dragRef = useRef<{ sx: number; sy: number; px: number; py: number } | null>(null);
   const closeTimerRef = useRef<number | null>(null);
 
@@ -81,6 +83,7 @@ export function LocalMediaModal({
     setCopiedPath(false);
     setZoom(1);
     setPan({ x: 0, y: 0 });
+    setMenu(null);
     let raf1 = 0;
     let raf2 = 0;
     raf1 = requestAnimationFrame(() => {
@@ -131,7 +134,14 @@ export function LocalMediaModal({
     const vy = window.innerHeight / 2;
     const dx = cx - vx;
     const dy = cy - vy;
-    const s = Math.max(0.18, Math.min(0.9, Math.max(originRect.width, originRect.height) / Math.min(window.innerWidth, window.innerHeight)));
+    const s = Math.max(
+      0.18,
+      Math.min(
+        0.9,
+        Math.max(originRect.width, originRect.height) /
+          Math.min(window.innerWidth, window.innerHeight)
+      )
+    );
     return `translate3d(${dx.toFixed(1)}px, ${dy.toFixed(1)}px, 0) scale(${s.toFixed(3)})`;
   };
 
@@ -146,9 +156,83 @@ export function LocalMediaModal({
     }
   };
 
+  const openViewportMenu = (e: React.MouseEvent) => {
+    e.preventDefault();
+    e.stopPropagation();
+    const itemsList = [];
+    if (!item.isVideo && hasLocalPath && !imgFailed) {
+      itemsList.push(
+        {
+          id: "zoom-in",
+          label: t("lightbox.zoomIn"),
+          shortcut: "+",
+          icon: <ZoomIn className="h-3.5 w-3.5" />,
+          disabled: zoom >= 4,
+          onSelect: () => setZoom((z) => Math.min(4, +(z + 0.5).toFixed(2))),
+        },
+        {
+          id: "zoom-out",
+          label: t("lightbox.zoomOut"),
+          shortcut: "-",
+          icon: <ZoomOut className="h-3.5 w-3.5" />,
+          disabled: zoom <= 1,
+          onSelect: () =>
+            setZoom((z) => {
+              const next = Math.max(1, +(z - 0.5).toFixed(2));
+              if (next === 1) setPan({ x: 0, y: 0 });
+              return next;
+            }),
+        },
+        {
+          id: "zoom-reset",
+          label: t("lightbox.resetZoom"),
+          shortcut: "0",
+          icon: <RotateCw className="h-3.5 w-3.5" />,
+          onSelect: () => {
+            setZoom(1);
+            setPan({ x: 0, y: 0 });
+          },
+        },
+        { id: "sep-zoom", separator: true }
+      );
+    }
+    if (item.localPath) {
+      itemsList.push({
+        id: "copy-path",
+        label: t("sync.copyPath"),
+        icon: <Copy className="h-3.5 w-3.5" />,
+        onSelect: () => void handleCopyPath(),
+      });
+    }
+    if (onRetry) {
+      itemsList.push({
+        id: "retry",
+        label: t("common.retry"),
+        icon: <RotateCw className="h-3.5 w-3.5 text-emerald-400" />,
+        onSelect: () => {
+          onRetry();
+          requestClose();
+        },
+      });
+    }
+    itemsList.push(
+      { id: "sep-close", separator: true },
+      {
+        id: "close",
+        label: t("common.close"),
+        shortcut: "Esc",
+        icon: <X className="h-3.5 w-3.5" />,
+        onSelect: requestClose,
+      }
+    );
+    setMenu({ x: e.clientX, y: e.clientY, header: item.filename, items: itemsList });
+  };
+
   const statusBadgeClass =
     item.status === "done" || item.status === "uploaded"
       ? "bg-emerald-500/20 text-emerald-300 border-emerald-500/30"
+      : item.status === "skipped"
+      ? "bg-amber-500/20 text-amber-300 border-amber-500/30"
       : item.status === "failed"
       ? "bg-rose-500/20 text-rose-300 border-rose-500/30"
       : item.status === "uploading" || item.status === "running"
@@ -157,7 +241,7 @@ export function LocalMediaModal({
 
   return (
     <div
-      className={`fixed inset-0 z-50 flex flex-col lg:flex-row bg-black/90 backdrop-blur-md transition-opacity duration-200 ${
+      className={`fixed inset-0 z-50 flex flex-col lg:flex-row bg-zinc-950/95 backdrop-blur-sm transition-opacity duration-200 ${
         stageReady && !closing ? "opacity-100" : "opacity-0"
       }`}
       onClick={(e) => {
@@ -170,9 +254,10 @@ export function LocalMediaModal({
         onClick={(e) => {
           if (e.target === e.currentTarget) requestClose();
         }}
+        onContextMenu={openViewportMenu}
       >
         {/* Top Toolbar */}
-        <div className="z-10 flex items-center justify-between gap-2 px-4 py-3 bg-gradient-to-b from-black/70 to-transparent">
+        <div className="z-10 flex items-center justify-between gap-2 px-4 py-3 border-b border-zinc-800/80 bg-zinc-950/80 backdrop-blur">
           <div className="flex items-center gap-2 min-w-0">
             {item.isVideo ? (
               <Film className="h-4 w-4 shrink-0 text-sky-400" />
@@ -195,7 +280,7 @@ export function LocalMediaModal({
                   }
                   disabled={zoom <= 1}
                   title={t("lightbox.zoomOut")}
-                  className="rounded-lg bg-zinc-900/80 p-2 text-zinc-200 hover:bg-zinc-800 disabled:opacity-40 cursor-pointer"
+                  className="rounded-lg border border-zinc-700 bg-zinc-900/80 p-2 text-zinc-200 hover:bg-zinc-800 disabled:opacity-40 cursor-pointer"
                 >
                   <ZoomOut className="h-4 w-4" />
                 </button>
@@ -206,7 +291,7 @@ export function LocalMediaModal({
                     setPan({ x: 0, y: 0 });
                   }}
                   title={t("lightbox.resetZoom")}
-                  className="rounded-lg bg-zinc-900/80 px-2 py-1.5 text-[11px] font-medium text-zinc-200 hover:bg-zinc-800 tabular-nums cursor-pointer"
+                  className="rounded-lg border border-zinc-700 bg-zinc-900/80 px-2 py-1.5 text-[11px] font-medium text-zinc-200 hover:bg-zinc-800 tabular-nums cursor-pointer"
                 >
                   {Math.round(zoom * 100)}%
                 </button>
@@ -215,7 +300,7 @@ export function LocalMediaModal({
                   onClick={() => setZoom((z) => Math.min(4, +(z + 0.5).toFixed(2)))}
                   disabled={zoom >= 4}
                   title={t("lightbox.zoomIn")}
-                  className="rounded-lg bg-zinc-900/80 p-2 text-zinc-200 hover:bg-zinc-800 disabled:opacity-40 cursor-pointer"
+                  className="rounded-lg border border-zinc-700 bg-zinc-900/80 p-2 text-zinc-200 hover:bg-zinc-800 disabled:opacity-40 cursor-pointer"
                 >
                   <ZoomIn className="h-4 w-4" />
                 </button>
@@ -225,10 +310,10 @@ export function LocalMediaModal({
               type="button"
               onClick={() => setShowInfo((v) => !v)}
               title={showInfo ? t("lightbox.hideInfo") : t("lightbox.showInfo")}
-              className={`rounded-lg p-2 transition cursor-pointer ${
+              className={`rounded-lg border p-2 transition cursor-pointer ${
                 showInfo
-                  ? "bg-emerald-500/20 text-emerald-300"
-                  : "bg-zinc-900/80 text-zinc-200 hover:bg-zinc-800"
+                  ? "bg-emerald-500/20 text-emerald-300 border-emerald-500/40"
+                  : "bg-zinc-900/80 text-zinc-200 border-zinc-700 hover:bg-zinc-800"
               }`}
             >
               <Info className="h-4 w-4" />
@@ -237,7 +322,7 @@ export function LocalMediaModal({
               type="button"
               onClick={requestClose}
               title={t("lightbox.close")}
-              className="rounded-lg bg-zinc-900/80 p-2 text-zinc-200 hover:bg-zinc-800 cursor-pointer"
+              className="rounded-lg border border-zinc-700 bg-zinc-900/80 p-2 text-zinc-200 hover:bg-zinc-800 cursor-pointer"
             >
               <X className="h-4 w-4" />
             </button>
@@ -315,7 +400,7 @@ export function LocalMediaModal({
                 className="max-h-[82vh] max-w-full rounded-xl object-contain shadow-2xl transition-transform duration-100"
               />
             ) : (
-              <div className="flex flex-col items-center justify-center gap-3 rounded-2xl border border-zinc-800 bg-zinc-950/90 px-10 py-12 text-center">
+              <div className="flex flex-col items-center justify-center gap-3 rounded-2xl border border-zinc-800 bg-zinc-900/90 px-10 py-12 text-center shadow-xl">
                 {item.isVideo ? (
                   <Film className="h-12 w-12 text-sky-400/80" />
                 ) : (
@@ -339,14 +424,14 @@ export function LocalMediaModal({
       {showInfo && (
         <aside className="zq-animate-panel-in flex w-full lg:w-80 shrink-0 flex-col border-t lg:border-t-0 lg:border-l border-zinc-800 bg-zinc-950 p-4 text-xs overflow-auto">
           <div className="flex items-center justify-between pb-3 border-b border-zinc-800">
-            <div className="flex items-center gap-2 font-semibold text-zinc-100">
-              <Info className="h-4 w-4 text-emerald-400" />
+            <div className="flex items-center gap-2 font-semibold text-zinc-100 min-w-0">
+              <Info className="h-4 w-4 text-emerald-400 shrink-0" />
               <span className="truncate">{item.filename}</span>
             </div>
             <button
               type="button"
               onClick={() => setShowInfo(false)}
-              className="rounded-lg p-1 text-zinc-400 hover:bg-zinc-800 hover:text-zinc-100 cursor-pointer"
+              className="rounded-lg p-1 text-zinc-400 hover:bg-zinc-800 hover:text-zinc-100 cursor-pointer shrink-0"
             >
               <X className="h-4 w-4" />
             </button>
@@ -361,7 +446,7 @@ export function LocalMediaModal({
                   ) : (
                     <Info className="h-3.5 w-3.5 text-zinc-500" />
                   )}
-                  Status
+                  {t("localPreview.status")}
                 </span>
                 <span className={`rounded-md border px-2 py-0.5 text-[10px] font-semibold ${statusBadgeClass}`}>
                   {tStatus(item.status)}
@@ -373,7 +458,7 @@ export function LocalMediaModal({
               <div className="rounded-xl border border-rose-500/30 bg-rose-500/10 p-3 space-y-1.5">
                 <div className="flex items-center gap-1.5 font-medium text-rose-300">
                   <AlertTriangle className="h-3.5 w-3.5 shrink-0" />
-                  Error
+                  {t("localPreview.error")}
                 </div>
                 <p className="break-words text-[11px] leading-relaxed text-rose-200/90">
                   {item.error}
@@ -385,7 +470,7 @@ export function LocalMediaModal({
               <div className="flex items-center justify-between gap-2">
                 <span className="flex items-center gap-1.5 text-zinc-500">
                   {item.isVideo ? <Film className="h-3.5 w-3.5" /> : <ImageIcon className="h-3.5 w-3.5" />}
-                  File
+                  {t("localPreview.file")}
                 </span>
                 <span className="truncate max-w-[165px] text-right font-medium text-zinc-200" title={item.filename}>
                   {item.filename}
@@ -404,7 +489,7 @@ export function LocalMediaModal({
                 <div className="flex items-center justify-between gap-2">
                   <span className="flex items-center gap-1.5 text-zinc-500">
                     <Calendar className="h-3.5 w-3.5" />
-                    Time
+                    {t("localPreview.time")}
                   </span>
                   <span className="text-zinc-200">{formatDate(item.timestampMs, lang)}</span>
                 </div>
@@ -416,7 +501,7 @@ export function LocalMediaModal({
                 <div className="flex items-center justify-between gap-2">
                   <span className="flex items-center gap-1.5 text-zinc-500">
                     <FolderOpen className="h-3.5 w-3.5" />
-                    Path
+                    {t("localPreview.path")}
                   </span>
                   <button
                     type="button"
@@ -468,6 +553,8 @@ export function LocalMediaModal({
           </div>
         </aside>
       )}
+
+      <ContextMenu menu={menu} onClose={() => setMenu(null)} />
     </div>
   );
 }

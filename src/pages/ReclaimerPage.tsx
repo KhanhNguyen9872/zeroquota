@@ -3,9 +3,11 @@ import {
   AlertTriangle,
   CheckCircle2,
   CheckSquare,
+  Copy,
   HardDrive,
   ListChecks,
   Loader2,
+  Maximize2,
   Pause,
   Play,
   RefreshCw,
@@ -28,6 +30,7 @@ import type {
   ReclaimStagingStats,
 } from "../lib/types";
 import { ConfirmDialog } from "../components/ConfirmDialog";
+import { ContextMenu, type ContextMenuState } from "../components/ContextMenu";
 import { Lightbox, type LightboxOriginRect } from "../components/Lightbox";
 import { LocalMediaModal, type LocalMediaPreviewItem } from "../components/LocalMediaModal";
 import { MediaThumb } from "../components/MediaThumb";
@@ -101,6 +104,9 @@ function stepIndex(status: string, progressStep?: string, items?: ReclaimItemRec
 }
 
 function itemStepFlags(state: string) {
+  if (state === "skipped") {
+    return { dl: false, exif: false, trash: false, up: false };
+  }
   const dl = !["pending", "downloading", "failed"].includes(state);
   const exif = ["exif_fixed", "trashing", "await_trash_purge", "reuploading", "restoring", "done"].includes(state);
   const trash = ["await_trash_purge", "reuploading", "restoring", "done"].includes(state);
@@ -144,7 +150,11 @@ export function ReclaimerPage({
   const pendingItemsTimerRef = useRef<number | null>(null);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
-  const [confirmKind, setConfirmKind] = useState<null | "start" | "stop" | "force" | "cleanup">(null);
+  const [confirmKind, setConfirmKind] = useState<
+    null | "start" | "stop" | "force" | "cleanup" | "delete_job" | "clear_jobs"
+  >(null);
+  const [pendingDeleteJobId, setPendingDeleteJobId] = useState<string | null>(null);
+  const [menu, setMenu] = useState<ContextMenuState | null>(null);
   const [stagingStats, setStagingStats] = useState<ReclaimStagingStats | null>(null);
   const [cleanupTarget, setCleanupTarget] = useState<{
     jobId: string;
@@ -278,7 +288,7 @@ export function ReclaimerPage({
               setActiveTransfers({});
             } else if (ev.itemId !== null) {
               setActiveTransfers((prev) => {
-                if (ev.step === "done" || ev.step === "failed") {
+                if (ev.step === "done" || ev.step === "failed" || ev.step === "skipped") {
                   if (!(ev.itemId! in prev)) return prev;
                   const next = { ...prev };
                   delete next[ev.itemId!];
@@ -514,7 +524,7 @@ export function ReclaimerPage({
     const isExif = step === "exif";
 
     if (isPhase2) {
-      const doneCount = items.filter((i) => i.state === "done").length;
+      const doneCount = items.filter((i) => i.state === "done" || i.state === "skipped").length;
       const pct = Math.min(100, Math.round((doneCount / total) * 100));
       return {
         label: t("reclaim.overallReupload"),
@@ -528,7 +538,7 @@ export function ReclaimerPage({
     }
     if (isEmptyTrash) {
       const doneCount = items.filter((i) =>
-        ["await_trash_purge", "reuploading", "restoring", "done"].includes(i.state)
+        ["await_trash_purge", "reuploading", "restoring", "done", "skipped"].includes(i.state)
       ).length;
       return {
         label: t("reclaim.overallEmptyTrash"),
@@ -542,7 +552,7 @@ export function ReclaimerPage({
     }
     if (isTrash) {
       const doneCount = items.filter((i) =>
-        ["await_trash_purge", "reuploading", "restoring", "done"].includes(i.state)
+        ["await_trash_purge", "reuploading", "restoring", "done", "skipped"].includes(i.state)
       ).length;
       return {
         label: t("reclaim.overallTrash"),
@@ -556,7 +566,7 @@ export function ReclaimerPage({
     }
     if (isExif) {
       const doneCount = items.filter((i) =>
-        ["exif_fixed", "trashing", "await_trash_purge", "reuploading", "restoring", "done"].includes(
+        ["exif_fixed", "trashing", "await_trash_purge", "reuploading", "restoring", "done", "skipped"].includes(
           i.state
         )
       ).length;
@@ -578,6 +588,7 @@ export function ReclaimerPage({
       "reuploading",
       "restoring",
       "done",
+      "skipped",
     ]);
     let doneCount = 0;
     let totalBytes = 0;
@@ -619,7 +630,10 @@ export function ReclaimerPage({
     <div className="h-full overflow-auto p-4 sm:p-6 space-y-5">
       <div className="flex flex-wrap items-center justify-between gap-4 rounded-2xl border border-zinc-800 bg-zinc-900/60 p-5">
         <div>
-          <h2 className="text-lg font-semibold text-zinc-100">{t("reclaim.title")}</h2>
+          <h2 className="flex items-center gap-2 text-lg font-semibold text-zinc-100">
+            <Sparkles className="h-5 w-5 text-emerald-400 shrink-0" />
+            {t("reclaim.title")}
+          </h2>
           <p className="mt-0.5 text-xs text-zinc-400">
             {t("reclaim.subtitle")}
           </p>
@@ -827,6 +841,38 @@ export function ReclaimerPage({
                         <tr
                           key={it.mediaKey}
                           onClick={() => toggleSelect(it.mediaKey)}
+                          onContextMenu={(e) => {
+                            e.preventDefault();
+                            e.stopPropagation();
+                            const rowEl = e.currentTarget;
+                            setMenu({
+                              x: e.clientX,
+                              y: e.clientY,
+                              header: it.filename || it.mediaKey,
+                              items: [
+                                {
+                                  id: "det-open",
+                                  label: t("lightbox.openItem"),
+                                  icon: <Maximize2 className="h-3.5 w-3.5" />,
+                                  onSelect: () => openDetectedDetail(rowEl),
+                                },
+                                {
+                                  id: "det-toggle",
+                                  label: checked ? t("common.deselect") : t("common.select"),
+                                  icon: <CheckSquare className="h-3.5 w-3.5" />,
+                                  onSelect: () => toggleSelect(it.mediaKey),
+                                },
+                                { id: "sep-det", separator: true },
+                                {
+                                  id: "det-copy-key",
+                                  label: t("common.copy") + " mediaKey",
+                                  icon: <Copy className="h-3.5 w-3.5" />,
+                                  onSelect: () =>
+                                    void navigator.clipboard.writeText(it.mediaKey).catch(() => {}),
+                                },
+                              ],
+                            });
+                          }}
                           className={`cursor-pointer transition ${
                             checked ? "bg-emerald-500/10" : "hover:bg-zinc-900/50"
                           }`}
@@ -918,34 +964,104 @@ export function ReclaimerPage({
       ) : (
         <div className="grid gap-5 lg:grid-cols-3">
         <div className="rounded-2xl border border-zinc-800 bg-zinc-950 p-4 space-y-2">
-          <h3 className="mb-2 text-xs font-semibold uppercase tracking-wider text-zinc-500">
-            {t("reclaim.jobs")}
-          </h3>
+          <div className="mb-2 flex items-center justify-between gap-2">
+            <h3 className="flex items-center gap-1.5 text-xs font-semibold uppercase tracking-wider text-zinc-500">
+              <ListChecks className="h-3.5 w-3.5 text-emerald-400" />
+              {t("reclaim.jobs")}
+            </h3>
+            {jobs.some((j) => !["running", "reuploading"].includes(j.status)) && (
+              <button
+                type="button"
+                onClick={() => setConfirmKind("clear_jobs")}
+                className="flex items-center gap-1 rounded-lg border border-zinc-700 bg-zinc-900 px-2 py-1 text-[10.5px] font-medium text-zinc-300 hover:bg-zinc-800 hover:text-rose-300 cursor-pointer"
+              >
+                <Trash2 className="h-3 w-3" />
+                {t("reclaim.clearJobs")}
+              </button>
+            )}
+          </div>
           {jobs.length === 0 ? (
             <p className="text-xs text-zinc-500">{t("reclaim.noJobs")}</p>
           ) : (
-            jobs.map((j) => (
-              <button
-                key={j.id}
-                onClick={() => setActiveJobId(j.id)}
-                className={`w-full rounded-xl border p-3 text-left transition cursor-pointer ${
-                  j.id === activeJobId
-                    ? "border-emerald-500/40 bg-emerald-500/10"
-                    : "border-zinc-800 bg-zinc-900/50 hover:border-zinc-700"
-                }`}
-              >
-                <div className="flex items-center justify-between text-xs">
-                  <span className="font-semibold text-zinc-200">{tStatus(j.status)}</span>
-                  <span className="text-zinc-500">
-                    {j.completedItems}/{j.totalItems}
-                  </span>
+            jobs.map((j) => {
+              const isJobActive = ["running", "reuploading"].includes(j.status);
+              return (
+                <div
+                  key={j.id}
+                  role="button"
+                  tabIndex={0}
+                  onClick={() => setActiveJobId(j.id)}
+                  onKeyDown={(e) => {
+                    if (e.key === "Enter" || e.key === " ") {
+                      e.preventDefault();
+                      setActiveJobId(j.id);
+                    }
+                  }}
+                  onContextMenu={(e) => {
+                    e.preventDefault();
+                    e.stopPropagation();
+                    setMenu({
+                      x: e.clientX,
+                      y: e.clientY,
+                      header: `${tStatus(j.status)} · ${j.completedItems}/${j.totalItems}`,
+                      items: [
+                        {
+                          id: "job-del",
+                          label: t("reclaim.deleteJob"),
+                          icon: <Trash2 className="h-3.5 w-3.5" />,
+                          danger: true,
+                          disabled: isJobActive,
+                          onSelect: () => {
+                            setPendingDeleteJobId(j.id);
+                            setConfirmKind("delete_job");
+                          },
+                        },
+                        {
+                          id: "job-clear",
+                          label: t("reclaim.clearJobs"),
+                          icon: <Trash2 className="h-3.5 w-3.5" />,
+                          danger: true,
+                          disabled: !jobs.some((x) => !["running", "reuploading"].includes(x.status)),
+                          onSelect: () => setConfirmKind("clear_jobs"),
+                        },
+                      ],
+                    });
+                  }}
+                  className={`group w-full rounded-xl border p-3 text-left transition cursor-pointer ${
+                    j.id === activeJobId
+                      ? "border-emerald-500/40 bg-emerald-500/10"
+                      : "border-zinc-800 bg-zinc-900/50 hover:border-zinc-700"
+                  }`}
+                >
+                  <div className="flex items-center justify-between gap-2 text-xs">
+                    <span className="font-semibold text-zinc-200">{tStatus(j.status)}</span>
+                    <div className="flex items-center gap-1.5">
+                      <span className="text-zinc-500">
+                        {j.completedItems}/{j.totalItems}
+                      </span>
+                      {!isJobActive && (
+                        <button
+                          type="button"
+                          title={t("reclaim.deleteJob")}
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            setPendingDeleteJobId(j.id);
+                            setConfirmKind("delete_job");
+                          }}
+                          className="rounded-md p-1 text-zinc-500 hover:bg-zinc-800 hover:text-rose-400 cursor-pointer"
+                        >
+                          <Trash2 className="h-3 w-3" />
+                        </button>
+                      )}
+                    </div>
+                  </div>
+                  <div className="mt-1 flex items-center justify-between text-[11px] text-zinc-400">
+                    <span>{t("reclaim.freed", { size: formatBytes(j.bytesReclaimed) })}</span>
+                    <span>{formatDate(j.createdAt, lang)}</span>
+                  </div>
                 </div>
-                <div className="mt-1 flex items-center justify-between text-[11px] text-zinc-400">
-                  <span>{t("reclaim.freed", { size: formatBytes(j.bytesReclaimed) })}</span>
-                  <span>{formatDate(j.createdAt, lang)}</span>
-                </div>
-              </button>
-            ))
+              );
+            })
           )}
         </div>
 
@@ -1223,6 +1339,43 @@ export function ReclaimerPage({
                         <tr
                           key={it.id}
                           onClick={(e) => openJobItemDetail(e.currentTarget)}
+                          onContextMenu={(e) => {
+                            e.preventDefault();
+                            e.stopPropagation();
+                            const rowEl = e.currentTarget;
+                            const menuItems = [
+                              {
+                                id: "item-open",
+                                label: t("lightbox.openItem"),
+                                icon: <Maximize2 className="h-3.5 w-3.5" />,
+                                onSelect: () => openJobItemDetail(rowEl),
+                              },
+                            ];
+                            if (it.localPath) {
+                              menuItems.push({
+                                id: "item-copy-path",
+                                label: t("sync.copyPath"),
+                                icon: <Copy className="h-3.5 w-3.5" />,
+                                onSelect: () =>
+                                  void navigator.clipboard.writeText(it.localPath!).catch(() => {}),
+                              });
+                            }
+                            if (preferredKey) {
+                              menuItems.push({
+                                id: "item-copy-key",
+                                label: t("common.copy") + " mediaKey",
+                                icon: <Copy className="h-3.5 w-3.5" />,
+                                onSelect: () =>
+                                  void navigator.clipboard.writeText(preferredKey).catch(() => {}),
+                              });
+                            }
+                            setMenu({
+                              x: e.clientX,
+                              y: e.clientY,
+                              header: it.filename || it.mediaKey,
+                              items: menuItems,
+                            });
+                          }}
                           className="hover:bg-zinc-900/60 cursor-pointer transition"
                         >
                           <td className="px-3 py-2 text-zinc-200 max-w-[260px]">
@@ -1241,16 +1394,24 @@ export function ReclaimerPage({
                           </td>
                           <td className="px-3 py-2 text-zinc-400">{formatBytes(it.sizeBytes)}</td>
                           <td className="px-3 py-2 text-[10px] whitespace-nowrap space-x-1.5">
-                            <span className={f.dl ? "text-emerald-400" : "text-zinc-600"}>{t("reclaim.pillDl")}{f.dl ? " ✓" : ""}</span>
-                            <span className={f.exif ? "text-emerald-400" : "text-zinc-600"}>{t("reclaim.pillExif")}{f.exif ? " ✓" : ""}</span>
-                            <span className={f.trash ? "text-emerald-400" : "text-zinc-600"}>{t("reclaim.pillTrash")}{f.trash ? " ✓" : ""}</span>
-                            <span className={f.up ? "text-emerald-400" : "text-zinc-600"}>{t("reclaim.pillUp")}{f.up ? " ✓" : ""}</span>
+                            {it.state === "skipped" ? (
+                              <span className="text-zinc-500">—</span>
+                            ) : (
+                              <>
+                                <span className={f.dl ? "text-emerald-400" : "text-zinc-600"}>{t("reclaim.pillDl")}{f.dl ? " ✓" : ""}</span>
+                                <span className={f.exif ? "text-emerald-400" : "text-zinc-600"}>{t("reclaim.pillExif")}{f.exif ? " ✓" : ""}</span>
+                                <span className={f.trash ? "text-emerald-400" : "text-zinc-600"}>{t("reclaim.pillTrash")}{f.trash ? " ✓" : ""}</span>
+                                <span className={f.up ? "text-emerald-400" : "text-zinc-600"}>{t("reclaim.pillUp")}{f.up ? " ✓" : ""}</span>
+                              </>
+                            )}
                           </td>
                           <td className="px-3 py-2">
                             <span
                               className={`rounded-md px-2 py-0.5 text-[10px] font-medium ${
                                 it.state === "done"
                                   ? "bg-emerald-500/20 text-emerald-300"
+                                  : it.state === "skipped"
+                                  ? "bg-amber-500/20 text-amber-300"
                                   : it.state === "failed"
                                   ? "bg-rose-500/20 text-rose-300"
                                   : "bg-zinc-800 text-zinc-200"
@@ -1271,6 +1432,60 @@ export function ReclaimerPage({
         </div>
       </div>
       )}
+
+      <ContextMenu menu={menu} onClose={() => setMenu(null)} />
+
+      <ConfirmDialog
+        open={confirmKind === "delete_job" && pendingDeleteJobId !== null}
+        title={t("reclaim.confirmDeleteJobTitle")}
+        description={t("reclaim.confirmDeleteJobDesc")}
+        confirmLabel={t("reclaim.deleteJob")}
+        cancelLabel={t("common.no")}
+        danger
+        onCancel={() => {
+          setConfirmKind(null);
+          setPendingDeleteJobId(null);
+        }}
+        onConfirm={async () => {
+          const jid = pendingDeleteJobId;
+          setConfirmKind(null);
+          setPendingDeleteJobId(null);
+          if (!jid) return;
+          try {
+            await bridge.deleteReclaimJob(jid);
+            onToast?.(t("reclaim.jobDeletedToast"));
+            if (activeJobId === jid) {
+              setActiveJobId(null);
+              setItems([]);
+            }
+            await loadJobs();
+            onChanged();
+          } catch (e) {
+            setError(e instanceof Error ? e.message : String(e));
+          }
+        }}
+      />
+
+      <ConfirmDialog
+        open={confirmKind === "clear_jobs"}
+        title={t("reclaim.confirmClearJobsTitle")}
+        description={t("reclaim.confirmClearJobsDesc")}
+        confirmLabel={t("reclaim.clearJobs")}
+        cancelLabel={t("common.no")}
+        danger
+        onCancel={() => setConfirmKind(null)}
+        onConfirm={async () => {
+          setConfirmKind(null);
+          try {
+            const count = await bridge.clearReclaimJobs();
+            onToast?.(t("reclaim.jobsClearedToast", { count }));
+            await loadJobs();
+            onChanged();
+          } catch (e) {
+            setError(e instanceof Error ? e.message : String(e));
+          }
+        }}
+      />
 
       <ConfirmDialog
         open={confirmKind === "start"}

@@ -142,6 +142,18 @@ export function AccountsPage({
   const [copied, setCopied] = useState(false);
 
   useEffect(() => {
+    if (!addOpen && !exportOpen) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        if (exportOpen) setExportOpen(false);
+        else if (addOpen) setAddOpen(false);
+      }
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [addOpen, exportOpen]);
+
+  useEffect(() => {
     let cleanup: (() => void) | undefined;
     bridge
       .subscribeEvents((kind, payload) => {
@@ -620,7 +632,10 @@ export function AccountsPage({
             onClick={(e) => e.stopPropagation()}
           >
             <div className="flex items-center justify-between">
-              <h3 className="text-sm font-semibold text-zinc-100">{t("accounts.addModalTitle")}</h3>
+              <h3 className="flex items-center gap-2 text-sm font-semibold text-zinc-100">
+                <Plus className="h-4 w-4 text-emerald-400" />
+                {t("accounts.addModalTitle")}
+              </h3>
               <button
                 onClick={() => setAddOpen(false)}
                 className="rounded-lg p-1 text-zinc-400 hover:bg-zinc-800 hover:text-zinc-100 cursor-pointer"
@@ -749,10 +764,13 @@ export function AccountsPage({
             onClick={(e) => e.stopPropagation()}
           >
             <div className="flex items-center justify-between">
-              <h3 className="text-sm font-semibold text-zinc-100">
-                {t("accounts.exportTitle", {
-                  target: exportEmail ? exportEmail : t("accounts.allAccounts"),
-                })}
+              <h3 className="flex items-center gap-2 text-sm font-semibold text-zinc-100">
+                <Download className="h-4 w-4 text-emerald-400 shrink-0" />
+                <span className="truncate">
+                  {t("accounts.exportTitle", {
+                    target: exportEmail ? exportEmail : t("accounts.allAccounts"),
+                  })}
+                </span>
               </h3>
               <button
                 onClick={() => setExportOpen(false)}

@@ -7,6 +7,8 @@ import {
   History,
   ListOrdered,
   Loader2,
+  Maximize2,
+  MinusCircle,
   Pause,
   Play,
   RotateCw,
@@ -115,6 +117,8 @@ export function SyncPage({
   const [error, setError] = useState("");
   const [confirmStopQueue, setConfirmStopQueue] = useState(false);
   const [pendingRemoveFolder, setPendingRemoveFolder] = useState<SyncFolderRecord | null>(null);
+  const [pendingDeleteHistory, setPendingDeleteHistory] = useState<SyncHistoryRecord | null>(null);
+  const [confirmClearHistory, setConfirmClearHistory] = useState(false);
   const [menu, setMenu] = useState<ContextMenuState | null>(null);
   const [localPreview, setLocalPreview] = useState<{
     item: LocalMediaPreviewItem;
@@ -462,7 +466,7 @@ export function SyncPage({
             )}
             {queue.items.length > 0 && (
               <button
-                onClick={() => bridge.clearUploadQueue().then(setQueue)}
+                onClick={() => bridge.clearUploadQueue().then(applyQueue)}
                 className="rounded-lg border border-zinc-800 bg-zinc-900 px-2.5 py-1.5 text-xs text-zinc-400 hover:text-zinc-100 cursor-pointer"
               >
                 {t("sync.clearDone")}
@@ -536,7 +540,7 @@ export function SyncPage({
                       onSelect: () => {
                         void bridge
                           .enqueueUploads([it.path], it.album || undefined)
-                          .then(setQueue);
+                          .then(applyQueue);
                       },
                     });
                   }
@@ -552,7 +556,7 @@ export function SyncPage({
                       id: "clear-finished",
                       label: t("sync.clearFinished"),
                       icon: <Trash2 className="h-3.5 w-3.5" />,
-                      onSelect: () => void bridge.clearUploadQueue().then(setQueue),
+                      onSelect: () => void bridge.clearUploadQueue().then(applyQueue),
                     }
                   );
                   setMenu({ x: e.clientX, y: e.clientY, header: it.filename, items });
@@ -581,6 +585,8 @@ export function SyncPage({
                     <CheckCircle2 className="h-4 w-4 text-emerald-400 shrink-0" />
                   ) : it.status === "uploading" ? (
                     <Loader2 className="h-4 w-4 animate-spin text-sky-400 shrink-0" />
+                  ) : it.status === "skipped" ? (
+                    <MinusCircle className="h-4 w-4 text-amber-400 shrink-0" />
                   ) : it.status === "failed" ? (
                     <XCircle className="h-4 w-4 text-rose-400 shrink-0" />
                   ) : (
@@ -605,6 +611,8 @@ export function SyncPage({
                         ? "bg-emerald-500/20 text-emerald-300"
                         : it.status === "uploading"
                         ? "bg-sky-500/20 text-sky-300"
+                        : it.status === "skipped"
+                        ? "bg-amber-500/20 text-amber-300"
                         : it.status === "failed"
                         ? "bg-rose-500/20 text-rose-300"
                         : "bg-zinc-800 text-zinc-300"
@@ -667,7 +675,7 @@ export function SyncPage({
                         label: t("sync.scanNow"),
                         icon: <Play className="h-3.5 w-3.5 text-emerald-400" />,
                         onSelect: () => {
-                          void bridge.scanSyncFolder(f.id).then(setQueue);
+                          void bridge.scanSyncFolder(f.id).then(applyQueue);
                         },
                       },
                       {
@@ -742,10 +750,22 @@ export function SyncPage({
       </div>
 
       <div className="rounded-2xl border border-zinc-800 bg-zinc-950 p-5">
-        <h3 className="mb-3 flex items-center gap-2 text-sm font-semibold text-zinc-100">
-          <History className="h-4 w-4 text-emerald-400" />
-          {t("sync.activityTitle")}
-        </h3>
+        <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
+          <h3 className="flex items-center gap-2 text-sm font-semibold text-zinc-100">
+            <History className="h-4 w-4 text-emerald-400" />
+            {t("sync.activityTitle")}
+          </h3>
+          {history.length > 0 && (
+            <button
+              type="button"
+              onClick={() => setConfirmClearHistory(true)}
+              className="flex items-center gap-1.5 rounded-lg border border-zinc-700 bg-zinc-900 px-2.5 py-1 text-[11px] font-medium text-zinc-300 hover:bg-zinc-800 hover:text-rose-300 cursor-pointer"
+            >
+              <Trash2 className="h-3 w-3" />
+              {t("sync.clearHistory")}
+            </button>
+          )}
+        </div>
         {history.length === 0 ? (
           <p className="text-xs text-zinc-500">{t("sync.noActivity")}</p>
         ) : (
@@ -756,42 +776,77 @@ export function SyncPage({
                   <th className="px-3 py-2">{t("sync.colFile")}</th>
                   <th className="px-3 py-2">{t("sync.colStatus")}</th>
                   <th className="px-3 py-2">{t("sync.colTime")}</th>
+                  <th className="w-10 px-2 py-2" />
                 </tr>
               </thead>
               <tbody className="divide-y divide-zinc-800/80">
                 {history.map((h) => {
                   const filename = basenameOf(h.filePath);
                   const isVideo = VIDEO_EXT_RE.test(filename);
+                  const openHistoryDetail = (el: HTMLElement) => {
+                    const r = el.getBoundingClientRect();
+                    const origin = {
+                      left: r.left,
+                      top: r.top,
+                      width: r.width,
+                      height: r.height,
+                    };
+                    if (h.mediaKey) {
+                      const withKeys = history.filter((row) => Boolean(row.mediaKey));
+                      const idx = withKeys.findIndex((row) => row.id === h.id);
+                      setLightboxPhotos(withKeys.map(historyToPhotoRecord));
+                      setLightboxOrigin(origin);
+                      setLightboxIdx(idx >= 0 ? idx : 0);
+                    } else {
+                      setLocalPreview({
+                        item: {
+                          filename,
+                          localPath: h.filePath,
+                          isVideo,
+                          status: h.status,
+                          error: h.error,
+                          timestampMs: h.uploadedAt,
+                        },
+                        originRect: origin,
+                      });
+                    }
+                  };
                   return (
                     <tr
                       key={h.id}
-                      onClick={(e) => {
-                        const r = e.currentTarget.getBoundingClientRect();
-                        const origin = {
-                          left: r.left,
-                          top: r.top,
-                          width: r.width,
-                          height: r.height,
-                        };
-                        if (h.mediaKey) {
-                          const withKeys = history.filter((row) => Boolean(row.mediaKey));
-                          const idx = withKeys.findIndex((row) => row.id === h.id);
-                          setLightboxPhotos(withKeys.map(historyToPhotoRecord));
-                          setLightboxOrigin(origin);
-                          setLightboxIdx(idx >= 0 ? idx : 0);
-                        } else {
-                          setLocalPreview({
-                            item: {
-                              filename,
-                              localPath: h.filePath,
-                              isVideo,
-                              status: h.status,
-                              error: h.error,
-                              timestampMs: h.uploadedAt,
+                      onClick={(e) => openHistoryDetail(e.currentTarget)}
+                      onContextMenu={(e) => {
+                        e.preventDefault();
+                        e.stopPropagation();
+                        const rowEl = e.currentTarget;
+                        setMenu({
+                          x: e.clientX,
+                          y: e.clientY,
+                          header: filename,
+                          items: [
+                            {
+                              id: "open-h",
+                              label: t("lightbox.openItem"),
+                              icon: <Maximize2 className="h-3.5 w-3.5" />,
+                              onSelect: () => openHistoryDetail(rowEl),
                             },
-                            originRect: origin,
-                          });
-                        }
+                            {
+                              id: "copy-h-path",
+                              label: t("sync.copyPath"),
+                              icon: <Copy className="h-3.5 w-3.5" />,
+                              onSelect: () =>
+                                void navigator.clipboard.writeText(h.filePath).catch(() => {}),
+                            },
+                            { id: "sep-h", separator: true },
+                            {
+                              id: "del-h",
+                              label: t("sync.deleteHistoryEntry"),
+                              icon: <Trash2 className="h-3.5 w-3.5" />,
+                              danger: true,
+                              onSelect: () => setPendingDeleteHistory(h),
+                            },
+                          ],
+                        });
                       }}
                       className="hover:bg-zinc-900/60 cursor-pointer transition"
                     >
@@ -815,6 +870,8 @@ export function SyncPage({
                           className={`rounded-md px-2 py-0.5 text-[10px] font-medium ${
                             h.status === "uploaded"
                               ? "bg-emerald-500/20 text-emerald-300"
+                              : h.status === "skipped"
+                              ? "bg-amber-500/20 text-amber-300"
                               : h.status === "failed"
                               ? "bg-rose-500/20 text-rose-300"
                               : "bg-zinc-800 text-zinc-300"
@@ -825,6 +882,16 @@ export function SyncPage({
                       </td>
                       <td className="px-3 py-2 text-zinc-500 whitespace-nowrap">
                         {formatDate(h.uploadedAt, lang)}
+                      </td>
+                      <td className="px-2 py-2 text-right" onClick={(e) => e.stopPropagation()}>
+                        <button
+                          type="button"
+                          title={t("sync.deleteHistoryEntry")}
+                          onClick={() => setPendingDeleteHistory(h)}
+                          className="rounded-lg p-1 text-zinc-500 hover:bg-zinc-800 hover:text-rose-400 cursor-pointer"
+                        >
+                          <Trash2 className="h-3.5 w-3.5" />
+                        </button>
                       </td>
                     </tr>
                   );
@@ -875,7 +942,50 @@ export function SyncPage({
         onCancel={() => setConfirmStopQueue(false)}
         onConfirm={() => {
           setConfirmStopQueue(false);
-          bridge.stopUploadQueue().then(setQueue);
+          bridge.stopUploadQueue().then(applyQueue);
+        }}
+      />
+
+      <ConfirmDialog
+        open={pendingDeleteHistory !== null}
+        title={t("sync.confirmDeleteHistoryTitle")}
+        description={t("sync.confirmDeleteHistoryDesc", {
+          name: pendingDeleteHistory ? basenameOf(pendingDeleteHistory.filePath) : "",
+        })}
+        confirmLabel={t("sync.deleteHistoryEntry")}
+        cancelLabel={t("common.no")}
+        danger
+        onCancel={() => setPendingDeleteHistory(null)}
+        onConfirm={async () => {
+          const target = pendingDeleteHistory;
+          setPendingDeleteHistory(null);
+          if (!target) return;
+          try {
+            await bridge.deleteSyncHistoryEntry(target.id);
+            await load();
+          } catch (e) {
+            setError(e instanceof Error ? e.message : String(e));
+          }
+        }}
+      />
+
+      <ConfirmDialog
+        open={confirmClearHistory}
+        title={t("sync.confirmClearHistoryTitle")}
+        description={t("sync.confirmClearHistoryDesc", { count: history.length })}
+        confirmLabel={t("sync.clearHistory")}
+        cancelLabel={t("common.no")}
+        danger
+        onCancel={() => setConfirmClearHistory(false)}
+        onConfirm={async () => {
+          setConfirmClearHistory(false);
+          try {
+            const count = await bridge.clearSyncHistory();
+            onToast?.(t("sync.historyClearedToast", { count }));
+            await load();
+          } catch (e) {
+            setError(e instanceof Error ? e.message : String(e));
+          }
         }}
       />
 

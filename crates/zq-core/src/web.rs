@@ -130,7 +130,8 @@ pub fn build_router(state: Arc<AppState>, dist_dir: Option<PathBuf>) -> Router {
         .route("/queue/resume", post(api_resume_queue))
         .route("/queue/stop", post(api_stop_queue))
         .route("/queue/clear", post(api_clear_queue))
-        .route("/reclaimer/jobs", get(api_list_reclaim_jobs))
+        .route("/reclaimer/jobs", get(api_list_reclaim_jobs).delete(api_clear_reclaim_jobs))
+        .route("/reclaimer/jobs/{job_id}", delete(api_delete_reclaim_job))
         .route("/reclaimer/start", post(api_reclaim_start))
         .route("/reclaimer/pause", post(api_reclaim_pause))
         .route("/reclaimer/resume", post(api_reclaim_resume))
@@ -147,8 +148,10 @@ pub fn build_router(state: Arc<AppState>, dist_dir: Option<PathBuf>) -> Router {
         .route("/sync/scan", post(api_scan_sync_folder))
         .route("/sync/scan-all", post(api_scan_all_sync_folders))
         .route("/sync/toggle", post(api_toggle_auto_sync))
-        .route("/sync/history", get(api_sync_history))
-        .route("/takeout/runs", get(api_takeout_runs))
+        .route("/sync/history", get(api_sync_history).delete(api_clear_sync_history))
+        .route("/sync/history/{id}", delete(api_delete_sync_history_entry))
+        .route("/takeout/runs", get(api_takeout_runs).delete(api_clear_takeout_runs))
+        .route("/takeout/runs/{id}", delete(api_delete_takeout_run))
         .route("/takeout/import", post(api_takeout_import))
         .route("/settings", get(api_get_settings).post(api_save_settings))
         .route("/cache/stats", get(api_cache_stats))
@@ -1323,6 +1326,33 @@ async fn api_list_reclaim_jobs(State(state): State<Arc<AppState>>) -> impl IntoR
     }
 }
 
+async fn api_delete_reclaim_job(
+    State(state): State<Arc<AppState>>,
+    AxumPath(job_id): AxumPath<String>,
+) -> impl IntoResponse {
+    match state.db.delete_reclaim_job(&job_id) {
+        Ok(deleted) => {
+            if deleted {
+                state.emit("reclaim:updated", json!({ "jobId": job_id, "deleted": true }));
+            }
+            Json(json!({ "deleted": deleted })).into_response()
+        }
+        Err(crate::db::DbError::Invalid(msg)) => bad_req(msg).into_response(),
+        Err(e) => internal_err(e.to_string()).into_response(),
+    }
+}
+
+async fn api_clear_reclaim_jobs(State(state): State<Arc<AppState>>) -> impl IntoResponse {
+    let email = state.active_email().ok();
+    match state.db.clear_reclaim_jobs(email.as_deref()) {
+        Ok(deleted) => {
+            state.emit("reclaim:updated", json!({ "cleared": deleted }));
+            Json(json!({ "deleted": deleted })).into_response()
+        }
+        Err(e) => internal_err(e.to_string()).into_response(),
+    }
+}
+
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct JobIdReq {
@@ -1840,10 +1870,46 @@ async fn api_sync_history(State(state): State<Arc<AppState>>) -> impl IntoRespon
     }
 }
 
+async fn api_delete_sync_history_entry(
+    State(state): State<Arc<AppState>>,
+    AxumPath(id): AxumPath<i64>,
+) -> impl IntoResponse {
+    match state.db.delete_sync_history_entry(id) {
+        Ok(deleted) => Json(json!({ "deleted": deleted })).into_response(),
+        Err(e) => internal_err(e.to_string()).into_response(),
+    }
+}
+
+async fn api_clear_sync_history(State(state): State<Arc<AppState>>) -> impl IntoResponse {
+    let email = state.active_email().ok();
+    match state.db.clear_sync_history(email.as_deref()) {
+        Ok(deleted) => Json(json!({ "deleted": deleted })).into_response(),
+        Err(e) => internal_err(e.to_string()).into_response(),
+    }
+}
+
 async fn api_takeout_runs(State(state): State<Arc<AppState>>) -> impl IntoResponse {
     let email = state.active_email().ok();
     match state.db.list_takeout_runs(email.as_deref()) {
         Ok(list) => Json(list).into_response(),
+        Err(e) => internal_err(e.to_string()).into_response(),
+    }
+}
+
+async fn api_delete_takeout_run(
+    State(state): State<Arc<AppState>>,
+    AxumPath(id): AxumPath<String>,
+) -> impl IntoResponse {
+    match state.db.delete_takeout_run(&id) {
+        Ok(deleted) => Json(json!({ "deleted": deleted })).into_response(),
+        Err(e) => internal_err(e.to_string()).into_response(),
+    }
+}
+
+async fn api_clear_takeout_runs(State(state): State<Arc<AppState>>) -> impl IntoResponse {
+    let email = state.active_email().ok();
+    match state.db.clear_takeout_runs(email.as_deref()) {
+        Ok(deleted) => Json(json!({ "deleted": deleted })).into_response(),
         Err(e) => internal_err(e.to_string()).into_response(),
     }
 }
