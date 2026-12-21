@@ -123,6 +123,13 @@ pub struct DuplicateScanResult {
     pub scanned_items: usize,
 }
 
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DuplicateSummary {
+    pub total_duplicate_items: usize,
+    pub total_wasted_bytes: i64,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AlbumRecord {
@@ -316,6 +323,9 @@ impl Database {
             CREATE INDEX IF NOT EXISTS idx_media_fav ON media_items(account_email, is_favorite, timestamp_ms DESC);
             CREATE INDEX IF NOT EXISTS idx_media_arch ON media_items(account_email, is_archived, timestamp_ms DESC);
             CREATE INDEX IF NOT EXISTS idx_media_sha1 ON media_items(sha1_hex);
+            CREATE INDEX IF NOT EXISTS idx_media_account_size ON media_items(account_email, size_bytes DESC);
+            CREATE INDEX IF NOT EXISTS idx_media_account_created ON media_items(account_email, creation_timestamp_ms DESC);
+            CREATE INDEX IF NOT EXISTS idx_media_account_space_size ON media_items(account_email, takes_up_space, space_taken DESC);
 
             CREATE TABLE IF NOT EXISTS albums (
                 account_email TEXT NOT NULL,
@@ -1716,6 +1726,172 @@ impl Database {
             total_duplicate_items,
             total_wasted_bytes,
             scanned_items,
+        })
+    }
+
+    /// Lightweight duplicate count & wasted-bytes calculation for sidebar badges.
+    /// Avoids loading thumb URLs, dedup keys, album memberships, or returning full group arrays.
+    pub fn get_duplicate_summary(&self, account_email: &str) -> Result<DuplicateSummary, DbError> {
+        #[derive(Clone)]
+        struct LiteDupRow {
+            media_key: String,
+            sha1_hex: Option<String>,
+            dhash_hex: Option<String>,
+            filename: String,
+            size_bytes: i64,
+            space_taken: i64,
+            takes_up_space: Option<bool>,
+            res_width: i64,
+            res_height: i64,
+            timestamp_ms: i64,
+            is_original_quality: Option<bool>,
+            is_favorite: bool,
+            creation_timestamp_ms: i64,
+        }
+
+        let conn = self.read_conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT m.media_key, m.sha1_hex, m.dhash_hex, m.filename, m.size_bytes,
+                    m.space_taken, m.takes_up_space, m.res_width, m.res_height,
+                    m.timestamp_ms, m.is_original_quality, m.is_favorite, m.creation_timestamp_ms
+             FROM media_items m
+             WHERE m.account_email = ?1",
+        )?;
+        let rows: Vec<LiteDupRow> = stmt
+            .query_map(params![account_email], |r| {
+                Ok(LiteDupRow {
+                    media_key: r.get(0)?,
+                    sha1_hex: r.get(1)?,
+                    dhash_hex: r.get(2)?,
+                    filename: r.get(3)?,
+                    size_bytes: r.get(4)?,
+                    space_taken: r.get(5)?,
+                    takes_up_space: r.get::<_, Option<i64>>(6)?.map(|v| v != 0),
+                    res_width: r.get(7)?,
+                    res_height: r.get(8)?,
+                    timestamp_ms: r.get(9)?,
+                    is_original_quality: r.get::<_, Option<i64>>(10)?.map(|v| v != 0),
+                    is_favorite: r.get::<_, i64>(11)? != 0,
+                    creation_timestamp_ms: r.get(12)?,
+                })
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        drop(stmt);
+        drop(conn);
+
+        let mut used: std::collections::HashSet<usize> = std::collections::HashSet::new();
+        let mut total_duplicate_items: usize = 0;
+        let mut total_wasted_bytes: i64 = 0;
+
+        let mut accumulate = |used: &mut std::collections::HashSet<usize>, mut indices: Vec<usize>| {
+            if indices.len() < 2 {
+                return;
+            }
+            for &idx in &indices {
+                used.insert(idx);
+            }
+            indices.sort_by(|&ia, &ib| {
+                let a = &rows[ia];
+                let b = &rows[ib];
+                let qa = if a.takes_up_space == Some(false) { 0 } else { 1 };
+                let qb = if b.takes_up_space == Some(false) { 0 } else { 1 };
+                let oa = if a.is_original_quality == Some(true) { 0 } else { 1 };
+                let ob = if b.is_original_quality == Some(true) { 0 } else { 1 };
+                let fa = if a.is_favorite { 0 } else { 1 };
+                let fb = if b.is_favorite { 0 } else { 1 };
+                let area_a = a.res_width.max(0) * a.res_height.max(0);
+                let area_b = b.res_width.max(0) * b.res_height.max(0);
+                qa.cmp(&qb)
+                    .then_with(|| oa.cmp(&ob))
+                    .then_with(|| fa.cmp(&fb))
+                    .then_with(|| area_b.cmp(&area_a))
+                    .then_with(|| a.creation_timestamp_ms.cmp(&b.creation_timestamp_ms))
+                    .then_with(|| a.media_key.cmp(&b.media_key))
+            });
+            total_duplicate_items += indices.len() - 1;
+            for &idx in &indices[1..] {
+                let it = &rows[idx];
+                total_wasted_bytes += if it.space_taken > 0 {
+                    it.space_taken
+                } else {
+                    it.size_bytes.max(0)
+                };
+            }
+        };
+
+        // Pass 1a: exact SHA-1
+        let mut by_sha1: std::collections::HashMap<String, Vec<usize>> =
+            std::collections::HashMap::new();
+        for (idx, it) in rows.iter().enumerate() {
+            if let Some(sha) = it.sha1_hex.as_deref() {
+                let s = sha.trim().to_ascii_lowercase();
+                if !s.is_empty() {
+                    by_sha1.entry(s).or_default().push(idx);
+                }
+            }
+        }
+        for (_, list) in by_sha1 {
+            accumulate(&mut used, list);
+        }
+
+        // Pass 1b: perceptual dHash
+        let mut by_dhash: std::collections::HashMap<String, Vec<usize>> =
+            std::collections::HashMap::new();
+        for (idx, it) in rows.iter().enumerate() {
+            if used.contains(&idx) {
+                continue;
+            }
+            if let Some(dh) = it.dhash_hex.as_deref() {
+                let s = dh.trim().to_ascii_lowercase();
+                if !s.is_empty() {
+                    by_dhash.entry(s).or_default().push(idx);
+                }
+            }
+        }
+        for (_, list) in by_dhash {
+            accumulate(&mut used, list);
+        }
+
+        // Pass 2: same filename (case-insensitive) + same exact byte size
+        let mut by_name_size: std::collections::HashMap<(String, i64), Vec<usize>> =
+            std::collections::HashMap::new();
+        for (idx, it) in rows.iter().enumerate() {
+            if used.contains(&idx) {
+                continue;
+            }
+            let name = it.filename.trim().to_ascii_lowercase();
+            if !name.is_empty() && it.size_bytes > 0 {
+                by_name_size
+                    .entry((name, it.size_bytes))
+                    .or_default()
+                    .push(idx);
+            }
+        }
+        for (_, list) in by_name_size {
+            accumulate(&mut used, list);
+        }
+
+        // Pass 3: same resolution + exact byte size + same 2-second capture bucket
+        let mut by_res_time: std::collections::HashMap<(i64, i64, i64, i64), Vec<usize>> =
+            std::collections::HashMap::new();
+        for (idx, it) in rows.iter().enumerate() {
+            if used.contains(&idx) {
+                continue;
+            }
+            if it.res_width > 0 && it.res_height > 0 && it.size_bytes > 0 && it.timestamp_ms > 0 {
+                by_res_time
+                    .entry((it.res_width, it.res_height, it.size_bytes, it.timestamp_ms / 2000))
+                    .or_default()
+                    .push(idx);
+            }
+        }
+        for (_, list) in by_res_time {
+            accumulate(&mut used, list);
+        }
+
+        Ok(DuplicateSummary {
+            total_duplicate_items,
+            total_wasted_bytes,
         })
     }
 
@@ -3326,6 +3502,10 @@ mod tests {
         assert_eq!(by_reason["exact_hash"].recommended_keep_key, "h2");
         assert_eq!(by_reason["same_file_size"].recommended_keep_key, "f1");
         assert_eq!(by_reason["same_resolution_time"].recommended_keep_key, "r1");
+
+        let summary = db.get_duplicate_summary("dup@gmail.com").unwrap();
+        assert_eq!(summary.total_duplicate_items, res.total_duplicate_items);
+        assert_eq!(summary.total_wasted_bytes, res.total_wasted_bytes);
     }
 
     #[test]

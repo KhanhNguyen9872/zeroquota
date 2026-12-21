@@ -6,6 +6,7 @@ pub mod dedup;
 pub mod diagnostics;
 pub mod exif;
 pub mod keyring_store;
+pub mod metrics;
 pub mod quota_details;
 pub mod reclaimer;
 pub mod rpc;

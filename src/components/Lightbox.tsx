@@ -240,6 +240,26 @@ export function Lightbox({
     };
   }, [photo?.mediaKey, resetZoom]);
 
+  // Preload adjacent full-resolution images and warm next photo details for instant navigation.
+  useEffect(() => {
+    if (!photo) return;
+    const timer = window.setTimeout(() => {
+      const candidates = [photos[currentIndex + 1], photos[currentIndex - 1]].filter(
+        (p): p is PhotoRecord => Boolean(p && !p.isVideo)
+      );
+      for (const adj of candidates) {
+        const img = new Image();
+        img.decoding = "async";
+        img.src = bridge.thumbProxyUrl(adj.mediaKey, 2048, 2048, false, true);
+      }
+      const next = photos[currentIndex + 1];
+      if (next) {
+        void bridge.getPhotoDetails(next.mediaKey).catch(() => {});
+      }
+    }, 300);
+    return () => window.clearTimeout(timer);
+  }, [currentIndex, photo?.mediaKey, photos]);
+
   const toggleFavorite = useCallback(async () => {
     if (!photo) return;
     const dk = details?.dedupKey || photo.dedupKey;

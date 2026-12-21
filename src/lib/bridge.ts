@@ -3,6 +3,7 @@ import type {
   AccountImportReport,
   AccountRecord,
   AlbumRecord,
+  AppResourceMetrics,
   AppSettings,
   CacheStats,
   DuplicateScanResult,
@@ -75,6 +76,8 @@ const eventSubscribers = new Set<EventSubscriber>();
 let tauriBusPromise: Promise<void> | null = null;
 let sharedWs: WebSocket | null = null;
 let wsTokenSubscribed = false;
+let wsReconnectTimer: number | null = null;
+let wsReconnectDelayMs = 1000;
 
 function dispatchAppEvent(kind: string, payload: unknown): void {
   eventSubscribers.forEach((fn) => {
@@ -104,25 +107,53 @@ function ensureTauriEventBus(): Promise<void> {
 }
 
 function connectSharedWs(): void {
+  if (wsReconnectTimer !== null) {
+    window.clearTimeout(wsReconnectTimer);
+    wsReconnectTimer = null;
+  }
   if (sharedWs) {
+    const prev = sharedWs;
+    sharedWs = null;
+    prev.onclose = null;
+    prev.onerror = null;
     try {
-      sharedWs.close();
+      prev.close();
     } catch {
       // ignore
     }
-    sharedWs = null;
   }
   const proto = window.location.protocol === "https:" ? "wss" : "ws";
   const token = getWebToken();
   const socket = new WebSocket(
     `${proto}://${window.location.host}/api/ws${token ? `?token=${encodeURIComponent(token)}` : ""}`
   );
+  socket.onopen = () => {
+    wsReconnectDelayMs = 1000;
+  };
   socket.onmessage = (ev) => {
     try {
       const msg = JSON.parse(ev.data) as { kind: string; payload: unknown };
       dispatchAppEvent(msg.kind, msg.payload);
     } catch {
       // ignore malformed frames
+    }
+  };
+  socket.onclose = () => {
+    if (sharedWs !== socket) return;
+    sharedWs = null;
+    if (eventSubscribers.size === 0) return;
+    const delay = wsReconnectDelayMs;
+    wsReconnectDelayMs = Math.min(15_000, wsReconnectDelayMs * 2);
+    wsReconnectTimer = window.setTimeout(() => {
+      wsReconnectTimer = null;
+      if (eventSubscribers.size > 0) connectSharedWs();
+    }, delay);
+  };
+  socket.onerror = () => {
+    try {
+      socket.close();
+    } catch {
+      // ignore
     }
   };
   sharedWs = socket;
@@ -373,6 +404,11 @@ export const bridge = {
     isTauri()
       ? tauriInvoke("find_duplicate_photos")
       : apiFetch("/api/photos/duplicates"),
+
+  getDuplicateSummary: (): Promise<{ totalDuplicateItems: number; totalWastedBytes: number }> =>
+    isTauri()
+      ? tauriInvoke("get_duplicate_summary")
+      : apiFetch("/api/photos/duplicates/summary"),
 
   uploadBrowserFiles: async (
     files: File[],
@@ -886,6 +922,9 @@ export const bridge = {
           method: "POST",
           body: JSON.stringify({ enabled }),
         }),
+
+  getAppMetrics: (): Promise<AppResourceMetrics> =>
+    isTauri() ? tauriInvoke("get_app_metrics") : apiFetch("/api/metrics"),
 
   getCacheStats: (): Promise<CacheStats> =>
     isTauri() ? tauriInvoke("get_cache_stats") : apiFetch("/api/cache/stats"),

@@ -529,6 +529,7 @@ pub struct AppState {
     session_clients: Mutex<HashMap<String, reqwest::Client>>,
     session_refresh_lock: Mutex<()>,
     thumb_semaphore: Arc<Semaphore>,
+    thumb_inflight: Arc<Mutex<HashMap<String, Arc<tokio::sync::Notify>>>>,
     quota_details_cache: Mutex<Option<(String, i64, QuotaDetails)>>,
     media_stream_cache: Mutex<HashMap<String, (i64, Vec<String>)>>,
     photo_details_cache: Mutex<HashMap<String, (i64, crate::rpc::types::RichMediaDetails)>>,
@@ -537,6 +538,7 @@ pub struct AppState {
     exiftool_ver_cache: std::sync::Mutex<Option<(String, Option<String>)>>,
     pub library_sync_lock: Arc<Mutex<()>>,
     sync_timestamps: std::sync::Mutex<HashMap<String, AccountSyncTimestamps>>,
+    metrics_sampler: std::sync::Mutex<crate::metrics::MetricsSampler>,
     runtime_handle: std::sync::RwLock<Option<tokio::runtime::Handle>>,
 }
 
@@ -584,6 +586,7 @@ impl AppState {
             session_clients: Mutex::new(HashMap::new()),
             session_refresh_lock: Mutex::new(()),
             thumb_semaphore: Arc::new(Semaphore::new(8)),
+            thumb_inflight: Arc::new(Mutex::new(HashMap::new())),
             quota_details_cache: Mutex::new(None),
             media_stream_cache: Mutex::new(HashMap::new()),
             photo_details_cache: Mutex::new(HashMap::new()),
@@ -592,6 +595,7 @@ impl AppState {
             exiftool_ver_cache: std::sync::Mutex::new(None),
             library_sync_lock: Arc::new(Mutex::new(())),
             sync_timestamps: std::sync::Mutex::new(HashMap::new()),
+            metrics_sampler: std::sync::Mutex::new(crate::metrics::MetricsSampler::default()),
             runtime_handle: std::sync::RwLock::new(None),
         });
         Ok(state)
@@ -622,6 +626,7 @@ impl AppState {
             session_clients: Mutex::new(HashMap::new()),
             session_refresh_lock: Mutex::new(()),
             thumb_semaphore: Arc::new(Semaphore::new(8)),
+            thumb_inflight: Arc::new(Mutex::new(HashMap::new())),
             quota_details_cache: Mutex::new(None),
             media_stream_cache: Mutex::new(HashMap::new()),
             photo_details_cache: Mutex::new(HashMap::new()),
@@ -630,6 +635,7 @@ impl AppState {
             exiftool_ver_cache: std::sync::Mutex::new(None),
             library_sync_lock: Arc::new(Mutex::new(())),
             sync_timestamps: std::sync::Mutex::new(HashMap::new()),
+            metrics_sampler: std::sync::Mutex::new(crate::metrics::MetricsSampler::default()),
             runtime_handle: std::sync::RwLock::new(None),
         })
     }
@@ -638,6 +644,14 @@ impl AppState {
         if let Ok(mut guard) = self.runtime_handle.write() {
             *guard = Some(handle);
         }
+    }
+
+    pub fn sample_app_metrics(&self) -> crate::metrics::AppResourceMetrics {
+        let mut sampler = self
+            .metrics_sampler
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        sampler.sample()
     }
 
     /// Re-verifies live storage quota and all locally flagged `takes_up_space=1` items against
@@ -1914,6 +1928,67 @@ impl AppState {
             // Corrupt/poisoned cache entry — delete and re-fetch
             let _ = tokio::fs::remove_file(&cache_path).await;
         }
+
+        // Singleflight deduplication: coalesce concurrent requests for the exact same cache file.
+        let inflight_key = cache_path.to_string_lossy().into_owned();
+        let leader_notify = loop {
+            let existing = {
+                let mut map = self.thumb_inflight.lock().await;
+                if let Some(n) = map.get(&inflight_key) {
+                    Some(n.clone())
+                } else {
+                    let n = Arc::new(tokio::sync::Notify::new());
+                    map.insert(inflight_key.clone(), n.clone());
+                    None
+                }
+            };
+            if let Some(wait_notify) = existing {
+                wait_notify.notified().await;
+                if let Ok(bytes) = tokio::fs::read(&cache_path).await {
+                    let mime = sniff_image_mime(&bytes);
+                    if !bytes.is_empty() && mime != "application/octet-stream" {
+                        return Ok((bytes, mime.to_string()));
+                    }
+                }
+                continue;
+            }
+            break self
+                .thumb_inflight
+                .lock()
+                .await
+                .get(&inflight_key)
+                .cloned();
+        };
+
+        struct InflightGuard {
+            map: Arc<Mutex<HashMap<String, Arc<tokio::sync::Notify>>>>,
+            key: String,
+            notify: Option<Arc<tokio::sync::Notify>>,
+        }
+        impl Drop for InflightGuard {
+            fn drop(&mut self) {
+                let map = self.map.clone();
+                let key = std::mem::take(&mut self.key);
+                let notify = self.notify.take();
+                if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                    handle.spawn(async move {
+                        let mut guard = map.lock().await;
+                        guard.remove(&key);
+                        drop(guard);
+                        if let Some(n) = notify {
+                            n.notify_waiters();
+                        }
+                    });
+                } else if let Some(n) = notify {
+                    n.notify_waiters();
+                }
+            }
+        }
+        let _inflight_guard = InflightGuard {
+            map: self.thumb_inflight.clone(),
+            key: inflight_key,
+            notify: leader_notify,
+        };
 
         let (email, base_url) = match self.db.get_media_thumb(&decoded).map_err(|e| e.to_string())? {
             Some(pair) => pair,

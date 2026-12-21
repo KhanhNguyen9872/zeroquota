@@ -73,6 +73,7 @@ function reclaimItemToPhotoRecord(it: ReclaimItemRecord): PhotoRecord {
 }
 
 interface ReclaimerPageProps {
+  isActive?: boolean;
   spaceConsumingCount: number;
   spaceConsumingBytes: number;
   usedByGphotos: number;
@@ -124,6 +125,7 @@ function itemStepFlags(state: string) {
 }
 
 export function ReclaimerPage({
+  isActive = true,
   spaceConsumingCount,
   spaceConsumingBytes,
   usedByGphotos,
@@ -175,6 +177,10 @@ export function ReclaimerPage({
   const prevJobStatusRef = useRef<Record<string, string>>({});
 
   const [tab, setTab] = useState<"detected" | "jobs">("detected");
+  const isActiveRef = useRef(isActive);
+  isActiveRef.current = isActive;
+  const tabRef = useRef(tab);
+  tabRef.current = tab;
   const hasAutoSelectedTab = useRef(false);
   const [detectedItems, setDetectedItems] = useState<PhotoRecord[]>([]);
   const [detectedTotal, setDetectedTotal] = useState(0);
@@ -246,17 +252,18 @@ export function ReclaimerPage({
   }, [refreshSignal]);
 
   useEffect(() => {
-    if (!activeJobId) return;
+    if (!activeJobId || !isActive || tab !== "jobs") return;
     bridge.listReclaimItems(activeJobId).then(setItems).catch(() => {});
-  }, [activeJobId, refreshSignal]);
+  }, [activeJobId, refreshSignal, isActive, tab]);
 
   useEffect(() => {
     let disposed = false;
     let cleanup: (() => void) | undefined;
     const scheduleItemsRefresh = (jobId: string, immediate = false) => {
+      if (!isActiveRef.current || tabRef.current !== "jobs") return;
       const now = Date.now();
       const elapsed = now - lastItemsFetchRef.current;
-      const minInterval = itemsCountRef.current > 500 ? 1500 : 350;
+      const minInterval = itemsCountRef.current > 500 ? 4000 : 600;
       if (immediate || elapsed >= minInterval) {
         if (pendingItemsTimerRef.current !== null) {
           window.clearTimeout(pendingItemsTimerRef.current);
@@ -267,9 +274,10 @@ export function ReclaimerPage({
       } else if (pendingItemsTimerRef.current === null) {
         pendingItemsTimerRef.current = window.setTimeout(() => {
           pendingItemsTimerRef.current = null;
+          if (!isActiveRef.current || tabRef.current !== "jobs") return;
           lastItemsFetchRef.current = Date.now();
           bridge.listReclaimItems(jobId).then(setItems).catch(() => {});
-        }, Math.max(100, minInterval - elapsed));
+        }, Math.max(150, minInterval - elapsed));
       }
     };
     bridge
@@ -292,7 +300,6 @@ export function ReclaimerPage({
             )
           );
           if (ev.jobId === activeJobId) {
-            const isChunk = ev.step === "downloading";
             if (
               ["done", "paused", "paused_offline", "stopped", "await_trash_purge", "failed", "completed_with_errors"].includes(
                 ev.status
@@ -301,26 +308,42 @@ export function ReclaimerPage({
             ) {
               setActiveTransfers({});
             } else if (ev.itemId !== null) {
+              const evItemId = ev.itemId;
+              const evStep = ev.step;
+              if (evStep === "done" || evStep === "failed" || evStep === "skipped") {
+                setItems((prev) =>
+                  prev.length === 0
+                    ? prev
+                    : prev.map((row) =>
+                        row.id === evItemId ? { ...row, state: evStep } : row
+                      )
+                );
+              }
               setActiveTransfers((prev) => {
-                if (ev.step === "done" || ev.step === "failed" || ev.step === "skipped") {
-                  if (!(ev.itemId! in prev)) return prev;
+                if (evStep === "done" || evStep === "failed" || evStep === "skipped") {
+                  if (!(evItemId in prev)) return prev;
                   const next = { ...prev };
-                  delete next[ev.itemId!];
+                  delete next[evItemId];
                   return next;
                 }
                 return {
                   ...prev,
-                  [ev.itemId!]: {
-                    filename: ev.filename || String(ev.itemId),
+                  [evItemId]: {
+                    filename: ev.filename || String(evItemId),
                     pct: ev.itemPercent || 0,
                     downloadedBytes: ev.downloadedBytes || 0,
                     totalBytes: ev.totalBytes || 0,
-                    step: ev.step,
+                    step: evStep,
                   },
                 };
               });
             }
-            scheduleItemsRefresh(ev.jobId, !isChunk);
+            const isTerminal =
+              ev.itemId === null &&
+              ["done", "paused", "paused_offline", "stopped", "await_trash_purge", "failed", "completed_with_errors"].includes(
+                ev.status
+              );
+            scheduleItemsRefresh(ev.jobId, isTerminal);
           }
           if (ev.status === "failed" && ev.message) {
             setError(ev.message);

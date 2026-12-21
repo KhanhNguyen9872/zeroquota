@@ -30,6 +30,14 @@ uuid = { version = "1", features = ["v4"] }
 walkdir = "2"
 zip = { version = "9", default-features = false, features = ["deflate", "zstd", "bzip2"] }
 
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_System_Diagnostics_ToolHelp",
+    "Win32_System_ProcessStatus",
+    "Win32_System_Threading",
+] }
+
 [dev-dependencies]
 tempfile = "3"
 tower = "0.5"

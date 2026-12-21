@@ -286,7 +286,7 @@ export function App() {
           )
           .catch(() => {});
         bridge
-          .findDuplicatePhotos()
+          .getDuplicateSummary()
           .then((res) =>
             setDupSummary({
               count: res.totalDuplicateItems,
@@ -381,6 +381,14 @@ export function App() {
     window.addEventListener("online", onBrowserOnline);
     window.addEventListener("offline", onBrowserOffline);
 
+    let refreshBurstTimer: number | null = null;
+    const scheduleRefreshAll = () => {
+      if (refreshBurstTimer !== null) return;
+      refreshBurstTimer = window.setTimeout(() => {
+        refreshBurstTimer = null;
+        void refreshAll();
+      }, 250);
+    };
     let disposed = false;
     let cleanupEvents: (() => void) | undefined;
     bridge
@@ -447,7 +455,7 @@ export function App() {
           }
           setRefreshSignal((n) => n + 1);
           setAuthAlert(null);
-          refreshAll();
+          scheduleRefreshAll();
         } else if (kind === "auth:required") {
           const ev = payload as AuthRequiredEvent;
           if (ev?.email) {
@@ -487,7 +495,7 @@ export function App() {
             setAuthAlert(null);
           }
           setRefreshSignal((n) => n + 1);
-          refreshAll();
+          scheduleRefreshAll();
         }
       })
       .then((fn) => {
@@ -541,6 +549,10 @@ export function App() {
       if (toastTimerRef.current !== null) {
         window.clearTimeout(toastTimerRef.current);
         toastTimerRef.current = null;
+      }
+      if (refreshBurstTimer !== null) {
+        window.clearTimeout(refreshBurstTimer);
+        refreshBurstTimer = null;
       }
       window.clearTimeout(splashFailsafe);
       window.removeEventListener("online", onBrowserOnline);
@@ -1042,6 +1054,7 @@ export function App() {
             {mountedPages.has("reclaimer") && (
               <KeepAlivePane active={page === "reclaimer"}>
                 <ReclaimerPage
+                  isActive={page === "reclaimer"}
                   spaceConsumingCount={spaceCount}
                   spaceConsumingBytes={spaceBytes}
                   usedByGphotos={quota.usedByGphotos}

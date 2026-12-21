@@ -2,7 +2,7 @@ mod auth_webview;
 
 use serde_json::json;
 use std::path::PathBuf;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use tauri::{
     menu::{Menu, MenuItem, PredefinedMenuItem},
@@ -26,12 +26,51 @@ use zq_core::AppState;
 
 type CmdResult<T> = Result<T, String>;
 
-fn restore_main_window(app: &AppHandle) {
+static ALLOW_EXIT: AtomicBool = AtomicBool::new(false);
+static BOOT_MINIMIZED_SUPPRESS_SHOW: AtomicBool = AtomicBool::new(false);
+
+fn ensure_main_window_on_main_thread(app: &AppHandle) {
     if let Some(w) = app.get_webview_window("main") {
         let _ = w.unminimize();
         let _ = w.show();
         let _ = w.set_focus();
+        return;
     }
+    let Some(cfg) = app.config().app.windows.first().cloned() else {
+        return;
+    };
+    let is_dark = app
+        .try_state::<Arc<AppState>>()
+        .map(|st| st.settings().theme.eq_ignore_ascii_case("dark"))
+        .unwrap_or(false);
+    let bg = if is_dark {
+        tauri::window::Color(9, 9, 11, 255)
+    } else {
+        tauri::window::Color(248, 250, 252, 255)
+    };
+    if let Ok(builder) = tauri::WebviewWindowBuilder::from_config(app, &cfg) {
+        if let Ok(win) = builder.background_color(bg).build() {
+            let _ = win.set_focus();
+            let app_reveal = app.clone();
+            tauri::async_runtime::spawn(async move {
+                tokio::time::sleep(std::time::Duration::from_millis(2500)).await;
+                if let Some(w) = app_reveal.get_webview_window("main") {
+                    if !w.is_visible().unwrap_or(false) {
+                        let _ = w.show();
+                        let _ = w.set_focus();
+                    }
+                }
+            });
+        }
+    }
+}
+
+fn restore_main_window(app: &AppHandle) {
+    BOOT_MINIMIZED_SUPPRESS_SHOW.store(false, Ordering::SeqCst);
+    let app_handle = app.clone();
+    let _ = app.run_on_main_thread(move || {
+        ensure_main_window_on_main_thread(&app_handle);
+    });
     if let Some(st) = app.try_state::<Arc<AppState>>() {
         let st = st.inner().clone();
         tauri::async_runtime::spawn(async move {
@@ -71,7 +110,7 @@ async fn open_trash_window(app: AppHandle, state: State<'_, Arc<AppState>>) -> C
 
 #[tauri::command]
 fn show_main_window(app: AppHandle) {
-    if std::env::args().any(|a| a == "--minimized") {
+    if BOOT_MINIMIZED_SUPPRESS_SHOW.load(Ordering::SeqCst) {
         return;
     }
     if let Some(w) = app.get_webview_window("main") {
@@ -1655,6 +1694,16 @@ fn tools_status(state: State<'_, Arc<AppState>>) -> CmdResult<serde_json::Value>
 }
 
 #[tauri::command]
+async fn get_app_metrics(
+    state: State<'_, Arc<AppState>>,
+) -> CmdResult<zq_core::metrics::AppResourceMetrics> {
+    let st = state.inner().clone();
+    tokio::task::spawn_blocking(move || st.sample_app_metrics())
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
 async fn save_edited_photo(
     state: State<'_, Arc<AppState>>,
     source_media_key: String,
@@ -1693,6 +1742,18 @@ async fn find_duplicate_photos(
     let email = state.active_email()?;
     let db = state.db.clone();
     tokio::task::spawn_blocking(move || db.find_duplicate_groups(&email))
+        .await
+        .map_err(|e| e.to_string())?
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn get_duplicate_summary(
+    state: State<'_, Arc<AppState>>,
+) -> CmdResult<zq_core::db::DuplicateSummary> {
+    let email = state.active_email()?;
+    let db = state.db.clone();
+    tokio::task::spawn_blocking(move || db.get_duplicate_summary(&email))
         .await
         .map_err(|e| e.to_string())?
         .map_err(|e| e.to_string())
@@ -1798,6 +1859,7 @@ async fn download_and_install_update(
         let app_c = app.clone();
         tauri::async_runtime::spawn(async move {
             tokio::time::sleep(std::time::Duration::from_millis(800)).await;
+            ALLOW_EXIT.store(true, Ordering::SeqCst);
             app_c.exit(0);
         });
     }
@@ -1850,7 +1912,7 @@ pub fn run() {
     let thumb_state = state.clone();
     let media_state = state.clone();
 
-    tauri::Builder::default()
+    let app = tauri::Builder::default()
         .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
             restore_main_window(app);
         }))
@@ -2013,10 +2075,9 @@ pub fn run() {
         .on_window_event(|window, event| {
             if window.label() == "main" {
                 match event {
-                    WindowEvent::CloseRequested { api, .. } => {
-                        // Stay alive in background system tray; quit only via tray menu -> Quit ZeroQuota
-                        api.prevent_close();
-                        let _ = window.hide();
+                    WindowEvent::CloseRequested { .. } => {
+                        // Destroy main WebView2 window so background RAM drops sharply;
+                        // ExitRequested keeps backend daemon (tray, auto-sync, jobs, WebUI) alive.
                     }
                     WindowEvent::Focused(true) => {
                         if let Some(st) = window.try_state::<Arc<AppState>>() {
@@ -2104,7 +2165,10 @@ pub fn run() {
                             let _ = st.smart_resync_library(0, true).await;
                         });
                     }
-                    "quit" => app.exit(0),
+                    "quit" => {
+                        ALLOW_EXIT.store(true, Ordering::SeqCst);
+                        app.exit(0);
+                    }
                     _ => {}
                 })
                 .on_tray_icon_event(|tray, event| {
@@ -2136,7 +2200,9 @@ pub fn run() {
                                 let paused = st_ev_tray.queue_pause.load(Ordering::Relaxed);
                                 refresh_tray(&app_handle, &s.language, s.auto_sync_enabled, paused);
                             }
-                            let _ = app_handle.emit(&ev.kind, &ev.payload);
+                            if !app_handle.webview_windows().is_empty() {
+                                let _ = app_handle.emit(&ev.kind, &ev.payload);
+                            }
                         }
                         Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
                         Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
@@ -2144,10 +2210,11 @@ pub fn run() {
                 }
             });
 
-            // Boot silently in system tray if launched by OS auto-start with --minimized
+            // Boot directly into zero-WebView background daemon mode if launched with --minimized
             if std::env::args().any(|a| a == "--minimized") {
+                BOOT_MINIMIZED_SUPPRESS_SHOW.store(true, Ordering::SeqCst);
                 if let Some(w) = app.get_webview_window("main") {
-                    let _ = w.hide();
+                    let _ = w.destroy();
                 }
             }
 
@@ -2229,6 +2296,7 @@ pub fn run() {
             open_cache_dir,
             query_photos,
             find_duplicate_photos,
+            get_duplicate_summary,
             save_edited_photo,
             write_binary_file,
             sync_library,
@@ -2282,12 +2350,21 @@ pub fn run() {
             get_settings,
             save_settings,
             tools_status,
+            get_app_metrics,
             get_app_version,
             check_for_updates,
             download_and_install_update,
         ])
-        .run(tauri::generate_context!())
-        .expect("error running ZeroQuota Tauri application");
+        .build(tauri::generate_context!())
+        .expect("error building ZeroQuota Tauri application");
+
+    app.run(|_app_handle, event| {
+        if let tauri::RunEvent::ExitRequested { code, api, .. } = event {
+            if code.is_none() && !ALLOW_EXIT.load(Ordering::SeqCst) {
+                api.prevent_exit();
+            }
+        }
+    });
 }
 
 #[cfg(test)]

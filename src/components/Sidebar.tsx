@@ -1,11 +1,13 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import {
   CopyCheck,
+  Cpu,
   Folder,
   FolderSync,
   Images,
   Loader2,
   Lock,
+  MemoryStick,
   PackageOpen,
   PanelLeftClose,
   PanelLeftOpen,
@@ -16,9 +18,10 @@ import {
   X,
 } from "lucide-react";
 import logoImg from "../assets/logo.png";
+import { bridge } from "../lib/bridge";
 import { formatBytes } from "../lib/format";
 import { useI18n, type TranslationKey } from "../lib/i18n";
-import type { LiveActivity, PageId, UpdateInfo } from "../lib/types";
+import type { AppResourceMetrics, LiveActivity, PageId, UpdateInfo } from "../lib/types";
 
 export interface SidebarBadges {
   photosCount?: number;
@@ -97,6 +100,87 @@ export function Sidebar({
     }
     return typeof window !== "undefined" ? window.innerWidth < 1024 : false;
   });
+  const [metrics, setMetrics] = useState<AppResourceMetrics | null>(null);
+
+  useEffect(() => {
+    let cancelled = false;
+    let inFlight = false;
+    let timer: number | undefined;
+
+    const poll = async () => {
+      if (cancelled || inFlight || document.hidden) return;
+      inFlight = true;
+      try {
+        const sample = await bridge.getAppMetrics();
+        if (!cancelled) setMetrics(sample);
+      } catch {
+        // Ignore transient network / auth errors while polling
+      } finally {
+        inFlight = false;
+      }
+    };
+
+    const startPolling = () => {
+      if (timer !== undefined) window.clearInterval(timer);
+      timer = window.setInterval(() => {
+        void poll();
+      }, 2000);
+    };
+
+    const stopPolling = () => {
+      if (timer !== undefined) {
+        window.clearInterval(timer);
+        timer = undefined;
+      }
+    };
+
+    const onVisibilityChange = () => {
+      if (document.hidden) {
+        stopPolling();
+      } else {
+        void poll();
+        startPolling();
+      }
+    };
+
+    if (!document.hidden) {
+      void poll();
+      startPolling();
+    }
+    document.addEventListener("visibilitychange", onVisibilityChange);
+
+    return () => {
+      cancelled = true;
+      stopPolling();
+      document.removeEventListener("visibilitychange", onVisibilityChange);
+    };
+  }, []);
+
+  const metricsTooltip = metrics
+    ? t("sidebar.metricsTooltip", {
+        cpu: metrics.cpuPercent.toFixed(1),
+        total: formatBytes(metrics.memoryBytes),
+        backend: formatBytes(metrics.backendMemoryBytes),
+        ui: formatBytes(metrics.webviewMemoryBytes),
+        procs: metrics.processCount,
+      })
+    : undefined;
+
+  const cpuColor = !metrics
+    ? "text-zinc-400"
+    : metrics.cpuPercent >= 80
+      ? "text-rose-400 font-medium"
+      : metrics.cpuPercent >= 40
+        ? "text-amber-400 font-medium"
+        : "text-zinc-300 font-medium";
+
+  const ramColor = !metrics
+    ? "text-zinc-400"
+    : metrics.memoryBytes >= 1024 * 1024 * 1024
+      ? "text-rose-400 font-medium"
+      : metrics.memoryBytes >= 512 * 1024 * 1024
+        ? "text-amber-400 font-medium"
+        : "text-zinc-300 font-medium";
 
   const toggleCollapsed = () => {
     setCollapsed((prev) => {
@@ -400,6 +484,14 @@ export function Sidebar({
             >
               <FolderSync className={`h-4 w-4 ${syncRunning && autoSyncEnabled ? "animate-pulse" : ""}`} />
             </button>
+            {metrics && (
+              <div
+                title={metricsTooltip}
+                className={`flex h-9 w-9 items-center justify-center rounded-xl border border-zinc-800 bg-zinc-900 ${cpuColor}`}
+              >
+                <Cpu className="h-4 w-4" />
+              </div>
+            )}
             {updateInfo?.hasUpdate && onOpenUpdate && (
               <button
                 type="button"
@@ -445,6 +537,21 @@ export function Sidebar({
               {webEnabled ? t("common.online") : t("common.off")}
             </span>
           </div>
+          {metrics && (
+            <div
+              title={metricsTooltip}
+              className="flex items-center justify-between gap-2 border-t border-zinc-800/70 px-0.5 pt-2 text-[11px]"
+            >
+              <span className="inline-flex items-center gap-1 tabular-nums text-zinc-400">
+                <Cpu className="h-3 w-3 shrink-0 text-zinc-500" />
+                <span className={cpuColor}>{metrics.cpuPercent.toFixed(1)}%</span>
+              </span>
+              <span className="inline-flex items-center gap-1 tabular-nums text-zinc-400">
+                <MemoryStick className="h-3 w-3 shrink-0 text-zinc-500" />
+                <span className={ramColor}>{formatBytes(metrics.memoryBytes)}</span>
+              </span>
+            </div>
+          )}
           {updateInfo?.hasUpdate && onOpenUpdate && (
             <button
               type="button"

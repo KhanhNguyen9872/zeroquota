@@ -512,6 +512,14 @@ export interface DuplicateScanResult {
   scannedItems: number;
 }
 
+export interface AppResourceMetrics {
+  cpuPercent: number;
+  memoryBytes: number;
+  backendMemoryBytes: number;
+  webviewMemoryBytes: number;
+  processCount: number;
+}
+
 export type PageId =
   | "photos"
   | "albums"

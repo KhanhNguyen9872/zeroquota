@@ -80,6 +80,9 @@ const EN = {
   "sidebar.watching": "Watching",
   "sidebar.toggleSyncTooltip": "Click to turn Auto-Sync on or off",
   "sidebar.webUi": "WebUI",
+  "sidebar.cpu": "CPU",
+  "sidebar.memory": "RAM",
+  "sidebar.metricsTooltip": "CPU: {cpu}% · RAM: {total} (Backend: {backend} · UI: {ui} · {procs} proc)",
 
   // TopBar
   "topbar.openMenu": "Open menu",
@@ -1055,6 +1058,9 @@ const VI: Record<TranslationKey, string> = {
   "sidebar.watching": "Đang theo dõi",
   "sidebar.toggleSyncTooltip": "Nhấn để bật/tắt tự động đồng bộ",
   "sidebar.webUi": "WebUI",
+  "sidebar.cpu": "CPU",
+  "sidebar.memory": "RAM",
+  "sidebar.metricsTooltip": "CPU: {cpu}% · RAM: {total} (Backend: {backend} · UI: {ui} · {procs} tiến trình)",
 
   // TopBar
   "topbar.openMenu": "Mở menu",

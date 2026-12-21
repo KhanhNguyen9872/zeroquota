@@ -150,6 +150,7 @@ pub fn build_router(state: Arc<AppState>, dist_dir: Option<PathBuf>) -> Router {
     let api = Router::new()
         .route("/health", get(api_health))
         .route("/network/status", get(api_network_status))
+        .route("/metrics", get(api_get_metrics))
         .route("/accounts", get(api_list_accounts).post(api_add_account_manual))
         .route("/accounts/health", get(api_check_account_health))
         .route("/accounts/active", post(api_set_active_account))
@@ -161,6 +162,7 @@ pub fn build_router(state: Arc<AppState>, dist_dir: Option<PathBuf>) -> Router {
         .route("/photos", get(api_query_photos))
         .route("/photos/details", get(api_photo_details))
         .route("/photos/duplicates", get(api_find_duplicates))
+        .route("/photos/duplicates/summary", get(api_duplicate_summary))
         .route("/photos/sync", post(api_sync_library))
         .route("/photos/trash", post(api_trash_photos))
         .route("/photos/timestamp", post(api_set_timestamp))
@@ -316,6 +318,13 @@ async fn api_health() -> impl IntoResponse {
 
 async fn api_network_status(State(state): State<Arc<AppState>>) -> impl IntoResponse {
     Json(json!({ "online": state.get_network_status() }))
+}
+
+async fn api_get_metrics(State(state): State<Arc<AppState>>) -> impl IntoResponse {
+    let metrics = tokio::task::spawn_blocking(move || state.sample_app_metrics())
+        .await
+        .unwrap_or_default();
+    Json(metrics)
 }
 
 async fn api_list_accounts(State(state): State<Arc<AppState>>) -> impl IntoResponse {
@@ -1418,6 +1427,19 @@ async fn api_find_duplicates(State(state): State<Arc<AppState>>) -> impl IntoRes
     };
     let db = state.db.clone();
     match tokio::task::spawn_blocking(move || db.find_duplicate_groups(&email)).await {
+        Ok(Ok(res)) => Json(res).into_response(),
+        Ok(Err(e)) => internal_err(e.to_string()).into_response(),
+        Err(e) => internal_err(e.to_string()).into_response(),
+    }
+}
+
+async fn api_duplicate_summary(State(state): State<Arc<AppState>>) -> impl IntoResponse {
+    let email = match state.active_email() {
+        Ok(e) => e,
+        Err(e) => return bad_req(e).into_response(),
+    };
+    let db = state.db.clone();
+    match tokio::task::spawn_blocking(move || db.get_duplicate_summary(&email)).await {
         Ok(Ok(res)) => Json(res).into_response(),
         Ok(Err(e)) => internal_err(e.to_string()).into_response(),
         Err(e) => internal_err(e.to_string()).into_response(),
