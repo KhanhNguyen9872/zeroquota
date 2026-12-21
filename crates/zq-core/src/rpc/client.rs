@@ -160,6 +160,15 @@ impl GooglePhotosRpcClient {
     }
 
     pub async fn call_rpc(&self, rpcid: &str, request_data: Value) -> Result<Value, RpcError> {
+        self.call_rpc_with_source_path(rpcid, request_data, "/").await
+    }
+
+    pub async fn call_rpc_with_source_path(
+        &self,
+        rpcid: &str,
+        request_data: Value,
+        source_path: &str,
+    ) -> Result<Value, RpcError> {
         let payload_str = serde_json::to_string(&request_data).unwrap_or_else(|_| "[]".into());
         let wrapped = json!([[[rpcid, payload_str, null, "generic"]]]);
         let wrapped_str = serde_json::to_string(&wrapped).unwrap();
@@ -170,9 +179,11 @@ impl GooglePhotosRpcClient {
             urlencoding::encode(&self.wiz.at)
         );
 
+        let sp = if source_path.is_empty() { "/" } else { source_path };
         let mut query = format!(
-            "rpcids={}&source-path=%2F&f.sid={}&bl={}&pageId=none&rt=c",
+            "rpcids={}&source-path={}&f.sid={}&bl={}&pageId=none&rt=c",
             urlencoding::encode(rpcid),
+            urlencoding::encode(sp),
             urlencoding::encode(&self.wiz.f_sid),
             urlencoding::encode(&self.wiz.bl)
         );
@@ -188,6 +199,7 @@ impl GooglePhotosRpcClient {
             &self.wiz.path
         };
         let url = format!("https://photos.google.com{path}data/batchexecute?{query}");
+        let referer = format!("https://photos.google.com{sp}");
 
         let mut last_err: Option<RpcError> = None;
         for attempt in 1..=3u64 {
@@ -197,7 +209,7 @@ impl GooglePhotosRpcClient {
                 .header(COOKIE, &self.cookie_header)
                 .header(CONTENT_TYPE, "application/x-www-form-urlencoded;charset=UTF-8")
                 .header(ORIGIN, "https://photos.google.com")
-                .header(REFERER, "https://photos.google.com/")
+                .header(REFERER, &referer)
                 .header(USER_AGENT, DEFAULT_UA)
                 .body(body.clone())
                 .send()
@@ -434,11 +446,29 @@ impl GooglePhotosRpcClient {
     }
 
     pub async fn get_batch_media_info(&self, media_keys: &[String]) -> Result<Vec<BulkMediaInfo>, RpcError> {
+        self.get_batch_media_info_with_source_path(media_keys, "/").await
+    }
+
+    pub async fn get_batch_media_info_locked(
+        &self,
+        media_keys: &[String],
+    ) -> Result<Vec<BulkMediaInfo>, RpcError> {
+        self.get_batch_media_info_with_source_path(media_keys, "/lockedfolder")
+            .await
+    }
+
+    async fn get_batch_media_info_with_source_path(
+        &self,
+        media_keys: &[String],
+        source_path: &str,
+    ) -> Result<Vec<BulkMediaInfo>, RpcError> {
         if media_keys.is_empty() {
             return Ok(Vec::new());
         }
         let payload = build_batch_media_info_payload(media_keys);
-        let val = self.call_rpc("EWgK9e", payload).await?;
+        let val = self
+            .call_rpc_with_source_path("EWgK9e", payload, source_path)
+            .await?;
         let inner = val
             .get(0)
             .and_then(|v| v.get(1))
@@ -458,13 +488,42 @@ impl GooglePhotosRpcClient {
         Ok(parser::parse_item_info(&val))
     }
 
+    pub async fn get_item_info_locked(&self, media_key: &str) -> Result<ItemInfo, RpcError> {
+        let val = self
+            .call_rpc_with_source_path(
+                "VrseUb",
+                json!([media_key, null, null, null, null]),
+                "/lockedfolder",
+            )
+            .await?;
+        Ok(parser::parse_item_info(&val))
+    }
+
     pub async fn get_download_url(
         &self,
         media_keys: &[String],
         auth_key: Option<&str>,
     ) -> Result<Option<String>, RpcError> {
+        self.get_download_url_with_source_path(media_keys, auth_key, "/")
+            .await
+    }
+
+    pub async fn get_download_url_locked(
+        &self,
+        media_keys: &[String],
+    ) -> Result<Option<String>, RpcError> {
+        self.get_download_url_with_source_path(media_keys, None, "/lockedfolder")
+            .await
+    }
+
+    async fn get_download_url_with_source_path(
+        &self,
+        media_keys: &[String],
+        auth_key: Option<&str>,
+        source_path: &str,
+    ) -> Result<Option<String>, RpcError> {
         let val = self
-            .call_rpc("pLFTfd", json!([media_keys, null, auth_key]))
+            .call_rpc_with_source_path("pLFTfd", json!([media_keys, null, auth_key]), source_path)
             .await?;
         Ok(val
             .get(0)
@@ -728,9 +787,27 @@ impl GooglePhotosRpcClient {
         Ok(())
     }
 
+    pub async fn move_items_to_trash_locked(&self, dedup_keys: &[String]) -> Result<(), RpcError> {
+        Self::apply_batch_with_bisection(dedup_keys, |chunk| {
+            let this = self.clone();
+            async move {
+                this.call_rpc_with_source_path(
+                    "XwAOJf",
+                    json!([null, 1, chunk, 3]),
+                    "/lockedfolder",
+                )
+                .await?;
+                Ok(())
+            }
+        })
+        .await
+    }
+
     pub async fn get_locked_folder_items(&self, page_id: Option<&str>) -> Result<LockedFolderPage, RpcError> {
         let payload = json!([page_id]);
-        let val = self.call_rpc("nMFwOc", payload).await?;
+        let val = self
+            .call_rpc_with_source_path("nMFwOc", payload, "/lockedfolder")
+            .await?;
         Ok(parser::parse_locked_folder_page(&val))
     }
 
@@ -740,7 +817,12 @@ impl GooglePhotosRpcClient {
         }
         for chunk in dedup_keys.chunks(100) {
             let chunk_vec = chunk.to_vec();
-            self.call_rpc("StLnCe", build_move_to_locked_payload(&chunk_vec)).await?;
+            self.call_rpc_with_source_path(
+                "StLnCe",
+                build_move_to_locked_payload(&chunk_vec),
+                "/lockedfolder",
+            )
+            .await?;
         }
         Ok(())
     }
@@ -751,7 +833,12 @@ impl GooglePhotosRpcClient {
         }
         for chunk in dedup_keys.chunks(100) {
             let chunk_vec = chunk.to_vec();
-            self.call_rpc("Pp2Xxe", build_remove_from_locked_payload(&chunk_vec)).await?;
+            self.call_rpc_with_source_path(
+                "Pp2Xxe",
+                build_remove_from_locked_payload(&chunk_vec),
+                "/lockedfolder",
+            )
+            .await?;
         }
         Ok(())
     }

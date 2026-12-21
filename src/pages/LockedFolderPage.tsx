@@ -27,7 +27,7 @@ import {
   ROW_GAP,
   targetRowHeightFor,
 } from "../lib/justifiedLayout";
-import type { CloudMediaItem, PhotoRecord } from "../lib/types";
+import type { CloudMediaItem, LockedSyncProgress, PhotoRecord } from "../lib/types";
 import { useCloudDrag } from "../lib/useCloudDrag";
 import { CloudActionDock } from "../components/CloudActionDock";
 import { ConfirmDialog } from "../components/ConfirmDialog";
@@ -89,9 +89,9 @@ export function LockedFolderPage({
 }: LockedFolderPageProps) {
   const { lang, t } = useI18n();
   const [items, setItems] = useState<CloudMediaItem[]>([]);
-  const [nextPageId, setNextPageId] = useState<string | null>(null);
+  const [quotaMetaAvailable, setQuotaMetaAvailable] = useState(false);
+  const [syncProgress, setSyncProgress] = useState<LockedSyncProgress | null>(null);
   const [loading, setLoading] = useState(false);
-  const [loadingMore, setLoadingMore] = useState(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
   const [filterMode, setFilterMode] = useState<LockedFilterMode>("all");
@@ -104,7 +104,6 @@ export function LockedFolderPage({
   const [lightboxOrigin, setLightboxOrigin] = useState<LightboxOriginRect | null>(null);
   const [menu, setMenu] = useState<ContextMenuState | null>(null);
   const loadedKeyRef = useRef("");
-  const loadingMoreRef = useRef(false);
   const gridScrollRef = useRef<HTMLDivElement>(null);
   const [containerWidth, setContainerWidth] = useState(960);
 
@@ -154,70 +153,66 @@ export function LockedFolderPage({
     [onToast, t]
   );
 
-  const loadPage = useCallback(
-    async (pageId?: string | null, append = false) => {
+  const syncFull = useCallback(
+    async (silentToast = false) => {
       if (!activeAccountEmail) return;
-      if (append) {
-        if (loadingMoreRef.current) return;
-        loadingMoreRef.current = true;
-        setLoadingMore(true);
-      } else {
-        setLoading(true);
-      }
+      setLoading(true);
       setError("");
+      setSyncProgress({ phase: "pages", pages: 0, items: 0, enriched: 0, total: 0 });
       try {
-        const res = await bridge.listLockedFolderItems(pageId);
-        setItems((prev) => {
-          if (!append) return res.items;
-          const seen = new Set(prev.map((x) => x.mediaKey));
-          const merged = [...prev];
-          for (const it of res.items) {
-            if (!seen.has(it.mediaKey)) merged.push(it);
-          }
-          return merged;
-        });
-        setNextPageId(res.nextPageId || null);
-        if (!append) {
-          setSelected(new Set());
+        const snap = await bridge.syncLockedFolder();
+        setItems(snap.items);
+        setQuotaMetaAvailable(snap.quotaMetadataAvailable);
+        setSelected(new Set());
+        if (!silentToast) {
+          onToast?.(t("locked.syncedToast", { count: snap.totalCount }));
         }
       } catch (e) {
         setError(e instanceof Error ? e.message : String(e));
       } finally {
         setLoading(false);
-        setLoadingMore(false);
-        loadingMoreRef.current = false;
+        setSyncProgress(null);
       }
     },
-    [activeAccountEmail]
+    [activeAccountEmail, onToast, t]
   );
+
+  const loadInitialOrCached = useCallback(async () => {
+    if (!activeAccountEmail) return;
+    setError("");
+    try {
+      const cached = await bridge.getLockedFolderCache();
+      if (cached.items.length > 0) {
+        setItems(cached.items);
+        setQuotaMetaAvailable(cached.quotaMetadataAvailable);
+        return;
+      }
+    } catch {
+      // ignore cache miss and sync fresh
+    }
+    await syncFull(true);
+  }, [activeAccountEmail, syncFull]);
 
   useEffect(() => {
     if (!isActive || !activeAccountEmail) return;
     const key = `${activeAccountEmail}::${refreshSignal}`;
     if (loadedKeyRef.current === key) return;
     loadedKeyRef.current = key;
-    void loadPage(null, false);
-  }, [isActive, activeAccountEmail, refreshSignal, loadPage]);
-
-  // Auto-load next page if current items do not yet fill the viewport
-  useEffect(() => {
-    if (!isActive || !nextPageId || loading || loadingMore) return;
-    const el = gridScrollRef.current;
-    if (!el) return;
-    if (el.scrollHeight <= el.clientHeight + 240) {
-      void loadPage(nextPageId, true);
-    }
-  }, [isActive, items.length, nextPageId, loading, loadingMore, loadPage]);
+    void loadInitialOrCached();
+  }, [isActive, activeAccountEmail, refreshSignal, loadInitialOrCached]);
 
   useEffect(() => {
     let disposed = false;
     let cleanup: (() => void) | undefined;
     bridge
-      .subscribeEvents((kind) => {
-        if (kind === "auth:reverified") {
+      .subscribeEvents((kind, payload) => {
+        if (kind === "locked:sync_progress") {
+          const ev = payload as LockedSyncProgress;
+          if (ev) setSyncProgress(ev);
+        } else if (kind === "auth:reverified") {
           onToast?.(t("locked.reauthSuccess"));
           setError("");
-          void loadPage(null, false);
+          void syncFull(true);
           onChanged();
         }
       })
@@ -229,7 +224,7 @@ export function LockedFolderPage({
       disposed = true;
       if (cleanup) cleanup();
     };
-  }, [loadPage, onChanged, onToast, t]);
+  }, [syncFull, onChanged, onToast, t]);
 
   const handleOpenReauth = async () => {
     try {
@@ -283,7 +278,7 @@ export function LockedFolderPage({
       const n = await bridge.removeFromLockedFolder(keys);
       onToast?.(t("locked.unlockedToast", { count: n }));
       setSelected(new Set());
-      await loadPage(null, false);
+      await syncFull(true);
       onChanged();
     } catch (e) {
       setError(e instanceof Error ? e.message : String(e));
@@ -302,7 +297,7 @@ export function LockedFolderPage({
       await bridge.trashPhotos(keys, mks);
       onToast?.(t("photos.trashedToast", { count: keys.length }));
       setSelected(new Set());
-      await loadPage(null, false);
+      await syncFull(true);
       onChanged();
     } catch (e) {
       setError(e instanceof Error ? e.message : String(e));
@@ -311,12 +306,13 @@ export function LockedFolderPage({
     }
   };
 
-  const handleStartLockedReclaim = async (mediaKeys?: string[]) => {
+  const handleStartLockedReclaim = async (mediaKeys?: string[], forceAll = false) => {
     setBusy(true);
     setError("");
     try {
       const job = await bridge.startLockedReclaim(
-        mediaKeys && mediaKeys.length > 0 ? mediaKeys : undefined
+        mediaKeys && mediaKeys.length > 0 ? mediaKeys : undefined,
+        forceAll
       );
       onToast?.(t("locked.reclaimStartedToast", { count: job.totalItems }));
       setSelected(new Set());
@@ -417,14 +413,6 @@ export function LockedFolderPage({
       virtualizer.measure();
     }
   }, [rows, containerWidth, isActive, virtualizer]);
-
-  const handleScroll = () => {
-    const el = gridScrollRef.current;
-    if (!el || loading || loadingMore || !nextPageId) return;
-    if (el.scrollHeight - el.scrollTop - el.clientHeight < 600) {
-      void loadPage(nextPageId, true);
-    }
-  };
 
   const getPreviewUrl = useCallback(
     (p: PhotoRecord) =>
@@ -538,8 +526,7 @@ export function LockedFolderPage({
                   {t("locked.title")}
                 </h2>
                 <span className="rounded-md bg-zinc-900 px-1.5 py-0.5 text-[10px] font-medium text-zinc-300 border border-zinc-800 tabular-nums shrink-0">
-                  {items.length}
-                  {nextPageId ? "+" : ""}
+                  {items.length.toLocaleString()}
                 </span>
                 {spaceStats.bytes > 0 && (
                   <span className="hidden sm:inline-flex items-center gap-1 rounded-full border border-amber-500/35 bg-amber-500/15 px-2 py-0.5 text-[10px] font-semibold text-amber-300 shrink-0">
@@ -549,7 +536,17 @@ export function LockedFolderPage({
                 )}
               </div>
               <p className="hidden sm:block text-[11px] text-zinc-500 truncate">
-                {t("locked.subtitle")}
+                {syncProgress
+                  ? syncProgress.phase === "enriching"
+                    ? t("locked.syncEnrichProgress", {
+                        enriched: syncProgress.enriched,
+                        total: syncProgress.total,
+                      })
+                    : t("locked.syncPagesProgress", {
+                        pages: syncProgress.pages,
+                        items: syncProgress.items,
+                      })
+                  : t("locked.subtitle")}
               </p>
             </div>
           </div>
@@ -557,7 +554,7 @@ export function LockedFolderPage({
           <div className="flex flex-wrap items-center gap-1.5 sm:gap-2 shrink-0">
             <button
               type="button"
-              onClick={() => void loadPage(null, false)}
+              onClick={() => void syncFull(false)}
               disabled={loading || busy}
               title={t("common.refresh")}
               className="flex items-center gap-1.5 rounded-lg border border-zinc-700 bg-zinc-900 px-2.5 py-1.5 text-xs font-medium text-zinc-200 hover:bg-zinc-800 disabled:opacity-50 cursor-pointer zq-press"
@@ -567,15 +564,22 @@ export function LockedFolderPage({
             </button>
             <button
               type="button"
-              disabled={busy || items.length === 0}
+              disabled={busy || loading || items.length === 0}
               onClick={() => {
+                if (quotaMetaAvailable && spaceStats.count === 0) {
+                  onToast?.(t("locked.noQuotaItemsToast"));
+                  return;
+                }
                 setReclaimTargetKeys([]);
                 setConfirmKind("reclaim_all");
               }}
               className="flex items-center gap-1.5 rounded-lg bg-emerald-500 px-2.5 sm:px-3 py-1.5 text-xs font-semibold text-zinc-950 hover:bg-emerald-400 disabled:opacity-50 cursor-pointer zq-press"
             >
               <Sparkles className="h-3.5 w-3.5" />
-              <span>{t("locked.reclaimAll")}</span>
+              <span>
+                {t("locked.reclaimAll")}
+                {quotaMetaAvailable && spaceStats.count > 0 ? ` (${spaceStats.count})` : ""}
+              </span>
             </button>
           </div>
         </div>
@@ -722,7 +726,6 @@ export function LockedFolderPage({
 
       <div
         ref={gridScrollRef}
-        onScroll={handleScroll}
         className="flex-1 min-h-0 overflow-y-auto overflow-x-hidden overscroll-y-contain px-3 sm:px-5 pt-3 pb-[calc(1.25rem+env(safe-area-inset-bottom))] sm:pb-6"
       >
         {loading && items.length === 0 ? (
@@ -839,15 +842,25 @@ export function LockedFolderPage({
       </div>
 
       <div className="shrink-0 flex items-center justify-between border-t border-zinc-800/80 px-4 sm:px-5 py-1.5 text-[11px] text-zinc-500">
-        <span>
-          {t("locked.itemsCount", { count: filteredRecords.length })}
-          {nextPageId ? "+" : ""}
-        </span>
-        {loadingMore && (
-          <span className="flex items-center gap-1.5 text-zinc-400">
-            <Loader2 className="h-3 w-3 animate-spin" /> {t("locked.autoLoadingMore")}
+        <span>{t("locked.itemsCount", { count: filteredRecords.length })}</span>
+        {syncProgress ? (
+          <span className="flex items-center gap-1.5 text-emerald-400 tabular-nums">
+            <Loader2 className="h-3 w-3 animate-spin" />
+            {syncProgress.phase === "enriching"
+              ? t("locked.syncEnrichProgress", {
+                  enriched: syncProgress.enriched,
+                  total: syncProgress.total,
+                })
+              : t("locked.syncPagesProgress", {
+                  pages: syncProgress.pages,
+                  items: syncProgress.items,
+                })}
           </span>
-        )}
+        ) : !quotaMetaAvailable && items.length > 0 ? (
+          <span className="text-[10px] text-amber-400/80 truncate">
+            {t("locked.quotaMetaUnknownHint")}
+          </span>
+        ) : null}
       </div>
 
       {lightboxIdx !== null && filteredRecords[lightboxIdx] && (
@@ -860,13 +873,13 @@ export function LockedFolderPage({
           onNavigate={setLightboxIdx}
           onClose={() => setLightboxIdx(null)}
           onChanged={() => {
-            void loadPage(null, false);
+            void syncFull(true);
             onChanged();
           }}
           onToast={onToast}
           onReclaim={async (p) => {
             setLightboxIdx(null);
-            await handleStartLockedReclaim([p.mediaKey]);
+            await handleStartLockedReclaim([p.mediaKey], true);
           }}
           onUnlock={async (p) => {
             if (!p.dedupKey) return;
@@ -874,7 +887,7 @@ export function LockedFolderPage({
               const n = await bridge.removeFromLockedFolder([p.dedupKey]);
               onToast?.(t("locked.unlockedToast", { count: n }));
               setLightboxIdx(null);
-              await loadPage(null, false);
+              await syncFull(true);
               onChanged();
             } catch (e) {
               setError(e instanceof Error ? e.message : String(e));
@@ -886,7 +899,7 @@ export function LockedFolderPage({
               await bridge.trashPhotos([p.dedupKey], [p.mediaKey]);
               onToast?.(t("photos.trashedToast", { count: 1 }));
               setLightboxIdx(null);
-              await loadPage(null, false);
+              await syncFull(true);
               onChanged();
             } catch (e) {
               setError(e instanceof Error ? e.message : String(e));
@@ -950,16 +963,27 @@ export function LockedFolderPage({
       <ConfirmDialog
         open={confirmKind === "reclaim_selected" || confirmKind === "reclaim_all"}
         title={t("locked.confirmReclaimTitle", {
-          count: confirmKind === "reclaim_all" ? items.length : reclaimTargetKeys.length,
+          count:
+            confirmKind === "reclaim_all"
+              ? quotaMetaAvailable
+                ? spaceStats.count
+                : items.length
+              : reclaimTargetKeys.length,
         })}
-        description={t("locked.confirmReclaimDesc")}
+        description={
+          confirmKind === "reclaim_all" && !quotaMetaAvailable
+            ? t("locked.confirmReclaimQuotaUnknownDesc", { count: items.length })
+            : t("locked.confirmReclaimDesc")
+        }
         confirmLabel={t("photos.confirmReclaimBtn")}
         cancelLabel={t("common.no")}
         onCancel={() => setConfirmKind(null)}
         onConfirm={() => {
-          const keys = confirmKind === "reclaim_all" ? undefined : reclaimTargetKeys;
+          const isAll = confirmKind === "reclaim_all";
+          const keys = isAll ? undefined : reclaimTargetKeys;
+          const forceAll = isAll && !quotaMetaAvailable;
           setConfirmKind(null);
-          void handleStartLockedReclaim(keys);
+          void handleStartLockedReclaim(keys, forceAll);
         }}
       />
     </div>

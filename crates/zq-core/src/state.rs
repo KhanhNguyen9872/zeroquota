@@ -235,6 +235,26 @@ pub fn account_cache_slug(email: &str) -> String {
     format!("acc_{}", hex::encode(&digest[..8]))
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct LockedFolderCacheSnapshot {
+    pub items: Vec<crate::rpc::types::MediaItem>,
+    pub total_count: usize,
+    pub space_consuming_count: usize,
+    pub space_consuming_bytes: i64,
+    pub quota_metadata_available: bool,
+    pub synced_at_ms: i64,
+    pub from_cache: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DiscardRecoveryResult {
+    pub discarded_files: usize,
+    pub discarded_bytes: u64,
+    pub status: crate::vault::VaultStatus,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AccountCacheStats {
@@ -2256,6 +2276,7 @@ impl AppState {
         self.spawn_bg(async move {
             let st_mig = st_bg.clone();
             let _ = tokio::task::spawn_blocking(move || {
+                let _ = st_mig.scan_undecryptable_local_data();
                 let _ = st_mig.migrate_all_local_data_to_encrypted();
             })
             .await;
@@ -2264,6 +2285,200 @@ impl AppState {
             }
         });
         Ok(status)
+    }
+
+    /// Scans encrypted local files (`gotohp.config`, `secrets.fallback.json`, and cache files)
+    /// when the vault is unlocked and records any files that cannot be decrypted into
+    /// `vault.recovery` so the UI can notify the user and ask to discard them safely.
+    pub fn scan_undecryptable_local_data(&self) -> crate::vault::VaultRecoveryState {
+        if self.vault.is_locked() {
+            return self.vault.recovery_state();
+        }
+        // 1. Check gotohp.config
+        if self.paths.gotohp_config_path.is_file() {
+            if let Ok(raw) = std::fs::read(&self.paths.gotohp_config_path) {
+                if crate::vault::DataVault::is_encrypted_blob(&raw) {
+                    if let Err(err) = self.vault.decrypt_or_plain(&raw) {
+                        self.vault.record_undecryptable(crate::vault::UndecryptableItem {
+                            kind: "credentials".to_string(),
+                            label: "gotohp.config".to_string(),
+                            path: self.paths.gotohp_config_path.to_string_lossy().to_string(),
+                            count: 1,
+                            size_bytes: raw.len() as u64,
+                            error: err,
+                        });
+                    }
+                }
+            }
+        }
+        // 2. Check secrets.fallback.json
+        if self.paths.fallback_secrets_path.is_file() {
+            if let Ok(raw) = std::fs::read(&self.paths.fallback_secrets_path) {
+                if crate::vault::DataVault::is_encrypted_blob(&raw) {
+                    if let Err(err) = self.vault.decrypt_or_plain(&raw) {
+                        self.vault.record_undecryptable(crate::vault::UndecryptableItem {
+                            kind: "web_sessions".to_string(),
+                            label: "secrets.fallback.json".to_string(),
+                            path: self.paths.fallback_secrets_path.to_string_lossy().to_string(),
+                            count: 1,
+                            size_bytes: raw.len() as u64,
+                            error: err,
+                        });
+                    }
+                }
+            }
+        }
+        // 3. Check cache files (bounded per-file read <= 32 MB to stay fast on boot)
+        const MAX_SCAN_FILE_BYTES: u64 = 32 * 1024 * 1024;
+        let root = self.active_cache_dir();
+        let mut bad_cache_count = 0usize;
+        let mut bad_cache_bytes = 0u64;
+        let mut last_cache_err = String::new();
+        for sub in ["thumbs", "media", "metadata"] {
+            for dir in collect_cache_bucket_dirs(&root, sub) {
+                let Ok(entries) = std::fs::read_dir(&dir) else {
+                    continue;
+                };
+                for entry in entries.flatten() {
+                    let path = entry.path();
+                    let Ok(meta) = entry.metadata() else {
+                        continue;
+                    };
+                    if !meta.is_file() || meta.len() < 6 || meta.len() > MAX_SCAN_FILE_BYTES {
+                        continue;
+                    }
+                    let Ok(raw) = std::fs::read(&path) else {
+                        continue;
+                    };
+                    if crate::vault::DataVault::is_encrypted_blob(&raw) {
+                        if let Err(err) = self.vault.decrypt_or_plain(&raw) {
+                            bad_cache_count += 1;
+                            bad_cache_bytes = bad_cache_bytes.saturating_add(meta.len());
+                            last_cache_err = err;
+                        }
+                    }
+                }
+            }
+        }
+        if bad_cache_count > 0 {
+            self.vault.record_undecryptable(crate::vault::UndecryptableItem {
+                kind: "cache".to_string(),
+                label: "Encrypted cache files".to_string(),
+                path: root.to_string_lossy().to_string(),
+                count: bad_cache_count,
+                size_bytes: bad_cache_bytes,
+                error: last_cache_err,
+            });
+        }
+        let recovery = self.vault.recovery_state();
+        if recovery.pending {
+            self.emit(
+                "vault:recovery_required",
+                serde_json::to_value(self.vault.status()).unwrap_or(json!({})),
+            );
+        }
+        recovery
+    }
+
+    /// Discards ONLY the encrypted local files that failed decryption (after explicit user approval),
+    /// keeping all valid encrypted data intact, and clears the pending recovery warning.
+    pub async fn discard_undecryptable_data(&self) -> Result<DiscardRecoveryResult, String> {
+        if self.vault.is_locked() {
+            return Err("Vault is locked".to_string());
+        }
+        let recovery = self.vault.recovery_state();
+        let mut discarded_files = 0usize;
+        let mut discarded_bytes = 0u64;
+
+        let has_kind = |k: &str| recovery.items.iter().any(|i| i.kind == k);
+
+        if has_kind("database") {
+            let freed = self.db.release_recovery_hold_and_reset(&self.vault)?;
+            discarded_files += 1;
+            discarded_bytes = discarded_bytes.saturating_add(freed);
+        }
+        if has_kind("credentials") && self.paths.gotohp_config_path.is_file() {
+            if let Ok(raw) = std::fs::read(&self.paths.gotohp_config_path) {
+                if crate::vault::DataVault::is_encrypted_blob(&raw)
+                    && self.vault.decrypt_or_plain(&raw).is_err()
+                {
+                    let len = raw.len() as u64;
+                    if std::fs::remove_file(&self.paths.gotohp_config_path).is_ok() {
+                        discarded_files += 1;
+                        discarded_bytes = discarded_bytes.saturating_add(len);
+                    }
+                }
+            }
+        }
+        if has_kind("web_sessions") && self.paths.fallback_secrets_path.is_file() {
+            if let Ok(raw) = std::fs::read(&self.paths.fallback_secrets_path) {
+                if crate::vault::DataVault::is_encrypted_blob(&raw)
+                    && self.vault.decrypt_or_plain(&raw).is_err()
+                {
+                    let len = raw.len() as u64;
+                    self.secrets.clear_fallback_file();
+                    discarded_files += 1;
+                    discarded_bytes = discarded_bytes.saturating_add(len);
+                }
+            }
+        }
+        if has_kind("cache") {
+            let root = self.active_cache_dir();
+            for sub in ["thumbs", "media", "metadata"] {
+                for dir in collect_cache_bucket_dirs(&root, sub) {
+                    let Ok(entries) = std::fs::read_dir(&dir) else {
+                        continue;
+                    };
+                    for entry in entries.flatten() {
+                        let path = entry.path();
+                        let Ok(meta) = entry.metadata() else {
+                            continue;
+                        };
+                        if !meta.is_file() {
+                            continue;
+                        }
+                        if let Ok(raw) = std::fs::read(&path) {
+                            if crate::vault::DataVault::is_encrypted_blob(&raw)
+                                && self.vault.decrypt_or_plain(&raw).is_err()
+                                && std::fs::remove_file(&path).is_ok()
+                            {
+                                discarded_files += 1;
+                                discarded_bytes = discarded_bytes.saturating_add(meta.len());
+                            }
+                        }
+                    }
+                }
+            }
+            // Also clean undecryptable `.account` tag files
+            let acc_root = root.join("accounts");
+            if let Ok(entries) = std::fs::read_dir(&acc_root) {
+                for entry in entries.flatten() {
+                    let tag = entry.path().join(".account");
+                    if let Ok(raw) = std::fs::read(&tag) {
+                        if crate::vault::DataVault::is_encrypted_blob(&raw)
+                            && self.vault.decrypt_or_plain(&raw).is_err()
+                        {
+                            let _ = std::fs::remove_file(&tag);
+                        }
+                    }
+                }
+            }
+            self.photo_details_cache.lock().await.clear();
+            self.media_stream_cache.lock().await.clear();
+            *self.quota_details_cache.lock().await = None;
+        }
+
+        self.vault.clear_recovery_state();
+        let status = self.vault.status();
+        self.emit(
+            "vault:status_changed",
+            serde_json::to_value(&status).unwrap_or(json!({})),
+        );
+        Ok(DiscardRecoveryResult {
+            discarded_files,
+            discarded_bytes,
+            status,
+        })
     }
 
     /// Flushes `zeroquota.db.enc`, wipes in-memory SQLite + RAM caches, and locks the vault.
@@ -2435,6 +2650,18 @@ impl AppState {
         email: &str,
         items: &mut [crate::rpc::types::MediaItem],
     ) {
+        self.enrich_cloud_media_items_with_progress(email, items, false, None)
+            .await;
+    }
+
+    pub async fn enrich_cloud_media_items_with_progress(
+        &self,
+        email: &str,
+        items: &mut [crate::rpc::types::MediaItem],
+        locked_context: bool,
+        pages_done: Option<usize>,
+    ) {
+        use futures_util::stream::{self, StreamExt};
         if items.is_empty() {
             return;
         }
@@ -2443,21 +2670,58 @@ impl AppState {
             .map(|it| it.media_key.clone())
             .filter(|k| !k.is_empty())
             .collect();
+        let total = keys.len();
+        let chunks: Vec<Vec<String>> = keys.chunks(100).map(|c| c.to_vec()).collect();
         let mut info_map: HashMap<String, crate::rpc::types::BulkMediaInfo> = HashMap::new();
-        for chunk in keys.chunks(100) {
-            let req = chunk.to_vec();
-            if let Ok(infos) = self
-                .rpc_with_refresh(email, move |rpc| {
-                    let k = req.clone();
-                    async move { rpc.get_batch_media_info(&k).await }
-                })
-                .await
-            {
-                for info in infos {
-                    info_map.insert(info.media_key.clone(), info);
+        let mut enriched_done = 0usize;
+
+        let mut futs = stream::iter(chunks)
+            .map(|req| async move {
+                let len = req.len();
+                let mut res = if locked_context {
+                    let r1 = req.clone();
+                    self.rpc_with_refresh(email, move |rpc| {
+                        let k = r1.clone();
+                        async move { rpc.get_batch_media_info_locked(&k).await }
+                    })
+                    .await
+                    .unwrap_or_default()
+                } else {
+                    Vec::new()
+                };
+                if res.is_empty() {
+                    let r2 = req.clone();
+                    res = self
+                        .rpc_with_refresh(email, move |rpc| {
+                            let k = r2.clone();
+                            async move { rpc.get_batch_media_info(&k).await }
+                        })
+                        .await
+                        .unwrap_or_default();
                 }
+                (len, res)
+            })
+            .buffer_unordered(4);
+
+        while let Some((chunk_len, infos)) = futs.next().await {
+            enriched_done = (enriched_done + chunk_len).min(total);
+            for info in infos {
+                info_map.insert(info.media_key.clone(), info);
+            }
+            if let Some(pages) = pages_done {
+                self.emit(
+                    "locked:sync_progress",
+                    json!({
+                        "phase": "enriching",
+                        "pages": pages,
+                        "items": total,
+                        "enriched": enriched_done,
+                        "total": total,
+                    }),
+                );
             }
         }
+
         for it in items.iter_mut() {
             if let Some(info) = info_map.remove(&it.media_key) {
                 if it.file_name.is_none() {
@@ -2486,6 +2750,157 @@ impl AppState {
                 }
             }
         }
+    }
+
+    fn locked_folder_cache_path(&self, email: &str) -> PathBuf {
+        self.metadata_cache_dir_for(email).join("locked_folder_all.json")
+    }
+
+    pub fn invalidate_locked_folder_cache(&self, email: &str) {
+        let p = self.locked_folder_cache_path(email);
+        let _ = std::fs::remove_file(p);
+    }
+
+    fn build_locked_snapshot(
+        items: Vec<crate::rpc::types::MediaItem>,
+        synced_at_ms: i64,
+        from_cache: bool,
+    ) -> LockedFolderCacheSnapshot {
+        let total_count = items.len();
+        let quota_metadata_available = items.iter().any(|it| it.takes_up_space.is_some());
+        let mut space_consuming_count = 0usize;
+        let mut space_consuming_bytes = 0i64;
+        for it in &items {
+            if it.takes_up_space == Some(true) {
+                space_consuming_count += 1;
+                space_consuming_bytes += it.space_taken.or(it.size).unwrap_or(0).max(0);
+            }
+        }
+        LockedFolderCacheSnapshot {
+            items,
+            total_count,
+            space_consuming_count,
+            space_consuming_bytes,
+            quota_metadata_available,
+            synced_at_ms,
+            from_cache,
+        }
+    }
+
+    /// Reads the encrypted per-account Locked Folder snapshot from disk (instant, works offline)
+    /// and hydrates `ephemeral_thumbs` so thumbnails & downloads resolve immediately.
+    pub async fn get_locked_folder_cache(&self) -> Result<LockedFolderCacheSnapshot, String> {
+        let email = self.active_email()?;
+        let path = self.locked_folder_cache_path(&email);
+        if let Ok(raw) = tokio::fs::read(&path).await {
+            match self.vault.decrypt_or_plain(&raw) {
+                Ok(plain) => {
+                    if let Ok(mut snap) = serde_json::from_slice::<LockedFolderCacheSnapshot>(&plain) {
+                        snap.from_cache = true;
+                        self.register_ephemeral_thumbs(&email, &snap.items).await;
+                        return Ok(snap);
+                    }
+                }
+                Err(err) if !self.vault.is_locked() && crate::vault::DataVault::is_encrypted_blob(&raw) => {
+                    self.vault.record_undecryptable(crate::vault::UndecryptableItem {
+                        kind: "cache".to_string(),
+                        label: "Encrypted cache files".to_string(),
+                        path: self.active_cache_dir().to_string_lossy().to_string(),
+                        count: 1,
+                        size_bytes: raw.len() as u64,
+                        error: err,
+                    });
+                    self.emit(
+                        "vault:recovery_required",
+                        serde_json::to_value(self.vault.status()).unwrap_or(json!({})),
+                    );
+                }
+                Err(_) => {}
+            }
+        }
+        Ok(LockedFolderCacheSnapshot::default())
+    }
+
+    /// Syncs ALL pages of Locked Folder + enriches full metadata in parallel batches in one shot,
+    /// emitting live `locked:sync_progress` events and persisting the encrypted snapshot per account.
+    pub async fn sync_locked_folder_full(&self) -> Result<LockedFolderCacheSnapshot, String> {
+        let email = self.active_email()?;
+        let mut all_items: Vec<crate::rpc::types::MediaItem> = Vec::new();
+        let mut seen_keys = std::collections::HashSet::<String>::new();
+        let mut page_id: Option<String> = None;
+        let mut visited = std::collections::HashSet::<String>::new();
+        let mut pages = 0usize;
+
+        for _ in 0..500 {
+            if let Some(ref pid) = page_id {
+                if !visited.insert(pid.clone()) {
+                    break;
+                }
+            }
+            let pid_req = page_id.clone();
+            let page = self
+                .rpc_with_refresh(&email, move |rpc| {
+                    let p = pid_req.clone();
+                    async move { rpc.get_locked_folder_items(p.as_deref()).await }
+                })
+                .await?;
+            pages += 1;
+            for it in page.items {
+                if !it.media_key.is_empty() && seen_keys.insert(it.media_key.clone()) {
+                    all_items.push(it);
+                }
+            }
+            self.emit(
+                "locked:sync_progress",
+                json!({
+                    "phase": "pages",
+                    "pages": pages,
+                    "items": all_items.len(),
+                    "enriched": 0,
+                    "total": all_items.len(),
+                }),
+            );
+            page_id = page.next_page_id.filter(|s| !s.is_empty());
+            if page_id.is_none() {
+                break;
+            }
+        }
+
+        self.register_ephemeral_thumbs(&email, &all_items).await;
+        self.enrich_cloud_media_items_with_progress(&email, &mut all_items, true, Some(pages))
+            .await;
+
+        let now = Database::now_ms();
+        let snap = Self::build_locked_snapshot(all_items, now, false);
+
+        // Persist encrypted snapshot inside this account's metadata cache folder
+        let meta_dir = self.metadata_cache_dir_for(&email);
+        let _ = tokio::fs::create_dir_all(&meta_dir).await;
+        self.ensure_account_cache_tag(&email);
+        if let Ok(payload) = serde_json::to_vec(&snap) {
+            if let Ok(enc) = self.vault.encrypt_bytes(&payload) {
+                let path = self.locked_folder_cache_path(&email);
+                let tmp = path.with_extension("json.tmp");
+                if tokio::fs::write(&tmp, enc).await.is_ok()
+                    && tokio::fs::rename(&tmp, &path).await.is_ok()
+                {
+                    self.note_cache_write();
+                } else {
+                    let _ = tokio::fs::remove_file(&tmp).await;
+                }
+            }
+        }
+
+        self.emit(
+            "locked:synced",
+            json!({
+                "totalCount": snap.total_count,
+                "spaceConsumingCount": snap.space_consuming_count,
+                "spaceConsumingBytes": snap.space_consuming_bytes,
+                "quotaMetadataAvailable": snap.quota_metadata_available,
+            }),
+        );
+        Ok(snap)
     }
 
     pub async fn list_trash_page_enriched(
@@ -2518,13 +2933,15 @@ impl AppState {
             })
             .await?;
         self.register_ephemeral_thumbs(&email, &page.items).await;
-        self.enrich_cloud_media_items(&email, &mut page.items).await;
+        self.enrich_cloud_media_items_with_progress(&email, &mut page.items, true, None)
+            .await;
         Ok(page)
     }
 
     pub async fn start_locked_folder_reclaim(
         self: &Arc<Self>,
         media_keys: Option<Vec<String>>,
+        force_all: bool,
     ) -> Result<crate::db::ReclaimJobRecord, String> {
         let email = self.active_email()?;
         if self
@@ -2536,28 +2953,16 @@ impl AppState {
             return Err(format!("No web session saved for {email}. Sign in via Google first."));
         }
 
-        let mut all_items: Vec<crate::rpc::types::MediaItem> = Vec::new();
-        let mut page_id: Option<String> = None;
-        let mut visited = std::collections::HashSet::<String>::new();
-        for _ in 0..200 {
-            if let Some(ref pid) = page_id {
-                if !visited.insert(pid.clone()) {
-                    break;
-                }
-            }
-            let pid_req = page_id.clone();
-            let page = self
-                .rpc_with_refresh(&email, move |rpc| {
-                    let p = pid_req.clone();
-                    async move { rpc.get_locked_folder_items(p.as_deref()).await }
-                })
-                .await?;
-            all_items.extend(page.items);
-            page_id = page.next_page_id.filter(|s| !s.is_empty());
-            if page_id.is_none() {
-                break;
-            }
-        }
+        // Reuse fresh locked folder cache (< 60s) or sync full metadata once
+        let cached = self.get_locked_folder_cache().await.unwrap_or_default();
+        let now = Database::now_ms();
+        let snap = if !cached.items.is_empty() && now - cached.synced_at_ms < 60_000 {
+            cached
+        } else {
+            self.sync_locked_folder_full().await?
+        };
+        let mut all_items = snap.items;
+        let has_explicit_selection = media_keys.as_ref().is_some_and(|k| !k.is_empty());
 
         if let Some(ref keys) = media_keys {
             if !keys.is_empty() {
@@ -2571,11 +2976,28 @@ impl AppState {
         }
 
         self.register_ephemeral_thumbs(&email, &all_items).await;
-        self.enrich_cloud_media_items(&email, &mut all_items).await;
+
+        let any_quota_known = snap.quota_metadata_available
+            || all_items.iter().any(|it| it.takes_up_space.is_some());
+
+        if !has_explicit_selection && !any_quota_known && !force_all {
+            return Err(format!(
+                "QUOTA_METADATA_UNAVAILABLE: Google Photos did not return per-item storage quota flags for Locked Folder ({} items). Confirm Reclaim All to process all Locked Folder items, or select specific items.",
+                all_items.len()
+            ));
+        }
 
         let seeds: Vec<crate::db::PhotoRecord> = all_items
             .into_iter()
-            .filter(|it| it.takes_up_space != Some(false))
+            .filter(|it| {
+                if any_quota_known {
+                    // Strict quota filtering: ONLY process items verified as taking up storage
+                    it.takes_up_space == Some(true)
+                } else {
+                    // Explicit selection or user-confirmed force_all when Google withholds quota flags
+                    it.takes_up_space != Some(false)
+                }
+            })
             .map(|it| {
                 let is_video = it.duration.unwrap_or(0) > 0;
                 let ext = if is_video { "mp4" } else { "jpg" };
@@ -2630,7 +3052,7 @@ impl AppState {
         items: &[crate::rpc::types::MediaItem],
     ) {
         let mut guard = self.ephemeral_thumbs.lock().await;
-        if guard.len() > 400 {
+        if guard.len() > 15_000 {
             guard.clear();
         }
         for it in items {
@@ -4937,6 +5359,116 @@ mod tests {
         // Base64 helper strips data URL prefix
         let decoded = decode_base64_bytes("data:image/jpeg;base64,/9j/4AAQ").unwrap();
         assert_eq!(&decoded[0..3], &[0xFF, 0xD8, 0xFF]);
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
+    async fn test_undecryptable_data_detection_and_discard_recovery() {
+        let base = std::env::temp_dir().join(format!("zq_recovery_test_{}", uuid::Uuid::new_v4()));
+        let paths = AppPaths::from_base_dir(&base);
+        paths.ensure_dirs().unwrap();
+
+        // Create encrypted files with vault A, then corrupt / replace vault with vault B
+        let vault_a = Arc::new(crate::vault::DataVault::open(base.clone(), true));
+        {
+            let db_a = Database::open_encrypted(&paths.db_path, &vault_a).unwrap();
+            db_a.upsert_account("old@gmail.com", Some(true), Some(true), true)
+                .unwrap();
+            db_a.flush_encrypted(&vault_a, true).unwrap();
+            let enc_cfg = vault_a.encrypt_bytes(b"account:\n  credentials: []").unwrap();
+            std::fs::write(&paths.gotohp_config_path, enc_cfg).unwrap();
+            let enc_fb = vault_a.encrypt_bytes(b"{}").unwrap();
+            std::fs::write(&paths.fallback_secrets_path, enc_fb).unwrap();
+            let bad_thumb = vault_a.encrypt_bytes(b"old-thumb-bytes").unwrap();
+            std::fs::write(paths.cache_dir.join("thumbs").join("old.bin"), bad_thumb).unwrap();
+        }
+
+        // Simulate OS Keyring / device KEK loss on a new machine
+        let _ = std::fs::remove_file(base.join(".vault.kek"));
+        let vault_b = Arc::new(crate::vault::DataVault::open(base.clone(), true));
+        assert!(vault_b.recovery_state().key_regenerated);
+
+        // Opening DB with vault_b must NOT crash; it holds recovery_hold until user confirms discard
+        let db_b = Database::open_encrypted(&paths.db_path, &vault_b).unwrap();
+        assert!(vault_b.recovery_state().pending);
+        assert!(vault_b
+            .recovery_state()
+            .items
+            .iter()
+            .any(|i| i.kind == "database"));
+
+        // Write a brand-new valid cache file under vault_b (must survive discard!)
+        let good_thumb = vault_b.encrypt_bytes(b"\xff\xd8\xff\xe0valid").unwrap();
+        let good_path = paths.cache_dir.join("thumbs").join("good.bin");
+        std::fs::write(&good_path, good_thumb).unwrap();
+
+        let state = AppState::for_tests(paths.clone(), db_b, Arc::new(crate::uploader::MockUploadEngine));
+        // Point state's vault to vault_b isn't needed if we build directly; let's test via a helper state
+        drop(state);
+
+        // Verify vault_b detects corrupt credentials/web_sessions/cache via scan
+        let secrets_b = SecretStore::file_only_for_tests_with_vault(
+            paths.fallback_secrets_path.clone(),
+            vault_b.clone(),
+        );
+        let (sync_tx, _) = broadcast::channel(8);
+        let (events_tx, _) = broadcast::channel(8);
+        let db_b2 = Database::open_encrypted(&paths.db_path, &vault_b).unwrap();
+        let st = Arc::new(AppState {
+            paths: paths.clone(),
+            db: db_b2,
+            secrets: secrets_b,
+            vault: vault_b.clone(),
+            uploader: Arc::new(crate::uploader::MockUploadEngine),
+            sync_manager: SyncManager::new(),
+            sync_tx,
+            events_tx,
+            reclaim_pause: Arc::new(AtomicBool::new(false)),
+            reclaim_stop: Arc::new(AtomicBool::new(false)),
+            reclaim_running_job: std::sync::Mutex::new(None),
+            queue_pause: Arc::new(AtomicBool::new(false)),
+            queue_stop: Arc::new(AtomicBool::new(false)),
+            is_offline: Arc::new(AtomicBool::new(false)),
+            queue_running: Arc::new(AtomicBool::new(false)),
+            queue_state: std::sync::Mutex::new(UploadQueueSnapshot::default()),
+            web_shutdown: Mutex::new(None),
+            session_clients: Mutex::new(HashMap::new()),
+            session_refresh_lock: Mutex::new(()),
+            thumb_semaphore: Arc::new(Semaphore::new(4)),
+            thumb_inflight: Arc::new(Mutex::new(HashMap::new())),
+            quota_details_cache: Mutex::new(None),
+            media_stream_cache: Mutex::new(HashMap::new()),
+            photo_details_cache: Mutex::new(HashMap::new()),
+            ephemeral_thumbs: Mutex::new(HashMap::new()),
+            thumb_write_counter: Arc::new(AtomicU64::new(0)),
+            exiftool_ver_cache: std::sync::Mutex::new(None),
+            library_sync_lock: Arc::new(Mutex::new(())),
+            sync_timestamps: std::sync::Mutex::new(HashMap::new()),
+            metrics_sampler: std::sync::Mutex::new(crate::metrics::MetricsSampler::default()),
+            runtime_handle: std::sync::RwLock::new(None),
+        });
+
+        let rec = st.scan_undecryptable_local_data();
+        assert!(rec.pending);
+        let kinds: std::collections::HashSet<&str> = rec.items.iter().map(|i| i.kind.as_str()).collect();
+        assert!(kinds.contains("database"));
+        assert!(kinds.contains("credentials"));
+        assert!(kinds.contains("web_sessions"));
+        assert!(kinds.contains("cache"));
+
+        // User accepts discarding undecryptable data
+        let res = st.discard_undecryptable_data().await.unwrap();
+        assert!(!res.status.recovery.pending);
+        assert!(res.discarded_files >= 4);
+        assert!(!paths.gotohp_config_path.exists());
+        assert!(!paths.fallback_secrets_path.exists());
+        assert!(!paths.cache_dir.join("thumbs").join("old.bin").exists());
+        // Valid file encrypted with current key MUST be preserved!
+        assert!(good_path.exists());
+        // DB flush now works cleanly under vault_b
+        st.db.upsert_account("fresh@gmail.com", Some(true), Some(true), true).unwrap();
+        assert!(st.flush_db_if_dirty(true).unwrap());
 
         let _ = std::fs::remove_dir_all(&base);
     }

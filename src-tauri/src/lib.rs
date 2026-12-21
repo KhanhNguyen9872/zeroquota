@@ -237,6 +237,20 @@ async fn list_locked_folder_items(
 }
 
 #[tauri::command]
+async fn get_locked_folder_cache(
+    state: State<'_, Arc<AppState>>,
+) -> CmdResult<zq_core::state::LockedFolderCacheSnapshot> {
+    state.get_locked_folder_cache().await
+}
+
+#[tauri::command]
+async fn sync_locked_folder(
+    state: State<'_, Arc<AppState>>,
+) -> CmdResult<zq_core::state::LockedFolderCacheSnapshot> {
+    state.sync_locked_folder_full().await
+}
+
+#[tauri::command]
 async fn move_to_locked_folder(
     state: State<'_, Arc<AppState>>,
     dedup_keys: Vec<String>,
@@ -258,6 +272,7 @@ async fn move_to_locked_folder(
         let _ = state.db.delete_media_by_keys(&mks);
         state.invalidate_photo_details(&mks).await;
     }
+    state.invalidate_locked_folder_cache(&email);
     Ok(count)
 }
 
@@ -565,6 +580,7 @@ async fn trash_photos(
         let _ = state.db.delete_media_by_keys(&mks);
         state.invalidate_photo_details(&mks).await;
     }
+    state.invalidate_locked_folder_cache(&email);
     Ok(count)
 }
 
@@ -1068,8 +1084,12 @@ async fn start_reclaim(
 async fn start_locked_reclaim(
     state: State<'_, Arc<AppState>>,
     media_keys: Option<Vec<String>>,
+    force_all: Option<bool>,
 ) -> CmdResult<ReclaimJobRecord> {
-    state.inner().start_locked_folder_reclaim(media_keys).await
+    state
+        .inner()
+        .start_locked_folder_reclaim(media_keys, force_all.unwrap_or(false))
+        .await
 }
 
 #[tauri::command]
@@ -1755,6 +1775,20 @@ async fn reset_vault(state: State<'_, Arc<AppState>>) -> CmdResult<zq_core::vaul
 }
 
 #[tauri::command]
+async fn discard_undecryptable_data(
+    state: State<'_, Arc<AppState>>,
+) -> CmdResult<zq_core::state::DiscardRecoveryResult> {
+    state.inner().discard_undecryptable_data().await
+}
+
+#[tauri::command]
+fn open_data_dir(state: State<'_, Arc<AppState>>) -> CmdResult<()> {
+    let dir = &state.paths.data_dir;
+    let _ = std::fs::create_dir_all(dir);
+    open_folder_in_os(dir)
+}
+
+#[tauri::command]
 async fn save_edited_photo(
     state: State<'_, Arc<AppState>>,
     source_media_key: String,
@@ -2159,6 +2193,7 @@ pub fn run() {
                 let st_enc = boot_state.clone();
                 tauri::async_runtime::spawn(async move {
                     let _ = tokio::task::spawn_blocking(move || {
+                        let _ = st_enc.scan_undecryptable_local_data();
                         let _ = st_enc.migrate_all_local_data_to_encrypted();
                     })
                     .await;
@@ -2360,6 +2395,8 @@ pub fn run() {
             delete_trash_permanently,
             empty_trash,
             list_locked_folder_items,
+            get_locked_folder_cache,
+            sync_locked_folder,
             move_to_locked_folder,
             remove_from_locked_folder,
             list_accounts,
@@ -2446,6 +2483,8 @@ pub fn run() {
             change_vault_password,
             disable_vault_password,
             reset_vault,
+            discard_undecryptable_data,
+            open_data_dir,
             get_app_version,
             check_for_updates,
             download_and_install_update,

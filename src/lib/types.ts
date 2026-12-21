@@ -469,6 +469,24 @@ export interface LockedFolderPageResult {
   nextPageId: string | null;
 }
 
+export interface LockedFolderCacheSnapshot {
+  items: CloudMediaItem[];
+  totalCount: number;
+  spaceConsumingCount: number;
+  spaceConsumingBytes: number;
+  quotaMetadataAvailable: boolean;
+  syncedAtMs: number;
+  fromCache: boolean;
+}
+
+export interface LockedSyncProgress {
+  phase: "pages" | "enriching" | string;
+  pages: number;
+  items: number;
+  enriched: number;
+  total: number;
+}
+
 export interface ReclaimStagingStats {
   jobId: string;
   files: number;
@@ -534,6 +552,28 @@ export interface DuplicateScanResult {
   scannedItems: number;
 }
 
+export interface UndecryptableItem {
+  kind: "database" | "credentials" | "web_sessions" | "cache" | string;
+  label: string;
+  path: string;
+  count: number;
+  sizeBytes: number;
+  error: string;
+}
+
+export interface VaultRecoveryState {
+  pending: boolean;
+  keyRegenerated: boolean;
+  reason: string;
+  items: UndecryptableItem[];
+}
+
+export interface DiscardRecoveryResult {
+  discardedFiles: number;
+  discardedBytes: number;
+  status: VaultStatus;
+}
+
 export interface VaultStatus {
   initialized: boolean;
   mode: "basic" | "password" | string;
@@ -542,6 +582,7 @@ export interface VaultStatus {
   cipher: string;
   kdf: string;
   createdAtMs: number;
+  recovery?: VaultRecoveryState;
 }
 
 export interface AppResourceMetrics {

@@ -6,8 +6,10 @@ import type {
   AppResourceMetrics,
   AppSettings,
   CacheStats,
+  DiscardRecoveryResult,
   DuplicateScanResult,
   ErrorReportResult,
+  LockedFolderCacheSnapshot,
   LockedFolderPageResult,
   PhotoFilter,
   PhotoQueryResult,
@@ -972,12 +974,24 @@ export const bridge = {
       ? tauriInvoke("reset_vault")
       : apiFetch("/api/vault/reset", { method: "POST" }),
 
-  startLockedReclaim: (mediaKeys?: string[]): Promise<ReclaimJobRecord> =>
+  discardUndecryptableData: (): Promise<DiscardRecoveryResult> =>
     isTauri()
-      ? tauriInvoke("start_locked_reclaim", { mediaKeys: mediaKeys || null })
+      ? tauriInvoke("discard_undecryptable_data")
+      : apiFetch("/api/vault/recovery/discard", { method: "POST" }),
+
+  openDataDir: async (): Promise<void> => {
+    if (isTauri()) return tauriInvoke("open_data_dir");
+  },
+
+  startLockedReclaim: (mediaKeys?: string[], forceAll = false): Promise<ReclaimJobRecord> =>
+    isTauri()
+      ? tauriInvoke("start_locked_reclaim", {
+          mediaKeys: mediaKeys || null,
+          forceAll,
+        })
       : apiFetch("/api/reclaimer/start-locked", {
           method: "POST",
-          body: JSON.stringify({ mediaKeys }),
+          body: JSON.stringify({ mediaKeys, forceAll }),
         }),
 
   getCacheStats: (): Promise<CacheStats> =>
@@ -1072,6 +1086,16 @@ export const bridge = {
     isTauri()
       ? tauriInvoke("list_locked_folder_items", { pageId: pageId || null })
       : apiFetch(`/api/locked${pageId ? `?pageId=${encodeURIComponent(pageId)}` : ""}`),
+
+  getLockedFolderCache: (): Promise<LockedFolderCacheSnapshot> =>
+    isTauri()
+      ? tauriInvoke("get_locked_folder_cache")
+      : apiFetch("/api/locked/cache"),
+
+  syncLockedFolder: (): Promise<LockedFolderCacheSnapshot> =>
+    isTauri()
+      ? tauriInvoke("sync_locked_folder")
+      : apiFetch("/api/locked/sync", { method: "POST" }),
 
   moveToLockedFolder: (dedupKeys: string[], mediaKeys?: string[]): Promise<number> =>
     isTauri()

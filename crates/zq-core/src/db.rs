@@ -232,6 +232,7 @@ struct EncryptedDbBacking {
     enc_path: PathBuf,
     legacy_path: PathBuf,
     sealed: AtomicBool,
+    recovery_hold: AtomicBool,
     last_flushed_changes: AtomicU64,
     flush_lock: Mutex<()>,
 }
@@ -358,6 +359,7 @@ impl Database {
                 enc_path,
                 legacy_path: legacy_db_path.to_path_buf(),
                 sealed: AtomicBool::new(true),
+                recovery_hold: AtomicBool::new(false),
                 last_flushed_changes: AtomicU64::new(0),
                 flush_lock: Mutex::new(()),
             });
@@ -370,14 +372,34 @@ impl Database {
             return Ok(db);
         }
 
-        let (mem, needs_flush, legacy_migrated) =
-            load_decrypted_connection(&enc_path, legacy_db_path, vault)?;
+        let (mem, needs_flush, legacy_migrated, recovery_hold) =
+            match load_decrypted_connection(&enc_path, legacy_db_path, vault) {
+                Ok((m, nf, lm)) => (m, nf, lm, false),
+                Err(err) if enc_path.is_file() => {
+                    let size_bytes = std::fs::metadata(&enc_path).map(|m| m.len()).unwrap_or(0);
+                    vault.record_undecryptable(crate::vault::UndecryptableItem {
+                        kind: "database".to_string(),
+                        label: enc_path
+                            .file_name()
+                            .and_then(|s| s.to_str())
+                            .unwrap_or("zeroquota.db.enc")
+                            .to_string(),
+                        path: enc_path.to_string_lossy().to_string(),
+                        count: 1,
+                        size_bytes,
+                        error: err.to_string(),
+                    });
+                    (Connection::open_in_memory()?, false, false, true)
+                }
+                Err(err) => return Err(err),
+            };
         let initial_changes = mem.total_changes();
         let conn = Arc::new(Mutex::new(mem));
         let backing = Arc::new(EncryptedDbBacking {
             enc_path: enc_path.clone(),
             legacy_path: legacy_db_path.to_path_buf(),
             sealed: AtomicBool::new(false),
+            recovery_hold: AtomicBool::new(recovery_hold),
             last_flushed_changes: AtomicU64::new(initial_changes),
             flush_lock: Mutex::new(()),
         });
@@ -418,7 +440,10 @@ impl Database {
         let Some(ref backing) = self.encrypted_backing else {
             return Ok(false);
         };
-        if backing.sealed.load(Ordering::SeqCst) || vault.is_locked() {
+        if backing.sealed.load(Ordering::SeqCst)
+            || backing.recovery_hold.load(Ordering::SeqCst)
+            || vault.is_locked()
+        {
             return Ok(false);
         }
         let (snapshot, cur_changes) = {
@@ -437,7 +462,10 @@ impl Database {
         };
 
         let _flush_guard = backing.flush_lock.lock().unwrap();
-        if backing.sealed.load(Ordering::SeqCst) || vault.is_locked() {
+        if backing.sealed.load(Ordering::SeqCst)
+            || backing.recovery_hold.load(Ordering::SeqCst)
+            || vault.is_locked()
+        {
             return Ok(false);
         }
         let enc = vault.encrypt_bytes(&snapshot)?;
@@ -486,9 +514,35 @@ impl Database {
         if vault.is_locked() {
             return Err("Vault is locked".to_string());
         }
-        let (mem, needs_flush, legacy_migrated) =
-            load_decrypted_connection(&backing.enc_path, &backing.legacy_path, vault)
-                .map_err(|e| e.to_string())?;
+        let (mem, needs_flush, legacy_migrated, recovery_hold) =
+            match load_decrypted_connection(&backing.enc_path, &backing.legacy_path, vault) {
+                Ok((m, nf, lm)) => (m, nf, lm, false),
+                Err(err) if backing.enc_path.is_file() => {
+                    let size_bytes = std::fs::metadata(&backing.enc_path)
+                        .map(|m| m.len())
+                        .unwrap_or(0);
+                    vault.record_undecryptable(crate::vault::UndecryptableItem {
+                        kind: "database".to_string(),
+                        label: backing
+                            .enc_path
+                            .file_name()
+                            .and_then(|s| s.to_str())
+                            .unwrap_or("zeroquota.db.enc")
+                            .to_string(),
+                        path: backing.enc_path.to_string_lossy().to_string(),
+                        count: 1,
+                        size_bytes,
+                        error: err.to_string(),
+                    });
+                    (
+                        Connection::open_in_memory().map_err(|e| e.to_string())?,
+                        false,
+                        false,
+                        true,
+                    )
+                }
+                Err(err) => return Err(err.to_string()),
+            };
         let changes = mem.total_changes();
         {
             let mut conn = self.conn.lock().unwrap();
@@ -496,6 +550,7 @@ impl Database {
         }
         self.init().map_err(|e| e.to_string())?;
         backing.sealed.store(false, Ordering::SeqCst);
+        backing.recovery_hold.store(recovery_hold, Ordering::SeqCst);
         backing.last_flushed_changes.store(changes, Ordering::SeqCst);
         if needs_flush {
             self.flush_encrypted(vault, true)?;
@@ -529,9 +584,23 @@ impl Database {
                 self.init().map_err(|e| e.to_string())?;
             }
             backing.sealed.store(false, Ordering::SeqCst);
+            backing.recovery_hold.store(false, Ordering::SeqCst);
         }
         self.flush_encrypted(vault, true)?;
         Ok(())
+    }
+
+    /// Discards an undecryptable `zeroquota.db.enc` after user confirmation, releases recovery hold,
+    /// and initializes a clean encrypted DB file under the active vault key.
+    pub fn release_recovery_hold_and_reset(&self, vault: &DataVault) -> Result<u64, String> {
+        let Some(ref backing) = self.encrypted_backing else {
+            return Ok(0);
+        };
+        let freed = std::fs::metadata(&backing.enc_path)
+            .map(|m| m.len())
+            .unwrap_or(0);
+        self.reset_encrypted_store(vault, true)?;
+        Ok(freed)
     }
 
     pub fn open_in_memory() -> Result<Self, DbError> {

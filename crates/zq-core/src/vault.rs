@@ -29,6 +29,26 @@ struct VaultMeta {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct UndecryptableItem {
+    pub kind: String, // "database" | "credentials" | "web_sessions" | "cache"
+    pub label: String,
+    pub path: String,
+    pub count: usize,
+    pub size_bytes: u64,
+    pub error: String,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct VaultRecoveryState {
+    pub pending: bool,
+    pub key_regenerated: bool,
+    pub reason: String,
+    pub items: Vec<UndecryptableItem>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct VaultStatus {
     pub initialized: bool,
     pub mode: String,
@@ -37,6 +57,8 @@ pub struct VaultStatus {
     pub cipher: String,
     pub kdf: String,
     pub created_at_ms: i64,
+    #[serde(default)]
+    pub recovery: VaultRecoveryState,
 }
 
 struct VaultInner {
@@ -57,6 +79,7 @@ pub struct DataVault {
     use_fallback_only: bool,
     rng: SystemRandom,
     inner: RwLock<VaultInner>,
+    recovery: RwLock<VaultRecoveryState>,
 }
 
 impl DataVault {
@@ -64,6 +87,7 @@ impl DataVault {
         let vault_path = data_dir.join("vault.json");
         let fallback_kek_path = data_dir.join(".vault.kek");
         let rng = SystemRandom::new();
+        let had_existing_vault = vault_path.is_file();
 
         if let Ok(raw) = std::fs::read_to_string(&vault_path) {
             if let Ok(meta) = serde_json::from_str::<VaultMeta>(&raw) {
@@ -74,6 +98,7 @@ impl DataVault {
                         use_fallback_only,
                         rng,
                         inner: RwLock::new(VaultInner { meta, dek: None }),
+                        recovery: RwLock::new(VaultRecoveryState::default()),
                     };
                 }
                 if let Some(kek) = Self::load_device_kek(&fallback_kek_path, use_fallback_only) {
@@ -87,6 +112,7 @@ impl DataVault {
                                 meta,
                                 dek: Some(dek),
                             }),
+                            recovery: RwLock::new(VaultRecoveryState::default()),
                         };
                     }
                 }
@@ -108,6 +134,17 @@ impl DataVault {
                 (fallback_meta, fallback_dek)
             });
 
+        let initial_recovery = if had_existing_vault {
+            VaultRecoveryState {
+                pending: false, // becomes pending if any encrypted files fail to decrypt
+                key_regenerated: true,
+                reason: "Previous device encryption key was missing or unreadable; a new key was initialized.".to_string(),
+                items: Vec::new(),
+            }
+        } else {
+            VaultRecoveryState::default()
+        };
+
         Self {
             vault_path,
             fallback_kek_path,
@@ -117,6 +154,7 @@ impl DataVault {
                 meta,
                 dek: Some(dek),
             }),
+            recovery: RwLock::new(initial_recovery),
         }
     }
 
@@ -252,8 +290,42 @@ impl DataVault {
             .unwrap_or(true)
     }
 
-    pub fn status(&self) -> VaultStatus {
-        let guard = self.inner.read().unwrap_or_else(|e| e.into_inner());
+    pub fn recovery_state(&self) -> VaultRecoveryState {
+        self.recovery
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    pub fn record_undecryptable(&self, item: UndecryptableItem) {
+        let mut guard = self.recovery.write().unwrap_or_else(|e| e.into_inner());
+        guard.pending = true;
+        if guard.reason.is_empty() {
+            guard.reason = "Some encrypted local files could not be decrypted with the active vault key.".to_string();
+        }
+        if let Some(existing) = guard
+            .items
+            .iter_mut()
+            .find(|x| x.kind == item.kind && (x.kind == "cache" || x.path == item.path))
+        {
+            if item.kind == "cache" {
+                existing.count = existing.count.max(item.count);
+                existing.size_bytes = existing.size_bytes.max(item.size_bytes);
+                existing.error = item.error;
+            } else {
+                *existing = item;
+            }
+        } else {
+            guard.items.push(item);
+        }
+    }
+
+    pub fn clear_recovery_state(&self) {
+        let mut guard = self.recovery.write().unwrap_or_else(|e| e.into_inner());
+        *guard = VaultRecoveryState::default();
+    }
+
+    fn build_status(&self, guard: &VaultInner) -> VaultStatus {
         let is_pw = guard.meta.mode == "password";
         VaultStatus {
             initialized: true,
@@ -267,7 +339,13 @@ impl DataVault {
                 "OS Keyring (256-bit)".to_string()
             },
             created_at_ms: guard.meta.created_at_ms,
+            recovery: self.recovery_state(),
         }
+    }
+
+    pub fn status(&self) -> VaultStatus {
+        let guard = self.inner.read().unwrap_or_else(|e| e.into_inner());
+        self.build_status(&guard)
     }
 
     pub fn encrypt_bytes(&self, plaintext: &[u8]) -> Result<Vec<u8>, String> {
@@ -310,30 +388,13 @@ impl DataVault {
         Self::write_meta(&self.vault_path, &meta)?;
         Self::delete_device_kek(&self.fallback_kek_path, self.use_fallback_only);
         guard.meta = meta;
-        let is_pw = true;
-        Ok(VaultStatus {
-            initialized: true,
-            mode: "password".to_string(),
-            locked: guard.dek.is_none(),
-            has_password: is_pw,
-            cipher: "AES-256-GCM".to_string(),
-            kdf: format!("PBKDF2-HMAC-SHA256 ({PBKDF2_ITERATIONS}x)"),
-            created_at_ms: guard.meta.created_at_ms,
-        })
+        Ok(self.build_status(&guard))
     }
 
     pub fn unlock(&self, password: &str) -> Result<VaultStatus, String> {
         let mut guard = self.inner.write().unwrap_or_else(|e| e.into_inner());
         if guard.meta.mode != "password" {
-            return Ok(VaultStatus {
-                initialized: true,
-                mode: guard.meta.mode.clone(),
-                locked: false,
-                has_password: false,
-                cipher: "AES-256-GCM".to_string(),
-                kdf: "OS Keyring (256-bit)".to_string(),
-                created_at_ms: guard.meta.created_at_ms,
-            });
+            return Ok(self.build_status(&guard));
         }
         let salt = B64
             .decode(guard.meta.salt_b64.trim())
@@ -342,15 +403,7 @@ impl DataVault {
         let dek = Self::unwrap_dek(&kek, &guard.meta.wrapped_dek_b64)
             .map_err(|_| "Invalid password".to_string())?;
         guard.dek = Some(dek);
-        Ok(VaultStatus {
-            initialized: true,
-            mode: "password".to_string(),
-            locked: false,
-            has_password: true,
-            cipher: "AES-256-GCM".to_string(),
-            kdf: format!("PBKDF2-HMAC-SHA256 ({}x)", guard.meta.iterations),
-            created_at_ms: guard.meta.created_at_ms,
-        })
+        Ok(self.build_status(&guard))
     }
 
     pub fn lock(&self) -> Result<VaultStatus, String> {
@@ -362,15 +415,7 @@ impl DataVault {
             d.fill(0);
         }
         guard.dek = None;
-        Ok(VaultStatus {
-            initialized: true,
-            mode: "password".to_string(),
-            locked: true,
-            has_password: true,
-            cipher: "AES-256-GCM".to_string(),
-            kdf: format!("PBKDF2-HMAC-SHA256 ({}x)", guard.meta.iterations),
-            created_at_ms: guard.meta.created_at_ms,
-        })
+        Ok(self.build_status(&guard))
     }
 
     pub fn change_password(&self, current_password: &str, new_password: &str) -> Result<VaultStatus, String> {
@@ -403,15 +448,7 @@ impl DataVault {
         Self::write_meta(&self.vault_path, &meta)?;
         guard.meta = meta;
         guard.dek = Some(dek);
-        Ok(VaultStatus {
-            initialized: true,
-            mode: "password".to_string(),
-            locked: false,
-            has_password: true,
-            cipher: "AES-256-GCM".to_string(),
-            kdf: format!("PBKDF2-HMAC-SHA256 ({PBKDF2_ITERATIONS}x)"),
-            created_at_ms: guard.meta.created_at_ms,
-        })
+        Ok(self.build_status(&guard))
     }
 
     pub fn disable_password(&self, current_password: &str) -> Result<VaultStatus, String> {
@@ -441,15 +478,7 @@ impl DataVault {
         Self::write_meta(&self.vault_path, &meta)?;
         guard.meta = meta;
         guard.dek = Some(dek);
-        Ok(VaultStatus {
-            initialized: true,
-            mode: "basic".to_string(),
-            locked: false,
-            has_password: false,
-            cipher: "AES-256-GCM".to_string(),
-            kdf: "OS Keyring (256-bit)".to_string(),
-            created_at_ms: guard.meta.created_at_ms,
-        })
+        Ok(self.build_status(&guard))
     }
 
     pub fn reset(&self) -> Result<VaultStatus, String> {
@@ -467,15 +496,8 @@ impl DataVault {
         )?;
         guard.meta = meta;
         guard.dek = Some(dek);
-        Ok(VaultStatus {
-            initialized: true,
-            mode: "basic".to_string(),
-            locked: false,
-            has_password: false,
-            cipher: "AES-256-GCM".to_string(),
-            kdf: "OS Keyring (256-bit)".to_string(),
-            created_at_ms: guard.meta.created_at_ms,
-        })
+        self.clear_recovery_state();
+        Ok(self.build_status(&guard))
     }
 }
 

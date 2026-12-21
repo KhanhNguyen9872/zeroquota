@@ -181,6 +181,16 @@ pub fn parse_locked_folder_page(data: &Value) -> LockedFolderPage {
                     let duration = tail
                         .and_then(|t| t.get("76647426"))
                         .and_then(|v| get_i64(idx(v, 0)));
+                    let q_inner = tail
+                        .and_then(|t| t.get("318563170"))
+                        .and_then(|v| idx(v, 0));
+                    let takes_up_space = q_inner
+                        .and_then(|q| get_i64(idx(q, 0)))
+                        .map(|c| c == 1);
+                    let space_taken = q_inner.and_then(|q| get_i64(idx(q, 1)));
+                    let is_original_quality = q_inner
+                        .and_then(|q| get_i64(idx(q, 2)))
+                        .map(|c| c == 2);
                     MediaItem {
                         media_key: get_str(idx(item, 0)).unwrap_or_default(),
                         thumb: media_arr.and_then(|m| get_str(idx(m, 0))),
@@ -188,8 +198,12 @@ pub fn parse_locked_folder_page(data: &Value) -> LockedFolderPage {
                         res_height: media_arr.and_then(|m| get_i64(idx(m, 2))),
                         timestamp: get_i64(idx(item, 2)),
                         dedup_key: get_str(idx(item, 3)),
+                        timezone_offset: get_i64(idx(item, 4)),
                         creation_timestamp: get_i64(idx(item, 5)),
                         duration,
+                        takes_up_space,
+                        space_taken,
+                        is_original_quality,
                         ..Default::default()
                     }
                 })

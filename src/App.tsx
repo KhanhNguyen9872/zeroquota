@@ -36,6 +36,7 @@ import { Sidebar, type SidebarBadges } from "./components/Sidebar";
 import { TopBar } from "./components/TopBar";
 import { ErrorBanner } from "./components/ErrorBanner";
 import { VaultLockScreen } from "./components/VaultLockScreen";
+import { VaultRecoveryModal } from "./components/VaultRecoveryModal";
 import { PhotosPage } from "./pages/PhotosPage";
 
 const QuotaModal = lazy(() =>
@@ -151,6 +152,7 @@ export function App() {
   );
   const [authAlert, setAuthAlert] = useState<AuthRequiredEvent | null>(null);
   const [vaultStatus, setVaultStatus] = useState<VaultStatus | null>(null);
+  const [recoveryDismissed, setRecoveryDismissed] = useState(false);
   const [syncing, setSyncing] = useState(false);
   const [syncLabel, setSyncLabel] = useState("");
   const [uploadQueue, setUploadQueue] = useState<UploadQueueSnapshot>(EMPTY_QUEUE);
@@ -466,6 +468,17 @@ export function App() {
           setRefreshSignal((n) => n + 1);
           setAuthAlert(null);
           scheduleRefreshAll();
+        } else if (kind === "vault:recovery_required") {
+          const vs = payload as VaultStatus;
+          if (vs && typeof vs.locked === "boolean") {
+            setVaultStatus(vs);
+            setRecoveryDismissed(false);
+          }
+        } else if (kind === "vault:status_changed") {
+          const vs = payload as VaultStatus;
+          if (vs && typeof vs.locked === "boolean") {
+            setVaultStatus(vs);
+          }
         } else if (kind === "auth:required") {
           const ev = payload as AuthRequiredEvent;
           if (ev?.email) {
@@ -1216,6 +1229,27 @@ export function App() {
           status={vaultStatus}
           onUnlocked={(next) => {
             setVaultStatus(next);
+            setRecoveryDismissed(false);
+            setRefreshSignal((n) => n + 1);
+            void refreshAll();
+          }}
+        />
+      )}
+
+      {vaultStatus && !vaultStatus.locked && vaultStatus.recovery?.pending && !recoveryDismissed && (
+        <VaultRecoveryModal
+          open
+          status={vaultStatus}
+          onDismiss={() => setRecoveryDismissed(true)}
+          onDiscarded={(next, files, bytes) => {
+            setVaultStatus(next);
+            setRecoveryDismissed(false);
+            showToast(
+              t("vault.recoveryDiscardedToast", {
+                files,
+                size: formatBytes(bytes),
+              })
+            );
             setRefreshSignal((n) => n + 1);
             void refreshAll();
           }}

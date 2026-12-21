@@ -139,6 +139,14 @@ pub type ReclaimProgressCallback = Arc<dyn Fn(ReclaimProgressEvent) + Send + Syn
 #[async_trait]
 pub trait ReclaimCloudClient: Send + Sync {
     async fn resolve_download_url(&self, media_key: &str) -> Result<String, ReclaimError>;
+    async fn resolve_download_url_for(
+        &self,
+        media_key: &str,
+        _is_locked: bool,
+        _is_video: bool,
+    ) -> Result<String, ReclaimError> {
+        self.resolve_download_url(media_key).await
+    }
     async fn fetch_item_metadata(
         &self,
         media_key: &str,
@@ -150,6 +158,9 @@ pub trait ReclaimCloudClient: Send + Sync {
         on_progress: Box<dyn FnMut(u64, Option<u64>) + Send>,
     ) -> Result<u64, ReclaimError>;
     async fn move_to_trash(&self, dedup_keys: &[String]) -> Result<(), ReclaimError>;
+    async fn move_to_trash_locked(&self, dedup_keys: &[String]) -> Result<(), ReclaimError> {
+        self.move_to_trash(dedup_keys).await
+    }
     async fn delete_permanently(&self, dedup_keys: &[String]) -> Result<(), ReclaimError>;
     async fn is_trash_empty(&self) -> Result<bool, ReclaimError>;
     async fn add_to_album(&self, media_keys: &[String], album_key: &str) -> Result<(), ReclaimError>;
@@ -179,6 +190,72 @@ impl LiveReclaimCloudClient {
 
 #[async_trait]
 impl ReclaimCloudClient for LiveReclaimCloudClient {
+    async fn resolve_download_url_for(
+        &self,
+        media_key: &str,
+        is_locked: bool,
+        is_video: bool,
+    ) -> Result<String, ReclaimError> {
+        if !is_locked {
+            return self.resolve_download_url(media_key).await;
+        }
+        // Locked Folder items often reject standard VrseUb with error 5; try locked-context
+        // VrseUb -> locked-context pLFTfd -> authenticated FIFE thumb URL (=d / =dv).
+        let mk1 = media_key.to_string();
+        let mut last_err: Option<String> = None;
+        match self
+            .state
+            .rpc_with_refresh(&self.email, move |rpc| {
+                let mk = mk1.clone();
+                async move { rpc.get_item_info_locked(&mk).await }
+            })
+            .await
+        {
+            Ok(info) => {
+                if let Some(u) = info.download_original_url.or(info.download_url) {
+                    return Ok(u);
+                }
+                if let Some(ref thumb) = info.thumb {
+                    if !thumb.contains('=') {
+                        let suf = if is_video || info.duration.unwrap_or(0) > 0 {
+                            "=dv"
+                        } else {
+                            "=d"
+                        };
+                        return Ok(format!("{thumb}{suf}"));
+                    }
+                }
+            }
+            Err(e) => {
+                last_err = Some(e);
+            }
+        }
+        let mk2 = media_key.to_string();
+        if let Ok(Some(signed)) = self
+            .state
+            .rpc_with_refresh(&self.email, move |rpc| {
+                let mk = mk2.clone();
+                async move { rpc.get_download_url_locked(&[mk]).await }
+            })
+            .await
+        {
+            return Ok(signed);
+        }
+        if let Some(eph) = self.state.ephemeral_thumb_url(media_key).await {
+            if !eph.trim().is_empty() {
+                if eph.contains('=') {
+                    return Ok(eph);
+                }
+                let suf = if is_video { "=dv" } else { "=d" };
+                return Ok(format!("{eph}{suf}"));
+            }
+        }
+        Err(rpc_api_err(
+            "locked_download",
+            last_err.unwrap_or_else(|| format!("no download URL for locked item {media_key}")),
+        ))
+    }
+
     async fn resolve_download_url(&self, media_key: &str) -> Result<String, ReclaimError> {
         let mk = media_key.to_string();
         let info = self
@@ -349,6 +426,32 @@ impl ReclaimCloudClient for LiveReclaimCloudClient {
             })
             .await
             .map_err(|m| rpc_api_err("XwAOJf", m))
+    }
+
+    async fn move_to_trash_locked(&self, dedup_keys: &[String]) -> Result<(), ReclaimError> {
+        let dks = dedup_keys.to_vec();
+        if self
+            .state
+            .rpc_with_refresh(&self.email, move |rpc| {
+                let dks = dks.clone();
+                async move { rpc.move_items_to_trash_locked(&dks).await }
+            })
+            .await
+            .is_ok()
+        {
+            return Ok(());
+        }
+        // Fallback: local backup is already verified & SHA-1 hashed on disk; unlock item out of
+        // Locked Folder (Pp2Xxe) so standard trash (XwAOJf) succeeds (Phase 2 re-locks via StLnCe).
+        let dks_unlock = dedup_keys.to_vec();
+        self.state
+            .rpc_with_refresh(&self.email, move |rpc| {
+                let dks = dks_unlock.clone();
+                async move { rpc.remove_from_locked_folder(&dks).await }
+            })
+            .await
+            .map_err(|m| rpc_api_err("Pp2Xxe", m))?;
+        self.move_to_trash(dedup_keys).await
     }
 
     async fn delete_permanently(&self, dedup_keys: &[String]) -> Result<(), ReclaimError> {
@@ -693,11 +796,21 @@ pub async fn run_reclaim_stage_to_trash(
                         },
                     );
 
-                    // Fetch metadata snapshot and download URL concurrently
-                    let (meta_res, url_res) = tokio::join!(
-                        cloud.fetch_item_metadata(&item.media_key),
-                        cloud.resolve_download_url(&item.media_key),
-                    );
+                    // Fetch metadata snapshot and download URL concurrently.
+                    // Locked Folder items do not belong to albums and reject fDcn4b, so skip metadata RPC for them.
+                    let (meta_res, url_res) = if item.is_locked {
+                        (
+                            Ok((Vec::new(), None)),
+                            cloud
+                                .resolve_download_url_for(&item.media_key, true, item.is_video)
+                                .await,
+                        )
+                    } else {
+                        tokio::join!(
+                            cloud.fetch_item_metadata(&item.media_key),
+                            cloud.resolve_download_url_for(&item.media_key, false, item.is_video),
+                        )
+                    };
                     if let Ok((fetched_albums, fetched_desc)) = meta_res {
                         let mut merged: BTreeSet<String> = item.album_keys.iter().cloned().collect();
                         for a in fetched_albums {
@@ -723,7 +836,7 @@ pub async fn run_reclaim_stage_to_trash(
                                 );
                                 return Ok(None);
                             }
-                            if is_not_found_error(&e) {
+                            if !item.is_locked && is_not_found_error(&e) {
                                 let _ = db_w.delete_media_by_keys(std::slice::from_ref(&item.media_key));
                                 let note = "Already deleted or reclaimed on cloud (cleaned from local cache)";
                                 let _ = db_w.update_reclaim_item(
@@ -1268,7 +1381,8 @@ pub async fn run_reclaim_stage_to_trash(
     }
 
     // Stage 1C: Hard Safety Gate + Parallel Trash (250 items per batch, 3 concurrent)
-    let mut trash_pairs: Vec<(String, i64)> = Vec::new();
+    let mut normal_trash_pairs: Vec<(String, i64)> = Vec::new();
+    let mut locked_trash_pairs: Vec<(String, i64)> = Vec::new();
     for item in &verified_for_trash {
         let lp = item
             .local_path
@@ -1282,12 +1396,17 @@ pub async fn run_reclaim_stage_to_trash(
             return Err(ReclaimError::SafetyViolation(item.media_key.clone()));
         }
         if !item.dedup_key.is_empty() {
-            trash_pairs.push((item.dedup_key.clone(), item.id));
+            if item.is_locked {
+                locked_trash_pairs.push((item.dedup_key.clone(), item.id));
+            } else {
+                normal_trash_pairs.push((item.dedup_key.clone(), item.id));
+            }
         }
     }
 
+    let total_trash = normal_trash_pairs.len() + locked_trash_pairs.len();
     let failed = failed_cnt.load(Ordering::Relaxed);
-    if !trash_pairs.is_empty() {
+    if total_trash > 0 {
         emit_progress(
             &on_progress,
             ReclaimProgressEvent {
@@ -1303,19 +1422,22 @@ pub async fn run_reclaim_stage_to_trash(
                 completed,
                 failed,
                 total,
-                message: format!("Moving {} verified items to Trash", trash_pairs.len()),
+                message: format!("Moving {} verified items to Trash", total_trash),
             },
         );
-        let chunks: Vec<(Vec<String>, Vec<i64>)> = trash_pairs
-            .chunks(TRASH_BATCH_SIZE)
-            .map(|c| {
-                let keys = c.iter().map(|(k, _)| k.clone()).collect();
-                let ids = c.iter().map(|(_, id)| *id).collect();
-                (keys, ids)
-            })
-            .collect();
+        let mut chunks: Vec<(Vec<String>, Vec<i64>, bool)> = Vec::new();
+        for c in normal_trash_pairs.chunks(TRASH_BATCH_SIZE) {
+            let keys = c.iter().map(|(k, _)| k.clone()).collect();
+            let ids = c.iter().map(|(_, id)| *id).collect();
+            chunks.push((keys, ids, false));
+        }
+        for c in locked_trash_pairs.chunks(100) {
+            let keys = c.iter().map(|(k, _)| k.clone()).collect();
+            let ids = c.iter().map(|(_, id)| *id).collect();
+            chunks.push((keys, ids, true));
+        }
         let mut trash_stream = futures_util::stream::iter(chunks)
-            .map(|(keys, ids)| {
+            .map(|(keys, ids, is_locked_batch)| {
                 let pause_w = pause_flag.clone();
                 let stop_w = stop_flag.clone();
                 let offline_w = offline_flag.clone();
@@ -1326,7 +1448,12 @@ pub async fn run_reclaim_stage_to_trash(
                     {
                         return Ok::<Option<Vec<i64>>, ReclaimError>(None);
                     }
-                    match cloud.move_to_trash(&keys).await {
+                    let res = if is_locked_batch {
+                        cloud.move_to_trash_locked(&keys).await
+                    } else {
+                        cloud.move_to_trash(&keys).await
+                    };
+                    match res {
                         Ok(()) => Ok(Some(ids)),
                         Err(e) if is_network_error(&e) => {
                             offline_w.store(true, Ordering::Relaxed);

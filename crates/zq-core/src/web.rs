@@ -176,6 +176,7 @@ pub fn build_router(state: Arc<AppState>, dist_dir: Option<PathBuf>) -> Router {
         .route("/vault/password/change", post(api_vault_change_password))
         .route("/vault/password/disable", post(api_vault_disable_password))
         .route("/vault/reset", post(api_vault_reset))
+        .route("/vault/recovery/discard", post(api_vault_discard_recovery))
         .route("/accounts", get(api_list_accounts).post(api_add_account_manual))
         .route("/accounts/health", get(api_check_account_health))
         .route("/accounts/active", post(api_set_active_account))
@@ -212,6 +213,8 @@ pub fn build_router(state: Arc<AppState>, dist_dir: Option<PathBuf>) -> Router {
         .route("/trash/delete", post(api_delete_trash_permanently))
         .route("/trash/empty", post(api_empty_trash))
         .route("/locked", get(api_list_locked_folder_items))
+        .route("/locked/cache", get(api_get_locked_folder_cache))
+        .route("/locked/sync", post(api_sync_locked_folder))
         .route("/locked/move", post(api_move_to_locked_folder))
         .route("/locked/remove", post(api_remove_from_locked_folder))
         .route("/diagnostics/error", post(api_report_error))
@@ -432,6 +435,13 @@ async fn api_vault_reset(State(state): State<Arc<AppState>>) -> impl IntoRespons
     match state.reset_vault_and_cache().await {
         Ok(status) => Json(status).into_response(),
         Err(e) => internal_err(e).into_response(),
+    }
+}
+
+async fn api_vault_discard_recovery(State(state): State<Arc<AppState>>) -> impl IntoResponse {
+    match state.discard_undecryptable_data().await {
+        Ok(res) => Json(res).into_response(),
+        Err(e) => bad_req(e).into_response(),
     }
 }
 
@@ -1216,6 +1226,7 @@ async fn api_restore_trash_items(
         .await
     {
         Ok(()) => {
+            state.invalidate_locked_folder_cache(&email);
             let st = state.clone();
             tokio::spawn(async move {
                 let _ = st.smart_resync_library(0, false).await;
@@ -1310,6 +1321,20 @@ async fn api_list_locked_folder_items(
     }
 }
 
+async fn api_get_locked_folder_cache(State(state): State<Arc<AppState>>) -> impl IntoResponse {
+    match state.get_locked_folder_cache().await {
+        Ok(snap) => Json(snap).into_response(),
+        Err(e) => internal_err(e).into_response(),
+    }
+}
+
+async fn api_sync_locked_folder(State(state): State<Arc<AppState>>) -> impl IntoResponse {
+    match state.sync_locked_folder_full().await {
+        Ok(snap) => Json(snap).into_response(),
+        Err(e) => internal_err(e).into_response(),
+    }
+}
+
 async fn api_move_to_locked_folder(
     State(state): State<Arc<AppState>>,
     Json(req): Json<KeysReq>,
@@ -1332,6 +1357,7 @@ async fn api_move_to_locked_folder(
                 let _ = state.db.delete_media_by_keys(&mks);
                 state.invalidate_photo_details(&mks).await;
             }
+            state.invalidate_locked_folder_cache(&email);
             Json(json!({ "ok": true, "count": count })).into_response()
         }
         Err(e) => internal_err(e).into_response(),
@@ -1356,6 +1382,7 @@ async fn api_remove_from_locked_folder(
         .await
     {
         Ok(()) => {
+            state.invalidate_locked_folder_cache(&email);
             let st = state.clone();
             tokio::spawn(async move {
                 let _ = st.smart_resync_library(0, false).await;
@@ -1743,6 +1770,7 @@ struct JobIdReq {
 #[serde(rename_all = "camelCase")]
 struct ReclaimStartReq {
     media_keys: Option<Vec<String>>,
+    force_all: Option<bool>,
 }
 
 async fn api_reclaim_start(
@@ -1774,8 +1802,11 @@ async fn api_reclaim_start_locked(
     State(state): State<Arc<AppState>>,
     body: Option<Json<ReclaimStartReq>>,
 ) -> impl IntoResponse {
-    let keys = body.and_then(|Json(r)| r.media_keys);
-    match state.start_locked_folder_reclaim(keys).await {
+    let (keys, force_all) = match body {
+        Some(Json(r)) => (r.media_keys, r.force_all.unwrap_or(false)),
+        None => (None, false),
+    };
+    match state.start_locked_folder_reclaim(keys, force_all).await {
         Ok(job) => Json(job).into_response(),
         Err(e) => bad_req(e).into_response(),
     }
