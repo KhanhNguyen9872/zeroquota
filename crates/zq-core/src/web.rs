@@ -1403,27 +1403,11 @@ async fn api_move_to_locked_folder(
     State(state): State<Arc<AppState>>,
     Json(req): Json<KeysReq>,
 ) -> impl IntoResponse {
-    let email = match state.active_email() {
-        Ok(e) => e,
-        Err(e) => return bad_req(e).into_response(),
-    };
-    let count = req.dedup_keys.len();
-    let dks = req.dedup_keys;
     match state
-        .rpc_with_refresh(&email, move |rpc| {
-            let d = dks.clone();
-            async move { rpc.move_to_locked_folder(&d).await }
-        })
+        .move_to_locked_folder_with_progress(req.dedup_keys, req.media_keys)
         .await
     {
-        Ok(()) => {
-            if let Some(mks) = req.media_keys {
-                let _ = state.db.delete_media_by_keys(&mks);
-                state.invalidate_photo_details(&mks).await;
-            }
-            state.invalidate_locked_folder_cache(&email);
-            Json(json!({ "ok": true, "count": count })).into_response()
-        }
+        Ok(count) => Json(json!({ "ok": true, "count": count })).into_response(),
         Err(e) => internal_err(e).into_response(),
     }
 }
@@ -1432,21 +1416,11 @@ async fn api_remove_from_locked_folder(
     State(state): State<Arc<AppState>>,
     Json(req): Json<KeysReq>,
 ) -> impl IntoResponse {
-    let email = match state.active_email() {
-        Ok(e) => e,
-        Err(e) => return bad_req(e).into_response(),
-    };
-    let count = req.dedup_keys.len();
-    let dks = req.dedup_keys;
     match state
-        .rpc_with_refresh(&email, move |rpc| {
-            let d = dks.clone();
-            async move { rpc.remove_from_locked_folder(&d).await }
-        })
+        .remove_from_locked_folder_with_progress(req.dedup_keys)
         .await
     {
-        Ok(()) => {
-            state.invalidate_locked_folder_cache(&email);
+        Ok(count) => {
             let st = state.clone();
             tokio::spawn(async move {
                 let _ = st.smart_resync_library(0, false).await;

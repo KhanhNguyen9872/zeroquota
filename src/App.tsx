@@ -34,6 +34,7 @@ import type {
 } from "./lib/types";
 import { Sidebar, type SidebarBadges } from "./components/Sidebar";
 import { TopBar } from "./components/TopBar";
+import { ActivityTray } from "./components/ActivityTray";
 import { ErrorBanner } from "./components/ErrorBanner";
 import { VaultLockScreen } from "./components/VaultLockScreen";
 import { VaultRecoveryModal } from "./components/VaultRecoveryModal";
@@ -1010,6 +1011,8 @@ export function App() {
             </div>
           </div>
         )}
+
+        <ActivityTray currentPage={page} onNavigate={setPage} />
 
         <main className="min-h-0 flex-1 overflow-hidden">
           <KeepAlivePane active={page === "photos"}>

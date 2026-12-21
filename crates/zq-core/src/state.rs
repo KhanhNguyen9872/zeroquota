@@ -251,6 +251,22 @@ pub fn dedup_key_to_standard_b64(dk: &str) -> String {
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
+pub struct LockedQuotaCacheEntry {
+    pub takes_up_space: bool,
+    #[serde(default)]
+    pub space_taken: Option<i64>,
+    #[serde(default)]
+    pub is_original_quality: Option<bool>,
+    #[serde(default)]
+    pub file_name: Option<String>,
+    #[serde(default)]
+    pub size: Option<i64>,
+    #[serde(default)]
+    pub checked_at_ms: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
 pub struct LockedFolderCacheSnapshot {
     pub items: Vec<crate::rpc::types::MediaItem>,
     pub total_count: usize,
@@ -3027,9 +3043,195 @@ impl AppState {
         self.metadata_cache_dir_for(email).join("locked_folder_all.json")
     }
 
+    /// Persistent per-account encrypted quota check cache (`dedup_key -> LockedQuotaCacheEntry`).
+    /// Lives inside `<cache>/accounts/acc_<slug>/metadata/`, so clearing this account's cache
+    /// resets it cleanly, while normal refreshes/unlocks preserve previously checked zero-quota items.
+    fn locked_quota_map_path(&self, email: &str) -> PathBuf {
+        self.metadata_cache_dir_for(email).join("locked_quota_map.json")
+    }
+
     pub fn invalidate_locked_folder_cache(&self, email: &str) {
         let p = self.locked_folder_cache_path(email);
         let _ = std::fs::remove_file(p);
+    }
+
+    async fn load_locked_quota_map(&self, email: &str) -> HashMap<String, LockedQuotaCacheEntry> {
+        let path = self.locked_quota_map_path(email);
+        let Ok(raw) = tokio::fs::read(&path).await else {
+            return HashMap::new();
+        };
+        let Ok(plain) = self.vault.decrypt_or_plain(&raw) else {
+            return HashMap::new();
+        };
+        serde_json::from_slice::<HashMap<String, LockedQuotaCacheEntry>>(&plain).unwrap_or_default()
+    }
+
+    async fn upsert_locked_quota_map_from_items(
+        &self,
+        email: &str,
+        items: &[crate::rpc::types::MediaItem],
+    ) {
+        let mut map = self.load_locked_quota_map(email).await;
+        let now = Database::now_ms();
+        let mut changed = false;
+        for it in items {
+            let Some(takes) = it.takes_up_space else {
+                continue;
+            };
+            let Some(dk) = it.dedup_key.as_deref().map(str::trim).filter(|s| !s.is_empty()) else {
+                continue;
+            };
+            let entry = LockedQuotaCacheEntry {
+                takes_up_space: takes,
+                space_taken: it.space_taken,
+                is_original_quality: it.is_original_quality,
+                file_name: it.file_name.clone().filter(|s| !s.trim().is_empty()),
+                size: it.size,
+                checked_at_ms: now,
+            };
+            map.insert(dk.to_string(), entry);
+            changed = true;
+        }
+        if !changed {
+            return;
+        }
+        let meta_dir = self.metadata_cache_dir_for(email);
+        let _ = tokio::fs::create_dir_all(&meta_dir).await;
+        self.ensure_account_cache_tag(email);
+        if let Ok(payload) = serde_json::to_vec(&map) {
+            if let Ok(enc) = self.vault.encrypt_bytes(&payload) {
+                let path = self.locked_quota_map_path(email);
+                let tmp = path.with_extension("json.tmp");
+                if tokio::fs::write(&tmp, enc).await.is_ok()
+                    && tokio::fs::rename(&tmp, &path).await.is_ok()
+                {
+                    self.note_cache_write();
+                } else {
+                    let _ = tokio::fs::remove_file(&tmp).await;
+                }
+            }
+        }
+    }
+
+    fn apply_locked_quota_map(
+        items: &mut [crate::rpc::types::MediaItem],
+        map: &HashMap<String, LockedQuotaCacheEntry>,
+    ) {
+        if map.is_empty() {
+            return;
+        }
+        for it in items.iter_mut() {
+            let Some(dk) = it.dedup_key.as_deref().map(str::trim).filter(|s| !s.is_empty()) else {
+                continue;
+            };
+            let Some(entry) = map.get(dk) else {
+                continue;
+            };
+            if it.takes_up_space.is_none() {
+                it.takes_up_space = Some(entry.takes_up_space);
+                it.space_taken = entry.space_taken.or(it.space_taken);
+                it.is_original_quality = entry.is_original_quality.or(it.is_original_quality);
+            }
+            if it.file_name.as_deref().map(str::trim).unwrap_or("").is_empty() {
+                if let Some(ref fnm) = entry.file_name {
+                    it.file_name = Some(fnm.clone());
+                }
+            }
+            if it.size.unwrap_or(0) <= 0 && entry.size.unwrap_or(0) > 0 {
+                it.size = entry.size;
+            }
+        }
+    }
+
+    pub async fn mark_locked_item_zero_quota(
+        &self,
+        email: &str,
+        dedup_key: &str,
+        filename: Option<&str>,
+        size_bytes: i64,
+    ) {
+        let dk = dedup_key.trim();
+        if dk.is_empty() {
+            return;
+        }
+        let synthetic = crate::rpc::types::MediaItem {
+            media_key: String::new(),
+            dedup_key: Some(dk.to_string()),
+            file_name: filename.map(ToString::to_string).filter(|s| !s.trim().is_empty()),
+            size: (size_bytes > 0).then_some(size_bytes),
+            takes_up_space: Some(false),
+            space_taken: Some(0),
+            ..Default::default()
+        };
+        self.upsert_locked_quota_map_from_items(email, &[synthetic])
+            .await;
+    }
+
+    pub async fn move_to_locked_folder_with_progress(
+        &self,
+        dedup_keys: Vec<String>,
+        media_keys: Option<Vec<String>>,
+    ) -> Result<usize, String> {
+        if dedup_keys.is_empty() {
+            return Ok(0);
+        }
+        let email = self.active_email()?;
+        let total = dedup_keys.len();
+        let mut done = 0usize;
+        self.emit(
+            "batch:progress",
+            json!({ "kind": "move_to_locked", "done": 0, "total": total }),
+        );
+        for chunk in dedup_keys.chunks(50) {
+            let d = chunk.to_vec();
+            self.rpc_with_refresh(&email, move |rpc| {
+                let dks = d.clone();
+                async move { rpc.move_to_locked_folder(&dks).await }
+            })
+            .await?;
+            done += chunk.len();
+            self.emit(
+                "batch:progress",
+                json!({ "kind": "move_to_locked", "done": done, "total": total }),
+            );
+        }
+        if let Some(mks) = media_keys {
+            let _ = self.db.delete_media_by_keys(&mks);
+            self.invalidate_photo_details(&mks).await;
+        }
+        self.invalidate_locked_folder_cache(&email);
+        Ok(total)
+    }
+
+    pub async fn remove_from_locked_folder_with_progress(
+        &self,
+        dedup_keys: Vec<String>,
+    ) -> Result<usize, String> {
+        if dedup_keys.is_empty() {
+            return Ok(0);
+        }
+        let email = self.active_email()?;
+        let total = dedup_keys.len();
+        let mut done = 0usize;
+        self.emit(
+            "batch:progress",
+            json!({ "kind": "unlock_from_locked", "done": 0, "total": total }),
+        );
+        for chunk in dedup_keys.chunks(50) {
+            let d = chunk.to_vec();
+            self.rpc_with_refresh(&email, move |rpc| {
+                let dks = d.clone();
+                async move { rpc.remove_from_locked_folder(&dks).await }
+            })
+            .await?;
+            done += chunk.len();
+            self.emit(
+                "batch:progress",
+                json!({ "kind": "unlock_from_locked", "done": done, "total": total }),
+            );
+        }
+        self.invalidate_locked_folder_cache(&email);
+        Ok(total)
     }
 
     fn build_locked_snapshot(
@@ -3083,6 +3285,8 @@ impl AppState {
                 }
             }
         }
+        self.upsert_locked_quota_map_from_items(email, &snap.items)
+            .await;
     }
 
     /// Reads the encrypted per-account Locked Folder snapshot from disk (instant, works offline)
@@ -3095,15 +3299,16 @@ impl AppState {
             match self.vault.decrypt_or_plain(&raw) {
                 Ok(plain) => {
                     if let Ok(mut snap) = serde_json::from_slice::<LockedFolderCacheSnapshot>(&plain) {
-                        snap.from_cache = true;
-                        snap.checked_count = snap
-                            .items
-                            .iter()
-                            .filter(|it| it.takes_up_space.is_some())
-                            .count();
-                        snap.pending_relock_count = pending_relock_count;
-                        self.register_ephemeral_thumbs(&email, &snap.items).await;
-                        return Ok(snap);
+                        let quota_map = self.load_locked_quota_map(&email).await;
+                        Self::apply_locked_quota_map(&mut snap.items, &quota_map);
+                        let rebuilt = Self::build_locked_snapshot(
+                            snap.items,
+                            snap.synced_at_ms,
+                            true,
+                            pending_relock_count,
+                        );
+                        self.register_ephemeral_thumbs(&email, &rebuilt.items).await;
+                        return Ok(rebuilt);
                     }
                 }
                 Err(err) if !self.vault.is_locked() && crate::vault::DataVault::is_encrypted_blob(&raw) => {
@@ -3235,12 +3440,14 @@ impl AppState {
             .await
             .map(|s| s.items)
             .unwrap_or_default();
+        let quota_map = self.load_locked_quota_map(&email).await;
         let (mut all_items, pages) = self.fetch_all_locked_folder_pages(&email, true).await?;
 
         self.register_ephemeral_thumbs(&email, &all_items).await;
         self.enrich_cloud_media_items_with_progress(&email, &mut all_items, true, Some(pages))
             .await;
         Self::merge_cached_locked_quota(&mut all_items, &prev_items);
+        Self::apply_locked_quota_map(&mut all_items, &quota_map);
 
         let now = Database::now_ms();
         let pending_relock_count = self.db.count_pending_relock(&email).unwrap_or(0);
@@ -3290,7 +3497,13 @@ impl AppState {
         }
 
         let mut relocked = 0usize;
+        let mut done = 0usize;
+        let total = pending.len();
         let mut last_err: Option<String> = None;
+        self.emit(
+            "batch:progress",
+            json!({ "kind": "recover_relock", "done": 0, "total": total }),
+        );
         for chunk in pending.chunks(50) {
             let chunk_vec = chunk.to_vec();
             let res = self
@@ -3305,6 +3518,11 @@ impl AppState {
                     let _ = self.db.remove_pending_relock(&email, chunk);
                     let _ = self.db.flush_encrypted(&self.vault, true);
                     relocked += ok_cnt;
+                    done += chunk.len();
+                    self.emit(
+                        "batch:progress",
+                        json!({ "kind": "recover_relock", "done": done, "total": total }),
+                    );
                 }
                 Err(e) => {
                     last_err = Some(e);

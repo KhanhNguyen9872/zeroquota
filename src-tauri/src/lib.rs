@@ -291,24 +291,9 @@ async fn move_to_locked_folder(
     dedup_keys: Vec<String>,
     media_keys: Option<Vec<String>>,
 ) -> CmdResult<usize> {
-    if dedup_keys.is_empty() {
-        return Ok(0);
-    }
-    let email = state.active_email()?;
-    let count = dedup_keys.len();
-    let dks = dedup_keys.clone();
     state
-        .rpc_with_refresh(&email, move |rpc| {
-            let dks = dks.clone();
-            async move { rpc.move_to_locked_folder(&dks).await }
-        })
-        .await?;
-    if let Some(mks) = media_keys {
-        let _ = state.db.delete_media_by_keys(&mks);
-        state.invalidate_photo_details(&mks).await;
-    }
-    state.invalidate_locked_folder_cache(&email);
-    Ok(count)
+        .move_to_locked_folder_with_progress(dedup_keys, media_keys)
+        .await
 }
 
 #[tauri::command]
@@ -316,17 +301,8 @@ async fn remove_from_locked_folder(
     state: State<'_, Arc<AppState>>,
     dedup_keys: Vec<String>,
 ) -> CmdResult<usize> {
-    if dedup_keys.is_empty() {
-        return Ok(0);
-    }
-    let email = state.active_email()?;
-    let count = dedup_keys.len();
-    let dks = dedup_keys.clone();
-    state
-        .rpc_with_refresh(&email, move |rpc| {
-            let dks = dks.clone();
-            async move { rpc.remove_from_locked_folder(&dks).await }
-        })
+    let count = state
+        .remove_from_locked_folder_with_progress(dedup_keys)
         .await?;
     let st = state.inner().clone();
     tokio::spawn(async move {

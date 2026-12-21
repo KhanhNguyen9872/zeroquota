@@ -569,7 +569,13 @@ impl ReclaimCloudClient for LiveReclaimCloudClient {
                 async move { rpc.move_to_locked_folder(&dks).await }
             })
             .await
-            .map_err(|m| rpc_api_err("StLnCe", m))
+            .map_err(|m| rpc_api_err("StLnCe", m))?;
+        for dk in dedup_keys {
+            self.state
+                .mark_locked_item_zero_quota(&self.email, dk, None, 0)
+                .await;
+        }
+        Ok(())
     }
 }
 

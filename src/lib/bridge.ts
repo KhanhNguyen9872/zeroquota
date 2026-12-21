@@ -1,3 +1,5 @@
+import { trackActivity } from "./activityStore";
+import { formatBytes } from "./format";
 import type {
   AccountHealthStatus,
   AccountImportReport,
@@ -78,6 +80,7 @@ const BRIDGE_EVENT_NAMES = [
   "locked:synced",
   "locked:probe_progress",
   "locked:relock_recovered",
+  "batch:progress",
   "vault:recovery_required",
 ] as const;
 
@@ -591,17 +594,26 @@ export const bridge = {
     spaceConsumingCount: number;
     spaceConsumingBytes: number;
   }> =>
-    isTauri()
-      ? tauriInvoke("sync_library")
-      : apiFetch("/api/photos/sync", { method: "POST" }),
+    trackActivity(
+      { id: "live:sync_library", kind: "sync_library", targetPage: "photos" },
+      () =>
+        isTauri()
+          ? tauriInvoke("sync_library")
+          : apiFetch("/api/photos/sync", { method: "POST" }),
+      (res) => `${res.items.toLocaleString()} items`
+    ),
 
   trashPhotos: (dedupKeys: string[], mediaKeys: string[]): Promise<unknown> =>
-    isTauri()
-      ? tauriInvoke("trash_photos", { dedupKeys, mediaKeys })
-      : apiFetch("/api/photos/trash", {
-          method: "POST",
-          body: JSON.stringify({ dedupKeys, mediaKeys }),
-        }),
+    trackActivity(
+      { kind: "trash", count: dedupKeys.length, targetPage: "trash" },
+      () =>
+        isTauri()
+          ? tauriInvoke("trash_photos", { dedupKeys, mediaKeys })
+          : apiFetch("/api/photos/trash", {
+              method: "POST",
+              body: JSON.stringify({ dedupKeys, mediaKeys }),
+            })
+    ),
 
   setPhotoTimestamp: (
     dedupKey: string,
@@ -617,20 +629,28 @@ export const bridge = {
         }),
 
   setPhotoFavorite: (dedupKeys: string[], mediaKeys: string[], favorite: boolean): Promise<void> =>
-    isTauri()
-      ? tauriInvoke("set_photo_favorite", { dedupKeys, mediaKeys, favorite })
-      : apiFetch("/api/photos/favorite", {
-          method: "POST",
-          body: JSON.stringify({ dedupKeys, mediaKeys, favorite }),
-        }),
+    trackActivity(
+      { kind: "favorite", count: dedupKeys.length },
+      () =>
+        isTauri()
+          ? tauriInvoke("set_photo_favorite", { dedupKeys, mediaKeys, favorite })
+          : apiFetch("/api/photos/favorite", {
+              method: "POST",
+              body: JSON.stringify({ dedupKeys, mediaKeys, favorite }),
+            })
+    ),
 
   setPhotoArchive: (dedupKeys: string[], mediaKeys: string[], archived: boolean): Promise<void> =>
-    isTauri()
-      ? tauriInvoke("set_photo_archive", { dedupKeys, mediaKeys, archived })
-      : apiFetch("/api/photos/archive", {
-          method: "POST",
-          body: JSON.stringify({ dedupKeys, mediaKeys, archived }),
-        }),
+    trackActivity(
+      { kind: "archive", count: dedupKeys.length },
+      () =>
+        isTauri()
+          ? tauriInvoke("set_photo_archive", { dedupKeys, mediaKeys, archived })
+          : apiFetch("/api/photos/archive", {
+              method: "POST",
+              body: JSON.stringify({ dedupKeys, mediaKeys, archived }),
+            })
+    ),
 
   setPhotoDescription: (dedupKey: string, description: string): Promise<void> =>
     isTauri()
@@ -648,46 +668,57 @@ export const bridge = {
           body: JSON.stringify({ name }),
         }).then((r) => r.albumKey),
 
-  downloadPhotoOriginal: (mediaKey: string, destPath: string): Promise<number> =>
-    tauriInvoke("download_photo_original", { mediaKey, destPath }),
-
-  copyImageToClipboard: async (mediaKey: string): Promise<void> => {
-    if (isTauri()) {
-      await tauriInvoke("copy_image_to_clipboard", { mediaKey });
-      return;
-    }
-    const url = bridge.thumbProxyUrl(mediaKey, 2048, 2048, false, true);
-    const res = await fetch(url);
-    if (!res.ok) throw new Error(`HTTP ${res.status}`);
-    const blob = await res.blob();
-    const img = await createImageBitmap(blob);
-    const canvas = document.createElement("canvas");
-    canvas.width = img.width;
-    canvas.height = img.height;
-    const ctx = canvas.getContext("2d");
-    if (!ctx) throw new Error("Canvas unavailable");
-    ctx.drawImage(img, 0, 0);
-    const pngBlob = await new Promise<Blob>((resolve, reject) => {
-      canvas.toBlob((b) => (b ? resolve(b) : reject(new Error("PNG encode failed"))), "image/png");
-    });
-    if (
-      typeof navigator === "undefined" ||
-      !navigator.clipboard ||
-      typeof navigator.clipboard.write !== "function" ||
-      typeof ClipboardItem === "undefined"
-    ) {
-      throw new Error("Copying images requires HTTPS or the Desktop app.");
-    }
-    await navigator.clipboard.write([new ClipboardItem({ "image/png": pngBlob })]);
+  downloadPhotoOriginal: (mediaKey: string, destPath: string): Promise<number> => {
+    const fileName = destPath.split(/[/\\]/).filter(Boolean).pop();
+    return trackActivity(
+      { kind: "download", labelExtra: fileName },
+      () => tauriInvoke<number>("download_photo_original", { mediaKey, destPath }),
+      (bytes) => formatBytes(bytes)
+    );
   },
 
+  copyImageToClipboard: async (mediaKey: string): Promise<void> =>
+    trackActivity({ kind: "copy_image" }, async () => {
+      if (isTauri()) {
+        await tauriInvoke("copy_image_to_clipboard", { mediaKey });
+        return;
+      }
+      const url = bridge.thumbProxyUrl(mediaKey, 2048, 2048, false, true);
+      const res = await fetch(url);
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      const blob = await res.blob();
+      const img = await createImageBitmap(blob);
+      const canvas = document.createElement("canvas");
+      canvas.width = img.width;
+      canvas.height = img.height;
+      const ctx = canvas.getContext("2d");
+      if (!ctx) throw new Error("Canvas unavailable");
+      ctx.drawImage(img, 0, 0);
+      const pngBlob = await new Promise<Blob>((resolve, reject) => {
+        canvas.toBlob((b) => (b ? resolve(b) : reject(new Error("PNG encode failed"))), "image/png");
+      });
+      if (
+        typeof navigator === "undefined" ||
+        !navigator.clipboard ||
+        typeof navigator.clipboard.write !== "function" ||
+        typeof ClipboardItem === "undefined"
+      ) {
+        throw new Error("Copying images requires HTTPS or the Desktop app.");
+      }
+      await navigator.clipboard.write([new ClipboardItem({ "image/png": pngBlob })]);
+    }),
+
   addToAlbum: (mediaKeys: string[], albumKey?: string, albumName?: string): Promise<unknown> =>
-    isTauri()
-      ? tauriInvoke("add_to_album", { mediaKeys, albumKey, albumName })
-      : apiFetch("/api/photos/album", {
-          method: "POST",
-          body: JSON.stringify({ mediaKeys, albumKey, albumName }),
-        }),
+    trackActivity(
+      { kind: "album_add", count: mediaKeys.length, targetPage: "albums" },
+      () =>
+        isTauri()
+          ? tauriInvoke("add_to_album", { mediaKeys, albumKey, albumName })
+          : apiFetch("/api/photos/album", {
+              method: "POST",
+              body: JSON.stringify({ mediaKeys, albumKey, albumName }),
+            })
+    ),
 
   listAlbums: (): Promise<AlbumRecord[]> =>
     isTauri() ? tauriInvoke("list_albums") : apiFetch("/api/albums"),
@@ -701,12 +732,16 @@ export const bridge = {
         }),
 
   removeFromAlbum: (albumKey: string, mediaKeys: string[]): Promise<void> =>
-    isTauri()
-      ? tauriInvoke("remove_from_album", { albumKey, mediaKeys })
-      : apiFetch("/api/photos/album/remove", {
-          method: "POST",
-          body: JSON.stringify({ albumKey, mediaKeys }),
-        }),
+    trackActivity(
+      { kind: "album_remove", count: mediaKeys.length, targetPage: "albums" },
+      () =>
+        isTauri()
+          ? tauriInvoke("remove_from_album", { albumKey, mediaKeys })
+          : apiFetch("/api/photos/album/remove", {
+              method: "POST",
+              body: JSON.stringify({ albumKey, mediaKeys }),
+            })
+    ),
 
   reportClientError: (
     source: string,
@@ -907,12 +942,16 @@ export const bridge = {
         }).then((r) => r.deleted),
 
   importTakeout: (sourcePath: string, dryRun = false): Promise<TakeoutReport> =>
-    isTauri()
-      ? tauriInvoke("import_takeout", { sourcePath, dryRun })
-      : apiFetch("/api/takeout/import", {
-          method: "POST",
-          body: JSON.stringify({ sourcePath, dryRun }),
-        }),
+    trackActivity(
+      { kind: "takeout", targetPage: "takeout" },
+      () =>
+        isTauri()
+          ? tauriInvoke("import_takeout", { sourcePath, dryRun })
+          : apiFetch("/api/takeout/import", {
+              method: "POST",
+              body: JSON.stringify({ sourcePath, dryRun }),
+            })
+    ),
 
   getSettings: (): Promise<AppSettings> =>
     isTauri() ? tauriInvoke("get_settings") : apiFetch("/api/settings"),
@@ -1011,12 +1050,17 @@ export const bridge = {
     scope: "all" | "thumbs" | "media" | "metadata" = "all",
     accountEmail?: string
   ): Promise<{ files: number; bytes: number; stats: CacheStats }> =>
-    isTauri()
-      ? tauriInvoke("clear_cache", { scope, accountEmail: accountEmail || null })
-      : apiFetch("/api/cache/clear", {
-          method: "POST",
-          body: JSON.stringify({ scope, accountEmail: accountEmail || undefined }),
-        }),
+    trackActivity(
+      { kind: "clear_cache", targetPage: "settings" },
+      () =>
+        isTauri()
+          ? tauriInvoke("clear_cache", { scope, accountEmail: accountEmail || null })
+          : apiFetch("/api/cache/clear", {
+              method: "POST",
+              body: JSON.stringify({ scope, accountEmail: accountEmail || undefined }),
+            }),
+      (res) => `${res.files.toLocaleString()} · ${formatBytes(res.bytes)}`
+    ),
 
   clearThumbCache: (): Promise<{ files: number; bytes: number; stats: CacheStats }> =>
     isTauri()
@@ -1027,12 +1071,16 @@ export const bridge = {
         }),
 
   setCacheDir: (path: string, migrate = true): Promise<CacheStats> =>
-    isTauri()
-      ? tauriInvoke("set_cache_dir", { path, migrate })
-      : apiFetch("/api/cache/dir", {
-          method: "POST",
-          body: JSON.stringify({ path, migrate }),
-        }),
+    trackActivity(
+      { kind: "move_cache", targetPage: "settings" },
+      () =>
+        isTauri()
+          ? tauriInvoke("set_cache_dir", { path, migrate })
+          : apiFetch("/api/cache/dir", {
+              method: "POST",
+              body: JSON.stringify({ path, migrate }),
+            })
+    ),
 
   openCacheDir: async (): Promise<void> => {
     if (isTauri()) return tauriInvoke("open_cache_dir");
@@ -1069,25 +1117,37 @@ export const bridge = {
       : apiFetch(`/api/trash${pageId ? `?pageId=${encodeURIComponent(pageId)}` : ""}`),
 
   restoreTrashItems: (dedupKeys: string[]): Promise<number> =>
-    isTauri()
-      ? tauriInvoke("restore_trash_items", { dedupKeys })
-      : apiFetch<{ count: number }>("/api/trash/restore", {
-          method: "POST",
-          body: JSON.stringify({ dedupKeys }),
-        }).then((r) => r.count),
+    trackActivity(
+      { kind: "restore_trash", count: dedupKeys.length, targetPage: "trash" },
+      () =>
+        isTauri()
+          ? tauriInvoke("restore_trash_items", { dedupKeys })
+          : apiFetch<{ count: number }>("/api/trash/restore", {
+              method: "POST",
+              body: JSON.stringify({ dedupKeys }),
+            }).then((r) => r.count)
+    ),
 
   deleteTrashPermanently: (dedupKeys: string[]): Promise<number> =>
-    isTauri()
-      ? tauriInvoke("delete_trash_permanently", { dedupKeys })
-      : apiFetch<{ count: number }>("/api/trash/delete", {
-          method: "POST",
-          body: JSON.stringify({ dedupKeys }),
-        }).then((r) => r.count),
+    trackActivity(
+      { kind: "delete_permanent", count: dedupKeys.length, targetPage: "trash" },
+      () =>
+        isTauri()
+          ? tauriInvoke("delete_trash_permanently", { dedupKeys })
+          : apiFetch<{ count: number }>("/api/trash/delete", {
+              method: "POST",
+              body: JSON.stringify({ dedupKeys }),
+            }).then((r) => r.count)
+    ),
 
   emptyTrash: (): Promise<number> =>
-    isTauri()
-      ? tauriInvoke("empty_trash")
-      : apiFetch<{ count: number }>("/api/trash/empty", { method: "POST" }).then((r) => r.count),
+    trackActivity(
+      { kind: "empty_trash", targetPage: "trash" },
+      () =>
+        isTauri()
+          ? tauriInvoke("empty_trash")
+          : apiFetch<{ count: number }>("/api/trash/empty", { method: "POST" }).then((r) => r.count)
+    ),
 
   listLockedFolderItems: (pageId?: string | null): Promise<LockedFolderPageResult> =>
     isTauri()
@@ -1100,17 +1160,33 @@ export const bridge = {
       : apiFetch("/api/locked/cache"),
 
   syncLockedFolder: (): Promise<LockedFolderCacheSnapshot> =>
-    isTauri()
-      ? tauriInvoke("sync_locked_folder")
-      : apiFetch("/api/locked/sync", { method: "POST" }),
+    trackActivity(
+      { id: "live:sync_locked", kind: "sync_locked", targetPage: "locked" },
+      () =>
+        isTauri()
+          ? tauriInvoke("sync_locked_folder")
+          : apiFetch("/api/locked/sync", { method: "POST" }),
+      (snap) => `${snap.totalCount.toLocaleString()} items`
+    ),
 
   probeLockedFolderQuota: (rescanAll = false): Promise<LockedQuotaProbeResult> =>
-    isTauri()
-      ? tauriInvoke("probe_locked_folder_quota", { rescanAll })
-      : apiFetch("/api/locked/probe-quota", {
-          method: "POST",
-          body: JSON.stringify({ rescanAll }),
-        }),
+    trackActivity(
+      {
+        id: "live:probe_locked",
+        kind: "probe_locked",
+        targetPage: "locked",
+        stoppable: true,
+      },
+      () =>
+        isTauri()
+          ? tauriInvoke("probe_locked_folder_quota", { rescanAll })
+          : apiFetch("/api/locked/probe-quota", {
+              method: "POST",
+              body: JSON.stringify({ rescanAll }),
+            }),
+      (res) =>
+        `${res.snapshot.spaceConsumingCount} (${formatBytes(res.snapshot.spaceConsumingBytes)})`
+    ),
 
   stopLockedFolderQuotaProbe: (): Promise<void> =>
     isTauri()
@@ -1118,9 +1194,19 @@ export const bridge = {
       : apiFetch("/api/locked/probe-quota/stop", { method: "POST" }).then(() => undefined),
 
   smartReclaimLockedFolder: (): Promise<ReclaimJobRecord> =>
-    isTauri()
-      ? tauriInvoke("smart_reclaim_locked_folder")
-      : apiFetch("/api/locked/smart-reclaim", { method: "POST" }),
+    trackActivity(
+      {
+        id: "live:smart_reclaim_locked",
+        kind: "smart_reclaim_locked",
+        targetPage: "locked",
+        stoppable: true,
+      },
+      () =>
+        isTauri()
+          ? tauriInvoke("smart_reclaim_locked_folder")
+          : apiFetch("/api/locked/smart-reclaim", { method: "POST" }),
+      (job) => `${job.totalItems} items`
+    ),
 
   getPendingRelockCount: (): Promise<number> =>
     isTauri()
@@ -1128,25 +1214,38 @@ export const bridge = {
       : apiFetch<{ count: number }>("/api/locked/pending-relock").then((r) => r.count),
 
   recoverPendingRelock: (): Promise<PendingRelockResult> =>
-    isTauri()
-      ? tauriInvoke("recover_pending_relock")
-      : apiFetch("/api/locked/recover-relock", { method: "POST" }),
+    trackActivity(
+      { kind: "recover_relock", targetPage: "locked" },
+      () =>
+        isTauri()
+          ? tauriInvoke("recover_pending_relock")
+          : apiFetch("/api/locked/recover-relock", { method: "POST" }),
+      (res) => `${res.relocked} re-locked`
+    ),
 
   moveToLockedFolder: (dedupKeys: string[], mediaKeys?: string[]): Promise<number> =>
-    isTauri()
-      ? tauriInvoke("move_to_locked_folder", { dedupKeys, mediaKeys })
-      : apiFetch<{ count: number }>("/api/locked/move", {
-          method: "POST",
-          body: JSON.stringify({ dedupKeys, mediaKeys }),
-        }).then((r) => r.count),
+    trackActivity(
+      { kind: "move_to_locked", count: dedupKeys.length, targetPage: "locked" },
+      () =>
+        isTauri()
+          ? tauriInvoke("move_to_locked_folder", { dedupKeys, mediaKeys })
+          : apiFetch<{ count: number }>("/api/locked/move", {
+              method: "POST",
+              body: JSON.stringify({ dedupKeys, mediaKeys }),
+            }).then((r) => r.count)
+    ),
 
   removeFromLockedFolder: (dedupKeys: string[]): Promise<number> =>
-    isTauri()
-      ? tauriInvoke("remove_from_locked_folder", { dedupKeys })
-      : apiFetch<{ count: number }>("/api/locked/remove", {
-          method: "POST",
-          body: JSON.stringify({ dedupKeys }),
-        }).then((r) => r.count),
+    trackActivity(
+      { kind: "unlock_from_locked", count: dedupKeys.length, targetPage: "locked" },
+      () =>
+        isTauri()
+          ? tauriInvoke("remove_from_locked_folder", { dedupKeys })
+          : apiFetch<{ count: number }>("/api/locked/remove", {
+              method: "POST",
+              body: JSON.stringify({ dedupKeys }),
+            }).then((r) => r.count)
+    ),
 
   subscribeEvents: async (onEvent: (kind: string, payload: unknown) => void): Promise<() => void> => {
     eventSubscribers.add(onEvent);
