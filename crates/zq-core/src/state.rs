@@ -226,6 +226,31 @@ pub fn prune_thumb_cache_dir(dir: &Path, max_bytes: u64, max_files: usize) -> us
     removed
 }
 
+pub const LEGACY_CACHE_BUCKET: &str = "__legacy__";
+
+pub fn account_cache_slug(email: &str) -> String {
+    use sha1::{Digest, Sha1};
+    let norm = email.trim().to_lowercase();
+    let digest = Sha1::digest(norm.as_bytes());
+    format!("acc_{}", hex::encode(&digest[..8]))
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AccountCacheStats {
+    pub email: String,
+    pub is_legacy: bool,
+    pub is_active: bool,
+    pub total_files: usize,
+    pub total_bytes: u64,
+    pub thumbs_files: usize,
+    pub thumbs_bytes: u64,
+    pub media_files: usize,
+    pub media_bytes: u64,
+    pub metadata_files: usize,
+    pub metadata_bytes: u64,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CacheStats {
@@ -240,6 +265,8 @@ pub struct CacheStats {
     pub media_bytes: u64,
     pub metadata_files: usize,
     pub metadata_bytes: u64,
+    #[serde(default)]
+    pub accounts: Vec<AccountCacheStats>,
     // Backwards-compatible aliases
     pub files: usize,
     pub bytes: u64,
@@ -284,22 +311,41 @@ fn move_file_with_fallback(src: &Path, dst: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
+fn collect_cache_bucket_dirs(root: &Path, sub: &str) -> Vec<PathBuf> {
+    let mut dirs = Vec::new();
+    let legacy = root.join(sub);
+    if legacy.is_dir() {
+        dirs.push(legacy);
+    }
+    let accounts_root = root.join("accounts");
+    if let Ok(entries) = std::fs::read_dir(&accounts_root) {
+        for entry in entries.flatten() {
+            let p = entry.path().join(sub);
+            if p.is_dir() {
+                dirs.push(p);
+            }
+        }
+    }
+    dirs
+}
+
 pub fn prune_unified_cache_dir(root: &Path, max_bytes: u64, max_files: usize) -> usize {
     let mut entries_vec: Vec<(PathBuf, u64, std::time::SystemTime)> = Vec::new();
     let mut total_bytes = 0u64;
     for sub in ["thumbs", "media", "metadata"] {
-        let dir = root.join(sub);
-        let Ok(entries) = std::fs::read_dir(&dir) else {
-            continue;
-        };
-        for entry in entries.flatten() {
-            let path = entry.path();
-            if let Ok(meta) = entry.metadata() {
-                if meta.is_file() {
-                    let len = meta.len();
-                    let modified = meta.modified().unwrap_or(std::time::UNIX_EPOCH);
-                    total_bytes = total_bytes.saturating_add(len);
-                    entries_vec.push((path, len, modified));
+        for dir in collect_cache_bucket_dirs(root, sub) {
+            let Ok(entries) = std::fs::read_dir(&dir) else {
+                continue;
+            };
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if let Ok(meta) = entry.metadata() {
+                    if meta.is_file() {
+                        let len = meta.len();
+                        let modified = meta.modified().unwrap_or(std::time::UNIX_EPOCH);
+                        total_bytes = total_bytes.saturating_add(len);
+                        entries_vec.push((path, len, modified));
+                    }
                 }
             }
         }
@@ -547,21 +593,30 @@ impl AppState {
     pub fn init_default() -> Result<Arc<Self>, Box<dyn std::error::Error + Send + Sync>> {
         let paths = AppPaths::default_os();
         paths.ensure_dirs()?;
-        let db = Database::open(&paths.db_path)?;
-        let _ = db.recover_interrupted_on_boot();
-        let saved_queue = db.load_queue_items().unwrap_or_default();
-        let mut initial_snap = UploadQueueSnapshot {
-            items: saved_queue,
-            ..Default::default()
-        };
-        recompute_queue_stats(&mut initial_snap);
-        let secrets = SecretStore::new(paths.fallback_secrets_path.clone());
         let vault = Arc::new(crate::vault::DataVault::open(paths.data_dir.clone(), false));
-        let sidecar = GotohpSidecarEngine::detect(paths.gotohp_config_path.clone())
+        let db = Database::open_encrypted(&paths.db_path, &vault)?;
+        let initial_snap = if !vault.is_locked() {
+            let _ = db.recover_interrupted_on_boot();
+            let saved_queue = db.load_queue_items().unwrap_or_default();
+            let mut snap = UploadQueueSnapshot {
+                items: saved_queue,
+                ..Default::default()
+            };
+            recompute_queue_stats(&mut snap);
+            if let Ok(cur_settings) = db.get_settings() {
+                crate::config::BootPrefs::from_settings(&cur_settings).save(&paths.boot_prefs_path);
+            }
+            snap
+        } else {
+            UploadQueueSnapshot::default()
+        };
+        let secrets = SecretStore::new_with_vault(paths.fallback_secrets_path.clone(), vault.clone());
+        let sidecar = GotohpSidecarEngine::detect_with_vault(paths.gotohp_config_path.clone(), vault.clone())
             .unwrap_or_else(|| {
-                GotohpSidecarEngine::new(
+                GotohpSidecarEngine::new_with_vault(
                     PathBuf::from("gotohp-cli"),
                     paths.gotohp_config_path.clone(),
+                    vault.clone(),
                 )
             });
         let uploader: Arc<dyn UploadEngine> = Arc::new(sidecar);
@@ -606,8 +661,11 @@ impl AppState {
 
     pub fn for_tests(paths: AppPaths, db: Database, uploader: Arc<dyn UploadEngine>) -> Arc<Self> {
         let _ = paths.ensure_dirs();
-        let secrets = SecretStore::file_only_for_tests(paths.fallback_secrets_path.clone());
         let vault = Arc::new(crate::vault::DataVault::open(paths.data_dir.clone(), true));
+        let secrets = SecretStore::file_only_for_tests_with_vault(
+            paths.fallback_secrets_path.clone(),
+            vault.clone(),
+        );
         let (sync_tx, _) = broadcast::channel(64);
         let (events_tx, _) = broadcast::channel(64);
         Arc::new(Self {
@@ -748,7 +806,29 @@ impl AppState {
     }
 
     pub fn settings(&self) -> AppSettings {
+        if self.db.is_sealed() {
+            let mut s = AppSettings::default();
+            if let Some(bp) = crate::config::BootPrefs::load(&self.paths.boot_prefs_path) {
+                s.theme = bp.theme;
+                s.language = bp.language;
+                s.web_enabled = bp.web_enabled;
+                s.web_host = bp.web_host;
+                s.web_port = bp.web_port;
+            }
+            return s;
+        }
         self.db.get_settings().unwrap_or_default()
+    }
+
+    pub fn persist_settings(&self, settings: &AppSettings) -> Result<(), String> {
+        self.db.save_settings(settings).map_err(|e| e.to_string())?;
+        crate::config::BootPrefs::from_settings(settings).save(&self.paths.boot_prefs_path);
+        let _ = self.flush_db_if_dirty(true);
+        Ok(())
+    }
+
+    pub fn flush_db_if_dirty(&self, force: bool) -> Result<bool, String> {
+        self.db.flush_encrypted(&self.vault, force)
     }
 
     pub fn scan_all_enabled_folders(self: &Arc<Self>) -> Result<UploadQueueSnapshot, String> {
@@ -779,7 +859,7 @@ impl AppState {
     pub async fn set_auto_sync_enabled(self: &Arc<Self>, enabled: bool) -> Result<AppSettings, String> {
         let mut settings = self.settings();
         settings.auto_sync_enabled = enabled;
-        self.db.save_settings(&settings).map_err(|e| e.to_string())?;
+        self.persist_settings(&settings)?;
         if enabled {
             let _ = self.start_auto_sync().await;
             let st = self.clone();
@@ -1392,25 +1472,30 @@ impl AppState {
     }
 
     /// Migrates legacy `<data_dir>/thumb_cache` entries into the unified `cache/thumbs` folder,
-    /// removes corrupted/non-image files (e.g. cached Google login HTML), and enforces the
-    /// configured unified cache size budget.
+    /// removes corrupted/non-image files (e.g. cached Google login HTML) while preserving
+    /// AES-256-GCM encrypted cache blobs, and enforces the configured unified cache size budget.
     pub fn purge_corrupt_thumb_cache(&self) -> usize {
         let mut removed = 0usize;
         self.migrate_legacy_thumb_cache();
-        let thumbs_dir = self.thumbs_cache_dir();
-        if let Ok(entries) = std::fs::read_dir(&thumbs_dir) {
-            for entry in entries.flatten() {
-                let path = entry.path();
-                if !path.is_file() {
-                    continue;
-                }
-                let mut head = [0u8; 16];
-                let valid = std::fs::File::open(&path)
-                    .and_then(|mut f| f.read(&mut head))
-                    .map(|n| n >= 4 && sniff_image_mime(&head[..n]) != "application/octet-stream")
-                    .unwrap_or(false);
-                if !valid && std::fs::remove_file(&path).is_ok() {
-                    removed += 1;
+        let root = self.active_cache_dir();
+        for thumbs_dir in collect_cache_bucket_dirs(&root, "thumbs") {
+            if let Ok(entries) = std::fs::read_dir(&thumbs_dir) {
+                for entry in entries.flatten() {
+                    let path = entry.path();
+                    if !path.is_file() {
+                        continue;
+                    }
+                    let mut head = [0u8; 16];
+                    let valid = std::fs::File::open(&path)
+                        .and_then(|mut f| f.read(&mut head))
+                        .map(|n| {
+                            n >= 6 && crate::vault::DataVault::is_encrypted_blob(&head[..n])
+                                || (n >= 4 && sniff_image_mime(&head[..n]) != "application/octet-stream")
+                        })
+                        .unwrap_or(false);
+                    if !valid && std::fs::remove_file(&path).is_ok() {
+                        removed += 1;
+                    }
                 }
             }
         }
@@ -1556,23 +1641,27 @@ impl AppState {
                 }
             }
         }
-        let disk_path = self.metadata_cache_dir().join(format!(
+        let file_name = format!(
             "details_{}_{}.json",
             sanitize_thumb_key(&email.trim().to_lowercase()),
             sanitize_thumb_key(media_key)
-        ));
+        );
+        let disk_path = self.metadata_cache_dir_for(email).join(&file_name);
+        let legacy_disk_path = self.metadata_cache_dir().join(&file_name);
         let offline = self.is_offline.load(Ordering::Relaxed);
-        if let Ok(raw_bytes) = tokio::fs::read(&disk_path).await {
-            if let Ok(plain) = self.vault.decrypt_or_plain(&raw_bytes) {
-                if let Ok(entry) =
-                    serde_json::from_slice::<CachedJsonEntry<crate::rpc::types::RichMediaDetails>>(&plain)
-                {
-                    if offline || now - entry.cached_at_ms < DISK_PHOTO_DETAILS_TTL_MS {
-                        self.photo_details_cache
-                            .lock()
-                            .await
-                            .insert(cache_key, (entry.cached_at_ms, entry.data.clone()));
-                        return Ok(entry.data);
+        for candidate in [&disk_path, &legacy_disk_path] {
+            if let Ok(raw_bytes) = tokio::fs::read(candidate).await {
+                if let Ok(plain) = self.vault.decrypt_or_plain(&raw_bytes) {
+                    if let Ok(entry) =
+                        serde_json::from_slice::<CachedJsonEntry<crate::rpc::types::RichMediaDetails>>(&plain)
+                    {
+                        if offline || now - entry.cached_at_ms < DISK_PHOTO_DETAILS_TTL_MS {
+                            self.photo_details_cache
+                                .lock()
+                                .await
+                                .insert(cache_key, (entry.cached_at_ms, entry.data.clone()));
+                            return Ok(entry.data);
+                        }
                     }
                 }
             }
@@ -1600,8 +1689,9 @@ impl AppState {
             }
             guard.insert(cache_key, (now, details.clone()));
         }
-        let meta_dir = self.metadata_cache_dir();
+        let meta_dir = self.metadata_cache_dir_for(email);
         let _ = tokio::fs::create_dir_all(&meta_dir).await;
+        self.ensure_account_cache_tag(email);
         if let Ok(payload) = serde_json::to_vec(&CachedJsonEntry {
             cached_at_ms: now,
             data: details.clone(),
@@ -1626,13 +1716,15 @@ impl AppState {
             .iter()
             .map(|mk| format!("_{}.json", sanitize_thumb_key(mk)))
             .collect();
-        let meta_dir = self.metadata_cache_dir();
-        if let Ok(entries) = std::fs::read_dir(&meta_dir) {
-            for entry in entries.flatten() {
-                let path = entry.path();
-                if let Some(name) = path.file_name().and_then(|s| s.to_str()) {
-                    if name.starts_with("details_") && safe_mks.iter().any(|suf| name.ends_with(suf)) {
-                        let _ = std::fs::remove_file(&path);
+        let root = self.active_cache_dir();
+        for meta_dir in collect_cache_bucket_dirs(&root, "metadata") {
+            if let Ok(entries) = std::fs::read_dir(&meta_dir) {
+                for entry in entries.flatten() {
+                    let path = entry.path();
+                    if let Some(name) = path.file_name().and_then(|s| s.to_str()) {
+                        if name.starts_with("details_") && safe_mks.iter().any(|suf| name.ends_with(suf)) {
+                            let _ = std::fs::remove_file(&path);
+                        }
                     }
                 }
             }
@@ -1673,8 +1765,53 @@ impl AppState {
         self.active_cache_dir().join("metadata")
     }
 
+    pub fn account_cache_root(&self, email: &str) -> PathBuf {
+        self.active_cache_dir()
+            .join("accounts")
+            .join(account_cache_slug(email))
+    }
+
+    pub fn thumbs_cache_dir_for(&self, email: &str) -> PathBuf {
+        self.account_cache_root(email).join("thumbs")
+    }
+
+    pub fn media_cache_dir_for(&self, email: &str) -> PathBuf {
+        self.account_cache_root(email).join("media")
+    }
+
+    pub fn metadata_cache_dir_for(&self, email: &str) -> PathBuf {
+        self.account_cache_root(email).join("metadata")
+    }
+
+    fn ensure_account_cache_tag(&self, email: &str) {
+        let norm = email.trim().to_lowercase();
+        if norm.is_empty() {
+            return;
+        }
+        let acc_dir = self.account_cache_root(&norm);
+        let tag_path = acc_dir.join(".account");
+        if tag_path.is_file() {
+            return;
+        }
+        if std::fs::create_dir_all(&acc_dir).is_err() {
+            return;
+        }
+        if let Ok(enc) = self.vault.encrypt_bytes(norm.as_bytes()) {
+            let _ = std::fs::write(&tag_path, enc);
+        }
+    }
+
+    fn read_account_cache_tag(&self, acc_dir: &Path) -> Option<String> {
+        let raw = std::fs::read(acc_dir.join(".account")).ok()?;
+        let plain = self.vault.decrypt_or_plain(&raw).ok()?;
+        let s = String::from_utf8(plain).ok()?;
+        let trimmed = s.trim().to_string();
+        (!trimmed.is_empty()).then_some(trimmed)
+    }
+
     fn ensure_cache_subdirs(root: &Path) -> Result<(), String> {
         std::fs::create_dir_all(root).map_err(|e| e.to_string())?;
+        std::fs::create_dir_all(root.join("accounts")).map_err(|e| e.to_string())?;
         for sub in ["thumbs", "media", "metadata"] {
             std::fs::create_dir_all(root.join(sub)).map_err(|e| e.to_string())?;
         }
@@ -1710,9 +1847,133 @@ impl AppState {
 
     pub fn cache_stats(&self) -> CacheStats {
         let root = self.active_cache_dir();
-        let (thumbs_files, thumbs_bytes) = dir_stats(&root.join("thumbs"));
-        let (media_files, media_bytes) = dir_stats(&root.join("media"));
-        let (metadata_files, metadata_bytes) = dir_stats(&root.join("metadata"));
+        let active_email = self.active_email().ok().map(|s| s.trim().to_lowercase());
+        let db_accounts = self.db.list_accounts().unwrap_or_default();
+
+        // Map deterministic slug -> canonical email from DB
+        let mut slug_to_email: HashMap<String, String> = HashMap::new();
+        for acc in &db_accounts {
+            slug_to_email.insert(account_cache_slug(&acc.email), acc.email.clone());
+        }
+
+        let mut thumbs_files = 0usize;
+        let mut thumbs_bytes = 0u64;
+        let mut media_files = 0usize;
+        let mut media_bytes = 0u64;
+        let mut metadata_files = 0usize;
+        let mut metadata_bytes = 0u64;
+        let mut accounts_out: Vec<AccountCacheStats> = Vec::new();
+        let mut seen_slugs: std::collections::HashSet<String> = std::collections::HashSet::new();
+
+        // 1. Scan all per-account cache folders on disk under <root>/accounts/<slug>
+        let accounts_root = root.join("accounts");
+        if let Ok(entries) = std::fs::read_dir(&accounts_root) {
+            for entry in entries.flatten() {
+                let acc_dir = entry.path();
+                if !acc_dir.is_dir() {
+                    continue;
+                }
+                let Some(slug) = acc_dir.file_name().and_then(|s| s.to_str()).map(|s| s.to_string()) else {
+                    continue;
+                };
+                let (tf, tb) = dir_stats(&acc_dir.join("thumbs"));
+                let (mf, mb) = dir_stats(&acc_dir.join("media"));
+                let (jf, jb) = dir_stats(&acc_dir.join("metadata"));
+                let total_f = tf + mf + jf;
+                let total_b = tb + mb + jb;
+                let email = slug_to_email
+                    .get(&slug)
+                    .cloned()
+                    .or_else(|| self.read_account_cache_tag(&acc_dir))
+                    .unwrap_or_else(|| slug.clone());
+                let is_active = active_email
+                    .as_deref()
+                    .is_some_and(|a| a.eq_ignore_ascii_case(&email));
+
+                thumbs_files += tf;
+                thumbs_bytes = thumbs_bytes.saturating_add(tb);
+                media_files += mf;
+                media_bytes = media_bytes.saturating_add(mb);
+                metadata_files += jf;
+                metadata_bytes = metadata_bytes.saturating_add(jb);
+                seen_slugs.insert(slug);
+
+                accounts_out.push(AccountCacheStats {
+                    email,
+                    is_legacy: false,
+                    is_active,
+                    total_files: total_f,
+                    total_bytes: total_b,
+                    thumbs_files: tf,
+                    thumbs_bytes: tb,
+                    media_files: mf,
+                    media_bytes: mb,
+                    metadata_files: jf,
+                    metadata_bytes: jb,
+                });
+            }
+        }
+
+        // 2. Include connected DB accounts that have 0 cached files yet so users see every account
+        for acc in db_accounts {
+            let slug = account_cache_slug(&acc.email);
+            if seen_slugs.insert(slug) {
+                let is_active = active_email
+                    .as_deref()
+                    .is_some_and(|a| a.eq_ignore_ascii_case(&acc.email));
+                accounts_out.push(AccountCacheStats {
+                    email: acc.email,
+                    is_legacy: false,
+                    is_active,
+                    total_files: 0,
+                    total_bytes: 0,
+                    thumbs_files: 0,
+                    thumbs_bytes: 0,
+                    media_files: 0,
+                    media_bytes: 0,
+                    metadata_files: 0,
+                    metadata_bytes: 0,
+                });
+            }
+        }
+
+        // 3. Scan legacy flat root {thumbs,media,metadata} (pre-partition cache files)
+        let (ltf, ltb) = dir_stats(&root.join("thumbs"));
+        let (lmf, lmb) = dir_stats(&root.join("media"));
+        let (ljf, ljb) = dir_stats(&root.join("metadata"));
+        let legacy_files = ltf + lmf + ljf;
+        let legacy_bytes = ltb + lmb + ljb;
+        thumbs_files += ltf;
+        thumbs_bytes = thumbs_bytes.saturating_add(ltb);
+        media_files += lmf;
+        media_bytes = media_bytes.saturating_add(lmb);
+        metadata_files += ljf;
+        metadata_bytes = metadata_bytes.saturating_add(ljb);
+        if legacy_files > 0 {
+            accounts_out.push(AccountCacheStats {
+                email: LEGACY_CACHE_BUCKET.to_string(),
+                is_legacy: true,
+                is_active: false,
+                total_files: legacy_files,
+                total_bytes: legacy_bytes,
+                thumbs_files: ltf,
+                thumbs_bytes: ltb,
+                media_files: lmf,
+                media_bytes: lmb,
+                metadata_files: ljf,
+                metadata_bytes: ljb,
+            });
+        }
+
+        // Sort: non-legacy first (by bytes desc, then active, then email asc), legacy last
+        accounts_out.sort_by(|a, b| {
+            a.is_legacy
+                .cmp(&b.is_legacy)
+                .then_with(|| b.total_bytes.cmp(&a.total_bytes))
+                .then_with(|| b.is_active.cmp(&a.is_active))
+                .then_with(|| a.email.to_lowercase().cmp(&b.email.to_lowercase()))
+        });
+
         let total_files = thumbs_files + media_files + metadata_files;
         let total_bytes = thumbs_bytes + media_bytes + metadata_bytes;
         CacheStats {
@@ -1727,6 +1988,7 @@ impl AppState {
             media_bytes,
             metadata_files,
             metadata_bytes,
+            accounts: accounts_out,
             files: total_files,
             bytes: total_bytes,
         }
@@ -1737,7 +1999,31 @@ impl AppState {
         (s.total_files, s.total_bytes)
     }
 
-    pub async fn clear_cache(&self, scope: Option<&str>) -> Result<(usize, u64, CacheStats), String> {
+    fn clear_dir_files(dir: &Path) -> (usize, u64) {
+        let mut removed = 0usize;
+        let mut freed = 0u64;
+        if let Ok(entries) = std::fs::read_dir(dir) {
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if let Ok(meta) = entry.metadata() {
+                    if meta.is_file() {
+                        let len = meta.len();
+                        if std::fs::remove_file(&path).is_ok() {
+                            removed += 1;
+                            freed = freed.saturating_add(len);
+                        }
+                    }
+                }
+            }
+        }
+        (removed, freed)
+    }
+
+    pub async fn clear_cache(
+        &self,
+        scope: Option<&str>,
+        account_email: Option<&str>,
+    ) -> Result<(usize, u64, CacheStats), String> {
         let mode = scope.unwrap_or("all").trim().to_lowercase();
         let subdirs: Vec<&str> = match mode.as_str() {
             "" | "all" => vec!["thumbs", "media", "metadata"],
@@ -1746,32 +2032,84 @@ impl AppState {
             "metadata" => vec!["metadata"],
             other => return Err(format!("Unknown cache scope: {other}")),
         };
+        let is_all_scope = matches!(mode.as_str(), "" | "all");
         let root = self.active_cache_dir();
         let mut removed = 0usize;
         let mut freed = 0u64;
-        for sub in &subdirs {
-            let dir = root.join(sub);
-            if let Ok(entries) = std::fs::read_dir(&dir) {
-                for entry in entries.flatten() {
-                    let path = entry.path();
-                    if let Ok(meta) = entry.metadata() {
-                        if meta.is_file() {
-                            let len = meta.len();
-                            if std::fs::remove_file(&path).is_ok() {
-                                removed += 1;
-                                freed = freed.saturating_add(len);
+
+        let target_account = account_email
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+
+        match target_account {
+            Some(email) if email == LEGACY_CACHE_BUCKET => {
+                for sub in &subdirs {
+                    let (r, f) = Self::clear_dir_files(&root.join(sub));
+                    removed += r;
+                    freed = freed.saturating_add(f);
+                }
+            }
+            Some(email) => {
+                // Support either real email (hashed to slug) or raw orphaned slug name
+                let by_slug = self.account_cache_root(email);
+                let direct = root.join("accounts").join(email);
+                let acc_dir = if by_slug.is_dir() { by_slug } else { direct };
+                for sub in &subdirs {
+                    let (r, f) = Self::clear_dir_files(&acc_dir.join(sub));
+                    removed += r;
+                    freed = freed.saturating_add(f);
+                }
+                if is_all_scope && acc_dir.is_dir() {
+                    let _ = std::fs::remove_dir_all(&acc_dir);
+                }
+                let email_prefix = format!("{}:", email.to_lowercase());
+                if matches!(mode.as_str(), "" | "all" | "media") {
+                    self.media_stream_cache
+                        .lock()
+                        .await
+                        .retain(|k, _| !k.starts_with(&email_prefix));
+                }
+                if matches!(mode.as_str(), "" | "all" | "metadata") {
+                    self.photo_details_cache
+                        .lock()
+                        .await
+                        .retain(|k, _| !k.starts_with(&email_prefix));
+                    let mut qguard = self.quota_details_cache.lock().await;
+                    if qguard
+                        .as_ref()
+                        .is_some_and(|(em, _, _)| em.eq_ignore_ascii_case(email))
+                    {
+                        *qguard = None;
+                    }
+                }
+            }
+            None => {
+                for sub in &subdirs {
+                    for dir in collect_cache_bucket_dirs(&root, sub) {
+                        let (r, f) = Self::clear_dir_files(&dir);
+                        removed += r;
+                        freed = freed.saturating_add(f);
+                    }
+                }
+                if is_all_scope {
+                    let acc_root = root.join("accounts");
+                    if let Ok(entries) = std::fs::read_dir(&acc_root) {
+                        for entry in entries.flatten() {
+                            let p = entry.path();
+                            if p.is_dir() {
+                                let _ = std::fs::remove_dir_all(&p);
                             }
                         }
                     }
                 }
+                if matches!(mode.as_str(), "" | "all" | "media") {
+                    self.media_stream_cache.lock().await.clear();
+                }
+                if matches!(mode.as_str(), "" | "all" | "metadata") {
+                    self.photo_details_cache.lock().await.clear();
+                    *self.quota_details_cache.lock().await = None;
+                }
             }
-        }
-        if matches!(mode.as_str(), "" | "all" | "media") {
-            self.media_stream_cache.lock().await.clear();
-        }
-        if matches!(mode.as_str(), "" | "all" | "metadata") {
-            self.photo_details_cache.lock().await.clear();
-            *self.quota_details_cache.lock().await = None;
         }
         Ok((removed, freed, self.cache_stats()))
     }
@@ -1781,22 +2119,44 @@ impl AppState {
         let mut removed = 0usize;
         let mut freed = 0u64;
         for sub in ["thumbs", "media", "metadata"] {
-            if let Ok(entries) = std::fs::read_dir(root.join(sub)) {
-                for entry in entries.flatten() {
-                    let path = entry.path();
-                    if let Ok(meta) = entry.metadata() {
-                        if meta.is_file() {
-                            let len = meta.len();
-                            if std::fs::remove_file(&path).is_ok() {
-                                removed += 1;
-                                freed = freed.saturating_add(len);
-                            }
-                        }
-                    }
+            for dir in collect_cache_bucket_dirs(&root, sub) {
+                let (r, f) = Self::clear_dir_files(&dir);
+                removed += r;
+                freed = freed.saturating_add(f);
+            }
+        }
+        let acc_root = root.join("accounts");
+        if let Ok(entries) = std::fs::read_dir(&acc_root) {
+            for entry in entries.flatten() {
+                let p = entry.path();
+                if p.is_dir() {
+                    let _ = std::fs::remove_dir_all(&p);
                 }
             }
         }
         Ok((removed, freed))
+    }
+
+    fn move_dir_contents(src_dir: &Path, dst_dir: &Path) {
+        if !src_dir.is_dir() {
+            return;
+        }
+        let _ = std::fs::create_dir_all(dst_dir);
+        if let Ok(entries) = std::fs::read_dir(src_dir) {
+            for entry in entries.flatten() {
+                let src = entry.path();
+                let Some(name) = src.file_name() else {
+                    continue;
+                };
+                let dst = dst_dir.join(name);
+                if src.is_dir() {
+                    Self::move_dir_contents(&src, &dst);
+                    let _ = std::fs::remove_dir(&src);
+                } else if src.is_file() {
+                    let _ = move_file_with_fallback(&src, &dst);
+                }
+            }
+        }
     }
 
     pub fn change_cache_dir(&self, new_dir: &str, migrate_existing: bool) -> Result<CacheStats, String> {
@@ -1825,20 +2185,10 @@ impl AppState {
         let _ = std::fs::remove_file(&probe);
 
         if migrate_existing {
-            for sub in ["thumbs", "media", "metadata"] {
+            for sub in ["thumbs", "media", "metadata", "accounts"] {
                 let src_dir = old_root.join(sub);
                 let dst_dir = new_root.join(sub);
-                if let Ok(entries) = std::fs::read_dir(&src_dir) {
-                    for entry in entries.flatten() {
-                        let src = entry.path();
-                        if src.is_file() {
-                            if let Some(name) = src.file_name() {
-                                let dst = dst_dir.join(name);
-                                let _ = move_file_with_fallback(&src, &dst);
-                            }
-                        }
-                    }
-                }
+                Self::move_dir_contents(&src_dir, &dst_dir);
                 let _ = std::fs::remove_dir(&src_dir);
             }
             let _ = std::fs::remove_dir(&old_root);
@@ -1850,7 +2200,7 @@ impl AppState {
         } else {
             new_root.to_string_lossy().to_string()
         };
-        self.db.save_settings(&settings).map_err(|e| e.to_string())?;
+        self.persist_settings(&settings)?;
         self.prune_cache_if_needed();
         Ok(self.cache_stats())
     }
@@ -1878,13 +2228,157 @@ impl AppState {
         }
     }
 
-    pub async fn reset_vault_and_cache(&self) -> Result<crate::vault::VaultStatus, String> {
-        let _ = self.clear_cache(Some("all")).await;
-        self.vault.reset()
+    /// Unlocks the vault with `password`, unseals `zeroquota.db.enc` into memory,
+    /// recovers interrupted jobs/queue, and migrates any remaining plaintext local files.
+    pub async fn unlock_vault(
+        self: &Arc<Self>,
+        password: String,
+    ) -> Result<crate::vault::VaultStatus, String> {
+        let st = self.clone();
+        let status = tokio::task::spawn_blocking(move || -> Result<crate::vault::VaultStatus, String> {
+            let status = st.vault.unlock(&password)?;
+            st.db.unseal_from_vault(&st.vault)?;
+            let _ = st.db.recover_interrupted_on_boot();
+            let saved_queue = st.db.load_queue_items().unwrap_or_default();
+            if let Ok(mut guard) = st.queue_state.lock() {
+                guard.items = saved_queue;
+                recompute_queue_stats(&mut guard);
+            }
+            if let Ok(cur_settings) = st.db.get_settings() {
+                crate::config::BootPrefs::from_settings(&cur_settings).save(&st.paths.boot_prefs_path);
+            }
+            Ok(status)
+        })
+        .await
+        .map_err(|e| e.to_string())??;
+
+        let st_bg = self.clone();
+        self.spawn_bg(async move {
+            let st_mig = st_bg.clone();
+            let _ = tokio::task::spawn_blocking(move || {
+                let _ = st_mig.migrate_all_local_data_to_encrypted();
+            })
+            .await;
+            if st_bg.settings().auto_sync_enabled {
+                let _ = st_bg.start_auto_sync().await;
+            }
+        });
+        Ok(status)
     }
 
-    /// Walks the unified cache directory and transparently encrypts any legacy plaintext files
-    /// in place (atomically via `.enc.tmp` rename) using the active vault key.
+    /// Flushes `zeroquota.db.enc`, wipes in-memory SQLite + RAM caches, and locks the vault.
+    pub async fn lock_vault(&self) -> Result<crate::vault::VaultStatus, String> {
+        self.reclaim_stop.store(true, Ordering::Relaxed);
+        self.sync_manager.stop().await;
+        if let Ok(cur_settings) = self.db.get_settings() {
+            crate::config::BootPrefs::from_settings(&cur_settings).save(&self.paths.boot_prefs_path);
+        }
+        self.db.seal_in_memory(&self.vault)?;
+        self.session_clients.lock().await.clear();
+        self.photo_details_cache.lock().await.clear();
+        self.media_stream_cache.lock().await.clear();
+        self.ephemeral_thumbs.lock().await.clear();
+        *self.quota_details_cache.lock().await = None;
+        if let Ok(mut guard) = self.queue_state.lock() {
+            *guard = UploadQueueSnapshot::default();
+        }
+        self.vault.lock()
+    }
+
+    /// Resets the encryption vault key:
+    /// - When **unlocked** (key rotation from Settings): re-encrypts DB, `gotohp.config`, and
+    ///   `secrets.fallback.json` under the fresh 256-bit DEK and clears local cache.
+    /// - When **locked** (forgot password on Lock Screen): wipes unrecoverable encrypted local
+    ///   stores (`zeroquota.db.enc`, `gotohp.config`, `secrets.fallback.json`, cache, reclaim staging)
+    ///   so the app starts cleanly with a brand-new key.
+    pub async fn reset_vault_and_cache(&self) -> Result<crate::vault::VaultStatus, String> {
+        let was_locked = self.vault.is_locked();
+        self.reclaim_stop.store(true, Ordering::Relaxed);
+        self.sync_manager.stop().await;
+
+        let gotohp_plain = if !was_locked && self.paths.gotohp_config_path.is_file() {
+            std::fs::read(&self.paths.gotohp_config_path)
+                .ok()
+                .and_then(|raw| self.vault.decrypt_or_plain(&raw).ok())
+        } else {
+            None
+        };
+        let fallback_map = if !was_locked {
+            self.secrets.snapshot_fallback_map()
+        } else {
+            None
+        };
+
+        let _ = self.clear_cache(Some("all"), None).await;
+        self.session_clients.lock().await.clear();
+        self.photo_details_cache.lock().await.clear();
+        self.media_stream_cache.lock().await.clear();
+        self.ephemeral_thumbs.lock().await.clear();
+        *self.quota_details_cache.lock().await = None;
+
+        if was_locked {
+            let _ = std::fs::remove_file(&self.paths.gotohp_config_path);
+            self.secrets.clear_fallback_file();
+            if self.paths.reclaim_staging_dir.is_dir() {
+                if let Ok(entries) = std::fs::read_dir(&self.paths.reclaim_staging_dir) {
+                    for entry in entries.flatten() {
+                        let p = entry.path();
+                        if p.is_dir() {
+                            let _ = std::fs::remove_dir_all(&p);
+                        } else {
+                            let _ = std::fs::remove_file(&p);
+                        }
+                    }
+                }
+            }
+            if let Ok(mut guard) = self.queue_state.lock() {
+                *guard = UploadQueueSnapshot::default();
+            }
+        }
+
+        let status = self.vault.reset()?;
+        self.db.reset_encrypted_store(&self.vault, was_locked)?;
+
+        if let Some(mut plain) = gotohp_plain {
+            if let Ok(enc) = self.vault.encrypt_bytes(&plain) {
+                let tmp = self.paths.gotohp_config_path.with_extension("config.enc.tmp");
+                if std::fs::write(&tmp, enc).is_ok() {
+                    let _ = std::fs::rename(&tmp, &self.paths.gotohp_config_path);
+                }
+            }
+            plain.fill(0);
+        }
+        if let Some(map) = fallback_map {
+            let _ = self.secrets.restore_fallback_map(&map);
+        }
+        Ok(status)
+    }
+
+    /// Encrypts any remaining legacy plaintext local data (`secrets.fallback.json`,
+    /// `gotohp.config`, and all unified cache files across accounts + legacy root).
+    pub fn migrate_all_local_data_to_encrypted(&self) -> usize {
+        if self.vault.is_locked() {
+            return 0;
+        }
+        let mut migrated = 0usize;
+        if self.secrets.migrate_fallback_to_encrypted() {
+            migrated += 1;
+        }
+        if crate::uploader::migrate_gotohp_config_to_encrypted(
+            &self.paths.gotohp_config_path,
+            &self.vault,
+        )
+        .unwrap_or(false)
+        {
+            migrated += 1;
+        }
+        let _ = self.flush_db_if_dirty(false);
+        migrated += self.migrate_plaintext_cache_to_encrypted();
+        migrated
+    }
+
+    /// Walks all per-account and legacy cache directories and transparently encrypts any
+    /// legacy plaintext files in place (atomically via `.enc.tmp` rename) using the active vault key.
     pub fn migrate_plaintext_cache_to_encrypted(&self) -> usize {
         if self.vault.is_locked() {
             return 0;
@@ -1893,33 +2387,34 @@ impl AppState {
         let root = self.active_cache_dir();
         let mut migrated = 0usize;
         for sub in ["thumbs", "media", "metadata"] {
-            let dir = root.join(sub);
-            let Ok(entries) = std::fs::read_dir(&dir) else {
-                continue;
-            };
-            for entry in entries.flatten() {
-                let path = entry.path();
-                if path.extension().and_then(|s| s.to_str()) == Some("tmp") {
-                    continue;
-                }
-                let Ok(meta) = entry.metadata() else {
+            for dir in collect_cache_bucket_dirs(&root, sub) {
+                let Ok(entries) = std::fs::read_dir(&dir) else {
                     continue;
                 };
-                if !meta.is_file() || meta.len() == 0 || meta.len() > MAX_MIGRATE_BYTES {
-                    continue;
-                }
-                let Ok(raw) = std::fs::read(&path) else {
-                    continue;
-                };
-                if crate::vault::DataVault::is_encrypted_blob(&raw) {
-                    continue;
-                }
-                if let Ok(enc) = self.vault.encrypt_bytes(&raw) {
-                    let tmp = path.with_extension("enc.tmp");
-                    if std::fs::write(&tmp, enc).is_ok() && std::fs::rename(&tmp, &path).is_ok() {
-                        migrated += 1;
-                    } else {
-                        let _ = std::fs::remove_file(&tmp);
+                for entry in entries.flatten() {
+                    let path = entry.path();
+                    if path.extension().and_then(|s| s.to_str()) == Some("tmp") {
+                        continue;
+                    }
+                    let Ok(meta) = entry.metadata() else {
+                        continue;
+                    };
+                    if !meta.is_file() || meta.len() == 0 || meta.len() > MAX_MIGRATE_BYTES {
+                        continue;
+                    }
+                    let Ok(raw) = std::fs::read(&path) else {
+                        continue;
+                    };
+                    if crate::vault::DataVault::is_encrypted_blob(&raw) {
+                        continue;
+                    }
+                    if let Ok(enc) = self.vault.encrypt_bytes(&raw) {
+                        let tmp = path.with_extension("enc.tmp");
+                        if std::fs::write(&tmp, enc).is_ok() && std::fs::rename(&tmp, &path).is_ok() {
+                            migrated += 1;
+                        } else {
+                            let _ = std::fs::remove_file(&tmp);
+                        }
                     }
                 }
             }
@@ -2173,28 +2668,105 @@ impl AppState {
         let cw = w.clamp(64, 2048);
         let ch = h.clamp(64, 2048);
         let suffix = if crop { "c" } else { "n" };
-        let target_dir = if full {
+        let file_name = if want_original {
+            format!("{safe_key}_full.bin")
+        } else if full {
+            format!("{safe_key}_v{cw}x{ch}.bin")
+        } else {
+            format!("{safe_key}_{cw}x{ch}_{suffix}.bin")
+        };
+
+        // Fast-path: check active account's partitioned cache folder first (zero DB query)
+        let active_hint = self.active_email().ok();
+        if let Some(ref active_em) = active_hint {
+            let fast_dir = if full {
+                self.media_cache_dir_for(active_em)
+            } else {
+                self.thumbs_cache_dir_for(active_em)
+            };
+            let fast_path = fast_dir.join(&file_name);
+            if let Ok(raw_bytes) = tokio::fs::read(&fast_path).await {
+                if let Ok(bytes) = self.vault.decrypt_or_plain(&raw_bytes) {
+                    let mime = sniff_image_mime(&bytes);
+                    if !bytes.is_empty() && mime != "application/octet-stream" {
+                        return Ok((bytes, mime.to_string()));
+                    }
+                }
+                let _ = tokio::fs::remove_file(&fast_path).await;
+            }
+        }
+        // Fallback read from legacy flat cache dir (pre-partition files)
+        let legacy_dir = if full {
             self.media_cache_dir()
         } else {
             self.thumbs_cache_dir()
         };
-        let cache_path = if want_original {
-            target_dir.join(format!("{safe_key}_full.bin"))
-        } else if full {
-            target_dir.join(format!("{safe_key}_v{cw}x{ch}.bin"))
-        } else {
-            target_dir.join(format!("{safe_key}_{cw}x{ch}_{suffix}.bin"))
-        };
-
-        if let Ok(raw_bytes) = tokio::fs::read(&cache_path).await {
+        let legacy_path = legacy_dir.join(&file_name);
+        if let Ok(raw_bytes) = tokio::fs::read(&legacy_path).await {
             if let Ok(bytes) = self.vault.decrypt_or_plain(&raw_bytes) {
                 let mime = sniff_image_mime(&bytes);
                 if !bytes.is_empty() && mime != "application/octet-stream" {
                     return Ok((bytes, mime.to_string()));
                 }
             }
-            // Corrupt/poisoned cache entry — delete and re-fetch
-            let _ = tokio::fs::remove_file(&cache_path).await;
+            let _ = tokio::fs::remove_file(&legacy_path).await;
+        }
+
+        // Resolve owning account + base URL so cache writes go strictly to that account's folder
+        let (email, base_url) = match self.db.get_media_thumb(&decoded).map_err(|e| e.to_string())? {
+            Some(pair) => pair,
+            None => {
+                let cached = self.ephemeral_thumbs.lock().await.get(&decoded).cloned();
+                match cached {
+                    Some(pair) => pair,
+                    None => {
+                        let email = self.active_email()?;
+                        let mk_req = decoded.clone();
+                        let info = self
+                            .rpc_with_refresh(&email, move |rpc| {
+                                let k = mk_req.clone();
+                                async move { rpc.get_item_info(&k, None, None).await }
+                            })
+                            .await?;
+                        let url = info
+                            .thumb
+                            .filter(|u| !u.trim().is_empty())
+                            .or_else(|| info.download_url.filter(|u| !u.trim().is_empty()))
+                            .ok_or_else(|| "Thumbnail not found in cache".to_string())?;
+                        {
+                            let mut guard = self.ephemeral_thumbs.lock().await;
+                            if guard.len() > 400 {
+                                guard.clear();
+                            }
+                            guard.insert(decoded.clone(), (email.clone(), url.clone()));
+                        }
+                        (email, url)
+                    }
+                }
+            }
+        };
+
+        let target_dir = if full {
+            self.media_cache_dir_for(&email)
+        } else {
+            self.thumbs_cache_dir_for(&email)
+        };
+        let cache_path = target_dir.join(&file_name);
+
+        // If item belongs to a non-active account, check its partitioned cache folder now
+        if active_hint
+            .as_deref()
+            .is_none_or(|a| !a.eq_ignore_ascii_case(&email))
+        {
+            if let Ok(raw_bytes) = tokio::fs::read(&cache_path).await {
+                if let Ok(bytes) = self.vault.decrypt_or_plain(&raw_bytes) {
+                    let mime = sniff_image_mime(&bytes);
+                    if !bytes.is_empty() && mime != "application/octet-stream" {
+                        return Ok((bytes, mime.to_string()));
+                    }
+                }
+                let _ = tokio::fs::remove_file(&cache_path).await;
+            }
         }
 
         // Singleflight deduplication: coalesce concurrent requests for the exact same cache file.
@@ -2260,38 +2832,6 @@ impl AppState {
             notify: leader_notify,
         };
 
-        let (email, base_url) = match self.db.get_media_thumb(&decoded).map_err(|e| e.to_string())? {
-            Some(pair) => pair,
-            None => {
-                let cached = self.ephemeral_thumbs.lock().await.get(&decoded).cloned();
-                match cached {
-                    Some(pair) => pair,
-                    None => {
-                        let email = self.active_email()?;
-                        let mk_req = decoded.clone();
-                        let info = self
-                            .rpc_with_refresh(&email, move |rpc| {
-                                let k = mk_req.clone();
-                                async move { rpc.get_item_info(&k, None, None).await }
-                            })
-                            .await?;
-                        let url = info
-                            .thumb
-                            .filter(|u| !u.trim().is_empty())
-                            .or_else(|| info.download_url.filter(|u| !u.trim().is_empty()))
-                            .ok_or_else(|| "Thumbnail not found in cache".to_string())?;
-                        {
-                            let mut guard = self.ephemeral_thumbs.lock().await;
-                            if guard.len() > 400 {
-                                guard.clear();
-                            }
-                            guard.insert(decoded.clone(), (email.clone(), url.clone()));
-                        }
-                        (email, url)
-                    }
-                }
-            }
-        };
         if base_url.trim().is_empty() {
             return Err("Empty thumbnail URL".into());
         }
@@ -2333,6 +2873,7 @@ impl AppState {
             if !bytes.is_empty() && mime != "application/octet-stream" {
                 if !full || bytes.len() <= MAX_CACHE_SINGLE_PHOTO_BYTES {
                     let _ = tokio::fs::create_dir_all(&target_dir).await;
+                    self.ensure_account_cache_tag(&email);
                     if let Ok(enc) = self.vault.encrypt_bytes(&bytes) {
                         if tokio::fs::write(&cache_path, enc).await.is_ok() {
                             self.note_cache_write();
@@ -2470,29 +3011,37 @@ impl AppState {
         let email = self.active_email()?;
         let bounded_range = cap_range_header(range_header, MAX_STREAM_CHUNK_BYTES);
         let cache_key = format!("{}:{}", email.trim().to_lowercase(), decoded);
-        let media_dir = self.media_cache_dir();
+        let media_dir = self.media_cache_dir_for(&email);
+        let legacy_media_dir = self.media_cache_dir();
         let safe_key = sanitize_thumb_key(&decoded);
         let range_tag = sanitize_thumb_key(&bounded_range);
-        let chunk_bin_path = media_dir.join(format!("v_{safe_key}_{range_tag}.bin"));
-        let chunk_meta_path = media_dir.join(format!("v_{safe_key}_{range_tag}.meta"));
+        let bin_name = format!("v_{safe_key}_{range_tag}.bin");
+        let meta_name = format!("v_{safe_key}_{range_tag}.meta");
+        let chunk_bin_path = media_dir.join(&bin_name);
+        let chunk_meta_path = media_dir.join(&meta_name);
         if !safe_key.is_empty() {
-            if let (Ok(meta_raw), Ok(bin_raw)) = (
-                tokio::fs::read(&chunk_meta_path).await,
-                tokio::fs::read(&chunk_bin_path).await,
-            ) {
-                if let (Ok(meta_plain), Ok(bytes)) = (
-                    self.vault.decrypt_or_plain(&meta_raw),
-                    self.vault.decrypt_or_plain(&bin_raw),
+            for (cand_meta, cand_bin) in [
+                (chunk_meta_path.clone(), chunk_bin_path.clone()),
+                (legacy_media_dir.join(&meta_name), legacy_media_dir.join(&bin_name)),
+            ] {
+                if let (Ok(meta_raw), Ok(bin_raw)) = (
+                    tokio::fs::read(&cand_meta).await,
+                    tokio::fs::read(&cand_bin).await,
                 ) {
-                    if !bytes.is_empty() {
-                        if let Ok(meta) = serde_json::from_slice::<CachedVideoChunkMeta>(&meta_plain) {
-                            return Ok((
-                                meta.status,
-                                meta.content_type,
-                                meta.content_range,
-                                meta.accept_ranges,
-                                bytes,
-                            ));
+                    if let (Ok(meta_plain), Ok(bytes)) = (
+                        self.vault.decrypt_or_plain(&meta_raw),
+                        self.vault.decrypt_or_plain(&bin_raw),
+                    ) {
+                        if !bytes.is_empty() {
+                            if let Ok(meta) = serde_json::from_slice::<CachedVideoChunkMeta>(&meta_plain) {
+                                return Ok((
+                                    meta.status,
+                                    meta.content_type,
+                                    meta.content_range,
+                                    meta.accept_ranges,
+                                    bytes,
+                                ));
+                            }
                         }
                     }
                 }
@@ -2567,6 +3116,7 @@ impl AppState {
                 }
                 if !safe_key.is_empty() {
                     let _ = tokio::fs::create_dir_all(&media_dir).await;
+                    self.ensure_account_cache_tag(&email);
                     let meta = CachedVideoChunkMeta {
                         status,
                         content_type: content_type.clone(),
@@ -2751,10 +3301,10 @@ impl AppState {
     pub async fn get_quota_details(&self, force_refresh: bool) -> Result<QuotaDetails, String> {
         let email = self.active_email()?;
         let now = Database::now_ms();
-        let quota_disk_path = self.metadata_cache_dir().join(format!(
-            "quota_{}.json",
-            sanitize_thumb_key(&email.trim().to_lowercase())
-        ));
+        let quota_file_name = format!("quota_{}.json", sanitize_thumb_key(&email.trim().to_lowercase()));
+        let quota_meta_dir = self.metadata_cache_dir_for(&email);
+        let quota_disk_path = quota_meta_dir.join(&quota_file_name);
+        let legacy_quota_disk_path = self.metadata_cache_dir().join(&quota_file_name);
         if !force_refresh {
             if let Some((cached_email, cached_at, details)) = self.quota_details_cache.lock().await.as_ref() {
                 if cached_email == &email && now - *cached_at < 300_000 {
@@ -2762,13 +3312,15 @@ impl AppState {
                 }
             }
             let offline = self.is_offline.load(Ordering::Relaxed);
-            if let Ok(raw_bytes) = tokio::fs::read(&quota_disk_path).await {
-                if let Ok(plain) = self.vault.decrypt_or_plain(&raw_bytes) {
-                    if let Ok(entry) = serde_json::from_slice::<CachedJsonEntry<QuotaDetails>>(&plain) {
-                        if offline || now - entry.cached_at_ms < DISK_QUOTA_DETAILS_TTL_MS {
-                            *self.quota_details_cache.lock().await =
-                                Some((email.clone(), entry.cached_at_ms, entry.data.clone()));
-                            return Ok(entry.data);
+            for candidate in [&quota_disk_path, &legacy_quota_disk_path] {
+                if let Ok(raw_bytes) = tokio::fs::read(candidate).await {
+                    if let Ok(plain) = self.vault.decrypt_or_plain(&raw_bytes) {
+                        if let Ok(entry) = serde_json::from_slice::<CachedJsonEntry<QuotaDetails>>(&plain) {
+                            if offline || now - entry.cached_at_ms < DISK_QUOTA_DETAILS_TTL_MS {
+                                *self.quota_details_cache.lock().await =
+                                    Some((email.clone(), entry.cached_at_ms, entry.data.clone()));
+                                return Ok(entry.data);
+                            }
                         }
                     }
                 }
@@ -2789,7 +3341,8 @@ impl AppState {
                         .unwrap_or(0),
                 );
                 *self.quota_details_cache.lock().await = Some((email.clone(), now, details.clone()));
-                let _ = tokio::fs::create_dir_all(&self.metadata_cache_dir()).await;
+                let _ = tokio::fs::create_dir_all(&quota_meta_dir).await;
+                self.ensure_account_cache_tag(&email);
                 if let Ok(payload) = serde_json::to_vec(&CachedJsonEntry {
                     cached_at_ms: now,
                     data: details.clone(),
@@ -2914,6 +3467,20 @@ impl AppState {
             self.reclaim_stop.store(true, Ordering::Relaxed);
             self.reclaim_pause.store(false, Ordering::Relaxed);
         }
+        // Delete any reclaim staging folders belonging to this account's jobs before DB rows are removed
+        if let Ok(jobs) = self.db.list_reclaim_jobs(Some(email)) {
+            for job in jobs {
+                let job_dir = self.paths.reclaim_staging_dir.join(&job.id);
+                if job_dir.is_dir() {
+                    let _ = std::fs::remove_dir_all(&job_dir);
+                }
+            }
+        }
+        // Delete this account's entire partitioned disk cache (thumbs, media, metadata, .account tag)
+        let acc_cache_dir = self.account_cache_root(email);
+        if acc_cache_dir.is_dir() {
+            let _ = std::fs::remove_dir_all(&acc_cache_dir);
+        }
         if let Ok(mut guard) = self.queue_state.lock() {
             guard
                 .items
@@ -2925,7 +3492,28 @@ impl AppState {
             }
         }
         self.clear_cached_session_client(email).await;
-        self.clear_photo_details_cache().await;
+        let email_prefix = format!("{}:", email.trim().to_lowercase());
+        self.photo_details_cache
+            .lock()
+            .await
+            .retain(|k, _| !k.starts_with(&email_prefix));
+        self.media_stream_cache
+            .lock()
+            .await
+            .retain(|k, _| !k.starts_with(&email_prefix));
+        self.ephemeral_thumbs
+            .lock()
+            .await
+            .retain(|_, (em, _)| !em.eq_ignore_ascii_case(email));
+        {
+            let mut qguard = self.quota_details_cache.lock().await;
+            if qguard
+                .as_ref()
+                .is_some_and(|(em, _, _)| em.eq_ignore_ascii_case(email))
+            {
+                *qguard = None;
+            }
+        }
         self.emit_queue();
     }
 
@@ -3114,8 +3702,9 @@ impl AppState {
     ) -> Result<crate::rpc::types::StorageQuota, String> {
         let settings = self.settings();
         let proxy = (!settings.proxy_url.trim().is_empty()).then_some(settings.proxy_url.as_str());
-        let stored = crate::weblogin::mint_web_session_from_gotohp_config(
+        let stored = crate::weblogin::mint_web_session_from_gotohp_config_with_vault(
             &self.paths.gotohp_config_path,
+            Some(&self.vault),
             email,
             proxy,
         )
@@ -3161,8 +3750,9 @@ impl AppState {
     ) -> Result<String, String> {
         let settings = self.settings();
         let proxy = (!settings.proxy_url.trim().is_empty()).then_some(settings.proxy_url.as_str());
-        crate::weblogin::mint_weblogin_merge_url(
+        crate::weblogin::mint_weblogin_merge_url_with_vault(
             &self.paths.gotohp_config_path,
+            Some(&self.vault),
             email,
             continue_url,
             proxy,
@@ -4108,18 +4698,77 @@ mod tests {
         assert!(keep_media.exists());
 
         // Clear metadata bucket only
-        let (rm_meta, _, after_meta) = state.clear_cache(Some("metadata")).await.unwrap();
+        let (rm_meta, _, after_meta) = state.clear_cache(Some("metadata"), None).await.unwrap();
         assert_eq!(rm_meta, 1);
         assert_eq!(after_meta.metadata_files, 0);
         assert_eq!(after_meta.media_files, 1);
 
         // Clear all
-        let (_, _, after_all) = state.clear_cache(None).await.unwrap();
+        let (_, _, after_all) = state.clear_cache(None, None).await.unwrap();
         assert_eq!(after_all.total_files, 0);
         assert_eq!(after_all.total_bytes, 0);
 
         let _ = std::fs::remove_dir_all(&base);
         let _ = std::fs::remove_dir_all(&new_dir);
+    }
+
+    #[tokio::test]
+    async fn test_per_account_cache_stats_clear_and_delete_purge() {
+        let base = std::env::temp_dir().join(format!("zq_per_acc_cache_{}", uuid::Uuid::new_v4()));
+        let paths = AppPaths::from_base_dir(&base);
+        let db = Database::open_in_memory().unwrap();
+        db.upsert_account("alice@gmail.com", Some(true), Some(true), true)
+            .unwrap();
+        db.upsert_account("bob@gmail.com", Some(true), Some(true), false)
+            .unwrap();
+        let state = AppState::for_tests(paths.clone(), db, Arc::new(crate::uploader::MockUploadEngine));
+
+        // Populate isolated caches for alice and bob
+        std::fs::create_dir_all(state.thumbs_cache_dir_for("alice@gmail.com")).unwrap();
+        std::fs::create_dir_all(state.media_cache_dir_for("alice@gmail.com")).unwrap();
+        std::fs::create_dir_all(state.thumbs_cache_dir_for("bob@gmail.com")).unwrap();
+        state.ensure_account_cache_tag("alice@gmail.com");
+        state.ensure_account_cache_tag("bob@gmail.com");
+
+        let enc_a1 = state.vault.encrypt_bytes(&vec![1u8; 400]).unwrap();
+        let enc_a2 = state.vault.encrypt_bytes(&vec![2u8; 600]).unwrap();
+        let enc_b1 = state.vault.encrypt_bytes(&vec![3u8; 250]).unwrap();
+        std::fs::write(state.thumbs_cache_dir_for("alice@gmail.com").join("t1.bin"), &enc_a1).unwrap();
+        std::fs::write(state.media_cache_dir_for("alice@gmail.com").join("m1.bin"), &enc_a2).unwrap();
+        std::fs::write(state.thumbs_cache_dir_for("bob@gmail.com").join("t1.bin"), &enc_b1).unwrap();
+
+        // Encrypted thumbs must NOT be purged as corrupt
+        assert_eq!(state.purge_corrupt_thumb_cache(), 0);
+
+        let stats = state.cache_stats();
+        assert_eq!(stats.accounts.len(), 2);
+        let alice = stats.accounts.iter().find(|a| a.email == "alice@gmail.com").unwrap();
+        let bob = stats.accounts.iter().find(|a| a.email == "bob@gmail.com").unwrap();
+        assert!(alice.is_active);
+        assert_eq!(alice.total_files, 2);
+        assert_eq!(alice.thumbs_files, 1);
+        assert_eq!(alice.media_files, 1);
+        assert_eq!(bob.total_files, 1);
+        assert_eq!(stats.total_files, 3);
+        assert_eq!(stats.total_bytes, alice.total_bytes + bob.total_bytes);
+
+        // Clearing only bob's cache must preserve alice's cache
+        let (removed_bob, _, after_bob) = state
+            .clear_cache(Some("all"), Some("bob@gmail.com"))
+            .await
+            .unwrap();
+        assert_eq!(removed_bob, 1);
+        assert!(!state.account_cache_root("bob@gmail.com").exists());
+        assert_eq!(after_bob.total_files, 2);
+
+        // Removing alice via purge_account_runtime wipes alice's cache folder completely
+        state.purge_account_runtime("alice@gmail.com").await;
+        assert!(!state.account_cache_root("alice@gmail.com").exists());
+        let after_alice = state.cache_stats();
+        assert_eq!(after_alice.total_files, 0);
+        assert_eq!(after_alice.total_bytes, 0);
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     #[tokio::test]

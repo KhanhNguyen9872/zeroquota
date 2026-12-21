@@ -10,16 +10,36 @@ use std::time::Duration;
 
 use crate::keyring_store::StoredWebSession;
 use crate::rpc::client::{parse_wiz_global_data, RpcError};
+use crate::vault::DataVault;
 
 const ANDROID_AUTH_ENDPOINT: &str = "https://android.clients.google.com/auth";
 const GMS_SIG: &str = "38918a453d07199354f8b19af05ec6562ced5788";
 const WEBLOGIN_SERVICE: &str = "weblogin:continue=https%3A%2F%2Fphotos.google.com%2F";
 const CHROME_UA: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
 
+pub fn read_gotohp_config_text(config_path: &Path, vault: Option<&DataVault>) -> Result<String, String> {
+    let raw = std::fs::read(config_path)
+        .map_err(|e| format!("failed reading {}: {e}", config_path.display()))?;
+    let plain = if let Some(v) = vault {
+        v.decrypt_or_plain(&raw)?
+    } else {
+        raw
+    };
+    String::from_utf8(plain).map_err(|e| format!("invalid utf-8 in gotohp.config: {e}"))
+}
+
 /// Returns the exact raw URL-encoded credential string (`Email=...&Token=...&androidId=...`)
 /// stored in `gotohp.config` for the requested email (case-insensitive).
 pub fn find_raw_gotohp_auth_string_for_email(config_path: &Path, email: &str) -> Option<String> {
-    let text = std::fs::read_to_string(config_path).ok()?;
+    find_raw_gotohp_auth_string_for_email_with_vault(config_path, None, email)
+}
+
+pub fn find_raw_gotohp_auth_string_for_email_with_vault(
+    config_path: &Path,
+    vault: Option<&DataVault>,
+    email: &str,
+) -> Option<String> {
+    let text = read_gotohp_config_text(config_path, vault).ok()?;
     let target = email.trim().to_lowercase();
     for raw_line in text.lines() {
         let mut line = raw_line.trim();
@@ -53,8 +73,15 @@ pub fn parse_gotohp_credential_for_email(
     config_path: &Path,
     email: &str,
 ) -> Result<(String, String, String), String> {
-    let text = std::fs::read_to_string(config_path)
-        .map_err(|e| format!("failed reading {}: {e}", config_path.display()))?;
+    parse_gotohp_credential_for_email_with_vault(config_path, None, email)
+}
+
+pub fn parse_gotohp_credential_for_email_with_vault(
+    config_path: &Path,
+    vault: Option<&DataVault>,
+    email: &str,
+) -> Result<(String, String, String), String> {
+    let text = read_gotohp_config_text(config_path, vault)?;
     let target = email.trim().to_lowercase();
     let mut first_valid: Option<(String, String, String)> = None;
 
@@ -232,7 +259,16 @@ pub async fn mint_web_session_from_gotohp_config(
     email: &str,
     proxy_url: Option<&str>,
 ) -> Result<StoredWebSession, String> {
-    let (em, tok, aid) = parse_gotohp_credential_for_email(config_path, email)?;
+    mint_web_session_from_gotohp_config_with_vault(config_path, None, email, proxy_url).await
+}
+
+pub async fn mint_web_session_from_gotohp_config_with_vault(
+    config_path: &Path,
+    vault: Option<&DataVault>,
+    email: &str,
+    proxy_url: Option<&str>,
+) -> Result<StoredWebSession, String> {
+    let (em, tok, aid) = parse_gotohp_credential_for_email_with_vault(config_path, vault, email)?;
     mint_photos_web_session(&em, &tok, &aid, proxy_url)
         .await
         .map_err(|e| e.to_string())
@@ -246,7 +282,17 @@ pub async fn mint_weblogin_merge_url(
     continue_url: &str,
     proxy_url: Option<&str>,
 ) -> Result<String, String> {
-    let (em, tok, aid) = parse_gotohp_credential_for_email(config_path, email)?;
+    mint_weblogin_merge_url_with_vault(config_path, None, email, continue_url, proxy_url).await
+}
+
+pub async fn mint_weblogin_merge_url_with_vault(
+    config_path: &Path,
+    vault: Option<&DataVault>,
+    email: &str,
+    continue_url: &str,
+    proxy_url: Option<&str>,
+) -> Result<String, String> {
+    let (em, tok, aid) = parse_gotohp_credential_for_email_with_vault(config_path, vault, email)?;
     let mut builder = reqwest::Client::builder()
         .timeout(Duration::from_secs(30))
         .redirect(reqwest::redirect::Policy::limited(5));
@@ -343,5 +389,23 @@ account:
 
         // Empty email selects the first valid entry
         assert_eq!(parse_gotohp_credential_for_email(&cfg, "").unwrap().0, "alice@gmail.com");
+
+        // Encrypted gotohp.config roundtrip & migration
+        let vault = DataVault::open(dir.path().to_path_buf(), true);
+        assert!(crate::uploader::migrate_gotohp_config_to_encrypted(&cfg, &vault).unwrap());
+        let raw_enc = std::fs::read(&cfg).unwrap();
+        assert!(DataVault::is_encrypted_blob(&raw_enc));
+        assert!(!String::from_utf8_lossy(&raw_enc).contains("AK_SECRET_1"));
+        let (em_enc, tok_enc, aid_enc) =
+            parse_gotohp_credential_for_email_with_vault(&cfg, Some(&vault), "alice@gmail.com")
+                .unwrap();
+        assert_eq!(em_enc, "alice@gmail.com");
+        assert_eq!(tok_enc, "aas_et/AK_SECRET_1");
+        assert_eq!(aid_enc, "1111222233334444");
+        assert!(
+            find_raw_gotohp_auth_string_for_email_with_vault(&cfg, Some(&vault), "bob@gmail.com")
+                .unwrap()
+                .contains("AK_SECRET_2")
+        );
     }
 }

@@ -345,6 +345,20 @@ export interface AppSettings {
   frontendDistDir: string;
 }
 
+export interface AccountCacheStats {
+  email: string;
+  isLegacy: boolean;
+  isActive: boolean;
+  totalFiles: number;
+  totalBytes: number;
+  thumbsFiles: number;
+  thumbsBytes: number;
+  mediaFiles: number;
+  mediaBytes: number;
+  metadataFiles: number;
+  metadataBytes: number;
+}
+
 export interface CacheStats {
   path: string;
   defaultPath: string;
@@ -357,6 +371,7 @@ export interface CacheStats {
   mediaBytes: number;
   metadataFiles: number;
   metadataBytes: number;
+  accounts?: AccountCacheStats[];
   files: number;
   bytes: number;
 }

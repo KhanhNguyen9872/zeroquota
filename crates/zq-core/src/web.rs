@@ -374,16 +374,14 @@ async fn api_vault_unlock(
     State(state): State<Arc<AppState>>,
     Json(req): Json<VaultPasswordReq>,
 ) -> impl IntoResponse {
-    let st = state.clone();
-    match tokio::task::spawn_blocking(move || st.vault.unlock(&req.password)).await {
-        Ok(Ok(status)) => Json(status).into_response(),
-        Ok(Err(e)) => bad_req(e).into_response(),
-        Err(e) => internal_err(e.to_string()).into_response(),
+    match state.unlock_vault(req.password).await {
+        Ok(status) => Json(status).into_response(),
+        Err(e) => bad_req(e).into_response(),
     }
 }
 
 async fn api_vault_lock(State(state): State<Arc<AppState>>) -> impl IntoResponse {
-    match state.vault.lock() {
+    match state.lock_vault().await {
         Ok(status) => Json(status).into_response(),
         Err(e) => bad_req(e).into_response(),
     }
@@ -597,6 +595,7 @@ async fn api_remove_account(
     state.purge_account_runtime(&req.email).await;
     match state.db.remove_account(&req.email) {
         Ok(()) => {
+            let _ = state.flush_db_if_dirty(true);
             let next_active = state.active_email().ok();
             if let Some(ref next) = next_active {
                 let _ = state.uploader.creds_set(next).await;
@@ -692,8 +691,11 @@ async fn api_photo_details(
 }
 
 #[derive(Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
 struct ClearCacheReq {
     scope: Option<String>,
+    #[serde(alias = "account_email")]
+    account_email: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -710,8 +712,14 @@ async fn api_cache_clear(
     State(state): State<Arc<AppState>>,
     body: Option<Json<ClearCacheReq>>,
 ) -> impl IntoResponse {
-    let scope = body.and_then(|Json(r)| r.scope);
-    match state.clear_cache(scope.as_deref()).await {
+    let (scope, account_email) = match body {
+        Some(Json(r)) => (r.scope, r.account_email),
+        None => (None, None),
+    };
+    match state
+        .clear_cache(scope.as_deref(), account_email.as_deref())
+        .await
+    {
         Ok((files, bytes, stats)) => {
             Json(json!({ "files": files, "bytes": bytes, "stats": stats })).into_response()
         }
@@ -2105,8 +2113,8 @@ async fn api_save_settings(
     {
         settings.web_token = uuid::Uuid::new_v4().simple().to_string();
     }
-    if let Err(e) = state.db.save_settings(&settings) {
-        return internal_err(e.to_string()).into_response();
+    if let Err(e) = state.persist_settings(&settings) {
+        return internal_err(e).into_response();
     }
     let _ = crate::autostart::set_auto_start(settings.auto_start_enabled);
     if settings.auto_sync_enabled {

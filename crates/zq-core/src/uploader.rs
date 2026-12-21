@@ -2,8 +2,11 @@ use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::sync::Arc;
 use tokio::io::AsyncWriteExt;
 use tokio::process::Command;
+
+use crate::vault::DataVault;
 
 fn no_window_tokio(cmd: &mut Command) -> &mut Command {
     #[cfg(windows)]
@@ -102,9 +105,65 @@ pub trait UploadEngine: Send + Sync {
     async fn upload_paths(&self, paths: &[PathBuf], opts: &UploadOptions) -> Result<UploadSummary, UploadError>;
 }
 
+/// RAII wrapper for a short-lived decrypted copy of `gotohp.config` passed to `gotohp-cli`.
+/// Automatically overwrites with zeroes and deletes the temp file on drop.
+struct EphemeralConfigGuard {
+    path: PathBuf,
+    ephemeral: bool,
+}
+
+impl EphemeralConfigGuard {
+    fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl Drop for EphemeralConfigGuard {
+    fn drop(&mut self) {
+        if self.ephemeral {
+            if let Ok(meta) = std::fs::metadata(&self.path) {
+                let len = meta.len().min(4 * 1024 * 1024) as usize;
+                if len > 0 {
+                    let _ = std::fs::write(&self.path, vec![0u8; len]);
+                }
+            }
+            let _ = std::fs::remove_file(&self.path);
+        }
+    }
+}
+
+/// Transparently encrypts a legacy plaintext `gotohp.config` file in place using the vault key.
+pub fn migrate_gotohp_config_to_encrypted(
+    config_path: &Path,
+    vault: &DataVault,
+) -> Result<bool, String> {
+    if vault.is_locked() || !config_path.is_file() {
+        return Ok(false);
+    }
+    let raw = std::fs::read(config_path).map_err(|e| e.to_string())?;
+    if raw.is_empty() || DataVault::is_encrypted_blob(&raw) {
+        return Ok(false);
+    }
+    let enc = vault.encrypt_bytes(&raw)?;
+    let tmp = config_path.with_extension("config.enc.tmp");
+    std::fs::write(&tmp, enc).map_err(|e| e.to_string())?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600));
+    }
+    std::fs::rename(&tmp, config_path).map_err(|e| {
+        let _ = std::fs::remove_file(&tmp);
+        e.to_string()
+    })?;
+    Ok(true)
+}
+
 pub struct GotohpSidecarEngine {
     binary_path: PathBuf,
     config_path: PathBuf,
+    vault: Option<Arc<DataVault>>,
+    config_lock: Arc<tokio::sync::Mutex<()>>,
 }
 
 impl GotohpSidecarEngine {
@@ -112,6 +171,21 @@ impl GotohpSidecarEngine {
         Self {
             binary_path,
             config_path,
+            vault: None,
+            config_lock: Arc::new(tokio::sync::Mutex::new(())),
+        }
+    }
+
+    pub fn new_with_vault(
+        binary_path: PathBuf,
+        config_path: PathBuf,
+        vault: Arc<DataVault>,
+    ) -> Self {
+        Self {
+            binary_path,
+            config_path,
+            vault: Some(vault),
+            config_lock: Arc::new(tokio::sync::Mutex::new(())),
         }
     }
 
@@ -120,8 +194,76 @@ impl GotohpSidecarEngine {
         Some(Self::new(binary_path, config_path))
     }
 
+    pub fn detect_with_vault(config_path: PathBuf, vault: Arc<DataVault>) -> Option<Self> {
+        let binary_path = detect_gotohp_binary()?;
+        Some(Self::new_with_vault(binary_path, config_path, vault))
+    }
+
     pub fn binary_path(&self) -> &Path {
         &self.binary_path
+    }
+
+    fn prepare_config_for_sidecar(&self) -> Result<EphemeralConfigGuard, UploadError> {
+        let Some(ref vault) = self.vault else {
+            return Ok(EphemeralConfigGuard {
+                path: self.config_path.clone(),
+                ephemeral: false,
+            });
+        };
+        if vault.is_locked() {
+            return Err(UploadError::Command("Vault is locked".to_string()));
+        }
+        let parent = self
+            .config_path
+            .parent()
+            .map(Path::to_path_buf)
+            .unwrap_or_else(std::env::temp_dir);
+        let _ = std::fs::create_dir_all(&parent);
+        let tmp_path = parent.join(format!(".zq_gcfg_{}.tmp", uuid::Uuid::new_v4().simple()));
+        if self.config_path.is_file() {
+            let raw = std::fs::read(&self.config_path)?;
+            if !raw.is_empty() {
+                let plain = vault
+                    .decrypt_or_plain(&raw)
+                    .map_err(UploadError::Command)?;
+                std::fs::write(&tmp_path, plain)?;
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    let _ = std::fs::set_permissions(&tmp_path, std::fs::Permissions::from_mode(0o600));
+                }
+            }
+        }
+        Ok(EphemeralConfigGuard {
+            path: tmp_path,
+            ephemeral: true,
+        })
+    }
+
+    fn commit_ephemeral_config(&self, guard: &EphemeralConfigGuard) -> Result<(), UploadError> {
+        if !guard.ephemeral {
+            return Ok(());
+        }
+        let Some(ref vault) = self.vault else {
+            return Ok(());
+        };
+        if !guard.path().is_file() {
+            return Ok(());
+        }
+        let plain = std::fs::read(guard.path())?;
+        let enc = vault.encrypt_bytes(&plain).map_err(UploadError::Command)?;
+        let stage = self.config_path.with_extension("config.enc.tmp");
+        std::fs::write(&stage, enc)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&stage, std::fs::Permissions::from_mode(0o600));
+        }
+        if let Err(e) = std::fs::rename(&stage, &self.config_path) {
+            let _ = std::fs::remove_file(&stage);
+            return Err(UploadError::Io(e));
+        }
+        Ok(())
     }
 }
 
@@ -230,8 +372,10 @@ impl UploadEngine for GotohpSidecarEngine {
         if let Some(parent) = self.config_path.parent() {
             let _ = std::fs::create_dir_all(parent);
         }
+        let _cfg_lock = self.config_lock.lock().await;
+        let cfg_guard = self.prepare_config_for_sidecar()?;
         let mut cmd = Command::new(&self.binary_path);
-        cmd.arg("--config").arg(&self.config_path);
+        cmd.arg("--config").arg(cfg_guard.path());
         cmd.args(["creds", "add", "-"]);
         if let Some(p) = proxy {
             if !p.trim().is_empty() {
@@ -254,6 +398,7 @@ impl UploadEngine for GotohpSidecarEngine {
         if !out.status.success() {
             return Err(UploadError::Command(format!("{stdout} {stderr}").trim().to_string()));
         }
+        self.commit_ephemeral_config(&cfg_guard)?;
         // Extract email from "✓ Account foo@gmail.com connected and selected"
         let email = stdout
             .split_whitespace()
@@ -264,9 +409,13 @@ impl UploadEngine for GotohpSidecarEngine {
     }
 
     async fn creds_list(&self) -> Result<Vec<(String, bool)>, UploadError> {
+        let cfg_guard = {
+            let _cfg_lock = self.config_lock.lock().await;
+            self.prepare_config_for_sidecar()?
+        };
         let mut cmd = Command::new(&self.binary_path);
         cmd.arg("--config")
-            .arg(&self.config_path)
+            .arg(cfg_guard.path())
             .args(["creds", "list"]);
         let out = no_window_tokio(&mut cmd).output().await?;
         let stdout = String::from_utf8_lossy(&out.stdout);
@@ -283,9 +432,11 @@ impl UploadEngine for GotohpSidecarEngine {
     }
 
     async fn creds_set(&self, email: &str) -> Result<(), UploadError> {
+        let _cfg_lock = self.config_lock.lock().await;
+        let cfg_guard = self.prepare_config_for_sidecar()?;
         let mut cmd = Command::new(&self.binary_path);
         cmd.arg("--config")
-            .arg(&self.config_path)
+            .arg(cfg_guard.path())
             .args(["creds", "set", email]);
         let out = no_window_tokio(&mut cmd).output().await?;
         if !out.status.success() {
@@ -293,13 +444,16 @@ impl UploadEngine for GotohpSidecarEngine {
                 String::from_utf8_lossy(&out.stderr).trim().to_string(),
             ));
         }
+        self.commit_ephemeral_config(&cfg_guard)?;
         Ok(())
     }
 
     async fn creds_remove(&self, email: &str) -> Result<(), UploadError> {
+        let _cfg_lock = self.config_lock.lock().await;
+        let cfg_guard = self.prepare_config_for_sidecar()?;
         let mut cmd = Command::new(&self.binary_path);
         cmd.arg("--config")
-            .arg(&self.config_path)
+            .arg(cfg_guard.path())
             .args(["creds", "remove", email]);
         let out = no_window_tokio(&mut cmd).output().await?;
         if !out.status.success() {
@@ -307,6 +461,7 @@ impl UploadEngine for GotohpSidecarEngine {
                 String::from_utf8_lossy(&out.stderr).trim().to_string(),
             ));
         }
+        self.commit_ephemeral_config(&cfg_guard)?;
         Ok(())
     }
 
@@ -314,8 +469,12 @@ impl UploadEngine for GotohpSidecarEngine {
         if paths.is_empty() {
             return Ok(UploadSummary::default());
         }
+        let cfg_guard = {
+            let _cfg_lock = self.config_lock.lock().await;
+            self.prepare_config_for_sidecar()?
+        };
         let mut cmd = Command::new(&self.binary_path);
-        cmd.args(build_upload_args(&self.config_path, paths, opts));
+        cmd.args(build_upload_args(cfg_guard.path(), paths, opts));
         cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
 
         let out = no_window_tokio(&mut cmd).output().await?;

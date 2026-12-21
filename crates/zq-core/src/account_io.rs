@@ -6,7 +6,6 @@ use serde_json::json;
 use crate::db::SyncFolderRecord;
 use crate::keyring_store::StoredWebSession;
 use crate::state::AppState;
-use crate::weblogin::find_raw_gotohp_auth_string_for_email;
 
 pub const EXPORT_FORMAT: &str = "zeroquota-accounts-v1";
 
@@ -116,7 +115,11 @@ pub fn build_export_bundle(
     let mut accounts = Vec::with_capacity(selected.len());
     for acc in selected {
         let mobile_auth_string =
-            find_raw_gotohp_auth_string_for_email(&state.paths.gotohp_config_path, &acc.email);
+            crate::weblogin::find_raw_gotohp_auth_string_for_email_with_vault(
+                &state.paths.gotohp_config_path,
+                Some(&state.vault),
+                &acc.email,
+            );
         let web_session = state
             .secrets
             .load_web_session(&acc.email)

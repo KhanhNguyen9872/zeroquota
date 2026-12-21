@@ -124,7 +124,7 @@ export function VaultLockScreen({ status, onUnlocked }: VaultLockScreenProps) {
       <ConfirmDialog
         open={confirmReset}
         title={t("vault.confirmResetTitle")}
-        description={t("vault.confirmResetDesc")}
+        description={t("vault.confirmLockedResetDesc")}
         confirmLabel={t("vault.confirmResetBtn")}
         cancelLabel={t("common.no")}
         danger

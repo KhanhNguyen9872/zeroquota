@@ -423,6 +423,7 @@ async fn remove_account(state: State<'_, Arc<AppState>>, email: String) -> CmdRe
     let _ = state.secrets.delete_web_session(&email);
     state.purge_account_runtime(&email).await;
     state.db.remove_account(&email).map_err(|e| e.to_string())?;
+    let _ = state.flush_db_if_dirty(true);
     let next_active = state.active_email().ok();
     if let Some(ref next) = next_active {
         let _ = state.uploader.creds_set(next).await;
@@ -494,14 +495,17 @@ fn get_thumb_cache_stats(state: State<'_, Arc<AppState>>) -> CmdResult<zq_core::
 async fn clear_cache(
     state: State<'_, Arc<AppState>>,
     scope: Option<String>,
+    account_email: Option<String>,
 ) -> CmdResult<serde_json::Value> {
-    let (files, bytes, stats) = state.clear_cache(scope.as_deref()).await?;
+    let (files, bytes, stats) = state
+        .clear_cache(scope.as_deref(), account_email.as_deref())
+        .await?;
     Ok(json!({ "files": files, "bytes": bytes, "stats": stats }))
 }
 
 #[tauri::command]
 async fn clear_thumb_cache(state: State<'_, Arc<AppState>>) -> CmdResult<serde_json::Value> {
-    let (files, bytes, stats) = state.clear_cache(None).await?;
+    let (files, bytes, stats) = state.clear_cache(None, None).await?;
     Ok(json!({ "files": files, "bytes": bytes, "stats": stats }))
 }
 
@@ -1640,7 +1644,7 @@ async fn save_settings(
     {
         settings.web_token = uuid::Uuid::new_v4().simple().to_string();
     }
-    state.db.save_settings(&settings).map_err(|e| e.to_string())?;
+    state.persist_settings(&settings)?;
     let paused = state.queue_pause.load(Ordering::Relaxed);
     refresh_tray(&app, &settings.language, settings.auto_sync_enabled, paused);
     let _ = zq_core::autostart::set_auto_start(settings.auto_start_enabled);
@@ -1703,15 +1707,12 @@ async fn unlock_vault(
     state: State<'_, Arc<AppState>>,
     password: String,
 ) -> CmdResult<zq_core::vault::VaultStatus> {
-    let st = state.inner().clone();
-    tokio::task::spawn_blocking(move || st.vault.unlock(&password))
-        .await
-        .map_err(|e| e.to_string())?
+    state.inner().unlock_vault(password).await
 }
 
 #[tauri::command]
-fn lock_vault(state: State<'_, Arc<AppState>>) -> CmdResult<zq_core::vault::VaultStatus> {
-    state.vault.lock()
+async fn lock_vault(state: State<'_, Arc<AppState>>) -> CmdResult<zq_core::vault::VaultStatus> {
+    state.inner().lock_vault().await
 }
 
 #[tauri::command]
@@ -2158,11 +2159,25 @@ pub fn run() {
                 let st_enc = boot_state.clone();
                 tauri::async_runtime::spawn(async move {
                     let _ = tokio::task::spawn_blocking(move || {
-                        let _ = st_enc.migrate_plaintext_cache_to_encrypted();
+                        let _ = st_enc.migrate_all_local_data_to_encrypted();
                     })
                     .await;
                 });
             }
+            // Background encrypted-DB dirty-flush loop (persists mutations every 3s without blocking queries)
+            let st_db_flush = boot_state.clone();
+            tauri::async_runtime::spawn(async move {
+                loop {
+                    tokio::time::sleep(std::time::Duration::from_secs(3)).await;
+                    if !st_db_flush.vault.is_locked() {
+                        let st_c = st_db_flush.clone();
+                        let _ = tokio::task::spawn_blocking(move || {
+                            let _ = st_c.flush_db_if_dirty(false);
+                        })
+                        .await;
+                    }
+                }
+            });
             let boot_settings = boot_state.settings();
             if let Some(main_win) = app.get_webview_window("main") {
                 let bg = if boot_settings.theme.eq_ignore_ascii_case("dark") {
@@ -2236,6 +2251,8 @@ pub fn run() {
                         });
                     }
                     "quit" => {
+                        let st = app.state::<Arc<AppState>>().inner().clone();
+                        let _ = st.flush_db_if_dirty(true);
                         ALLOW_EXIT.store(true, Ordering::SeqCst);
                         app.exit(0);
                     }
@@ -2436,12 +2453,20 @@ pub fn run() {
         .build(tauri::generate_context!())
         .expect("error building ZeroQuota Tauri application");
 
-    app.run(|_app_handle, event| {
-        if let tauri::RunEvent::ExitRequested { code, api, .. } = event {
+    app.run(|app_handle, event| match event {
+        tauri::RunEvent::ExitRequested { code, api, .. } => {
             if code.is_none() && !ALLOW_EXIT.load(Ordering::SeqCst) {
                 api.prevent_exit();
+            } else if let Some(st) = app_handle.try_state::<Arc<AppState>>() {
+                let _ = st.flush_db_if_dirty(true);
             }
         }
+        tauri::RunEvent::Exit => {
+            if let Some(st) = app_handle.try_state::<Arc<AppState>>() {
+                let _ = st.flush_db_if_dirty(true);
+            }
+        }
+        _ => {}
     });
 }
 

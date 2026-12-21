@@ -987,13 +987,14 @@ export const bridge = {
     isTauri() ? tauriInvoke("get_cache_stats") : apiFetch("/api/cache/stats"),
 
   clearCache: (
-    scope: "all" | "thumbs" | "media" | "metadata" = "all"
+    scope: "all" | "thumbs" | "media" | "metadata" = "all",
+    accountEmail?: string
   ): Promise<{ files: number; bytes: number; stats: CacheStats }> =>
     isTauri()
-      ? tauriInvoke("clear_cache", { scope })
+      ? tauriInvoke("clear_cache", { scope, accountEmail: accountEmail || null })
       : apiFetch("/api/cache/clear", {
           method: "POST",
-          body: JSON.stringify({ scope }),
+          body: JSON.stringify({ scope, accountEmail: accountEmail || undefined }),
         }),
 
   clearThumbCache: (): Promise<{ files: number; bytes: number; stats: CacheStats }> =>

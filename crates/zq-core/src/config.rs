@@ -12,6 +12,7 @@ pub struct AppPaths {
     pub thumb_cache_dir: PathBuf,
     pub logs_dir: PathBuf,
     pub fallback_secrets_path: PathBuf,
+    pub boot_prefs_path: PathBuf,
 }
 
 impl AppPaths {
@@ -50,6 +51,7 @@ impl AppPaths {
             cache_dir,
             logs_dir: data_dir.join("logs"),
             fallback_secrets_path: data_dir.join("secrets.fallback.json"),
+            boot_prefs_path: data_dir.join("boot_prefs.json"),
             data_dir,
         }
     }
@@ -182,6 +184,59 @@ pub fn detect_frontend_dist() -> Option<PathBuf> {
         }
     }
     candidates.into_iter().find(|p| p.join("index.html").is_file())
+}
+
+/// Non-sensitive UI/WebUI preferences mirrored to `boot_prefs.json` so the lock screen
+/// respects theme, language, and WebUI host/port before the encrypted DB is unlocked.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct BootPrefs {
+    pub theme: String,
+    pub language: String,
+    pub web_enabled: bool,
+    pub web_host: String,
+    pub web_port: u16,
+}
+
+impl Default for BootPrefs {
+    fn default() -> Self {
+        Self {
+            theme: "light".to_string(),
+            language: "en".to_string(),
+            web_enabled: false,
+            web_host: "127.0.0.1".to_string(),
+            web_port: 47821,
+        }
+    }
+}
+
+impl BootPrefs {
+    pub fn from_settings(s: &AppSettings) -> Self {
+        Self {
+            theme: s.theme.clone(),
+            language: s.language.clone(),
+            web_enabled: s.web_enabled,
+            web_host: s.web_host.clone(),
+            web_port: s.web_port,
+        }
+    }
+
+    pub fn load(path: &Path) -> Option<Self> {
+        let raw = std::fs::read_to_string(path).ok()?;
+        serde_json::from_str(&raw).ok()
+    }
+
+    pub fn save(&self, path: &Path) {
+        if let Some(parent) = path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        if let Ok(body) = serde_json::to_string_pretty(self) {
+            let tmp = path.with_extension("json.tmp");
+            if std::fs::write(&tmp, body).is_ok() && std::fs::rename(&tmp, path).is_err() {
+                let _ = std::fs::remove_file(&tmp);
+            }
+        }
+    }
 }
 
 #[cfg(test)]

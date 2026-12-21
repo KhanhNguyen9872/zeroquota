@@ -95,7 +95,11 @@ export function SettingsPage({
   const [cachePathInput, setCachePathInput] = useState("");
   const [migrateCache, setMigrateCache] = useState(true);
   const [changingCacheDir, setChangingCacheDir] = useState(false);
-  const [clearScopeConfirm, setClearScopeConfirm] = useState<"all" | "thumbs" | "media" | "metadata" | null>(null);
+  const [clearScopeConfirm, setClearScopeConfirm] = useState<{
+    scope: "all" | "thumbs" | "media" | "metadata";
+    accountEmail?: string;
+    accountLabel?: string;
+  } | null>(null);
   const [savedMsg, setSavedMsg] = useState("");
   const [confirmDeleteHost, setConfirmDeleteHost] = useState(false);
   const [confirmAutoEmptyTrash, setConfirmAutoEmptyTrash] = useState(false);
@@ -306,11 +310,11 @@ export function SettingsPage({
 
   const handleClearCacheConfirm = async () => {
     if (!clearScopeConfirm) return;
-    const scope = clearScopeConfirm;
+    const { scope, accountEmail } = clearScopeConfirm;
     setClearScopeConfirm(null);
     setCacheError("");
     try {
-      const res = await bridge.clearCache(scope);
+      const res = await bridge.clearCache(scope, accountEmail);
       setCacheStats(res.stats);
       setCacheMsg(
         t("settings.cacheCleared", {
@@ -748,40 +752,146 @@ export function SettingsPage({
           const thumbsPct = Math.min(100, (cacheStats.thumbsBytes / maxBytes) * 100);
           const mediaPct = Math.min(100 - thumbsPct, (cacheStats.mediaBytes / maxBytes) * 100);
           const metaPct = Math.min(100 - thumbsPct - mediaPct, (cacheStats.metadataBytes / maxBytes) * 100);
+          const accountColors = [
+            "bg-emerald-500",
+            "bg-sky-500",
+            "bg-violet-500",
+            "bg-amber-400",
+            "bg-rose-500",
+            "bg-teal-400",
+            "bg-indigo-400",
+            "bg-orange-400",
+          ];
+          const accountList = cacheStats.accounts ?? [];
+          let usedAccountPct = 0;
+          const accountSegments = accountList.map((acc, idx) => {
+            const rawPct = (acc.totalBytes / maxBytes) * 100;
+            const pct = Math.min(Math.max(0, 100 - usedAccountPct), rawPct);
+            usedAccountPct += pct;
+            const color = acc.isLegacy ? "bg-zinc-500" : accountColors[idx % accountColors.length];
+            return { acc, pct, rawPct, color };
+          });
           return (
-            <div className="space-y-3">
-              <div className="h-2.5 w-full overflow-hidden rounded-full bg-zinc-800 flex">
-                {thumbsPct > 0 && <div style={{ width: `${Math.max(thumbsPct, 0.8)}%` }} className="bg-emerald-500 transition-all" />}
-                {mediaPct > 0 && <div style={{ width: `${Math.max(mediaPct, 0.8)}%` }} className="bg-sky-500 transition-all" />}
-                {metaPct > 0 && <div style={{ width: `${Math.max(metaPct, 0.8)}%` }} className="bg-amber-400 transition-all" />}
-              </div>
-              <div className="grid gap-2 sm:grid-cols-3 text-xs">
-                <div className="flex items-center justify-between rounded-xl border border-zinc-800 bg-zinc-900/50 px-3 py-2">
-                  <span className="flex items-center gap-2 text-zinc-300">
-                    <span className="h-2 w-2 rounded-full bg-emerald-500" />
-                    {t("settings.cacheThumbs")}
-                  </span>
-                  <span className="font-medium text-zinc-100 tabular-nums">
-                    {formatBytes(cacheStats.thumbsBytes)} · {cacheStats.thumbsFiles.toLocaleString()}
-                  </span>
+            <div className="space-y-4">
+              {accountSegments.length > 0 && (
+                <div className="space-y-2.5">
+                  <div className="flex items-center justify-between text-[11px] font-medium text-zinc-400">
+                    <span>{t("settings.cacheByAccount")}</span>
+                    <span className="tabular-nums text-zinc-500">
+                      {Math.min(100, (cacheStats.totalBytes / maxBytes) * 100).toFixed(1)}%
+                    </span>
+                  </div>
+                  <div className="h-3 w-full overflow-hidden rounded-full bg-zinc-800 flex gap-px">
+                    {accountSegments.map(({ acc, pct, rawPct, color }) =>
+                      acc.totalBytes > 0 ? (
+                        <div
+                          key={acc.email}
+                          style={{ width: `${Math.max(pct, 0.8)}%` }}
+                          title={`${acc.isLegacy ? t("settings.cacheLegacyBucket") : acc.email}: ${formatBytes(acc.totalBytes)} (${rawPct.toFixed(1)}%)`}
+                          className={`${color} transition-all`}
+                        />
+                      ) : null
+                    )}
+                  </div>
+                  <div className="space-y-1.5">
+                    {accountSegments.map(({ acc, rawPct, color }) => {
+                      const displayName = acc.isLegacy ? t("settings.cacheLegacyBucket") : acc.email;
+                      const shareOfMax = Math.min(100, rawPct);
+                      return (
+                        <div
+                          key={acc.email}
+                          className="rounded-xl border border-zinc-800 bg-zinc-900/50 px-3 py-2 text-xs space-y-1.5"
+                        >
+                          <div className="flex flex-wrap items-center justify-between gap-2">
+                            <div className="flex items-center gap-2 min-w-0">
+                              <span className={`h-2.5 w-2.5 shrink-0 rounded-full ${color}`} />
+                              <span className="truncate font-medium text-zinc-100" title={displayName}>
+                                {displayName}
+                              </span>
+                              {acc.isActive && (
+                                <span className="shrink-0 rounded-full border border-emerald-500/35 bg-emerald-500/15 px-1.5 py-0.5 text-[10px] font-medium text-emerald-300">
+                                  {t("settings.cacheActiveBadge")}
+                                </span>
+                              )}
+                            </div>
+                            <div className="flex items-center gap-2 shrink-0">
+                              <span className="font-medium text-zinc-200 tabular-nums">
+                                {formatBytes(acc.totalBytes)} · {acc.totalFiles.toLocaleString()}
+                              </span>
+                              <button
+                                type="button"
+                                disabled={acc.totalFiles === 0}
+                                onClick={() =>
+                                  setClearScopeConfirm({
+                                    scope: "all",
+                                    accountEmail: acc.email,
+                                    accountLabel: displayName,
+                                  })
+                                }
+                                className="inline-flex items-center gap-1 rounded-md border border-rose-500/30 bg-rose-500/10 px-2 py-0.5 text-[10px] font-medium text-rose-300 hover:bg-rose-500/20 cursor-pointer disabled:opacity-35 disabled:cursor-not-allowed"
+                              >
+                                <Trash2 className="h-2.5 w-2.5" />
+                                {t("settings.clearAccountCache")}
+                              </button>
+                            </div>
+                          </div>
+                          <div className="flex items-center gap-2">
+                            <div className="h-1.5 flex-1 overflow-hidden rounded-full bg-zinc-800">
+                              {acc.totalBytes > 0 && (
+                                <div
+                                  style={{ width: `${Math.max(shareOfMax, 1)}%` }}
+                                  className={`h-full ${color} transition-all`}
+                                />
+                              )}
+                            </div>
+                            <span className="text-[10px] text-zinc-500 tabular-nums shrink-0">
+                              {t("settings.cacheThumbs")}: {formatBytes(acc.thumbsBytes)} · {t("settings.cacheMedia")}: {formatBytes(acc.mediaBytes)} · {t("settings.cacheMetadata")}: {formatBytes(acc.metadataBytes)}
+                            </span>
+                          </div>
+                        </div>
+                      );
+                    })}
+                  </div>
                 </div>
-                <div className="flex items-center justify-between rounded-xl border border-zinc-800 bg-zinc-900/50 px-3 py-2">
-                  <span className="flex items-center gap-2 text-zinc-300">
-                    <span className="h-2 w-2 rounded-full bg-sky-500" />
-                    {t("settings.cacheMedia")}
-                  </span>
-                  <span className="font-medium text-zinc-100 tabular-nums">
-                    {formatBytes(cacheStats.mediaBytes)} · {cacheStats.mediaFiles.toLocaleString()}
-                  </span>
+              )}
+
+              <div className="space-y-2.5">
+                <div className="text-[11px] font-medium text-zinc-400">
+                  {t("settings.cacheByType")}
                 </div>
-                <div className="flex items-center justify-between rounded-xl border border-zinc-800 bg-zinc-900/50 px-3 py-2">
-                  <span className="flex items-center gap-2 text-zinc-300">
-                    <span className="h-2 w-2 rounded-full bg-amber-400" />
-                    {t("settings.cacheMetadata")}
-                  </span>
-                  <span className="font-medium text-zinc-100 tabular-nums">
-                    {formatBytes(cacheStats.metadataBytes)} · {cacheStats.metadataFiles.toLocaleString()}
-                  </span>
+                <div className="h-2.5 w-full overflow-hidden rounded-full bg-zinc-800 flex">
+                  {thumbsPct > 0 && <div style={{ width: `${Math.max(thumbsPct, 0.8)}%` }} className="bg-emerald-500 transition-all" />}
+                  {mediaPct > 0 && <div style={{ width: `${Math.max(mediaPct, 0.8)}%` }} className="bg-sky-500 transition-all" />}
+                  {metaPct > 0 && <div style={{ width: `${Math.max(metaPct, 0.8)}%` }} className="bg-amber-400 transition-all" />}
+                </div>
+                <div className="grid gap-2 sm:grid-cols-3 text-xs">
+                  <div className="flex items-center justify-between rounded-xl border border-zinc-800 bg-zinc-900/50 px-3 py-2">
+                    <span className="flex items-center gap-2 text-zinc-300">
+                      <span className="h-2 w-2 rounded-full bg-emerald-500" />
+                      {t("settings.cacheThumbs")}
+                    </span>
+                    <span className="font-medium text-zinc-100 tabular-nums">
+                      {formatBytes(cacheStats.thumbsBytes)} · {cacheStats.thumbsFiles.toLocaleString()}
+                    </span>
+                  </div>
+                  <div className="flex items-center justify-between rounded-xl border border-zinc-800 bg-zinc-900/50 px-3 py-2">
+                    <span className="flex items-center gap-2 text-zinc-300">
+                      <span className="h-2 w-2 rounded-full bg-sky-500" />
+                      {t("settings.cacheMedia")}
+                    </span>
+                    <span className="font-medium text-zinc-100 tabular-nums">
+                      {formatBytes(cacheStats.mediaBytes)} · {cacheStats.mediaFiles.toLocaleString()}
+                    </span>
+                  </div>
+                  <div className="flex items-center justify-between rounded-xl border border-zinc-800 bg-zinc-900/50 px-3 py-2">
+                    <span className="flex items-center gap-2 text-zinc-300">
+                      <span className="h-2 w-2 rounded-full bg-amber-400" />
+                      {t("settings.cacheMetadata")}
+                    </span>
+                    <span className="font-medium text-zinc-100 tabular-nums">
+                      {formatBytes(cacheStats.metadataBytes)} · {cacheStats.metadataFiles.toLocaleString()}
+                    </span>
+                  </div>
                 </div>
               </div>
             </div>
@@ -898,7 +1008,7 @@ export function SettingsPage({
           <button
             type="button"
             disabled={!cacheStats || cacheStats.totalFiles === 0}
-            onClick={() => setClearScopeConfirm("all")}
+            onClick={() => setClearScopeConfirm({ scope: "all" })}
             className="inline-flex items-center gap-1.5 rounded-lg border border-rose-500/30 bg-rose-500/10 px-3 py-1.5 text-xs font-medium text-rose-400 hover:bg-rose-500/20 cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed"
           >
             <Trash2 className="h-3.5 w-3.5" /> {t("settings.clearAllCache")}
@@ -906,7 +1016,7 @@ export function SettingsPage({
           {cacheStats && cacheStats.thumbsFiles > 0 && (
             <button
               type="button"
-              onClick={() => setClearScopeConfirm("thumbs")}
+              onClick={() => setClearScopeConfirm({ scope: "thumbs" })}
               className="inline-flex items-center gap-1 rounded-lg border border-zinc-700 bg-zinc-900 px-2.5 py-1.5 text-[11px] font-medium text-zinc-300 hover:bg-zinc-800 cursor-pointer"
             >
               <Trash2 className="h-3 w-3 text-zinc-400" />
@@ -916,7 +1026,7 @@ export function SettingsPage({
           {cacheStats && cacheStats.mediaFiles > 0 && (
             <button
               type="button"
-              onClick={() => setClearScopeConfirm("media")}
+              onClick={() => setClearScopeConfirm({ scope: "media" })}
               className="inline-flex items-center gap-1 rounded-lg border border-zinc-700 bg-zinc-900 px-2.5 py-1.5 text-[11px] font-medium text-zinc-300 hover:bg-zinc-800 cursor-pointer"
             >
               <Trash2 className="h-3 w-3 text-zinc-400" />
@@ -926,7 +1036,7 @@ export function SettingsPage({
           {cacheStats && cacheStats.metadataFiles > 0 && (
             <button
               type="button"
-              onClick={() => setClearScopeConfirm("metadata")}
+              onClick={() => setClearScopeConfirm({ scope: "metadata" })}
               className="inline-flex items-center gap-1 rounded-lg border border-zinc-700 bg-zinc-900 px-2.5 py-1.5 text-[11px] font-medium text-zinc-300 hover:bg-zinc-800 cursor-pointer"
             >
               <Trash2 className="h-3 w-3 text-zinc-400" />
@@ -1272,18 +1382,24 @@ export function SettingsPage({
       <ConfirmDialog
         open={clearScopeConfirm !== null}
         title={t("settings.confirmClearCacheTitle")}
-        description={t("settings.confirmClearCacheDesc", {
-          target:
-            clearScopeConfirm === "thumbs"
-              ? t("settings.cacheThumbs").toLowerCase()
-              : clearScopeConfirm === "media"
-                ? t("settings.cacheMedia").toLowerCase()
-                : clearScopeConfirm === "metadata"
-                  ? t("settings.cacheMetadata").toLowerCase()
-                  : lang === "vi"
-                    ? "toàn bộ"
-                    : "all cached",
-        })}
+        description={
+          clearScopeConfirm?.accountEmail
+            ? t("settings.confirmClearAccountCacheDesc", {
+                account: clearScopeConfirm.accountLabel || clearScopeConfirm.accountEmail,
+              })
+            : t("settings.confirmClearCacheDesc", {
+                target:
+                  clearScopeConfirm?.scope === "thumbs"
+                    ? t("settings.cacheThumbs").toLowerCase()
+                    : clearScopeConfirm?.scope === "media"
+                      ? t("settings.cacheMedia").toLowerCase()
+                      : clearScopeConfirm?.scope === "metadata"
+                        ? t("settings.cacheMetadata").toLowerCase()
+                        : lang === "vi"
+                          ? "toàn bộ"
+                          : "all cached",
+              })
+        }
         confirmLabel={t("settings.confirmClearCacheBtn")}
         cancelLabel={t("common.no")}
         danger

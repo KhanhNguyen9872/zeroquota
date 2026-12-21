@@ -1,10 +1,12 @@
-use rusqlite::{params, Connection, OpenFlags, OptionalExtension};
+use rusqlite::{params, Connection, DatabaseName, OpenFlags, OptionalExtension};
 use serde::{Deserialize, Serialize};
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use crate::config::AppSettings;
 use crate::rpc::types::{Album, MediaItem};
+use crate::vault::DataVault;
 
 #[derive(Debug, thiserror::Error)]
 pub enum DbError {
@@ -226,10 +228,86 @@ pub struct TakeoutRunRecord {
     pub created_at: i64,
 }
 
+struct EncryptedDbBacking {
+    enc_path: PathBuf,
+    legacy_path: PathBuf,
+    sealed: AtomicBool,
+    last_flushed_changes: AtomicU64,
+    flush_lock: Mutex<()>,
+}
+
+fn deserialize_sqlite_bytes(plain: &[u8]) -> Result<Connection, DbError> {
+    if plain.is_empty() {
+        return Ok(Connection::open_in_memory()?);
+    }
+    let mut mem = Connection::open_in_memory()?;
+    let owned = unsafe {
+        let raw = rusqlite::ffi::sqlite3_malloc64(plain.len() as u64) as *mut u8;
+        if raw.is_null() {
+            return Err(DbError::Invalid("sqlite3_malloc64 failed".to_string()));
+        }
+        std::ptr::copy_nonoverlapping(plain.as_ptr(), raw, plain.len());
+        // SQLite's sqlite3_deserialize rejects images with WAL header version bytes (2, 2).
+        // Normalize header bytes 18..20 to rollback/memory format (1, 1) cleanly in memory.
+        if plain.len() >= 20 {
+            let hdr = std::slice::from_raw_parts_mut(raw, 20);
+            if hdr[18] == 2 {
+                hdr[18] = 1;
+            }
+            if hdr[19] == 2 {
+                hdr[19] = 1;
+            }
+        }
+        rusqlite::serialize::OwnedData::from_raw_nonnull(
+            std::ptr::NonNull::new_unchecked(raw),
+            plain.len(),
+        )
+    };
+    mem.deserialize(DatabaseName::Main, owned, false)?;
+    Ok(mem)
+}
+
+fn remove_legacy_sqlite_files(legacy_path: &Path) {
+    let _ = std::fs::remove_file(legacy_path);
+    let mut wal = legacy_path.as_os_str().to_os_string();
+    wal.push("-wal");
+    let _ = std::fs::remove_file(PathBuf::from(wal));
+    let mut shm = legacy_path.as_os_str().to_os_string();
+    shm.push("-shm");
+    let _ = std::fs::remove_file(PathBuf::from(shm));
+}
+
+fn load_decrypted_connection(
+    enc_path: &Path,
+    legacy_path: &Path,
+    vault: &DataVault,
+) -> Result<(Connection, bool, bool), DbError> {
+    if enc_path.is_file() {
+        let raw = std::fs::read(enc_path)
+            .map_err(|e| DbError::Invalid(format!("failed reading encrypted DB: {e}")))?;
+        let plain = vault.decrypt_or_plain(&raw).map_err(DbError::Invalid)?;
+        let mem = deserialize_sqlite_bytes(&plain)?;
+        return Ok((mem, false, false));
+    }
+    if legacy_path.is_file() {
+        let src = Connection::open(legacy_path)?;
+        let _ = src.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
+        let mut mem = Connection::open_in_memory()?;
+        {
+            let backup = rusqlite::backup::Backup::new(&src, &mut mem)?;
+            backup.step(-1)?;
+        }
+        drop(src);
+        return Ok((mem, true, true));
+    }
+    Ok((Connection::open_in_memory()?, true, false))
+}
+
 #[derive(Clone)]
 pub struct Database {
     conn: Arc<Mutex<Connection>>,
     read_conn: Arc<Mutex<Connection>>,
+    encrypted_backing: Option<Arc<EncryptedDbBacking>>,
 }
 
 impl Database {
@@ -241,6 +319,7 @@ impl Database {
         let db = Self {
             conn: conn.clone(),
             read_conn: conn,
+            encrypted_backing: None,
         };
         db.init()?;
         if let Ok(rconn) = Connection::open_with_flags(
@@ -256,9 +335,203 @@ impl Database {
             return Ok(Self {
                 conn: db.conn,
                 read_conn: Arc::new(Mutex::new(rconn)),
+                encrypted_backing: None,
             });
         }
         Ok(db)
+    }
+
+    /// Opens an AES-256-GCM encrypted SQLite database (`zeroquota.db.enc`) backed by an in-memory
+    /// SQLite engine so zero plaintext DB/WAL/SHM bytes ever sit on disk.
+    /// - When `vault` is unlocked: decrypts `zeroquota.db.enc` (or seamlessly migrates legacy
+    ///   plaintext `zeroquota.db` + `-wal` and removes plaintext files after verifying encryption).
+    /// - When `vault` is locked (Enhanced Password mode on boot): opens a sealed empty placeholder
+    ///   until `unseal_from_vault` is called after password unlock.
+    pub fn open_encrypted(legacy_db_path: &Path, vault: &DataVault) -> Result<Self, DbError> {
+        if let Some(parent) = legacy_db_path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let enc_path = legacy_db_path.with_extension("db.enc");
+        if vault.is_locked() {
+            let conn = Arc::new(Mutex::new(Connection::open_in_memory()?));
+            let backing = Arc::new(EncryptedDbBacking {
+                enc_path,
+                legacy_path: legacy_db_path.to_path_buf(),
+                sealed: AtomicBool::new(true),
+                last_flushed_changes: AtomicU64::new(0),
+                flush_lock: Mutex::new(()),
+            });
+            let db = Self {
+                conn: conn.clone(),
+                read_conn: conn,
+                encrypted_backing: Some(backing),
+            };
+            db.init()?;
+            return Ok(db);
+        }
+
+        let (mem, needs_flush, legacy_migrated) =
+            load_decrypted_connection(&enc_path, legacy_db_path, vault)?;
+        let initial_changes = mem.total_changes();
+        let conn = Arc::new(Mutex::new(mem));
+        let backing = Arc::new(EncryptedDbBacking {
+            enc_path: enc_path.clone(),
+            legacy_path: legacy_db_path.to_path_buf(),
+            sealed: AtomicBool::new(false),
+            last_flushed_changes: AtomicU64::new(initial_changes),
+            flush_lock: Mutex::new(()),
+        });
+        let db = Self {
+            conn: conn.clone(),
+            read_conn: conn,
+            encrypted_backing: Some(backing),
+        };
+        db.init()?;
+        if needs_flush {
+            db.flush_encrypted(vault, true).map_err(DbError::Invalid)?;
+            if legacy_migrated {
+                if let Ok(written) = std::fs::read(&enc_path) {
+                    if DataVault::is_encrypted_blob(&written)
+                        && vault.decrypt_or_plain(&written).is_ok()
+                    {
+                        remove_legacy_sqlite_files(legacy_db_path);
+                    }
+                }
+            }
+        }
+        Ok(db)
+    }
+
+    pub fn is_sealed(&self) -> bool {
+        self.encrypted_backing
+            .as_ref()
+            .is_some_and(|b| b.sealed.load(Ordering::SeqCst))
+    }
+
+    pub fn is_encrypted_mode(&self) -> bool {
+        self.encrypted_backing.is_some()
+    }
+
+    /// Serializes and atomically persists the in-memory SQLite database as `zeroquota.db.enc`
+    /// encrypted with AES-256-GCM whenever mutations occurred (or when `force = true`).
+    pub fn flush_encrypted(&self, vault: &DataVault, force: bool) -> Result<bool, String> {
+        let Some(ref backing) = self.encrypted_backing else {
+            return Ok(false);
+        };
+        if backing.sealed.load(Ordering::SeqCst) || vault.is_locked() {
+            return Ok(false);
+        }
+        let (snapshot, cur_changes) = {
+            let conn = self.conn.lock().unwrap();
+            let cur = conn.total_changes();
+            if !force
+                && cur == backing.last_flushed_changes.load(Ordering::SeqCst)
+                && backing.enc_path.is_file()
+            {
+                return Ok(false);
+            }
+            let data = conn
+                .serialize(DatabaseName::Main)
+                .map_err(|e| format!("sqlite serialize failed: {e}"))?;
+            (data.to_vec(), cur)
+        };
+
+        let _flush_guard = backing.flush_lock.lock().unwrap();
+        if backing.sealed.load(Ordering::SeqCst) || vault.is_locked() {
+            return Ok(false);
+        }
+        let enc = vault.encrypt_bytes(&snapshot)?;
+        if let Some(parent) = backing.enc_path.parent() {
+            std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+        }
+        let tmp = backing.enc_path.with_extension("enc.tmp");
+        std::fs::write(&tmp, enc).map_err(|e| e.to_string())?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600));
+        }
+        std::fs::rename(&tmp, &backing.enc_path).map_err(|e| {
+            let _ = std::fs::remove_file(&tmp);
+            e.to_string()
+        })?;
+        backing.last_flushed_changes.store(cur_changes, Ordering::SeqCst);
+        Ok(true)
+    }
+
+    /// Flushes encrypted DB to disk, then wipes the live in-memory SQLite connection before locking.
+    pub fn seal_in_memory(&self, vault: &DataVault) -> Result<(), String> {
+        let Some(ref backing) = self.encrypted_backing else {
+            return Ok(());
+        };
+        if !backing.sealed.load(Ordering::SeqCst) && !vault.is_locked() {
+            self.flush_encrypted(vault, true)?;
+        }
+        let _flush_guard = backing.flush_lock.lock().unwrap();
+        backing.sealed.store(true, Ordering::SeqCst);
+        {
+            let mut conn = self.conn.lock().unwrap();
+            *conn = Connection::open_in_memory().map_err(|e| e.to_string())?;
+        }
+        self.init().map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    /// Decrypts `zeroquota.db.enc` (or migrates legacy `zeroquota.db`) and swaps it into the live
+    /// in-memory SQLite engine after password unlock.
+    pub fn unseal_from_vault(&self, vault: &DataVault) -> Result<(), String> {
+        let Some(ref backing) = self.encrypted_backing else {
+            return Ok(());
+        };
+        if vault.is_locked() {
+            return Err("Vault is locked".to_string());
+        }
+        let (mem, needs_flush, legacy_migrated) =
+            load_decrypted_connection(&backing.enc_path, &backing.legacy_path, vault)
+                .map_err(|e| e.to_string())?;
+        let changes = mem.total_changes();
+        {
+            let mut conn = self.conn.lock().unwrap();
+            *conn = mem;
+        }
+        self.init().map_err(|e| e.to_string())?;
+        backing.sealed.store(false, Ordering::SeqCst);
+        backing.last_flushed_changes.store(changes, Ordering::SeqCst);
+        if needs_flush {
+            self.flush_encrypted(vault, true)?;
+            if legacy_migrated {
+                if let Ok(written) = std::fs::read(&backing.enc_path) {
+                    if DataVault::is_encrypted_blob(&written)
+                        && vault.decrypt_or_plain(&written).is_ok()
+                    {
+                        remove_legacy_sqlite_files(&backing.legacy_path);
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Resets or re-encrypts the backing `zeroquota.db.enc` after vault key rotation/reset.
+    pub fn reset_encrypted_store(&self, vault: &DataVault, wipe_data: bool) -> Result<(), String> {
+        let Some(ref backing) = self.encrypted_backing else {
+            return Ok(());
+        };
+        {
+            let _flush_guard = backing.flush_lock.lock().unwrap();
+            if wipe_data {
+                let _ = std::fs::remove_file(&backing.enc_path);
+                remove_legacy_sqlite_files(&backing.legacy_path);
+                {
+                    let mut conn = self.conn.lock().unwrap();
+                    *conn = Connection::open_in_memory().map_err(|e| e.to_string())?;
+                }
+                self.init().map_err(|e| e.to_string())?;
+            }
+            backing.sealed.store(false, Ordering::SeqCst);
+        }
+        self.flush_encrypted(vault, true)?;
+        Ok(())
     }
 
     pub fn open_in_memory() -> Result<Self, DbError> {
@@ -266,6 +539,7 @@ impl Database {
         let db = Self {
             conn: conn.clone(),
             read_conn: conn,
+            encrypted_backing: None,
         };
         db.init()?;
         Ok(db)
@@ -273,9 +547,13 @@ impl Database {
 
     fn init(&self) -> Result<(), DbError> {
         let conn = self.conn.lock().unwrap();
+        if self.encrypted_backing.is_none() {
+            let _ = conn.execute_batch("PRAGMA journal_mode = WAL;");
+        } else {
+            let _ = conn.execute_batch("PRAGMA journal_mode = MEMORY;");
+        }
         conn.execute_batch(
             "
-            PRAGMA journal_mode = WAL;
             PRAGMA synchronous = NORMAL;
             PRAGMA cache_size = -4000;
             PRAGMA temp_store = MEMORY;
@@ -3586,5 +3864,57 @@ mod tests {
         assert_eq!(items[3].state, "await_trash_purge");
         assert_eq!(items[3].new_media_key.as_deref(), Some("new-mk-1"));
         assert_eq!(items[4].state, "await_trash_purge");
+    }
+
+    #[test]
+    fn test_encrypted_db_migration_lock_unlock_and_reset() {
+        let dir = tempfile::tempdir().unwrap();
+        let legacy_path = dir.path().join("zeroquota.db");
+        let enc_path = dir.path().join("zeroquota.db.enc");
+
+        // 1. Seed a legacy plaintext SQLite database
+        {
+            let legacy = Database::open(&legacy_path).unwrap();
+            legacy
+                .upsert_account("alice@gmail.com", Some(true), Some(true), true)
+                .unwrap();
+        }
+        assert!(legacy_path.is_file());
+
+        // 2. Open with DataVault -> migrates legacy DB into zeroquota.db.enc and deletes plaintext
+        let vault = DataVault::open(dir.path().to_path_buf(), true);
+        let db = Database::open_encrypted(&legacy_path, &vault).unwrap();
+        assert!(enc_path.is_file());
+        assert!(!legacy_path.is_file());
+        let raw_enc = std::fs::read(&enc_path).unwrap();
+        assert!(DataVault::is_encrypted_blob(&raw_enc));
+        assert!(!String::from_utf8_lossy(&raw_enc).contains("alice@gmail.com"));
+        assert_eq!(db.list_accounts().unwrap().len(), 1);
+
+        // 3. Mutate, enable password lock, seal & lock -> in-memory DB is wiped
+        db.upsert_account("bob@gmail.com", Some(true), Some(false), false)
+            .unwrap();
+        vault.enable_password("secret123").unwrap();
+        db.seal_in_memory(&vault).unwrap();
+        vault.lock().unwrap();
+        assert!(db.is_sealed());
+        assert_eq!(db.list_accounts().unwrap().len(), 0);
+
+        // 4. Reopen while locked -> starts sealed with empty placeholder
+        let db_locked = Database::open_encrypted(&legacy_path, &vault).unwrap();
+        assert!(db_locked.is_sealed());
+        assert_eq!(db_locked.list_accounts().unwrap().len(), 0);
+
+        // 5. Unlock -> unseals real 2 accounts cleanly
+        vault.unlock("secret123").unwrap();
+        db_locked.unseal_from_vault(&vault).unwrap();
+        assert!(!db_locked.is_sealed());
+        assert_eq!(db_locked.list_accounts().unwrap().len(), 2);
+
+        // 6. Reset with wipe_data -> starts clean under new key
+        vault.reset().unwrap();
+        db_locked.reset_encrypted_store(&vault, true).unwrap();
+        assert_eq!(db_locked.list_accounts().unwrap().len(), 0);
+        assert!(enc_path.is_file());
     }
 }
