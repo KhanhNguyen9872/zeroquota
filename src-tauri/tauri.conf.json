@@ -22,7 +22,8 @@
         "fullscreen": false,
         "dragDropEnabled": true,
         "visible": false,
-        "backgroundColor": "#09090b"
+        "backgroundColor": "#09090b",
+        "additionalBrowserArgs": "--disk-cache-size=33554432 --media-cache-size=33554432 --js-flags=--max-old-space-size=384"
       }
     ],
     "security": {

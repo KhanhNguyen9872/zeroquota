@@ -1906,6 +1906,7 @@ impl AppState {
         if safe_key.is_empty() {
             return Err("Invalid media key".into());
         }
+        let want_original = full && (w >= 4096 || h >= 4096);
         let cw = w.clamp(64, 2048);
         let ch = h.clamp(64, 2048);
         let suffix = if crop { "c" } else { "n" };
@@ -1914,8 +1915,10 @@ impl AppState {
         } else {
             self.thumbs_cache_dir()
         };
-        let cache_path = if full {
+        let cache_path = if want_original {
             target_dir.join(format!("{safe_key}_full.bin"))
+        } else if full {
+            target_dir.join(format!("{safe_key}_v{cw}x{ch}.bin"))
         } else {
             target_dir.join(format!("{safe_key}_{cw}x{ch}_{suffix}.bin"))
         };
@@ -2027,8 +2030,10 @@ impl AppState {
         }
         let target_url = if base_url.contains('=') {
             base_url
-        } else if full {
+        } else if want_original {
             format!("{base_url}=s0")
+        } else if full {
+            format!("{base_url}=w{cw}-h{ch}-no")
         } else if crop {
             format!("{base_url}=w{cw}-h{ch}-c-no")
         } else {

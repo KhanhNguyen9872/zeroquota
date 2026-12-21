@@ -240,24 +240,28 @@ export function Lightbox({
     };
   }, [photo?.mediaKey, resetZoom]);
 
-  // Preload adjacent full-resolution images and warm next photo details for instant navigation.
+  // Preload next image and warm next photo details for instant navigation.
   useEffect(() => {
     if (!photo) return;
+    let preloaded: HTMLImageElement | null = null;
     const timer = window.setTimeout(() => {
-      const candidates = [photos[currentIndex + 1], photos[currentIndex - 1]].filter(
-        (p): p is PhotoRecord => Boolean(p && !p.isVideo)
-      );
-      for (const adj of candidates) {
-        const img = new Image();
-        img.decoding = "async";
-        img.src = bridge.thumbProxyUrl(adj.mediaKey, 2048, 2048, false, true);
-      }
       const next = photos[currentIndex + 1];
+      if (next && !next.isVideo) {
+        preloaded = new Image();
+        preloaded.decoding = "async";
+        preloaded.src = bridge.thumbProxyUrl(next.mediaKey, 2048, 2048, false, true);
+      }
       if (next) {
         void bridge.getPhotoDetails(next.mediaKey).catch(() => {});
       }
     }, 300);
-    return () => window.clearTimeout(timer);
+    return () => {
+      window.clearTimeout(timer);
+      if (preloaded) {
+        preloaded.src = "";
+        preloaded = null;
+      }
+    };
   }, [currentIndex, photo?.mediaKey, photos]);
 
   const toggleFavorite = useCallback(async () => {
@@ -378,15 +382,19 @@ export function Lightbox({
   }, [photo?.mediaKey, photo?.isVideo, photoFullUrl]);
 
   useEffect(() => {
-    if (!photo || !fullLoaded) return;
-    const neighbors = [photos[currentIndex + 1], photos[currentIndex - 1]];
-    for (const n of neighbors) {
-      if (!n || n.isVideo) continue;
-      const img = new Image();
-      img.decoding = "async";
-      img.src = bridge.thumbProxyUrl(n.mediaKey, 2048, 2048, false, true);
-    }
-  }, [photo, fullLoaded, currentIndex, photos]);
+    const fullImg = fullImgRef.current;
+    const previewImg = previewImgRef.current;
+    return () => {
+      if (fullImg) {
+        fullImg.src = "";
+        fullImg.removeAttribute("src");
+      }
+      if (previewImg) {
+        previewImg.src = "";
+        previewImg.removeAttribute("src");
+      }
+    };
+  }, []);
 
   const isVideoNow = photo ? (details?.isVideo ?? photo.isVideo) : false;
   const { stageRef, isInteracting, handlers: gestureHandlers } = useMediaGestures({

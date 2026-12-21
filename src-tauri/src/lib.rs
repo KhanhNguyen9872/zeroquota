@@ -1966,7 +1966,7 @@ pub fn run() {
                                 http::Response::builder()
                                     .status(200)
                                     .header("Content-Type", out_mime)
-                                    .header("Cache-Control", "private, max-age=300")
+                                    .header("Cache-Control", "no-store")
                                     .header("Access-Control-Allow-Origin", "*")
                                     .body(out_bytes)
                                     .unwrap()
@@ -2000,14 +2000,7 @@ pub fn run() {
                     Ok((bytes, mime)) => http::Response::builder()
                         .status(200)
                         .header("Content-Type", mime)
-                        .header(
-                            "Cache-Control",
-                            if full {
-                                "private, max-age=3600"
-                            } else {
-                                "public, max-age=604800, immutable"
-                            },
-                        )
+                        .header("Cache-Control", "no-store")
                         .header("Access-Control-Allow-Origin", "*")
                         .body(bytes)
                         .unwrap(),

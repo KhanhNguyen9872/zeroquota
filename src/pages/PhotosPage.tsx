@@ -41,11 +41,11 @@ import { ContextMenu, type ContextMenuState } from "../components/ContextMenu";
 import { CloudActionDock, type CloudDockAction } from "../components/CloudActionDock";
 import { Collapsible } from "../components/Collapsible";
 
-function snapThumbDim(px: number, max = 768): number {
-  const scaled = px * 1.5;
-  if (scaled <= 256) return 256;
-  if (scaled <= 384) return 384;
-  if (scaled <= 512) return 512;
+function snapThumbDim(px: number, max = 384): number {
+  const dpr = typeof window !== "undefined" ? Math.min(window.devicePixelRatio || 1, 1.5) : 1;
+  const scaled = px * dpr;
+  if (scaled <= 220) return 220;
+  if (scaled <= 320) return 320;
   return max;
 }
 
@@ -87,8 +87,8 @@ const PhotoTile = memo(function PhotoTile({
     takesUpSpace: Boolean(photo.takesUpSpace),
   });
 
-  const reqW = snapThumbDim(tileWidth, 768);
-  const reqH = snapThumbDim(tileHeight, 512);
+  const reqW = snapThumbDim(tileWidth, 384);
+  const reqH = snapThumbDim(tileHeight, 320);
   const thumbSrc = photo.thumbUrl
     ? bridge.thumbProxyUrl(photo.mediaKey, reqW, reqH, false, false)
     : "";
@@ -101,6 +101,16 @@ const PhotoTile = memo(function PhotoTile({
       setLoaded(false);
     }
   }, [photo.mediaKey, thumbSrc]);
+
+  useEffect(() => {
+    const img = imgRef.current;
+    return () => {
+      if (img) {
+        img.src = "";
+        img.removeAttribute("src");
+      }
+    };
+  }, [thumbSrc, errored]);
 
   return (
     <div
@@ -725,28 +735,10 @@ export function PhotosPage({
     [items, containerWidth, lang, singleGroupHeader]
   );
 
-  const previewUrlByKey = useMemo(() => {
-    const map = new Map<string, string>();
-    for (const r of rows) {
-      if (r.type !== "row") continue;
-      for (const tile of r.tiles) {
-        if (!tile.photo.thumbUrl) continue;
-        const reqW = snapThumbDim(tile.width, 768);
-        const reqH = snapThumbDim(tile.height, 512);
-        map.set(
-          tile.photo.mediaKey,
-          bridge.thumbProxyUrl(tile.photo.mediaKey, reqW, reqH, false, false)
-        );
-      }
-    }
-    return map;
-  }, [rows]);
-
   const getPreviewUrl = useCallback(
     (p: PhotoRecord) =>
-      previewUrlByKey.get(p.mediaKey) ||
-      (p.thumbUrl ? bridge.thumbProxyUrl(p.mediaKey, 512, 512, false, false) : ""),
-    [previewUrlByKey]
+      p.thumbUrl ? bridge.thumbProxyUrl(p.mediaKey, 384, 320, false, false) : "",
+    []
   );
 
   const virtualizer = useVirtualizer({
@@ -757,7 +749,7 @@ export function PhotosPage({
       if (!r) return 180;
       return r.type === "header" ? HEADER_HEIGHT : r.height + ROW_GAP;
     },
-    overscan: 3,
+    overscan: 1,
   });
 
   useEffect(() => {

@@ -678,9 +678,9 @@ async fn api_thumb(
                 (
                     header::CACHE_CONTROL,
                     if full {
-                        "private, max-age=3600".to_string()
+                        "private, max-age=60".to_string()
                     } else {
-                        "public, max-age=604800, immutable".to_string()
+                        "private, max-age=180".to_string()
                     },
                 ),
             ],
