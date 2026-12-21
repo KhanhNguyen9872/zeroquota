@@ -94,7 +94,7 @@ pub struct PhotoFilter {
     pub limit: Option<i64>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PhotoQueryResult {
     pub items: Vec<PhotoRecord>,
@@ -595,8 +595,50 @@ impl Database {
     }
 
     pub fn remove_account(&self, email: &str) -> Result<(), DbError> {
-        let conn = self.conn.lock().unwrap();
-        conn.execute("DELETE FROM accounts WHERE email = ?1", params![email])?;
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction()?;
+        let was_active: bool = tx
+            .query_row(
+                "SELECT is_active FROM accounts WHERE email = ?1",
+                params![email],
+                |r| r.get::<_, i64>(0),
+            )
+            .optional()?
+            .unwrap_or(0)
+            != 0;
+        tx.execute(
+            "DELETE FROM reclaim_items WHERE job_id IN (SELECT id FROM reclaim_jobs WHERE account_email = ?1)",
+            params![email],
+        )?;
+        tx.execute("DELETE FROM reclaim_jobs WHERE account_email = ?1", params![email])?;
+        tx.execute(
+            "DELETE FROM album_items WHERE album_key IN (SELECT album_key FROM albums WHERE account_email = ?1)",
+            params![email],
+        )?;
+        tx.execute("DELETE FROM media_items WHERE account_email = ?1", params![email])?;
+        tx.execute("DELETE FROM albums WHERE account_email = ?1", params![email])?;
+        tx.execute("DELETE FROM account_sha1_index WHERE account_email = ?1", params![email])?;
+        tx.execute("DELETE FROM upload_queue WHERE account_email = ?1", params![email])?;
+        tx.execute("DELETE FROM sync_folders WHERE account_email = ?1", params![email])?;
+        tx.execute("DELETE FROM sync_history WHERE account_email = ?1", params![email])?;
+        tx.execute("DELETE FROM takeout_runs WHERE account_email = ?1", params![email])?;
+        tx.execute("DELETE FROM accounts WHERE email = ?1", params![email])?;
+        if was_active {
+            let next_email: Option<String> = tx
+                .query_row(
+                    "SELECT email FROM accounts ORDER BY email ASC LIMIT 1",
+                    [],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            if let Some(next) = next_email {
+                tx.execute(
+                    "UPDATE accounts SET is_active = 1 WHERE email = ?1",
+                    params![next],
+                )?;
+            }
+        }
+        tx.commit()?;
         Ok(())
     }
 
@@ -2782,5 +2824,81 @@ mod tests {
         assert_eq!(db.clear_takeout_runs(Some("op@gmail.com")).unwrap(), 1);
         assert!(db.list_takeout_runs(Some("op@gmail.com")).unwrap().is_empty());
         assert_eq!(db.list_takeout_runs(Some("other@gmail.com")).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn test_remove_account_cleans_data_and_promotes_next_active() {
+        let db = Database::open_in_memory().unwrap();
+        db.upsert_account("a@gmail.com", Some(true), Some(true), true).unwrap();
+        db.upsert_account("b@gmail.com", Some(true), Some(true), false).unwrap();
+        {
+            let conn = db.conn.lock().unwrap();
+            conn.execute(
+                "INSERT INTO media_items (media_key, dedup_key, account_email, filename, thumb_url, timestamp_ms, takes_up_space, space_taken, updated_at)
+                 VALUES ('ma', 'da', 'a@gmail.com', 'a.jpg', '', 1000, 1, 1024, 1000),
+                        ('mb', 'db', 'b@gmail.com', 'b.jpg', '', 1000, 1, 2048, 1000)",
+                [],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO albums (album_key, account_email, title, thumb_url, item_count, is_shared)
+                 VALUES ('ala', 'a@gmail.com', 'Alb A', '', 1, 0),
+                        ('alb', 'b@gmail.com', 'Alb B', '', 1, 0)",
+                [],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO sync_folders (id, account_email, folder_path, enabled, recursive, create_album, delete_after_upload, exclude_globs)
+                 VALUES ('fa', 'a@gmail.com', '/tmp/a', 1, 1, 0, 0, ''),
+                        ('fb', 'b@gmail.com', '/tmp/b', 1, 1, 0, 0, '')",
+                [],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO sync_history (account_email, folder_id, file_path, sha1_hex, status, uploaded_at)
+                 VALUES ('a@gmail.com', 'fa', 'a.jpg', 's1', 'uploaded', 1000),
+                        ('b@gmail.com', 'fb', 'b.jpg', 's2', 'uploaded', 1000)",
+                [],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO reclaim_jobs (id, account_email, status, total_items, completed_items, failed_items, bytes_reclaimed, created_at, updated_at)
+                 VALUES ('ja', 'a@gmail.com', 'done', 1, 1, 0, 100, 1000, 1000),
+                        ('jb', 'b@gmail.com', 'done', 1, 1, 0, 200, 1000, 1000)",
+                [],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO reclaim_items (job_id, media_key, dedup_key, filename, timestamp_ms, timezone_offset_ms, size_bytes, state, updated_at)
+                 VALUES ('ja', 'ma', 'da', 'a.jpg', 1000, 0, 1024, 'done', 1000),
+                        ('jb', 'mb', 'db', 'b.jpg', 1000, 0, 2048, 'done', 1000)",
+                [],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO takeout_runs (id, account_email, source_path, status, total_media, created_at)
+                 VALUES ('ta', 'a@gmail.com', 'a.zip', 'done', 1, 1000),
+                        ('tb', 'b@gmail.com', 'b.zip', 'done', 1, 1000)",
+                [],
+            )
+            .unwrap();
+        }
+
+        // Removing active account 'a' deletes its data and promotes 'b'
+        db.remove_account("a@gmail.com").unwrap();
+        assert_eq!(db.active_account().unwrap().map(|a| a.email), Some("b@gmail.com".to_string()));
+        assert_eq!(db.list_reclaim_items("ja").unwrap().len(), 0);
+        assert_eq!(db.list_reclaim_items("jb").unwrap().len(), 1);
+        assert_eq!(db.list_reclaim_jobs(None).unwrap().len(), 1);
+        assert_eq!(db.list_albums(None).unwrap().len(), 1);
+        assert_eq!(db.list_sync_folders(None).unwrap().len(), 1);
+        assert_eq!(db.list_sync_history(None, 10).unwrap().len(), 1);
+        assert_eq!(db.list_takeout_runs(None).unwrap().len(), 1);
+        assert_eq!(db.get_space_consuming_stats(None).unwrap(), (1, 2048));
+
+        // Removing last account leaves no active account and zero rows
+        db.remove_account("b@gmail.com").unwrap();
+        assert!(db.active_account().unwrap().is_none());
+        assert_eq!(db.get_space_consuming_stats(None).unwrap(), (0, 0));
     }
 }

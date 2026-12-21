@@ -401,9 +401,18 @@ async fn api_remove_account(
 ) -> impl IntoResponse {
     let _ = state.uploader.creds_remove(&req.email).await;
     let _ = state.secrets.delete_web_session(&req.email);
+    state.clear_cached_session_client(&req.email).await;
+    state.clear_photo_details_cache().await;
     match state.db.remove_account(&req.email) {
         Ok(()) => {
-            state.clear_photo_details_cache().await;
+            let next_active = state.active_email().ok();
+            if let Some(ref next) = next_active {
+                let _ = state.uploader.creds_set(next).await;
+            }
+            state.emit(
+                "account:switched",
+                json!({ "email": next_active.unwrap_or_default() }),
+            );
             Json(json!({ "ok": true })).into_response()
         }
         Err(e) => internal_err(e.to_string()).into_response(),
@@ -437,7 +446,10 @@ async fn api_query_photos(
     Query(mut filter): Query<PhotoFilter>,
 ) -> impl IntoResponse {
     if filter.account_email.is_none() {
-        filter.account_email = state.active_email().ok();
+        let Ok(email) = state.active_email() else {
+            return Json(crate::db::PhotoQueryResult::default()).into_response();
+        };
+        filter.account_email = Some(email);
     }
     match state.db.query_photos(&filter) {
         Ok(res) => Json(res).into_response(),
@@ -1246,8 +1258,10 @@ async fn api_report_error(
 }
 
 async fn api_list_albums(State(state): State<Arc<AppState>>) -> impl IntoResponse {
-    let email = state.active_email().ok();
-    match state.db.list_albums(email.as_deref()) {
+    let Ok(email) = state.active_email() else {
+        return Json(Vec::<crate::db::AlbumRecord>::new()).into_response();
+    };
+    match state.db.list_albums(Some(&email)) {
         Ok(list) => Json(list).into_response(),
         Err(e) => internal_err(e.to_string()).into_response(),
     }
@@ -1319,8 +1333,10 @@ async fn api_clear_queue(State(state): State<Arc<AppState>>) -> impl IntoRespons
 }
 
 async fn api_list_reclaim_jobs(State(state): State<Arc<AppState>>) -> impl IntoResponse {
-    let email = state.active_email().ok();
-    match state.db.list_reclaim_jobs(email.as_deref()) {
+    let Ok(email) = state.active_email() else {
+        return Json(Vec::<crate::db::ReclaimJobRecord>::new()).into_response();
+    };
+    match state.db.list_reclaim_jobs(Some(&email)) {
         Ok(j) => Json(j).into_response(),
         Err(e) => internal_err(e.to_string()).into_response(),
     }
@@ -1784,8 +1800,10 @@ async fn api_cleanup_reclaim_staging(
 }
 
 async fn api_list_sync_folders(State(state): State<Arc<AppState>>) -> impl IntoResponse {
-    let email = state.active_email().ok();
-    match state.db.list_sync_folders(email.as_deref()) {
+    let Ok(email) = state.active_email() else {
+        return Json(Vec::<SyncFolderRecord>::new()).into_response();
+    };
+    match state.db.list_sync_folders(Some(&email)) {
         Ok(list) => Json(list).into_response(),
         Err(e) => internal_err(e.to_string()).into_response(),
     }
@@ -1863,8 +1881,10 @@ async fn api_scan_sync_folder(
 }
 
 async fn api_sync_history(State(state): State<Arc<AppState>>) -> impl IntoResponse {
-    let email = state.active_email().ok();
-    match state.db.list_sync_history(email.as_deref(), 100) {
+    let Ok(email) = state.active_email() else {
+        return Json(Vec::<crate::db::SyncHistoryRecord>::new()).into_response();
+    };
+    match state.db.list_sync_history(Some(&email), 100) {
         Ok(list) => Json(list).into_response(),
         Err(e) => internal_err(e.to_string()).into_response(),
     }
@@ -1889,8 +1909,10 @@ async fn api_clear_sync_history(State(state): State<Arc<AppState>>) -> impl Into
 }
 
 async fn api_takeout_runs(State(state): State<Arc<AppState>>) -> impl IntoResponse {
-    let email = state.active_email().ok();
-    match state.db.list_takeout_runs(email.as_deref()) {
+    let Ok(email) = state.active_email() else {
+        return Json(Vec::<crate::db::TakeoutRunRecord>::new()).into_response();
+    };
+    match state.db.list_takeout_runs(Some(&email)) {
         Ok(list) => Json(list).into_response(),
         Err(e) => internal_err(e.to_string()).into_response(),
     }

@@ -5,6 +5,7 @@ param(
 )
 
 $ErrorActionPreference = "Stop"
+[Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
 $Repo = "KhanhNguyen9872/zeroquota"
 
 $OsArch = try {
@@ -81,13 +82,15 @@ if ($Portable) {
 
 Write-Host "[ZeroQuota] Launching installer..." -ForegroundColor Cyan
 if ($Asset.name.ToLower().EndsWith(".msi")) {
-  $Args = @("/i", "`"$OutFile`"")
-  if ($Silent) { $Args += "/qn" }
-  Start-Process -FilePath "msiexec.exe" -ArgumentList $Args -Wait
+  $MsiArgs = @("/i", "`"$OutFile`"")
+  if ($Silent) { $MsiArgs += "/qn" }
+  Start-Process -FilePath "msiexec.exe" -ArgumentList $MsiArgs -Wait
 } else {
-  $Args = @()
-  if ($Silent) { $Args += "/S" }
-  Start-Process -FilePath $OutFile -ArgumentList $Args -Wait
+  if ($Silent) {
+    Start-Process -FilePath $OutFile -ArgumentList "/S" -Wait
+  } else {
+    Start-Process -FilePath $OutFile -Wait
+  }
 }
 
 Write-Host "[ZeroQuota] Installation complete ($Version, $ArchKey)!" -ForegroundColor Green

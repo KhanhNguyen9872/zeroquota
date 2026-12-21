@@ -45,7 +45,7 @@ pub async fn open_mobile_login_window(
     let effective_email = email_hint
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
-        .or_else(|| state.active_email().ok());
+        .or_else(|| if web_only { state.active_email().ok() } else { None });
 
     if web_only {
         if let Some(ref email) = effective_email {
@@ -77,13 +77,21 @@ pub async fn open_mobile_login_window(
     } else {
         "Sign in to Google — ZeroQuota"
     };
-    let win = WebviewWindowBuilder::new(&app, "google-login", WebviewUrl::External(url))
+    let blank_url: tauri::Url = "about:blank"
+        .parse()
+        .map_err(|e| format!("invalid blank url: {e}"))?;
+    let win = WebviewWindowBuilder::new(&app, "google-login", WebviewUrl::External(blank_url))
         .title(title)
         .inner_size(460.0, 680.0)
+        .incognito(true)
         .resizable(true)
         .center()
         .build()
         .map_err(|e| format!("failed opening login window: {e}"))?;
+
+    delete_all_cookies(&win).await;
+    win.navigate(url)
+        .map_err(|e| format!("failed navigating login window: {e}"))?;
 
     spawn_cookie_watcher(app, win, state, web_only);
 
@@ -173,13 +181,21 @@ pub async fn open_reauth_window(
         "Verify Account — ZeroQuota"
     };
 
-    let win = WebviewWindowBuilder::new(&app, "google-reauth", WebviewUrl::External(url))
+    let blank_url: tauri::Url = "about:blank"
+        .parse()
+        .map_err(|e| format!("invalid blank url: {e}"))?;
+    let win = WebviewWindowBuilder::new(&app, "google-reauth", WebviewUrl::External(blank_url))
         .title(title)
         .inner_size(480.0, 680.0)
+        .incognito(true)
         .resizable(true)
         .center()
         .build()
         .map_err(|e| format!("failed opening verification window: {e}"))?;
+
+    delete_all_cookies(&win).await;
+    win.navigate(url)
+        .map_err(|e| format!("failed navigating verification window: {e}"))?;
 
     spawn_reauth_watcher(app, win, state, target, active_email);
     Ok(())
@@ -359,6 +375,15 @@ fn spawn_cookie_watcher(
                 }
                 tokio::time::sleep(std::time::Duration::from_millis(900)).await;
 
+                let host = win
+                    .url()
+                    .ok()
+                    .and_then(|u| u.host_str().map(|h| h.to_lowercase()))
+                    .unwrap_or_default();
+                if host != "accounts.google.com" {
+                    continue;
+                }
+
                 let Ok(cookies) = get_cookies_for_url(&win, "https://accounts.google.com").await else {
                     continue;
                 };
@@ -370,7 +395,8 @@ fn spawn_cookie_watcher(
                     continue;
                 };
 
-                // Close popup immediately so the user never sees a second sign-in page
+                // Wipe the consumed one-time oauth_token before closing so adding another account never replays it (HTTP 403)
+                delete_all_cookies(&win).await;
                 let _ = win.close();
                 let _ = app.emit(
                     "auth:progress",
@@ -491,11 +517,39 @@ fn spawn_cookie_watcher(
                 }
                 let payload = json!({ "email": email, "hasWebSession": true });
                 state.emit("auth:complete", payload);
+                delete_all_cookies(&win).await;
                 let _ = win.close();
                 break;
             }
         }
     });
+}
+
+#[cfg(not(windows))]
+async fn delete_all_cookies(win: &tauri::WebviewWindow) {
+    let _ = win.clear_all_browsing_data();
+}
+
+#[cfg(windows)]
+async fn delete_all_cookies(win: &tauri::WebviewWindow) {
+    use tokio::sync::oneshot;
+    use webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2_2;
+    use windows_core::Interface;
+
+    let (tx, rx) = oneshot::channel::<()>();
+    let _ = win.with_webview(move |platform_wv| {
+        unsafe {
+            if let Ok(core) = platform_wv.controller().CoreWebView2() {
+                if let Ok(core2) = core.cast::<ICoreWebView2_2>() {
+                    if let Ok(manager) = core2.CookieManager() {
+                        let _ = manager.DeleteAllCookies();
+                    }
+                }
+            }
+        }
+        let _ = tx.send(());
+    });
+    let _ = tokio::time::timeout(std::time::Duration::from_secs(2), rx).await;
 }
 
 #[cfg(not(windows))]

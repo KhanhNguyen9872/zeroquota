@@ -189,13 +189,25 @@ export function App() {
           // ignore
         }
       }
-      setSpaceCount(pq.totalSpaceConsuming);
-      setSpaceBytes(pq.bytesSpaceConsuming);
-      setCachedTotal(allQ.total);
+      const presentEmails = new Set(accs.map((a) => a.email.toLowerCase()));
+      for (const seen of Array.from(autoSyncedEmailsRef.current)) {
+        if (!presentEmails.has(seen)) {
+          autoSyncedEmailsRef.current.delete(seen);
+        }
+      }
       if (accs.some((a) => a.isActive)) {
+        setSpaceCount(pq.totalSpaceConsuming);
+        setSpaceBytes(pq.bytesSpaceConsuming);
+        setCachedTotal(allQ.total);
         bridge.getQuotaDetails(false).then(setQuotaDetails).catch(() => {});
       } else {
+        setSpaceCount(0);
+        setSpaceBytes(0);
+        setCachedTotal(0);
         setQuotaDetails(null);
+        setActiveReclaim(null);
+        setAuthAlert(null);
+        setUploadQueue(EMPTY_QUEUE);
       }
     } catch {
       // Backend not ready yet

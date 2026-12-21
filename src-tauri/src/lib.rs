@@ -400,7 +400,18 @@ async fn import_accounts_from_file(
 async fn remove_account(state: State<'_, Arc<AppState>>, email: String) -> CmdResult<()> {
     let _ = state.uploader.creds_remove(&email).await;
     let _ = state.secrets.delete_web_session(&email);
-    state.db.remove_account(&email).map_err(|e| e.to_string())
+    state.clear_cached_session_client(&email).await;
+    state.clear_photo_details_cache().await;
+    state.db.remove_account(&email).map_err(|e| e.to_string())?;
+    let next_active = state.active_email().ok();
+    if let Some(ref next) = next_active {
+        let _ = state.uploader.creds_set(next).await;
+    }
+    state.emit(
+        "account:switched",
+        json!({ "email": next_active.unwrap_or_default() }),
+    );
+    Ok(())
 }
 
 #[tauri::command]
@@ -493,7 +504,10 @@ fn open_cache_dir(state: State<'_, Arc<AppState>>) -> CmdResult<()> {
 #[tauri::command]
 fn query_photos(state: State<'_, Arc<AppState>>, mut filter: PhotoFilter) -> CmdResult<PhotoQueryResult> {
     if filter.account_email.is_none() {
-        filter.account_email = state.active_email().ok();
+        let Ok(email) = state.active_email() else {
+            return Ok(PhotoQueryResult::default());
+        };
+        filter.account_email = Some(email);
     }
     state.db.query_photos(&filter).map_err(|e| e.to_string())
 }
@@ -865,8 +879,10 @@ fn reveal_log_file(state: State<'_, Arc<AppState>>, path: Option<String>) -> Cmd
 
 #[tauri::command]
 fn list_albums(state: State<'_, Arc<AppState>>) -> CmdResult<Vec<AlbumRecord>> {
-    let email = state.active_email().ok();
-    state.db.list_albums(email.as_deref()).map_err(|e| e.to_string())
+    let Ok(email) = state.active_email() else {
+        return Ok(Vec::new());
+    };
+    state.db.list_albums(Some(&email)).map_err(|e| e.to_string())
 }
 
 #[tauri::command]
@@ -945,8 +961,10 @@ fn clear_upload_queue(state: State<'_, Arc<AppState>>) -> CmdResult<UploadQueueS
 
 #[tauri::command]
 fn list_reclaim_jobs(state: State<'_, Arc<AppState>>) -> CmdResult<Vec<ReclaimJobRecord>> {
-    let email = state.active_email().ok();
-    state.db.list_reclaim_jobs(email.as_deref()).map_err(|e| e.to_string())
+    let Ok(email) = state.active_email() else {
+        return Ok(Vec::new());
+    };
+    state.db.list_reclaim_jobs(Some(&email)).map_err(|e| e.to_string())
 }
 
 #[tauri::command]
@@ -1392,8 +1410,10 @@ async fn copy_image_to_clipboard(
 
 #[tauri::command]
 fn list_sync_folders(state: State<'_, Arc<AppState>>) -> CmdResult<Vec<SyncFolderRecord>> {
-    let email = state.active_email().ok();
-    state.db.list_sync_folders(email.as_deref()).map_err(|e| e.to_string())
+    let Ok(email) = state.active_email() else {
+        return Ok(Vec::new());
+    };
+    state.db.list_sync_folders(Some(&email)).map_err(|e| e.to_string())
 }
 
 #[tauri::command]
@@ -1462,8 +1482,10 @@ async fn scan_sync_folder(state: State<'_, Arc<AppState>>, id: String) -> CmdRes
 
 #[tauri::command]
 fn list_sync_history(state: State<'_, Arc<AppState>>) -> CmdResult<Vec<SyncHistoryRecord>> {
-    let email = state.active_email().ok();
-    state.db.list_sync_history(email.as_deref(), 100).map_err(|e| e.to_string())
+    let Ok(email) = state.active_email() else {
+        return Ok(Vec::new());
+    };
+    state.db.list_sync_history(Some(&email), 100).map_err(|e| e.to_string())
 }
 
 #[tauri::command]
@@ -1479,8 +1501,10 @@ fn clear_sync_history(state: State<'_, Arc<AppState>>) -> CmdResult<usize> {
 
 #[tauri::command]
 fn list_takeout_runs(state: State<'_, Arc<AppState>>) -> CmdResult<Vec<TakeoutRunRecord>> {
-    let email = state.active_email().ok();
-    state.db.list_takeout_runs(email.as_deref()).map_err(|e| e.to_string())
+    let Ok(email) = state.active_email() else {
+        return Ok(Vec::new());
+    };
+    state.db.list_takeout_runs(Some(&email)).map_err(|e| e.to_string())
 }
 
 #[tauri::command]
