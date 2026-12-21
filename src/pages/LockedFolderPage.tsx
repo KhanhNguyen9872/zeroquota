@@ -1,19 +1,53 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useMemo, useState } from "react";
 import {
   Check,
+  Download,
   Film,
+  Image as ImageIcon,
   KeyRound,
   Loader2,
   Lock,
+  Maximize2,
   RefreshCw,
   Trash2,
   Unlock,
 } from "lucide-react";
 import { bridge, isTauri } from "../lib/bridge";
-import { formatDate, formatDuration } from "../lib/format";
+import { formatBytes, formatDate, formatDuration } from "../lib/format";
 import { useI18n } from "../lib/i18n";
-import type { CloudMediaItem } from "../lib/types";
+import type { CloudMediaItem, PhotoRecord } from "../lib/types";
 import { ConfirmDialog } from "../components/ConfirmDialog";
+import { ContextMenu, type ContextMenuItem, type ContextMenuState } from "../components/ContextMenu";
+import { Lightbox } from "../components/Lightbox";
+
+function lockedItemToPhotoRecord(item: CloudMediaItem, accountEmail: string): PhotoRecord {
+  const ts = item.timestamp ?? item.creationTimestamp ?? 0;
+  return {
+    accountEmail,
+    mediaKey: item.mediaKey,
+    dedupKey: item.dedupKey || "",
+    filename: item.mediaKey,
+    thumbUrl: item.thumb || "",
+    resWidth: item.resWidth ?? 0,
+    resHeight: item.resHeight ?? 0,
+    timestampMs: ts,
+    timezoneOffsetMs: item.timezoneOffset ?? 0,
+    creationTimestampMs: item.creationTimestamp ?? ts,
+    sizeBytes: 0,
+    takesUpSpace: null,
+    spaceTaken: 0,
+    isOriginalQuality: null,
+    isArchived: false,
+    isFavorite: false,
+    isVideo: (item.duration ?? 0) > 0,
+    durationMs: item.duration ?? 0,
+    isLivePhoto: false,
+    isOwned: true,
+    sha1Hex: null,
+    dhashHex: null,
+    albums: [],
+  };
+}
 
 interface LockedFolderPageProps {
   isActive?: boolean;
@@ -39,6 +73,28 @@ export function LockedFolderPage({
   const [selected, setSelected] = useState<Set<string>>(new Set());
   const [brokenThumbs, setBrokenThumbs] = useState<Set<string>>(new Set());
   const [confirmKind, setConfirmKind] = useState<null | "unlock" | "trash">(null);
+  const [lightboxIdx, setLightboxIdx] = useState<number | null>(null);
+  const [menu, setMenu] = useState<ContextMenuState | null>(null);
+
+  const photoRecords = useMemo(
+    () => items.map((it) => lockedItemToPhotoRecord(it, activeAccountEmail)),
+    [items, activeAccountEmail]
+  );
+
+  const handleDownloadSingle = async (item: CloudMediaItem) => {
+    if (!isTauri()) {
+      window.open(bridge.originalDownloadUrl(item.mediaKey), "_blank", "noopener,noreferrer");
+      return;
+    }
+    const dest = await bridge.saveFile(item.mediaKey);
+    if (!dest) return;
+    try {
+      const bytes = await bridge.downloadPhotoOriginal(item.mediaKey, dest);
+      onToast?.(t("lightbox.downloadedTo", { size: formatBytes(bytes), dest }));
+    } catch (e) {
+      onToast?.(t("photos.downloadFailed", { error: String(e) }));
+    }
+  };
 
   const loadPage = useCallback(
     async (pageId?: string | null, append = false) => {
@@ -270,16 +326,91 @@ export function LockedFolderPage({
       ) : (
         <>
           <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-6 xl:grid-cols-7 gap-3">
-            {items.map((it) => {
+            {items.map((it, idx) => {
               const dk = it.dedupKey || "";
               const checked = dk !== "" && selected.has(dk);
               const isVideo = (it.duration ?? 0) > 0;
-              const thumbBroken = !it.thumb || brokenThumbs.has(it.mediaKey);
+              const thumbBroken = brokenThumbs.has(it.mediaKey);
               return (
-                <button
+                <div
                   key={it.mediaKey}
-                  type="button"
-                  onClick={() => toggleSelect(it.dedupKey)}
+                  role="button"
+                  tabIndex={0}
+                  onClick={(e) => {
+                    if (e.shiftKey || e.ctrlKey || e.metaKey || selected.size > 0) {
+                      toggleSelect(it.dedupKey);
+                    } else {
+                      setLightboxIdx(idx);
+                    }
+                  }}
+                  onKeyDown={(e) => {
+                    if (e.key === "Enter" || e.key === " ") {
+                      e.preventDefault();
+                      setLightboxIdx(idx);
+                    }
+                  }}
+                  onContextMenu={(e) => {
+                    e.preventDefault();
+                    e.stopPropagation();
+                    const ctxItems: ContextMenuItem[] = [
+                      {
+                        id: "open",
+                        label: t("lightbox.openItem"),
+                        icon: <Maximize2 className="h-3.5 w-3.5" />,
+                        onSelect: () => setLightboxIdx(idx),
+                      },
+                    ];
+                    if (!isVideo) {
+                      ctxItems.push({
+                        id: "copy-image",
+                        label: t("photos.copyImage"),
+                        icon: <ImageIcon className="h-3.5 w-3.5" />,
+                        onSelect: () => {
+                          onToast?.(t("photos.copyingImage"));
+                          bridge
+                            .copyImageToClipboard(it.mediaKey)
+                            .then(() => onToast?.(t("photos.copiedImage")))
+                            .catch((err) => onToast?.(t("photos.copyImageFailed", { error: String(err) })));
+                        },
+                      });
+                    }
+                    ctxItems.push({
+                      id: "dl",
+                      label: t("photos.downloadOriginal"),
+                      icon: <Download className="h-3.5 w-3.5" />,
+                      onSelect: () => void handleDownloadSingle(it),
+                    });
+                    if (dk) {
+                      ctxItems.push(
+                        { id: "sep", separator: true },
+                        {
+                          id: "unlock",
+                          label: t("locked.unlockSelected"),
+                          icon: <Unlock className="h-3.5 w-3.5" />,
+                          onSelect: () => {
+                            setSelected(new Set([dk]));
+                            setConfirmKind("unlock");
+                          },
+                        },
+                        {
+                          id: "trash",
+                          label: t("photos.moveToTrash"),
+                          icon: <Trash2 className="h-3.5 w-3.5" />,
+                          danger: true,
+                          onSelect: () => {
+                            setSelected(new Set([dk]));
+                            setConfirmKind("trash");
+                          },
+                        }
+                      );
+                    }
+                    setMenu({
+                      x: e.clientX,
+                      y: e.clientY,
+                      header: it.timestamp ? formatDate(it.timestamp, lang) : t("locked.title"),
+                      items: ctxItems,
+                    });
+                  }}
                   className={`group relative aspect-square overflow-hidden rounded-xl border text-left transition cursor-pointer ${
                     checked
                       ? "border-emerald-400 ring-2 ring-emerald-400/40"
@@ -288,7 +419,7 @@ export function LockedFolderPage({
                 >
                   {!thumbBroken ? (
                     <img
-                      src={bridge.thumbProxyUrl(it.mediaKey, 280, 280, true)}
+                      src={bridge.thumbProxyUrl(it.mediaKey, 384, 384, true, false)}
                       alt=""
                       loading="lazy"
                       onError={() =>
@@ -309,15 +440,21 @@ export function LockedFolderPage({
                       </span>
                     </div>
                   )}
-                  <div
-                    className={`absolute left-2 top-2 flex h-5 w-5 items-center justify-center rounded-full border transition ${
+                  <button
+                    type="button"
+                    aria-label={t("reclaim.selectAll")}
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      toggleSelect(it.dedupKey);
+                    }}
+                    className={`absolute left-2 top-2 flex h-5 w-5 items-center justify-center rounded-full border transition cursor-pointer ${
                       checked
                         ? "border-emerald-400 bg-emerald-500 text-zinc-950"
                         : "border-white/60 bg-black/40 text-transparent group-hover:text-white/60"
                     }`}
                   >
                     <Check className="h-3 w-3" />
-                  </div>
+                  </button>
                   {isVideo && (
                     <span className="absolute right-2 top-2 flex items-center gap-1 rounded bg-black/70 px-1.5 py-0.5 text-[10px] font-medium text-white">
                       <Film className="h-2.5 w-2.5" />
@@ -329,7 +466,7 @@ export function LockedFolderPage({
                       {formatDate(it.timestamp, lang)}
                     </div>
                   )}
-                </button>
+                </div>
               );
             })}
           </div>
@@ -348,6 +485,48 @@ export function LockedFolderPage({
           )}
         </>
       )}
+
+      {lightboxIdx !== null && photoRecords[lightboxIdx] && (
+        <Lightbox
+          photos={photoRecords}
+          currentIndex={lightboxIdx}
+          mode="locked"
+          getPreviewUrl={(p) => bridge.thumbProxyUrl(p.mediaKey, 384, 384, true, false)}
+          onNavigate={setLightboxIdx}
+          onClose={() => setLightboxIdx(null)}
+          onChanged={() => {
+            void loadPage(null, false);
+            onChanged();
+          }}
+          onToast={onToast}
+          onUnlock={async (p) => {
+            if (!p.dedupKey) return;
+            try {
+              const n = await bridge.removeFromLockedFolder([p.dedupKey]);
+              onToast?.(t("locked.unlockedToast", { count: n }));
+              setLightboxIdx(null);
+              await loadPage(null, false);
+              onChanged();
+            } catch (e) {
+              setError(e instanceof Error ? e.message : String(e));
+            }
+          }}
+          onTrash={async (p) => {
+            if (!p.dedupKey) return;
+            try {
+              await bridge.trashPhotos([p.dedupKey], [p.mediaKey]);
+              onToast?.(t("photos.trashedToast", { count: 1 }));
+              setLightboxIdx(null);
+              await loadPage(null, false);
+              onChanged();
+            } catch (e) {
+              setError(e instanceof Error ? e.message : String(e));
+            }
+          }}
+        />
+      )}
+
+      <ContextMenu menu={menu} onClose={() => setMenu(null)} />
 
       <ConfirmDialog
         open={confirmKind === "unlock"}

@@ -14,15 +14,18 @@ import {
   FolderPlus,
   HardDrive,
   Heart,
+  Image as ImageIcon,
   Info,
   Loader2,
   MapPin,
   Maximize2,
   Pencil,
   Play,
+  RotateCcw,
   Smartphone,
   Sparkles,
   Trash2,
+  Unlock,
   Upload,
   X,
   ZoomIn,
@@ -39,11 +42,15 @@ import { ContextMenu, type ContextMenuState } from "./ContextMenu";
 interface LightboxProps {
   photos: PhotoRecord[];
   currentIndex: number;
+  mode?: "library" | "trash" | "locked";
   getPreviewUrl?: (p: PhotoRecord) => string;
   onNavigate: (index: number) => void;
   onClose: () => void;
-  onTrash: (p: PhotoRecord) => void;
-  onReclaim: (p: PhotoRecord) => void;
+  onTrash?: (p: PhotoRecord) => void;
+  onReclaim?: (p: PhotoRecord) => void;
+  onRestore?: (p: PhotoRecord) => void;
+  onDeletePermanent?: (p: PhotoRecord) => void;
+  onUnlock?: (p: PhotoRecord) => void;
   onChanged: () => void;
   onToast?: (msg: string) => void;
 }
@@ -58,11 +65,15 @@ function toDatetimeLocalValue(ms: number): string {
 export function Lightbox({
   photos,
   currentIndex,
+  mode = "library",
   getPreviewUrl,
   onNavigate,
   onClose,
   onTrash,
   onReclaim,
+  onRestore,
+  onDeletePermanent,
+  onUnlock,
   onChanged,
   onToast,
 }: LightboxProps) {
@@ -80,7 +91,7 @@ export function Lightbox({
   const [videoError, setVideoError] = useState("");
   const [videoRetryNonce, setVideoRetryNonce] = useState(0);
   const [showInfo, setShowInfo] = useState(true);
-  const [confirmKind, setConfirmKind] = useState<null | "trash" | "reclaim">(null);
+  const [confirmKind, setConfirmKind] = useState<null | "trash" | "reclaim" | "restore" | "delete" | "unlock">(null);
   const [menu, setMenu] = useState<ContextMenuState | null>(null);
   const [albumModalOpen, setAlbumModalOpen] = useState(false);
   const [downloading, setDownloading] = useState(false);
@@ -189,6 +200,17 @@ export function Lightbox({
     }
   }, [photo, details?.dedupKey, isArch, onChanged, onToast, t]);
 
+  const handleCopyImage = useCallback(async () => {
+    if (!photo || photo.isVideo) return;
+    onToast?.(t("photos.copyingImage"));
+    try {
+      await bridge.copyImageToClipboard(photo.mediaKey);
+      onToast?.(t("photos.copiedImage"));
+    } catch (e) {
+      onToast?.(t("photos.copyImageFailed", { error: String(e) }));
+    }
+  }, [photo, onToast, t]);
+
   // Keyboard shortcuts (ignored when typing in inputs)
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
@@ -196,13 +218,22 @@ export function Lightbox({
       if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") return;
       if (confirmKind || albumModalOpen) return;
 
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "c") {
+        const sel = window.getSelection()?.toString();
+        if (!sel && photo && !(details?.isVideo ?? photo.isVideo)) {
+          e.preventDefault();
+          void handleCopyImage();
+        }
+        return;
+      }
+
       if (e.key === "Escape") onClose();
       else if (e.key === "ArrowLeft" && hasPrev) onNavigate(currentIndex - 1);
       else if (e.key === "ArrowRight" && hasNext) onNavigate(currentIndex + 1);
       else if (e.key === "+" || e.key === "=") changeZoom(zoom + 0.5);
       else if (e.key === "-") changeZoom(zoom - 0.5);
       else if (e.key === "0") resetZoom();
-      else if (e.key.toLowerCase() === "f") toggleFavorite();
+      else if (e.key.toLowerCase() === "f" && mode === "library") toggleFavorite();
       else if (e.key.toLowerCase() === "i") setShowInfo((s) => !s);
     };
     window.addEventListener("keydown", onKey);
@@ -219,6 +250,10 @@ export function Lightbox({
     changeZoom,
     resetZoom,
     toggleFavorite,
+    handleCopyImage,
+    photo,
+    details?.isVideo,
+    mode,
   ]);
 
   const previewUrl = photo
@@ -415,26 +450,39 @@ export function Lightbox({
               { id: "sep-zoom", separator: true }
             );
           }
+          if (mode === "library") {
+            itemsList.push(
+              {
+                id: "fav",
+                label: isFav ? t("photos.unfavorite") : t("photos.favorite"),
+                shortcut: "F",
+                icon: <Heart className={`h-3.5 w-3.5 ${isFav ? "fill-rose-400 text-rose-400" : ""}`} />,
+                onSelect: () => void toggleFavorite(),
+              },
+              {
+                id: "arch",
+                label: isArch ? t("photos.unarchive") : t("photos.archive"),
+                icon: <Archive className="h-3.5 w-3.5" />,
+                onSelect: () => void toggleArchive(),
+              },
+              {
+                id: "album",
+                label: t("photos.addToAlbum"),
+                icon: <FolderPlus className="h-3.5 w-3.5" />,
+                onSelect: () => setAlbumModalOpen(true),
+              }
+            );
+          }
+          if (!isVideo) {
+            itemsList.push({
+              id: "copy-image",
+              label: t("photos.copyImage"),
+              shortcut: "Ctrl+C",
+              icon: <ImageIcon className="h-3.5 w-3.5" />,
+              onSelect: () => void handleCopyImage(),
+            });
+          }
           itemsList.push(
-            {
-              id: "fav",
-              label: isFav ? t("photos.unfavorite") : t("photos.favorite"),
-              shortcut: "F",
-              icon: <Heart className={`h-3.5 w-3.5 ${isFav ? "fill-rose-400 text-rose-400" : ""}`} />,
-              onSelect: () => void toggleFavorite(),
-            },
-            {
-              id: "arch",
-              label: isArch ? t("photos.unarchive") : t("photos.archive"),
-              icon: <Archive className="h-3.5 w-3.5" />,
-              onSelect: () => void toggleArchive(),
-            },
-            {
-              id: "album",
-              label: t("photos.addToAlbum"),
-              icon: <FolderPlus className="h-3.5 w-3.5" />,
-              onSelect: () => setAlbumModalOpen(true),
-            },
             {
               id: "dl",
               label: t("photos.downloadOriginal"),
@@ -457,15 +505,53 @@ export function Lightbox({
                 onToast?.(t("photos.copiedFilename"));
               },
             },
-            { id: "sep-trash", separator: true },
-            {
+            { id: "sep-trash", separator: true }
+          );
+          if (mode === "trash") {
+            if (onRestore) {
+              itemsList.push({
+                id: "restore",
+                label: t("trash.restoreSelected"),
+                icon: <RotateCcw className="h-3.5 w-3.5" />,
+                onSelect: () => setConfirmKind("restore"),
+              });
+            }
+            if (onDeletePermanent) {
+              itemsList.push({
+                id: "delete-perm",
+                label: t("trash.deleteSelected"),
+                icon: <Trash2 className="h-3.5 w-3.5" />,
+                danger: true,
+                onSelect: () => setConfirmKind("delete"),
+              });
+            }
+          } else if (mode === "locked") {
+            if (onUnlock) {
+              itemsList.push({
+                id: "unlock",
+                label: t("locked.unlockSelected"),
+                icon: <Unlock className="h-3.5 w-3.5" />,
+                onSelect: () => setConfirmKind("unlock"),
+              });
+            }
+            if (onTrash) {
+              itemsList.push({
+                id: "trash",
+                label: t("photos.moveToTrash"),
+                icon: <Trash2 className="h-3.5 w-3.5" />,
+                danger: true,
+                onSelect: () => setConfirmKind("trash"),
+              });
+            }
+          } else if (onTrash) {
+            itemsList.push({
               id: "trash",
               label: t("photos.moveToTrash"),
               icon: <Trash2 className="h-3.5 w-3.5" />,
               danger: true,
               onSelect: () => setConfirmKind("trash"),
-            }
-          );
+            });
+          }
           setMenu({ x: e.clientX, y: e.clientY, header: filename, items: itemsList });
         }}
         onWheel={onWheelViewport}
@@ -475,35 +561,75 @@ export function Lightbox({
       >
         {/* Top-right Action Bar */}
         <div className="absolute right-3 top-3 z-30 flex items-center gap-1.5">
-          <button
-            onClick={toggleFavorite}
-            className={`rounded-lg border p-2 transition cursor-pointer ${
-              isFav
-                ? "border-rose-500/40 bg-rose-500/20 text-rose-400"
-                : "border-zinc-700 bg-zinc-900/80 text-zinc-200 hover:bg-zinc-800"
-            }`}
-            title={t("lightbox.favoriteKey")}
-          >
-            <Heart className={`h-4 w-4 ${isFav ? "fill-current" : ""}`} />
-          </button>
-          <button
-            onClick={toggleArchive}
-            className={`rounded-lg border p-2 transition cursor-pointer ${
-              isArch
-                ? "border-amber-500/40 bg-amber-500/20 text-amber-300"
-                : "border-zinc-700 bg-zinc-900/80 text-zinc-200 hover:bg-zinc-800"
-            }`}
-            title={isArch ? t("photos.unarchive") : t("photos.archive")}
-          >
-            <Archive className="h-4 w-4" />
-          </button>
-          <button
-            onClick={() => setAlbumModalOpen(true)}
-            className="rounded-lg border border-zinc-700 bg-zinc-900/80 p-2 text-zinc-200 hover:bg-zinc-800 cursor-pointer"
-            title={t("photos.addToAlbum")}
-          >
-            <FolderPlus className="h-4 w-4" />
-          </button>
+          {mode === "library" && (
+            <>
+              <button
+                onClick={toggleFavorite}
+                className={`rounded-lg border p-2 transition cursor-pointer ${
+                  isFav
+                    ? "border-rose-500/40 bg-rose-500/20 text-rose-400"
+                    : "border-zinc-700 bg-zinc-900/80 text-zinc-200 hover:bg-zinc-800"
+                }`}
+                title={t("lightbox.favoriteKey")}
+              >
+                <Heart className={`h-4 w-4 ${isFav ? "fill-current" : ""}`} />
+              </button>
+              <button
+                onClick={toggleArchive}
+                className={`rounded-lg border p-2 transition cursor-pointer ${
+                  isArch
+                    ? "border-amber-500/40 bg-amber-500/20 text-amber-300"
+                    : "border-zinc-700 bg-zinc-900/80 text-zinc-200 hover:bg-zinc-800"
+                }`}
+                title={isArch ? t("photos.unarchive") : t("photos.archive")}
+              >
+                <Archive className="h-4 w-4" />
+              </button>
+              <button
+                onClick={() => setAlbumModalOpen(true)}
+                className="rounded-lg border border-zinc-700 bg-zinc-900/80 p-2 text-zinc-200 hover:bg-zinc-800 cursor-pointer"
+                title={t("photos.addToAlbum")}
+              >
+                <FolderPlus className="h-4 w-4" />
+              </button>
+            </>
+          )}
+          {mode === "trash" && onRestore && (
+            <button
+              onClick={() => setConfirmKind("restore")}
+              className="rounded-lg border border-emerald-500/40 bg-emerald-500/15 p-2 text-emerald-300 hover:bg-emerald-500/25 cursor-pointer"
+              title={t("trash.restoreSelected")}
+            >
+              <RotateCcw className="h-4 w-4" />
+            </button>
+          )}
+          {mode === "trash" && onDeletePermanent && (
+            <button
+              onClick={() => setConfirmKind("delete")}
+              className="rounded-lg border border-rose-500/40 bg-rose-500/15 p-2 text-rose-300 hover:bg-rose-500/25 cursor-pointer"
+              title={t("trash.deleteSelected")}
+            >
+              <Trash2 className="h-4 w-4" />
+            </button>
+          )}
+          {mode === "locked" && onUnlock && (
+            <button
+              onClick={() => setConfirmKind("unlock")}
+              className="rounded-lg border border-emerald-500/40 bg-emerald-500/15 p-2 text-emerald-300 hover:bg-emerald-500/25 cursor-pointer"
+              title={t("locked.unlockSelected")}
+            >
+              <Unlock className="h-4 w-4" />
+            </button>
+          )}
+          {!isVideo && (
+            <button
+              onClick={() => void handleCopyImage()}
+              className="rounded-lg border border-zinc-700 bg-zinc-900/80 p-2 text-zinc-200 hover:bg-zinc-800 cursor-pointer"
+              title={`${t("photos.copyImage")} (Ctrl+C)`}
+            >
+              <ImageIcon className="h-4 w-4" />
+            </button>
+          )}
           <button
             onClick={handleDownload}
             disabled={downloading}
@@ -658,7 +784,7 @@ export function Lightbox({
             </div>
           )
         ) : (
-          <div className="flex h-full w-full items-center justify-center">
+          <div className="zq-animate-scale flex h-full w-full items-center justify-center">
             <div
               style={photoFrameStyle}
               className={`relative flex items-center justify-center max-h-[85vh] max-w-full ${
@@ -985,22 +1111,70 @@ export function Lightbox({
           </div>
 
           <div className="mt-auto space-y-2 pt-4">
-            {takesUpSpace && (
-              <button
-                onClick={() => setConfirmKind("reclaim")}
-                className="flex w-full items-center justify-center gap-2 rounded-xl bg-emerald-500 px-3 py-2 text-xs font-semibold text-zinc-950 hover:bg-emerald-400 cursor-pointer"
-              >
-                <Sparkles className="h-3.5 w-3.5" />
-                {t("photos.reclaimStorage")}
-              </button>
+            {mode === "trash" ? (
+              <>
+                {onRestore && (
+                  <button
+                    onClick={() => setConfirmKind("restore")}
+                    className="flex w-full items-center justify-center gap-2 rounded-xl bg-emerald-500 px-3 py-2 text-xs font-semibold text-zinc-950 hover:bg-emerald-400 cursor-pointer"
+                  >
+                    <RotateCcw className="h-3.5 w-3.5" />
+                    {t("trash.restoreSelected")}
+                  </button>
+                )}
+                {onDeletePermanent && (
+                  <button
+                    onClick={() => setConfirmKind("delete")}
+                    className="flex w-full items-center justify-center gap-2 rounded-xl border border-rose-500/30 bg-rose-500/10 px-3 py-2 text-xs font-medium text-rose-300 hover:bg-rose-500/20 cursor-pointer"
+                  >
+                    <Trash2 className="h-3.5 w-3.5" />
+                    {t("trash.deleteSelected")}
+                  </button>
+                )}
+              </>
+            ) : mode === "locked" ? (
+              <>
+                {onUnlock && (
+                  <button
+                    onClick={() => setConfirmKind("unlock")}
+                    className="flex w-full items-center justify-center gap-2 rounded-xl bg-emerald-500 px-3 py-2 text-xs font-semibold text-zinc-950 hover:bg-emerald-400 cursor-pointer"
+                  >
+                    <Unlock className="h-3.5 w-3.5" />
+                    {t("locked.unlockSelected")}
+                  </button>
+                )}
+                {onTrash && (
+                  <button
+                    onClick={() => setConfirmKind("trash")}
+                    className="flex w-full items-center justify-center gap-2 rounded-xl border border-rose-500/30 bg-rose-500/10 px-3 py-2 text-xs font-medium text-rose-300 hover:bg-rose-500/20 cursor-pointer"
+                  >
+                    <Trash2 className="h-3.5 w-3.5" />
+                    {t("photos.moveToTrash")}
+                  </button>
+                )}
+              </>
+            ) : (
+              <>
+                {takesUpSpace && onReclaim && (
+                  <button
+                    onClick={() => setConfirmKind("reclaim")}
+                    className="flex w-full items-center justify-center gap-2 rounded-xl bg-emerald-500 px-3 py-2 text-xs font-semibold text-zinc-950 hover:bg-emerald-400 cursor-pointer"
+                  >
+                    <Sparkles className="h-3.5 w-3.5" />
+                    {t("photos.reclaimStorage")}
+                  </button>
+                )}
+                {onTrash && (
+                  <button
+                    onClick={() => setConfirmKind("trash")}
+                    className="flex w-full items-center justify-center gap-2 rounded-xl border border-rose-500/30 bg-rose-500/10 px-3 py-2 text-xs font-medium text-rose-300 hover:bg-rose-500/20 cursor-pointer"
+                  >
+                    <Trash2 className="h-3.5 w-3.5" />
+                    {t("photos.moveToTrash")}
+                  </button>
+                )}
+              </>
             )}
-            <button
-              onClick={() => setConfirmKind("trash")}
-              className="flex w-full items-center justify-center gap-2 rounded-xl border border-rose-500/30 bg-rose-500/10 px-3 py-2 text-xs font-medium text-rose-300 hover:bg-rose-500/20 cursor-pointer"
-            >
-              <Trash2 className="h-3.5 w-3.5" />
-              {t("photos.moveToTrash")}
-            </button>
           </div>
         </div>
       )}
@@ -1027,7 +1201,7 @@ export function Lightbox({
         onCancel={() => setConfirmKind(null)}
         onConfirm={() => {
           setConfirmKind(null);
-          onTrash(photo);
+          onTrash?.(photo);
         }}
       />
 
@@ -1041,7 +1215,49 @@ export function Lightbox({
         onCancel={() => setConfirmKind(null)}
         onConfirm={() => {
           setConfirmKind(null);
-          onReclaim(photo);
+          onReclaim?.(photo);
+        }}
+      />
+
+      <ConfirmDialog
+        open={confirmKind === "restore"}
+        title={t("trash.confirmRestoreTitle", { count: 1 })}
+        description={t("trash.confirmRestoreDesc")}
+        confirmLabel={t("trash.restoreSelected")}
+        cancelLabel={t("common.no")}
+        danger={false}
+        onCancel={() => setConfirmKind(null)}
+        onConfirm={() => {
+          setConfirmKind(null);
+          onRestore?.(photo);
+        }}
+      />
+
+      <ConfirmDialog
+        open={confirmKind === "delete"}
+        title={t("trash.confirmDeleteTitle", { count: 1 })}
+        description={t("trash.confirmDeleteDesc")}
+        confirmLabel={t("trash.confirmDeleteBtn")}
+        cancelLabel={t("common.no")}
+        danger
+        onCancel={() => setConfirmKind(null)}
+        onConfirm={() => {
+          setConfirmKind(null);
+          onDeletePermanent?.(photo);
+        }}
+      />
+
+      <ConfirmDialog
+        open={confirmKind === "unlock"}
+        title={t("locked.confirmUnlockTitle", { count: 1 })}
+        description={t("locked.confirmUnlockDesc")}
+        confirmLabel={t("locked.unlockSelected")}
+        cancelLabel={t("common.no")}
+        danger={false}
+        onCancel={() => setConfirmKind(null)}
+        onConfirm={() => {
+          setConfirmKind(null);
+          onUnlock?.(photo);
         }}
       />
     </div>

@@ -925,6 +925,21 @@ export function PhotosPage({
       }
 
       if (!useSelection) {
+        if (!photo.isVideo) {
+          itemsList.push({
+            id: "copy-image",
+            label: t("photos.copyImage"),
+            shortcut: "Ctrl+C",
+            icon: <ImageIcon className="h-3.5 w-3.5" />,
+            onSelect: () => {
+              onToast?.(t("photos.copyingImage"));
+              bridge
+                .copyImageToClipboard(photo.mediaKey)
+                .then(() => onToast?.(t("photos.copiedImage")))
+                .catch((err) => onToast?.(t("photos.copyImageFailed", { error: String(err) })));
+            },
+          });
+        }
         itemsList.push(
           {
             id: "download",

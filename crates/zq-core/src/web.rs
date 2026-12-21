@@ -1374,12 +1374,13 @@ async fn api_reclaim_start(
                     .await
                     {
                         Ok(_) => {
+                            let email_for_reconcile = email.clone();
                             let mut opts = settings.to_upload_options(Some(email), None);
                             opts.use_quota = false;
                             opts.saver = false;
                             opts.recursive = false;
                             opts.delete_from_host = false;
-                            if let Err(e) = reclaimer::run_reclaim_finalize(
+                            match reclaimer::run_reclaim_finalize(
                                 &st.db,
                                 &cloud,
                                 st.uploader.as_ref(),
@@ -1393,17 +1394,26 @@ async fn api_reclaim_start(
                             )
                             .await
                             {
-                                let msg = e.to_string();
-                                let _ = st.db.update_reclaim_job_status(&jid, "failed");
-                                let _ = crate::diagnostics::append_error_log(
-                                    &st.paths.logs_dir,
-                                    "reclaimer",
-                                    &msg,
-                                    None,
-                                    Some(&format!("job_id={jid}")),
-                                );
-                                st.emit("reclaim:updated", json!({ "jobId": jid, "ok": false, "error": msg }));
-                                return;
+                                Ok(fin_job) => {
+                                    if fin_job.status == "done"
+                                        || (fin_job.status == "completed_with_errors" && fin_job.completed_items > 0)
+                                    {
+                                        let _ = st.reconcile_space_consuming_after_reclaim(&email_for_reconcile).await;
+                                    }
+                                }
+                                Err(e) => {
+                                    let msg = e.to_string();
+                                    let _ = st.db.update_reclaim_job_status(&jid, "failed");
+                                    let _ = crate::diagnostics::append_error_log(
+                                        &st.paths.logs_dir,
+                                        "reclaimer",
+                                        &msg,
+                                        None,
+                                        Some(&format!("job_id={jid}")),
+                                    );
+                                    st.emit("reclaim:updated", json!({ "jobId": jid, "ok": false, "error": msg }));
+                                    return;
+                                }
                             }
                         }
                         Err(e) => {
@@ -1489,6 +1499,7 @@ async fn api_reclaim_resume(
     let st = state.clone();
     let jid = req.job_id.clone();
     tokio::spawn(async move {
+        let email_for_reconcile = email.clone();
         let cloud = LiveReclaimCloudClient::new(st.clone(), email.clone());
         let et = st.exiftool_path();
         let settings = st.settings();
@@ -1582,7 +1593,12 @@ async fn api_reclaim_resume(
             }
         };
         match res {
-            Ok(_) => {
+            Ok(fin_job) => {
+                if fin_job.status == "done"
+                    || (fin_job.status == "completed_with_errors" && fin_job.completed_items > 0)
+                {
+                    let _ = st.reconcile_space_consuming_after_reclaim(&email_for_reconcile).await;
+                }
                 st.emit("reclaim:updated", json!({ "jobId": jid, "ok": true }));
             }
             Err(e) => {
@@ -1662,6 +1678,13 @@ async fn api_reclaim_finalize(
     .await
     {
         Ok(job) => {
+            if job.status == "done"
+                || (job.status == "completed_with_errors" && job.completed_items > 0)
+            {
+                if let Ok(em) = state.active_email() {
+                    let _ = state.reconcile_space_consuming_after_reclaim(&em).await;
+                }
+            }
             state.emit("reclaim:updated", json!({ "jobId": req.job_id }));
             Json(job).into_response()
         }

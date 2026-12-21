@@ -1038,12 +1038,13 @@ async fn start_reclaim(
                     .await
                     {
                         Ok(_) => {
+                            let email_for_reconcile = email.clone();
                             let mut opts = settings.to_upload_options(Some(email), None);
                             opts.use_quota = false;
                             opts.saver = false;
                             opts.recursive = false;
                             opts.delete_from_host = false;
-                            if let Err(e) = reclaimer::run_reclaim_finalize(
+                            match reclaimer::run_reclaim_finalize(
                                 &st.db,
                                 &cloud,
                                 st.uploader.as_ref(),
@@ -1057,17 +1058,26 @@ async fn start_reclaim(
                             )
                             .await
                             {
-                                let msg = e.to_string();
-                                let _ = st.db.update_reclaim_job_status(&jid, "failed");
-                                let _ = zq_core::diagnostics::append_error_log(
-                                    &st.paths.logs_dir,
-                                    "reclaimer",
-                                    &msg,
-                                    None,
-                                    Some(&format!("job_id={jid}")),
-                                );
-                                st.emit("reclaim:updated", json!({ "jobId": jid, "ok": false, "error": msg }));
-                                return;
+                                Ok(fin_job) => {
+                                    if fin_job.status == "done"
+                                        || (fin_job.status == "completed_with_errors" && fin_job.completed_items > 0)
+                                    {
+                                        let _ = st.reconcile_space_consuming_after_reclaim(&email_for_reconcile).await;
+                                    }
+                                }
+                                Err(e) => {
+                                    let msg = e.to_string();
+                                    let _ = st.db.update_reclaim_job_status(&jid, "failed");
+                                    let _ = zq_core::diagnostics::append_error_log(
+                                        &st.paths.logs_dir,
+                                        "reclaimer",
+                                        &msg,
+                                        None,
+                                        Some(&format!("job_id={jid}")),
+                                    );
+                                    st.emit("reclaim:updated", json!({ "jobId": jid, "ok": false, "error": msg }));
+                                    return;
+                                }
                             }
                         }
                         Err(e) => {
@@ -1145,6 +1155,7 @@ async fn resume_reclaim(state: State<'_, Arc<AppState>>, job_id: String) -> CmdR
     let total_items = items.len() as i64;
     let st = state.inner().clone();
     tokio::spawn(async move {
+        let email_for_reconcile = email.clone();
         let cloud = LiveReclaimCloudClient::new(st.clone(), email.clone());
         let et = st.exiftool_path();
         let settings = st.settings();
@@ -1238,7 +1249,12 @@ async fn resume_reclaim(state: State<'_, Arc<AppState>>, job_id: String) -> CmdR
             }
         };
         match res {
-            Ok(_) => {
+            Ok(fin_job) => {
+                if fin_job.status == "done"
+                    || (fin_job.status == "completed_with_errors" && fin_job.completed_items > 0)
+                {
+                    let _ = st.reconcile_space_consuming_after_reclaim(&email_for_reconcile).await;
+                }
                 st.emit("reclaim:updated", json!({ "jobId": job_id, "ok": true }));
             }
             Err(e) => {
@@ -1291,6 +1307,7 @@ async fn finalize_reclaim(
     let cloud = LiveReclaimCloudClient::new(state.inner().clone(), email.clone());
     let settings = state.settings();
     let concurrency = settings.reclaim_threads.clamp(1, 16) as usize;
+    let email_for_reconcile = email.clone();
     let mut opts = settings.to_upload_options(Some(email), None);
     opts.use_quota = false;
     opts.saver = false;
@@ -1314,8 +1331,44 @@ async fn finalize_reclaim(
     )
     .await
     .map_err(|e| e.to_string())?;
+    if res.status == "done"
+        || (res.status == "completed_with_errors" && res.completed_items > 0)
+    {
+        let _ = state.reconcile_space_consuming_after_reclaim(&email_for_reconcile).await;
+    }
     state.emit("reclaim:updated", json!({ "jobId": job_id }));
     Ok(res)
+}
+
+#[tauri::command]
+async fn copy_image_to_clipboard(
+    state: State<'_, Arc<AppState>>,
+    media_key: String,
+) -> CmdResult<()> {
+    let (bytes, _ct) = state
+        .fetch_or_cache_thumb(&media_key, 2048, 2048, false, true)
+        .await?;
+    let (rgba, width, height) = tokio::task::spawn_blocking(move || -> CmdResult<(Vec<u8>, usize, usize)> {
+        let img = image::load_from_memory(&bytes)
+            .map_err(|e| format!("Failed decoding image: {e}"))?
+            .to_rgba8();
+        let (w, h) = img.dimensions();
+        Ok((img.into_raw(), w as usize, h as usize))
+    })
+    .await
+    .map_err(|e| e.to_string())??;
+    tokio::task::spawn_blocking(move || -> CmdResult<()> {
+        let mut cb = arboard::Clipboard::new().map_err(|e| e.to_string())?;
+        cb.set_image(arboard::ImageData {
+            width,
+            height,
+            bytes: std::borrow::Cow::Owned(rgba),
+        })
+        .map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| e.to_string())??;
+    Ok(())
 }
 
 #[tauri::command]
@@ -2080,6 +2133,7 @@ pub fn run() {
             delete_album,
             remove_from_album,
             download_photo_original,
+            copy_image_to_clipboard,
             add_to_album,
             list_albums,
             report_client_error,

@@ -1,4 +1,4 @@
-use rusqlite::{params, Connection, OptionalExtension};
+use rusqlite::{params, Connection, OpenFlags, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use std::path::Path;
 use std::sync::{Arc, Mutex};
@@ -198,6 +198,7 @@ pub struct TakeoutRunRecord {
 #[derive(Clone)]
 pub struct Database {
     conn: Arc<Mutex<Connection>>,
+    read_conn: Arc<Mutex<Connection>>,
 }
 
 impl Database {
@@ -205,18 +206,35 @@ impl Database {
         if let Some(parent) = path.parent() {
             let _ = std::fs::create_dir_all(parent);
         }
-        let conn = Connection::open(path)?;
+        let conn = Arc::new(Mutex::new(Connection::open(path)?));
         let db = Self {
-            conn: Arc::new(Mutex::new(conn)),
+            conn: conn.clone(),
+            read_conn: conn,
         };
         db.init()?;
+        if let Ok(rconn) = Connection::open_with_flags(
+            path,
+            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        ) {
+            let _ = rconn.execute_batch(
+                "PRAGMA query_only = ON;
+                 PRAGMA cache_size = -2000;
+                 PRAGMA temp_store = MEMORY;
+                 PRAGMA mmap_size = 33554432;",
+            );
+            return Ok(Self {
+                conn: db.conn,
+                read_conn: Arc::new(Mutex::new(rconn)),
+            });
+        }
         Ok(db)
     }
 
     pub fn open_in_memory() -> Result<Self, DbError> {
-        let conn = Connection::open_in_memory()?;
+        let conn = Arc::new(Mutex::new(Connection::open_in_memory()?));
         let db = Self {
-            conn: Arc::new(Mutex::new(conn)),
+            conn: conn.clone(),
+            read_conn: conn,
         };
         db.init()?;
         Ok(db)
@@ -228,8 +246,9 @@ impl Database {
             "
             PRAGMA journal_mode = WAL;
             PRAGMA synchronous = NORMAL;
-            PRAGMA cache_size = -16000;
+            PRAGMA cache_size = -4000;
             PRAGMA temp_store = MEMORY;
+            PRAGMA mmap_size = 33554432;
             PRAGMA foreign_keys = ON;
 
             CREATE TABLE IF NOT EXISTS accounts (
@@ -580,7 +599,7 @@ impl Database {
     }
 
     pub fn list_accounts(&self) -> Result<Vec<AccountRecord>, DbError> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.read_conn.lock().unwrap();
         let mut stmt = conn.prepare(
             "SELECT email, has_mobile_auth, has_web_session, is_active, total_used, total_available, used_by_gphotos, last_synced_at
              FROM accounts ORDER BY is_active DESC, email ASC",
@@ -836,7 +855,7 @@ impl Database {
     }
 
     pub fn list_albums(&self, account_email: Option<&str>) -> Result<Vec<AlbumRecord>, DbError> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.read_conn.lock().unwrap();
         let mut out = Vec::new();
         if let Some(email) = account_email {
             let mut stmt = conn.prepare(
@@ -946,7 +965,7 @@ impl Database {
     }
 
     pub fn count_media_for_account(&self, account_email: &str) -> Result<i64, DbError> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.read_conn.lock().unwrap();
         let count: i64 = conn.query_row(
             "SELECT COUNT(*) FROM media_items WHERE account_email = ?1",
             params![account_email],
@@ -1079,7 +1098,7 @@ impl Database {
     }
 
     pub fn query_photos(&self, filter: &PhotoFilter) -> Result<PhotoQueryResult, DbError> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.read_conn.lock().unwrap();
         let mut clauses: Vec<String> = vec!["1=1".to_string()];
         let mut bind_values: Vec<rusqlite::types::Value> = Vec::new();
 
@@ -1488,7 +1507,7 @@ impl Database {
     }
 
     pub fn get_space_consuming_stats(&self, account_email: Option<&str>) -> Result<(i64, i64), DbError> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.read_conn.lock().unwrap();
         let res = if let Some(email) = account_email.filter(|s| !s.trim().is_empty()) {
             conn.query_row(
                 "SELECT COUNT(*), COALESCE(SUM(CASE WHEN space_taken > 0 THEN space_taken ELSE size_bytes END), 0)
@@ -1505,6 +1524,28 @@ impl Database {
             )?
         };
         Ok(res)
+    }
+
+    pub fn list_space_consuming_media_keys(&self, account_email: &str) -> Result<Vec<String>, DbError> {
+        let conn = self.read_conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT media_key FROM media_items
+             WHERE account_email = ?1 AND takes_up_space = 1
+             ORDER BY timestamp_ms DESC",
+        )?;
+        let rows = stmt.query_map(params![account_email], |r| r.get::<_, String>(0))?;
+        Ok(rows.collect::<Result<Vec<_>, _>>()?)
+    }
+
+    pub fn clear_space_consuming_for_account(&self, account_email: &str) -> Result<usize, DbError> {
+        let conn = self.conn.lock().unwrap();
+        let now = Self::now_ms();
+        let updated = conn.execute(
+            "UPDATE media_items SET takes_up_space = 0, space_taken = 0, updated_at = ?2
+             WHERE account_email = ?1 AND takes_up_space = 1",
+            params![account_email, now],
+        )?;
+        Ok(updated)
     }
 
     pub fn list_keys_needing_enrichment(&self, account_email: &str, limit: i64) -> Result<Vec<String>, DbError> {
@@ -1596,7 +1637,7 @@ impl Database {
     }
 
     pub fn list_sync_folders(&self, account_email: Option<&str>) -> Result<Vec<SyncFolderRecord>, DbError> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.read_conn.lock().unwrap();
         let mut out = Vec::new();
         if let Some(email) = account_email.filter(|s| !s.trim().is_empty()) {
             let mut stmt = conn.prepare(
@@ -1681,7 +1722,7 @@ impl Database {
     }
 
     pub fn list_sync_history(&self, account_email: Option<&str>, limit: i64) -> Result<Vec<SyncHistoryRecord>, DbError> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.read_conn.lock().unwrap();
         let mut out = Vec::new();
         if let Some(email) = account_email.filter(|s| !s.trim().is_empty()) {
             let mut stmt = conn.prepare(
@@ -1822,7 +1863,7 @@ impl Database {
     }
 
     pub fn list_reclaim_jobs(&self, account_email: Option<&str>) -> Result<Vec<ReclaimJobRecord>, DbError> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.read_conn.lock().unwrap();
         let mut out = Vec::new();
         if let Some(email) = account_email.filter(|s| !s.trim().is_empty()) {
             let mut stmt = conn.prepare(
@@ -1871,7 +1912,7 @@ impl Database {
     }
 
     pub fn list_reclaim_items(&self, job_id: &str) -> Result<Vec<ReclaimItemRecord>, DbError> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.read_conn.lock().unwrap();
         let mut stmt = conn.prepare(
             "SELECT id, job_id, media_key, dedup_key, filename, timestamp_ms, timezone_offset_ms,
                     size_bytes, album_keys_json, is_video, is_favorite, is_archived, description,
@@ -2086,7 +2127,7 @@ impl Database {
     }
 
     pub fn list_takeout_runs(&self, account_email: Option<&str>) -> Result<Vec<TakeoutRunRecord>, DbError> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.read_conn.lock().unwrap();
         let mut out = Vec::new();
         if let Some(email) = account_email.filter(|s| !s.trim().is_empty()) {
             let mut stmt = conn.prepare(
@@ -2535,5 +2576,47 @@ mod tests {
         let jobs = db.list_reclaim_jobs(Some("op@gmail.com")).unwrap();
         assert_eq!(jobs.len(), 1);
         assert_eq!(jobs[0].id, "real-1");
+    }
+
+    #[test]
+    fn test_space_consuming_keys_and_clear() {
+        let db = Database::open_in_memory().unwrap();
+        let conn = db.conn.lock().unwrap();
+        conn.execute(
+            "INSERT INTO media_items (media_key, dedup_key, account_email, filename, thumb_url, timestamp_ms, takes_up_space, space_taken, updated_at)
+             VALUES ('m1', 'd1', 'op@gmail.com', 'a.jpg', '', 1000, 1, 1024, 1000)",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO media_items (media_key, dedup_key, account_email, filename, thumb_url, timestamp_ms, takes_up_space, space_taken, updated_at)
+             VALUES ('m2', 'd2', 'op@gmail.com', 'b.jpg', '', 2000, 1, 2048, 1000)",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO media_items (media_key, dedup_key, account_email, filename, thumb_url, timestamp_ms, takes_up_space, space_taken, updated_at)
+             VALUES ('m3', 'd3', 'other@gmail.com', 'c.jpg', '', 3000, 1, 4096, 1000)",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO media_items (media_key, dedup_key, account_email, filename, thumb_url, timestamp_ms, takes_up_space, space_taken, updated_at)
+             VALUES ('m4', 'd4', 'op@gmail.com', 'd.jpg', '', 4000, 0, 0, 1000)",
+            [],
+        )
+        .unwrap();
+        drop(conn);
+
+        let keys = db.list_space_consuming_media_keys("op@gmail.com").unwrap();
+        assert_eq!(keys, vec!["m2".to_string(), "m1".to_string()]);
+        assert_eq!(db.get_space_consuming_stats(Some("op@gmail.com")).unwrap(), (2, 3072));
+
+        let cleared = db.clear_space_consuming_for_account("op@gmail.com").unwrap();
+        assert_eq!(cleared, 2);
+        assert!(db.list_space_consuming_media_keys("op@gmail.com").unwrap().is_empty());
+        assert_eq!(db.get_space_consuming_stats(Some("op@gmail.com")).unwrap(), (0, 0));
+        // Other account untouched
+        assert_eq!(db.list_space_consuming_media_keys("other@gmail.com").unwrap(), vec!["m3".to_string()]);
     }
 }

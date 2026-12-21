@@ -93,6 +93,7 @@ pub struct AppSettings {
     pub auto_sync_enabled: bool,
     pub auto_start_enabled: bool,
     pub auto_check_updates: bool,
+    pub skipped_update_version: String,
     pub theme: String,
     pub language: String,
     pub cache_dir: String,
@@ -153,6 +154,7 @@ impl Default for AppSettings {
             auto_sync_enabled: false,
             auto_start_enabled: false,
             auto_check_updates: true,
+            skipped_update_version: String::new(),
             theme: "light".to_string(),
             language: "en".to_string(),
             cache_dir: String::new(),
@@ -180,4 +182,19 @@ pub fn detect_frontend_dist() -> Option<PathBuf> {
         }
     }
     candidates.into_iter().find(|p| p.join("index.html").is_file())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_skipped_update_version_serde_defaults() {
+        let missing: AppSettings = serde_json::from_str("{}").unwrap();
+        assert_eq!(missing.skipped_update_version, "");
+
+        let present: AppSettings =
+            serde_json::from_str(r#"{"skippedUpdateVersion":"v0.1.6"}"#).unwrap();
+        assert_eq!(present.skipped_update_version, "v0.1.6");
+    }
 }

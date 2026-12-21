@@ -284,6 +284,28 @@ export const bridge = {
   downloadPhotoOriginal: (mediaKey: string, destPath: string): Promise<number> =>
     tauriInvoke("download_photo_original", { mediaKey, destPath }),
 
+  copyImageToClipboard: async (mediaKey: string): Promise<void> => {
+    if (isTauri()) {
+      await tauriInvoke("copy_image_to_clipboard", { mediaKey });
+      return;
+    }
+    const url = bridge.thumbProxyUrl(mediaKey, 2048, 2048, false, true);
+    const res = await fetch(url);
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    const blob = await res.blob();
+    const img = await createImageBitmap(blob);
+    const canvas = document.createElement("canvas");
+    canvas.width = img.width;
+    canvas.height = img.height;
+    const ctx = canvas.getContext("2d");
+    if (!ctx) throw new Error("Canvas unavailable");
+    ctx.drawImage(img, 0, 0);
+    const pngBlob = await new Promise<Blob>((resolve, reject) => {
+      canvas.toBlob((b) => (b ? resolve(b) : reject(new Error("PNG encode failed"))), "image/png");
+    });
+    await navigator.clipboard.write([new ClipboardItem({ "image/png": pngBlob })]);
+  },
+
   addToAlbum: (mediaKeys: string[], albumKey?: string, albumName?: string): Promise<unknown> =>
     isTauri()
       ? tauriInvoke("add_to_album", { mediaKeys, albumKey, albumName })

@@ -592,6 +592,71 @@ impl AppState {
         }
     }
 
+    /// Re-verifies live storage quota and all locally flagged `takes_up_space=1` items against
+    /// Google Photos after a reclaim job finishes, pruning stale rows and emitting `"library:synced"`
+    /// so the UI banner accurately reflects remaining storage-counting items.
+    pub async fn reconcile_space_consuming_after_reclaim(
+        &self,
+        email: &str,
+    ) -> Result<(usize, i64), String> {
+        let quota = self
+            .rpc_with_refresh(email, |rpc| async move { rpc.get_storage_quota().await })
+            .await?;
+        let _ = self.db.update_account_quota(
+            email,
+            quota.total_used,
+            quota.total_available,
+            quota.used_by_gphotos,
+        );
+        self.invalidate_quota_details_cache().await;
+
+        if quota.used_by_gphotos == 0 {
+            let _ = self.db.clear_space_consuming_for_account(email);
+        } else {
+            let keys = self
+                .db
+                .list_space_consuming_media_keys(email)
+                .map_err(|e| e.to_string())?;
+            for chunk in keys.chunks(500) {
+                let req_keys = chunk.to_vec();
+                let returned = self
+                    .rpc_with_refresh(email, move |rpc| {
+                        let k = req_keys.clone();
+                        async move { rpc.get_batch_media_info(&k).await }
+                    })
+                    .await?;
+                if !returned.is_empty() {
+                    let _ = self.db.update_media_enrichment_batch(&returned);
+                }
+                let returned_set: std::collections::HashSet<&str> =
+                    returned.iter().map(|i| i.media_key.as_str()).collect();
+                let stale_keys: Vec<String> = chunk
+                    .iter()
+                    .filter(|k| !returned_set.contains(k.as_str()))
+                    .cloned()
+                    .collect();
+                if !stale_keys.is_empty() {
+                    let _ = self.db.delete_media_by_keys(&stale_keys);
+                }
+            }
+        }
+
+        let (count, bytes) = self
+            .db
+            .get_space_consuming_stats(Some(email))
+            .unwrap_or((0, 0));
+        self.emit(
+            "library:synced",
+            json!({
+                "reconciledAfterReclaim": true,
+                "spaceConsumingCount": count,
+                "spaceConsumingBytes": bytes,
+                "quota": quota,
+            }),
+        );
+        Ok((count.max(0) as usize, bytes.max(0)))
+    }
+
     pub fn spawn_bg<F>(&self, fut: F) -> bool
     where
         F: std::future::Future<Output = ()> + Send + 'static,
@@ -1711,7 +1776,7 @@ impl AppState {
         items: &[crate::rpc::types::MediaItem],
     ) {
         let mut guard = self.ephemeral_thumbs.lock().await;
-        if guard.len() > 5_000 {
+        if guard.len() > 400 {
             guard.clear();
         }
         for it in items {
@@ -1767,13 +1832,35 @@ impl AppState {
 
         let (email, base_url) = match self.db.get_media_thumb(&decoded).map_err(|e| e.to_string())? {
             Some(pair) => pair,
-            None => self
-                .ephemeral_thumbs
-                .lock()
-                .await
-                .get(&decoded)
-                .cloned()
-                .ok_or_else(|| "Thumbnail not found in cache".to_string())?,
+            None => {
+                let cached = self.ephemeral_thumbs.lock().await.get(&decoded).cloned();
+                match cached {
+                    Some(pair) => pair,
+                    None => {
+                        let email = self.active_email()?;
+                        let mk_req = decoded.clone();
+                        let info = self
+                            .rpc_with_refresh(&email, move |rpc| {
+                                let k = mk_req.clone();
+                                async move { rpc.get_item_info(&k, None, None).await }
+                            })
+                            .await?;
+                        let url = info
+                            .thumb
+                            .filter(|u| !u.trim().is_empty())
+                            .or_else(|| info.download_url.filter(|u| !u.trim().is_empty()))
+                            .ok_or_else(|| "Thumbnail not found in cache".to_string())?;
+                        {
+                            let mut guard = self.ephemeral_thumbs.lock().await;
+                            if guard.len() > 400 {
+                                guard.clear();
+                            }
+                            guard.insert(decoded.clone(), (email.clone(), url.clone()));
+                        }
+                        (email, url)
+                    }
+                }
+            }
         };
         if base_url.trim().is_empty() {
             return Err("Empty thumbnail URL".into());
@@ -1917,10 +2004,19 @@ impl AppState {
             return Err("No stream URL available for this video".to_string());
         }
 
-        self.media_stream_cache
-            .lock()
-            .await
-            .insert(cache_key, (now, candidates.clone()));
+        {
+            let mut cache = self.media_stream_cache.lock().await;
+            if cache.len() >= 32 && !cache.contains_key(&cache_key) {
+                if let Some(oldest_key) = cache
+                    .iter()
+                    .min_by_key(|(_, (ts, _))| *ts)
+                    .map(|(k, _)| k.clone())
+                {
+                    cache.remove(&oldest_key);
+                }
+            }
+            cache.insert(cache_key, (now, candidates.clone()));
+        }
         Ok(candidates)
     }
 

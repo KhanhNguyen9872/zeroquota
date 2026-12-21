@@ -326,6 +326,7 @@ export interface AppSettings {
   autoSyncEnabled: boolean;
   autoStartEnabled: boolean;
   autoCheckUpdates: boolean;
+  skippedUpdateVersion?: string;
   theme: "light" | "dark";
   language: "en" | "vi";
   cacheDir: string;

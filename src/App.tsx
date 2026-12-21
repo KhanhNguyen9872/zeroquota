@@ -253,14 +253,31 @@ export function App() {
           }
         } else if (kind === "library:synced") {
           const data = payload as {
+            reconciledAfterReclaim?: boolean;
             spaceConsumingCount?: number;
             spaceConsumingBytes?: number;
           };
           if (typeof data?.spaceConsumingCount === "number") {
-            setSpaceCount(data.spaceConsumingCount);
-            setSpaceBytes(data.spaceConsumingBytes || 0);
-            if (data.spaceConsumingCount > 0) {
+            const count = data.spaceConsumingCount;
+            const bytes = data.spaceConsumingBytes || 0;
+            setSpaceCount(count);
+            setSpaceBytes(bytes);
+            if (count === 0) {
+              setBannerDismissed(true);
+            } else {
               setBannerDismissed(false);
+            }
+            if (data.reconciledAfterReclaim) {
+              if (count === 0) {
+                showToast(tRef.current("reclaim.allClearToast"));
+              } else {
+                showToast(
+                  tRef.current("reclaim.stillDetectedToast", {
+                    count,
+                    size: formatBytes(bytes),
+                  })
+                );
+              }
             }
           }
           setRefreshSignal((n) => n + 1);
@@ -467,11 +484,13 @@ export function App() {
           checkedAtMs: Date.now(),
         });
         if (info.hasUpdate) {
-          let skipped = "";
-          try {
-            skipped = localStorage.getItem("zq_skipped_update_version") || "";
-          } catch {
-            // ignore
+          let skipped = settings?.skippedUpdateVersion || "";
+          if (!skipped) {
+            try {
+              skipped = localStorage.getItem("zq_skipped_update_version") || "";
+            } catch {
+              // ignore
+            }
           }
           if (!silent || skipped !== info.tagName) {
             setUpdateProgress(null);
@@ -494,7 +513,7 @@ export function App() {
         return null;
       }
     },
-    [showToast]
+    [showToast, settings?.skippedUpdateVersion]
   );
 
   // Automatic startup & periodic background update check (default ON; respects toggle)
@@ -527,7 +546,7 @@ export function App() {
         showToast(String(e));
       }
     },
-    [showToast]
+    [showToast, settings?.skippedUpdateVersion]
   );
 
   return (
@@ -882,6 +901,11 @@ export function App() {
             localStorage.setItem("zq_skipped_update_version", tag);
           } catch {
             // ignore
+          }
+          if (settings) {
+            const next = { ...settings, skippedUpdateVersion: tag };
+            setSettings(next);
+            void bridge.saveSettings(next).catch(() => {});
           }
           setUpdateModalOpen(false);
         }}
