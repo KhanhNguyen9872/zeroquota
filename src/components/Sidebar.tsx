@@ -140,6 +140,7 @@ export function Sidebar({
             return (
               <button
                 key={id}
+                data-tour={`nav-${id}`}
                 onClick={() => handleSelect(id)}
                 title={rail ? t(labelKey) : undefined}
                 className={`relative flex w-full items-center ${

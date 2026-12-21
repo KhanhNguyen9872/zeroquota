@@ -1049,6 +1049,7 @@ export function PhotosPage({
         <div className="flex items-center gap-2 min-w-0">
           <button
             type="button"
+            data-tour="photos-filters"
             onClick={() => setToolbarExpanded((v) => !v)}
             className={`inline-flex shrink-0 items-center gap-1.5 rounded-lg border px-2.5 py-1 text-xs font-medium transition cursor-pointer ${
               toolbarExpanded || activeToolbarFilterCount > 0

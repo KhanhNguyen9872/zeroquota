@@ -1,4 +1,4 @@
-import { ChevronRight, Globe, KeyRound, Loader2, Menu, Moon, RefreshCw, Sun, Trash2, Upload } from "lucide-react";
+import { ChevronRight, Globe, HelpCircle, KeyRound, Loader2, Menu, Moon, RefreshCw, Sun, Trash2, Upload } from "lucide-react";
 import { isTauri } from "../lib/bridge";
 import { formatBytes } from "../lib/format";
 import { useI18n, type Language, type ThemeMode } from "../lib/i18n";
@@ -27,6 +27,7 @@ interface TopBarProps {
   onOpenQuotaDetails: () => void;
   onOpenWebToken?: () => void;
   hasWebToken?: boolean;
+  onStartTour?: () => void;
   onOpenMenu: () => void;
   onChangeTheme?: (next: ThemeMode) => void;
   onChangeLang?: (next: Language) => void;
@@ -48,6 +49,7 @@ export function TopBar({
   onOpenQuotaDetails,
   onOpenWebToken,
   hasWebToken = false,
+  onStartTour,
   onOpenMenu,
   onChangeTheme,
   onChangeLang,
@@ -89,6 +91,7 @@ export function TopBar({
         </button>
 
         <button
+          data-tour="topbar-account"
           onClick={onOpenQuotaDetails}
           disabled={!activeAccount}
           title={breakdownTooltip}
@@ -239,7 +242,20 @@ export function TopBar({
         >
           {theme === "light" ? <Moon className="h-3.5 w-3.5" /> : <Sun className="h-3.5 w-3.5" />}
         </button>
+        {onStartTour && (
+          <button
+            type="button"
+            data-tour="topbar-help"
+            onClick={onStartTour}
+            title={t("topbar.helpTour")}
+            aria-label={t("topbar.helpTour")}
+            className="flex h-8 w-8 items-center justify-center rounded-lg border border-zinc-700 bg-zinc-900 text-zinc-200 hover:bg-zinc-800 hover:text-emerald-400 cursor-pointer"
+          >
+            <HelpCircle className="h-3.5 w-3.5" />
+          </button>
+        )}
         <button
+          data-tour="topbar-sync"
           onClick={onSyncLibrary}
           disabled={syncing || !activeAccount || !online}
           title={!online ? t("topbar.offlineTooltip") : t("topbar.syncTooltip")}
@@ -251,6 +267,7 @@ export function TopBar({
           </span>
         </button>
         <button
+          data-tour="topbar-upload"
           onClick={onQuickUpload}
           title={t("topbar.upload")}
           className="flex h-8 items-center gap-1.5 rounded-lg bg-emerald-500 px-2.5 sm:px-3 text-xs font-semibold text-zinc-950 hover:bg-emerald-400 cursor-pointer"

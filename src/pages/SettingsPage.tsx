@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import { Bug, Check, Copy, FolderOpen, Globe, HardDrive, Languages, Loader2, Minus, Moon, Palette, Plus, RefreshCw, RotateCcw, Save, Sun, Trash2, UploadCloud, Wrench } from "lucide-react";
+import { Bug, Check, Copy, FolderOpen, Globe, HardDrive, HelpCircle, Languages, Loader2, Minus, Moon, Palette, Plus, RefreshCw, RotateCcw, Save, Sparkles, Sun, Trash2, UploadCloud, Wrench } from "lucide-react";
 import { bridge, isTauri } from "../lib/bridge";
 import { copyTextToClipboard } from "../lib/clipboard";
 import { buildBlankBugReportUrl } from "../lib/errorReporter";
@@ -16,6 +16,8 @@ interface SettingsPageProps {
   updateCheckState?: UpdateCheckState;
   onOpenUpdate?: () => void;
   onCheckUpdates?: () => Promise<UpdateInfo | null>;
+  onStartTour?: () => void;
+  onOpenWizard?: () => void;
 }
 
 function ToggleRow({
@@ -70,6 +72,8 @@ export function SettingsPage({
   updateCheckState,
   onOpenUpdate,
   onCheckUpdates,
+  onStartTour,
+  onOpenWizard,
 }: SettingsPageProps) {
   const { lang, setLang, theme, setTheme, t } = useI18n();
   const [checkingUpdate, setCheckingUpdate] = useState(false);
@@ -845,6 +849,24 @@ export function SettingsPage({
                 {checkingUpdate || updateCheckState?.status === "checking"
                   ? t("update.checking")
                   : t("update.checkButton")}
+              </button>
+            )}
+            {onStartTour && (
+              <button
+                type="button"
+                onClick={onStartTour}
+                className="flex items-center gap-1.5 rounded-lg border border-zinc-700 bg-zinc-900 px-3 py-1.5 text-[11px] font-medium text-zinc-200 hover:bg-zinc-800 cursor-pointer"
+              >
+                <HelpCircle className="h-3.5 w-3.5 text-emerald-400" /> {t("settings.replayTour")}
+              </button>
+            )}
+            {onOpenWizard && (
+              <button
+                type="button"
+                onClick={onOpenWizard}
+                className="flex items-center gap-1.5 rounded-lg border border-zinc-700 bg-zinc-900 px-3 py-1.5 text-[11px] font-medium text-zinc-200 hover:bg-zinc-800 cursor-pointer"
+              >
+                <Sparkles className="h-3.5 w-3.5 text-emerald-400" /> {t("settings.openWizard")}
               </button>
             )}
             <button

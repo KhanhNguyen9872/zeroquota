@@ -33,6 +33,8 @@ import { TopBar } from "./components/TopBar";
 import { QuotaModal } from "./components/QuotaModal";
 import { UpdateModal } from "./components/UpdateModal";
 import { WebTokenModal } from "./components/WebTokenModal";
+import { SetupWizard } from "./components/SetupWizard";
+import { ProductTour } from "./components/ProductTour";
 import { ErrorBanner } from "./components/ErrorBanner";
 import { PhotosPage } from "./pages/PhotosPage";
 
@@ -146,6 +148,9 @@ export function App() {
   const [webTokenRequired, setWebTokenRequired] = useState(false);
   const [webTokenReason, setWebTokenReason] = useState("");
   const [hasWebToken, setHasWebToken] = useState(() => Boolean(getWebToken()));
+  const [wizardOpen, setWizardOpen] = useState(false);
+  const [tourOpen, setTourOpen] = useState(false);
+  const onboardingCheckedRef = useRef(false);
 
   const liveActivity = useMemo<LiveActivity>(
     () => ({
@@ -195,6 +200,21 @@ export function App() {
       setSettings(s);
       setUploadQueue(uq);
       setActiveReclaim(pickActiveReclaim(rjobs));
+      if (!onboardingCheckedRef.current) {
+        onboardingCheckedRef.current = true;
+        try {
+          const done = localStorage.getItem("zq_onboarding_done") === "1";
+          if (!done) {
+            if (accs.length === 0) {
+              setWizardOpen(true);
+            } else {
+              localStorage.setItem("zq_onboarding_done", "1");
+            }
+          }
+        } catch {
+          // ignore
+        }
+      }
       if (!prefsHydratedRef.current) {
         prefsHydratedRef.current = true;
         try {
@@ -671,6 +691,7 @@ export function App() {
             setWebTokenModalOpen(true);
           }}
           hasWebToken={hasWebToken}
+          onStartTour={() => setTourOpen(true)}
           onOpenMenu={() => setMobileMenuOpen(true)}
           onChangeTheme={handleChangeTheme}
           onChangeLang={handleChangeLang}
@@ -910,6 +931,8 @@ export function App() {
                     setUpdateModalOpen(true);
                   }}
                   onCheckUpdates={() => handleCheckForUpdates(false)}
+                  onStartTour={() => setTourOpen(true)}
+                  onOpenWizard={() => setWizardOpen(true)}
                 />
               </KeepAlivePane>
             )}
@@ -980,6 +1003,56 @@ export function App() {
           }
           setUpdateModalOpen(false);
         }}
+      />
+
+      <SetupWizard
+        open={wizardOpen && !webTokenModalOpen}
+        accounts={accounts}
+        settings={settings}
+        onChangeTheme={handleChangeTheme}
+        onChangeLang={handleChangeLang}
+        onAccountsChanged={() => {
+          setRefreshSignal((n) => n + 1);
+          void refreshAll();
+        }}
+        onSaveAutoStart={async (enabled) => {
+          if (!settings) return;
+          const next = { ...settings, autoStartEnabled: enabled };
+          setSettings(next);
+          await bridge.saveSettings(next);
+        }}
+        onFinish={({ startTour, startSync }) => {
+          try {
+            localStorage.setItem("zq_onboarding_done", "1");
+          } catch {
+            // ignore
+          }
+          setWizardOpen(false);
+          if (startSync) {
+            void handleSyncLibrary();
+          }
+          if (startTour) {
+            window.setTimeout(() => setTourOpen(true), 220);
+          }
+        }}
+        onSkip={() => {
+          try {
+            localStorage.setItem("zq_onboarding_done", "1");
+          } catch {
+            // ignore
+          }
+          setWizardOpen(false);
+        }}
+      />
+
+      <ProductTour
+        open={tourOpen}
+        onClose={() => {
+          setTourOpen(false);
+          setMobileMenuOpen(false);
+        }}
+        onNavigate={setPage}
+        onSetMobileMenu={setMobileMenuOpen}
       />
     </div>
   );
