@@ -158,6 +158,7 @@ export function SyncPage({
   }, [refreshSignal]);
 
   useEffect(() => {
+    let disposed = false;
     let cleanup: (() => void) | undefined;
     bridge
       .subscribeEvents((kind, payload) => {
@@ -169,9 +170,11 @@ export function SyncPage({
         }
       })
       .then((fn) => {
-        cleanup = fn;
+        if (disposed) fn();
+        else cleanup = fn;
       });
     return () => {
+      disposed = true;
       if (cleanup) cleanup();
     };
   }, []);
@@ -253,7 +256,7 @@ export function SyncPage({
   const activeItem = queue.items.find((i) => i.id === queue.currentId) || null;
 
   return (
-    <div className="h-full overflow-y-auto overscroll-y-contain p-4 pb-[calc(1.25rem+env(safe-area-inset-bottom))] sm:p-6 sm:pb-8 space-y-6">
+    <div className="h-full overflow-y-auto overflow-x-hidden overscroll-y-contain p-4 pb-[calc(1.25rem+env(safe-area-inset-bottom))] sm:p-6 sm:pb-8 space-y-6">
       {activeReclaim && ["running", "reuploading", "await_trash_purge"].includes(activeReclaim.status) && (
         <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-sky-500/30 bg-sky-500/10 px-4 py-2.5 text-xs text-sky-200">
           <span className="flex items-center gap-2">
@@ -358,12 +361,12 @@ export function SyncPage({
               </p>
             </div>
           </div>
-          <div className="flex items-center gap-2">
+          <div className="flex flex-wrap items-center gap-2 w-full sm:w-auto">
             <input
               value={albumName}
               onChange={(e) => setAlbumName(e.target.value)}
               placeholder={t("sync.albumOptional")}
-              className="w-40 rounded-lg border border-zinc-700 bg-zinc-900 px-3 py-2 text-xs text-zinc-200 placeholder-zinc-500 outline-none"
+              className="min-w-0 flex-1 sm:flex-initial sm:w-40 rounded-lg border border-zinc-700 bg-zinc-900 px-3 py-2 text-xs text-zinc-200 placeholder-zinc-500 outline-none"
             />
             <button
               onClick={handleManualUpload}

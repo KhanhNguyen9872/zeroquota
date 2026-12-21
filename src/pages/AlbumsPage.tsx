@@ -319,7 +319,7 @@ export function AlbumsPage({
   const [controlsExpanded, setControlsExpanded] = useState(() => isDesktopViewport());
 
   return (
-    <div className="h-full overflow-y-auto overscroll-y-contain p-4 pb-[calc(1.25rem+env(safe-area-inset-bottom))] sm:p-6 sm:pb-8 space-y-4 sm:space-y-5">
+    <div className="h-full overflow-y-auto overflow-x-hidden overscroll-y-contain p-4 pb-[calc(1.25rem+env(safe-area-inset-bottom))] sm:p-6 sm:pb-8 space-y-4 sm:space-y-5">
       <div className="space-y-3">
         <div className="flex items-center justify-between gap-3">
           <div className="min-w-0">
@@ -353,7 +353,7 @@ export function AlbumsPage({
 
         <Collapsible open={controlsExpanded}>
           <div className="flex flex-wrap items-center gap-2 pt-0.5">
-            <div className="relative flex-1 min-w-[150px] sm:flex-initial">
+            <div className="relative min-w-0 w-full sm:w-auto sm:flex-initial">
               <Search className="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-zinc-500" />
               <input
                 value={search}
@@ -367,7 +367,7 @@ export function AlbumsPage({
               onChange={(e) => setNewTitle(e.target.value)}
               onKeyDown={(e) => e.key === "Enter" && handleCreate()}
               placeholder={t("albums.newNamePlaceholder")}
-              className="flex-1 min-w-[140px] sm:flex-initial sm:w-40 rounded-lg border border-zinc-800 bg-zinc-900 px-2.5 py-1.5 text-xs text-zinc-200 placeholder-zinc-500 outline-none focus:border-emerald-500/50"
+              className="min-w-0 w-full sm:w-40 rounded-lg border border-zinc-800 bg-zinc-900 px-2.5 py-1.5 text-xs text-zinc-200 placeholder-zinc-500 outline-none focus:border-emerald-500/50"
             />
             <button
               onClick={handleCreate}

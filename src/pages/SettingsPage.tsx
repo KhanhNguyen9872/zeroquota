@@ -212,7 +212,7 @@ export function SettingsPage({
   };
 
   return (
-    <div className="h-full overflow-y-auto overscroll-y-contain p-4 pb-[calc(1.25rem+env(safe-area-inset-bottom))] sm:p-6 sm:pb-8 space-y-6">
+    <div className="h-full overflow-y-auto overflow-x-hidden overscroll-y-contain p-4 pb-[calc(1.25rem+env(safe-area-inset-bottom))] sm:p-6 sm:pb-8 space-y-6">
       {/* Appearance & Language */}
       <div className="rounded-2xl border border-zinc-800 bg-zinc-950 p-5 space-y-4">
         <div className="flex items-center gap-2 pb-2 border-b border-zinc-800/80">
@@ -224,7 +224,7 @@ export function SettingsPage({
         </div>
 
         <div className="grid gap-4 sm:grid-cols-2">
-          <div className="flex items-center justify-between gap-3 rounded-xl border border-zinc-800 bg-zinc-900/50 px-4 py-3">
+          <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-zinc-800 bg-zinc-900/50 px-4 py-3">
             <span className="text-sm font-medium text-zinc-100">{t("settings.themeLabel")}</span>
             <div className="inline-flex rounded-lg border border-zinc-700 bg-zinc-950 p-0.5 text-xs">
               <button
@@ -252,7 +252,7 @@ export function SettingsPage({
             </div>
           </div>
 
-          <div className="flex items-center justify-between gap-3 rounded-xl border border-zinc-800 bg-zinc-900/50 px-4 py-3">
+          <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-zinc-800 bg-zinc-900/50 px-4 py-3">
             <span className="flex items-center gap-1.5 text-sm font-medium text-zinc-100">
               <Languages className="h-4 w-4 text-zinc-400" />
               {t("settings.languageLabel")}
@@ -287,7 +287,7 @@ export function SettingsPage({
 
       {/* gotohp-style Upload Options */}
       <div className="rounded-2xl border border-zinc-800 bg-zinc-950 p-5 space-y-3">
-        <div className="flex items-center justify-between pb-2 border-b border-zinc-800/80">
+        <div className="flex flex-wrap items-center justify-between gap-3 pb-2 border-b border-zinc-800/80">
           <h2 className="flex items-center gap-2 text-base font-semibold text-zinc-100">
             <UploadCloud className="h-4 w-4 text-emerald-400" />
             {t("settings.uploadOptions")}
@@ -431,8 +431,8 @@ export function SettingsPage({
       </div>
 
       <div className="rounded-2xl border border-zinc-800 bg-zinc-950 p-5 space-y-4">
-        <div className="flex items-center justify-between">
-          <div className="flex items-center gap-2">
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div className="flex items-center gap-2 min-w-0">
             <Globe className="h-4 w-4 text-emerald-400 shrink-0" />
             <div>
               <h2 className="text-base font-semibold text-zinc-100">{t("settings.webAccess")}</h2>
@@ -523,9 +523,9 @@ export function SettingsPage({
           const connectUrl = `http://${activeHost}:${form.webPort || 47821}${tok ? `/?token=${encodeURIComponent(tok)}` : ""}`;
 
           return (
-            <div className="flex flex-col sm:flex-row items-start sm:items-center gap-4 rounded-xl border border-zinc-800 bg-zinc-900/40 p-4">
+            <div className="flex flex-col sm:flex-row items-start sm:items-center gap-4 rounded-xl border border-zinc-800 bg-zinc-900/40 p-4 overflow-hidden">
               <QrCodeSvg value={connectUrl} size={132} />
-              <div className="min-w-0 flex-1 space-y-2 text-xs">
+              <div className="w-full min-w-0 flex-1 space-y-2 text-xs">
                 <div className="flex items-center gap-1.5 font-semibold text-zinc-100">
                   <Smartphone className="h-4 w-4 text-emerald-400 shrink-0" />
                   {t("settings.qrTitle")}
@@ -549,8 +549,8 @@ export function SettingsPage({
                     ))}
                   </div>
                 )}
-                <div className="flex flex-wrap items-center gap-2">
-                  <code className="max-w-full truncate rounded-lg border border-zinc-800 bg-zinc-950 px-2.5 py-1.5 font-mono text-[11px] text-emerald-300">
+                <div className="flex flex-wrap items-center gap-2 w-full min-w-0">
+                  <code className="block w-full sm:w-auto sm:max-w-full min-w-0 rounded-lg border border-zinc-800 bg-zinc-950 px-2.5 py-1.5 font-mono text-[11px] text-emerald-300 break-all sm:truncate">
                     {connectUrl}
                   </code>
                   <button
@@ -673,7 +673,7 @@ export function SettingsPage({
               value={cachePathInput}
               readOnly={isTauri()}
               onChange={(e) => setCachePathInput(e.target.value)}
-              className="min-w-[220px] flex-1 rounded-lg border border-zinc-800 bg-zinc-900 px-3 py-2 font-mono text-[11px] text-zinc-200 outline-none focus:border-emerald-500/50"
+              className="min-w-0 w-full sm:w-auto sm:flex-1 rounded-lg border border-zinc-800 bg-zinc-900 px-3 py-2 font-mono text-[11px] text-zinc-200 outline-none focus:border-emerald-500/50"
             />
             {isTauri() ? (
               <button
@@ -729,7 +729,7 @@ export function SettingsPage({
 
         <div className="space-y-2 pt-2 border-t border-zinc-800/80 text-xs">
           <div className="flex flex-wrap items-end gap-3">
-            <label className="space-y-1.5 w-48">
+            <label className="space-y-1.5 w-full sm:w-48">
               <span className="text-zinc-400">{t("settings.cacheMaxSize")}</span>
               <input
                 type="number"

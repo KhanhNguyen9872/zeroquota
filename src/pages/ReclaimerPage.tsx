@@ -251,6 +251,7 @@ export function ReclaimerPage({
   }, [activeJobId, refreshSignal]);
 
   useEffect(() => {
+    let disposed = false;
     let cleanup: (() => void) | undefined;
     const scheduleItemsRefresh = (jobId: string, immediate = false) => {
       const now = Date.now();
@@ -339,9 +340,11 @@ export function ReclaimerPage({
         }
       })
       .then((fn) => {
-        cleanup = fn;
+        if (disposed) fn();
+        else cleanup = fn;
       });
     return () => {
+      disposed = true;
       if (cleanup) cleanup();
       if (pendingItemsTimerRef.current !== null) {
         window.clearTimeout(pendingItemsTimerRef.current);
@@ -777,7 +780,7 @@ export function ReclaimerPage({
   };
 
   return (
-    <div className="h-full overflow-y-auto overscroll-y-contain p-4 pb-[calc(1.25rem+env(safe-area-inset-bottom))] sm:p-6 sm:pb-8 space-y-4 sm:space-y-5">
+    <div className="h-full overflow-y-auto overflow-x-hidden overscroll-y-contain p-4 pb-[calc(1.25rem+env(safe-area-inset-bottom))] sm:p-6 sm:pb-8 space-y-4 sm:space-y-5">
       <div className="rounded-2xl border border-zinc-800 bg-zinc-900/60 p-3.5 sm:p-5">
         <div className="flex flex-wrap items-center justify-between gap-2.5 sm:gap-4">
           <div className="min-w-0">
@@ -943,7 +946,7 @@ export function ReclaimerPage({
 
             <Collapsible open={detectedFilterOpen}>
               <div className="flex flex-wrap items-center gap-2 pt-0.5">
-                <div className="relative flex-1 min-w-[180px] max-w-xs">
+                <div className="relative min-w-0 w-full sm:min-w-[180px] sm:flex-1 sm:max-w-xs">
                   <Search className="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-zinc-500" />
                   <input
                     value={searchInput}

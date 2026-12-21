@@ -52,6 +52,98 @@ export class WebUnauthorizedError extends Error {
 const unauthorizedListeners = new Set<(reason: string) => void>();
 const tokenChangedListeners = new Set<() => void>();
 
+const BRIDGE_EVENT_NAMES = [
+  "auth:complete",
+  "auth:progress",
+  "auth:reverified",
+  "auth:required",
+  "account:switched",
+  "library:synced",
+  "library:sync_progress",
+  "upload:done",
+  "queue:updated",
+  "reclaim:updated",
+  "reclaim:progress",
+  "network:status",
+  "sync:state",
+  "takeout:done",
+  "update:progress",
+] as const;
+
+type EventSubscriber = (kind: string, payload: unknown) => void;
+const eventSubscribers = new Set<EventSubscriber>();
+let tauriBusPromise: Promise<void> | null = null;
+let sharedWs: WebSocket | null = null;
+let wsTokenSubscribed = false;
+
+function dispatchAppEvent(kind: string, payload: unknown): void {
+  eventSubscribers.forEach((fn) => {
+    try {
+      fn(kind, payload);
+    } catch {
+      // Keep one subscriber failure from breaking others
+    }
+  });
+}
+
+function ensureTauriEventBus(): Promise<void> {
+  if (!tauriBusPromise) {
+    tauriBusPromise = (async () => {
+      const { listen } = await import("@tauri-apps/api/event");
+      await Promise.all(
+        BRIDGE_EVENT_NAMES.map((name) =>
+          listen(name, (e) => dispatchAppEvent(name, e.payload))
+        )
+      );
+    })().catch((err) => {
+      tauriBusPromise = null;
+      throw err;
+    });
+  }
+  return tauriBusPromise;
+}
+
+function connectSharedWs(): void {
+  if (sharedWs) {
+    try {
+      sharedWs.close();
+    } catch {
+      // ignore
+    }
+    sharedWs = null;
+  }
+  const proto = window.location.protocol === "https:" ? "wss" : "ws";
+  const token = getWebToken();
+  const socket = new WebSocket(
+    `${proto}://${window.location.host}/api/ws${token ? `?token=${encodeURIComponent(token)}` : ""}`
+  );
+  socket.onmessage = (ev) => {
+    try {
+      const msg = JSON.parse(ev.data) as { kind: string; payload: unknown };
+      dispatchAppEvent(msg.kind, msg.payload);
+    } catch {
+      // ignore malformed frames
+    }
+  };
+  sharedWs = socket;
+}
+
+function ensureWebSocketBus(): void {
+  if (!wsTokenSubscribed) {
+    wsTokenSubscribed = true;
+    subscribeWebTokenChanged(() => {
+      if (eventSubscribers.size > 0) connectSharedWs();
+    });
+  }
+  if (
+    !sharedWs ||
+    sharedWs.readyState === WebSocket.CLOSING ||
+    sharedWs.readyState === WebSocket.CLOSED
+  ) {
+    connectSharedWs();
+  }
+}
+
 export function getWebToken(): string {
   try {
     return localStorage.getItem("zq_web_token") || "";
@@ -904,67 +996,19 @@ export const bridge = {
         }).then((r) => r.count),
 
   subscribeEvents: async (onEvent: (kind: string, payload: unknown) => void): Promise<() => void> => {
-    if (isTauri()) {
-      const { listen } = await import("@tauri-apps/api/event");
-      const unsubs = await Promise.all([
-        listen("auth:complete", (e) => onEvent("auth:complete", e.payload)),
-        listen("auth:progress", (e) => onEvent("auth:progress", e.payload)),
-        listen("auth:reverified", (e) => onEvent("auth:reverified", e.payload)),
-        listen("auth:required", (e) => onEvent("auth:required", e.payload)),
-        listen("account:switched", (e) => onEvent("account:switched", e.payload)),
-        listen("library:synced", (e) => onEvent("library:synced", e.payload)),
-        listen("library:sync_progress", (e) => onEvent("library:sync_progress", e.payload)),
-        listen("upload:done", (e) => onEvent("upload:done", e.payload)),
-        listen("queue:updated", (e) => onEvent("queue:updated", e.payload)),
-        listen("reclaim:updated", (e) => onEvent("reclaim:updated", e.payload)),
-        listen("reclaim:progress", (e) => onEvent("reclaim:progress", e.payload)),
-        listen("network:status", (e) => onEvent("network:status", e.payload)),
-        listen("sync:state", (e) => onEvent("sync:state", e.payload)),
-        listen("takeout:done", (e) => onEvent("takeout:done", e.payload)),
-        listen("update:progress", (e) => onEvent("update:progress", e.payload)),
-      ]);
-      return () => unsubs.forEach((u) => u());
+    eventSubscribers.add(onEvent);
+    try {
+      if (isTauri()) {
+        await ensureTauriEventBus();
+      } else {
+        ensureWebSocketBus();
+      }
+    } catch (e) {
+      eventSubscribers.delete(onEvent);
+      throw e;
     }
-    let closed = false;
-    let ws: WebSocket | null = null;
-    const connect = () => {
-      if (closed) return;
-      if (ws) {
-        try {
-          ws.close();
-        } catch {
-          // ignore
-        }
-      }
-      const proto = window.location.protocol === "https:" ? "wss" : "ws";
-      const token = getWebToken();
-      const socket = new WebSocket(
-        `${proto}://${window.location.host}/api/ws${token ? `?token=${encodeURIComponent(token)}` : ""}`
-      );
-      socket.onmessage = (ev) => {
-        try {
-          const msg = JSON.parse(ev.data) as { kind: string; payload: unknown };
-          onEvent(msg.kind, msg.payload);
-        } catch {
-          // ignore malformed frames
-        }
-      };
-      ws = socket;
-    };
-    connect();
-    const unsubToken = subscribeWebTokenChanged(() => {
-      connect();
-    });
     return () => {
-      closed = true;
-      unsubToken();
-      if (ws) {
-        try {
-          ws.close();
-        } catch {
-          // ignore
-        }
-      }
+      eventSubscribers.delete(onEvent);
     };
   },
 };

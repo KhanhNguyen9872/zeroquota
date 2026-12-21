@@ -298,17 +298,36 @@ function packJustifiedRows(
         rowH = Math.round(
           Math.min(targetH * 1.38, Math.max(targetH * 0.68, avail / Math.max(0.1, sumAspect)))
         );
+      } else if (sumAspect * rowH > avail) {
+        rowH = Math.max(48, Math.floor(avail / Math.max(0.1, sumAspect)));
       }
       const tiles: JustifiedTile[] = buf.map(({ photo, aspect }) => ({
         photo,
-        width: Math.max(56, Math.round(aspect * rowH)),
+        width: Math.max(40, Math.round(aspect * rowH)),
         height: rowH,
       }));
-      if (justify && tiles.length > 0) {
-        const used = tiles.reduce((acc, t) => acc + t.width, 0) + gapsTotal;
+      let used = tiles.reduce((acc, t) => acc + t.width, 0) + gapsTotal;
+      if (used > containerWidth && tiles.length > 0) {
+        const innerUsed = Math.max(1, used - gapsTotal);
+        const scale = Math.max(0.1, avail / innerUsed);
+        rowH = Math.max(44, Math.floor(rowH * scale));
+        for (const t of tiles) {
+          t.width = Math.max(36, Math.floor(t.width * scale));
+          t.height = rowH;
+        }
+        used = tiles.reduce((acc, t) => acc + t.width, 0) + gapsTotal;
+        let overflow = used - containerWidth;
+        if (overflow > 0) {
+          let widest = tiles[0];
+          for (const t of tiles) {
+            if (t.width > widest.width) widest = t;
+          }
+          widest.width = Math.max(24, widest.width - overflow);
+        }
+      } else if (justify && tiles.length > 0) {
         const diff = containerWidth - used;
         if (Math.abs(diff) <= tiles.length * 4 + 8) {
-          tiles[tiles.length - 1].width = Math.max(56, tiles[tiles.length - 1].width + diff);
+          tiles[tiles.length - 1].width = Math.max(40, tiles[tiles.length - 1].width + diff);
         }
       }
       grouped.push({ type: "row", height: rowH, tiles });
@@ -1224,7 +1243,7 @@ export function PhotosPage({
   }, [dragHasSpaceConsuming, t]);
 
   return (
-    <div className="flex h-full min-h-0 flex-col">
+    <div className="flex h-full min-h-0 flex-col overflow-x-hidden">
       {/* Slim Always-Visible Control Strip */}
       <div className="flex items-center justify-between gap-2 border-b border-zinc-800/80 bg-zinc-950/75 px-3 sm:px-5 py-1.5">
         <div className="flex items-center gap-2 min-w-0">
@@ -1348,7 +1367,7 @@ export function PhotosPage({
           <select
             value={sortBy}
             onChange={(e) => setSortBy(e.target.value as NonNullable<PhotoFilter["sortBy"]>)}
-            className="rounded-lg border border-zinc-800 bg-zinc-900 px-2 py-1.5 text-xs text-zinc-200 outline-none"
+            className="min-w-0 max-w-full rounded-lg border border-zinc-800 bg-zinc-900 px-2 py-1.5 text-xs text-zinc-200 outline-none"
           >
             <option value="newest">{t("photos.sort.newest")}</option>
             <option value="oldest">{t("photos.sort.oldest")}</option>
@@ -1370,7 +1389,7 @@ export function PhotosPage({
                 setAlbumKey(e.target.value);
               }
             }}
-            className="rounded-lg border border-zinc-800 bg-zinc-900 px-2 py-1.5 text-xs text-zinc-200 outline-none max-w-[160px]"
+            className="min-w-0 max-w-[160px] rounded-lg border border-zinc-800 bg-zinc-900 px-2 py-1.5 text-xs text-zinc-200 outline-none"
           >
             <option value="">{t("photos.allAlbums")}</option>
             <option value="__none__">{t("photos.notInAnyAlbum")}</option>
@@ -1381,7 +1400,7 @@ export function PhotosPage({
             ))}
           </select>
 
-          <div className="relative">
+          <div className="relative min-w-0 flex-1 sm:flex-initial">
             <Search className="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-zinc-500" />
             <input
               ref={searchInputRef}
@@ -1389,7 +1408,7 @@ export function PhotosPage({
               onChange={(e) => setSearch(e.target.value)}
               onKeyDown={(e) => e.key === "Enter" && loadPage(0, false)}
               placeholder={t("photos.searchPlaceholder")}
-              className="w-36 sm:w-44 rounded-lg border border-zinc-800 bg-zinc-900 py-1.5 pl-8 pr-2.5 text-xs text-zinc-200 placeholder-zinc-500 outline-none focus:border-emerald-500/50"
+              className="w-full sm:w-44 rounded-lg border border-zinc-800 bg-zinc-900 py-1.5 pl-8 pr-2.5 text-xs text-zinc-200 placeholder-zinc-500 outline-none focus:border-emerald-500/50"
             />
           </div>
 
@@ -1718,7 +1737,7 @@ export function PhotosPage({
       <div
         ref={parentRef}
         onScroll={handleScroll}
-        className="flex-1 min-h-0 overflow-y-auto overscroll-y-contain px-3 sm:px-5 pt-3 pb-[calc(1.25rem+env(safe-area-inset-bottom))] sm:pb-6"
+        className="flex-1 min-h-0 overflow-y-auto overflow-x-hidden overscroll-y-contain px-3 sm:px-5 pt-3 pb-[calc(1.25rem+env(safe-area-inset-bottom))] sm:pb-6"
       >
         {loading && items.length === 0 ? (
           <div className="space-y-3">

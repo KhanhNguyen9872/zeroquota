@@ -182,7 +182,7 @@ export function DuplicatesPage({
   };
 
   return (
-    <div className="flex h-full min-h-0 flex-col">
+    <div className="flex h-full min-h-0 flex-col overflow-x-hidden">
       <div className="shrink-0 p-4 pb-3 sm:p-6 sm:pb-4 space-y-3">
         <div className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-zinc-800 bg-zinc-900/60 p-4 sm:p-5">
           <div className="flex items-start gap-3 min-w-0">
@@ -255,7 +255,7 @@ export function DuplicatesPage({
 
       <div
         ref={scrollRef}
-        className="flex-1 min-h-0 overflow-y-auto overscroll-y-contain px-4 pb-[calc(1.25rem+env(safe-area-inset-bottom))] sm:px-6 sm:pb-8"
+        className="flex-1 min-h-0 overflow-y-auto overflow-x-hidden overscroll-y-contain px-4 pb-[calc(1.25rem+env(safe-area-inset-bottom))] sm:px-6 sm:pb-8"
       >
         {scanning && !result ? (
           <div className="flex h-48 flex-col items-center justify-center gap-2 text-zinc-400">

@@ -80,7 +80,7 @@ export function TopBar({
   };
 
   return (
-    <header className="flex min-h-14 sm:min-h-16 shrink-0 flex-wrap items-center justify-between gap-x-3 gap-y-2 border-b border-zinc-800/80 bg-zinc-950/90 px-3 sm:px-5 py-2 backdrop-blur">
+    <header className="flex min-h-14 sm:min-h-16 max-w-full shrink-0 flex-wrap items-center justify-between gap-x-3 gap-y-2 overflow-x-hidden border-b border-zinc-800/80 bg-zinc-950/90 px-3 sm:px-5 py-2 backdrop-blur">
       <div className="flex items-center gap-2.5 min-w-0 flex-1">
         <button
           onClick={onOpenMenu}
@@ -95,9 +95,9 @@ export function TopBar({
           onClick={onOpenQuotaDetails}
           disabled={!activeAccount}
           title={breakdownTooltip}
-          className="group flex flex-col items-start rounded-xl border border-transparent px-2 py-1 -ml-2 transition hover:border-zinc-700/80 hover:bg-zinc-900/70 disabled:hover:border-transparent disabled:hover:bg-transparent cursor-pointer disabled:cursor-default min-w-0"
+          className="group flex flex-col items-start rounded-xl border border-transparent px-2 py-1 -ml-2 transition hover:border-zinc-700/80 hover:bg-zinc-900/70 disabled:hover:border-transparent disabled:hover:bg-transparent cursor-pointer disabled:cursor-default min-w-0 max-w-full"
         >
-          <span className="flex items-center gap-1 text-xs font-medium text-zinc-200 truncate max-w-[160px] sm:max-w-[210px] lg:max-w-[300px]">
+          <span className="flex items-center gap-1 text-xs font-medium text-zinc-200 truncate max-w-[130px] sm:max-w-[210px] lg:max-w-[300px]">
             <span className="truncate">
               {activeAccount ? activeAccount.email : t("topbar.noAccount")}
             </span>

@@ -334,6 +334,29 @@ export function App() {
     }
   }, [dismissSplash]);
 
+  const handleRefreshAndBump = useCallback(() => {
+    setRefreshSignal((n) => n + 1);
+    void refreshAll();
+  }, [refreshAll]);
+
+  const handleTrashCountChange = useCallback((count: number, hasMore: boolean) => {
+    setTrashBadge((prev) =>
+      prev.count === count && prev.hasMore === hasMore ? prev : { count, hasMore }
+    );
+  }, []);
+
+  const handleLockedCountChange = useCallback((count: number) => {
+    setLockedCount((prev) => (prev === count ? prev : count));
+  }, []);
+
+  const handleDuplicatesSummary = useCallback((count: number, wastedBytes: number) => {
+    setDupSummary((prev) =>
+      prev.count === count && prev.wastedBytes === wastedBytes
+        ? prev
+        : { count, wastedBytes }
+    );
+  }, []);
+
   useEffect(() => {
     hydrateWebTokenFromUrl();
     setHasWebToken(Boolean(getWebToken()));
@@ -358,6 +381,7 @@ export function App() {
     window.addEventListener("online", onBrowserOnline);
     window.addEventListener("offline", onBrowserOffline);
 
+    let disposed = false;
     let cleanupEvents: (() => void) | undefined;
     bridge
       .subscribeEvents((kind, payload) => {
@@ -467,7 +491,8 @@ export function App() {
         }
       })
       .then((fn) => {
-        cleanupEvents = fn;
+        if (disposed) fn();
+        else cleanupEvents = fn;
       });
 
     let cleanupDrop: (() => void) | undefined;
@@ -503,12 +528,14 @@ export function App() {
             }
           })
           .then((unlisten) => {
-            cleanupDrop = unlisten;
+            if (disposed) unlisten();
+            else cleanupDrop = unlisten;
           });
       });
     }
 
     return () => {
+      disposed = true;
       unsubToken();
       unsubUnauth();
       if (toastTimerRef.current !== null) {
@@ -982,9 +1009,7 @@ export function App() {
                   isActive={page === "trash"}
                   activeAccountEmail={activeAccount?.email || ""}
                   refreshSignal={refreshSignal}
-                  onTrashCountChange={(count, hasMore) =>
-                    setTrashBadge({ count, hasMore })
-                  }
+                  onTrashCountChange={handleTrashCountChange}
                   onChanged={refreshAll}
                   onToast={showToast}
                 />
@@ -996,7 +1021,7 @@ export function App() {
                   isActive={page === "locked"}
                   activeAccountEmail={activeAccount?.email || ""}
                   refreshSignal={refreshSignal}
-                  onLockedCountChange={(count) => setLockedCount(count)}
+                  onLockedCountChange={handleLockedCountChange}
                   onChanged={refreshAll}
                   onToast={showToast}
                 />
@@ -1008,9 +1033,7 @@ export function App() {
                   isActive={page === "duplicates"}
                   activeAccountEmail={activeAccount?.email || ""}
                   refreshSignal={refreshSignal}
-                  onDuplicatesSummary={(count, wastedBytes) =>
-                    setDupSummary({ count, wastedBytes })
-                  }
+                  onDuplicatesSummary={handleDuplicatesSummary}
                   onChanged={refreshAll}
                   onToast={showToast}
                 />
@@ -1068,10 +1091,7 @@ export function App() {
                   accounts={accounts}
                   syncing={syncing}
                   liveActivity={liveActivity}
-                  onChanged={() => {
-                    setRefreshSignal((n) => n + 1);
-                    refreshAll();
-                  }}
+                  onChanged={handleRefreshAndBump}
                   onSyncAccount={async (email) => {
                     if (!activeAccount || activeAccount.email !== email) {
                       await bridge.setActiveAccount(email);
@@ -1214,10 +1234,7 @@ export function App() {
             settings={settings}
             onChangeTheme={handleChangeTheme}
             onChangeLang={handleChangeLang}
-            onAccountsChanged={() => {
-              setRefreshSignal((n) => n + 1);
-              void refreshAll();
-            }}
+            onAccountsChanged={handleRefreshAndBump}
             onSaveAutoStart={async (enabled) => {
               if (!settings) return;
               const next = { ...settings, autoStartEnabled: enabled };

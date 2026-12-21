@@ -90,6 +90,7 @@ export function SetupWizard({
 
   useEffect(() => {
     if (!open) return;
+    let disposed = false;
     let cleanup: (() => void) | undefined;
     bridge
       .subscribeEvents((kind, payload) => {
@@ -132,10 +133,12 @@ export function SetupWizard({
         }
       })
       .then((fn) => {
-        cleanup = fn;
+        if (disposed) fn();
+        else cleanup = fn;
       })
       .catch(() => {});
     return () => {
+      disposed = true;
       cleanup?.();
     };
   }, [open, onAccountsChanged, t]);
