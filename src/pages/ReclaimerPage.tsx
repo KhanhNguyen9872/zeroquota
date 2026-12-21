@@ -1,4 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from "react";
+import { useVirtualizer } from "@tanstack/react-virtual";
 import {
   AlertTriangle,
   CheckCircle2,
@@ -251,7 +252,8 @@ export function ReclaimerPage({
     const scheduleItemsRefresh = (jobId: string, immediate = false) => {
       const now = Date.now();
       const elapsed = now - lastItemsFetchRef.current;
-      if (immediate || elapsed >= 350) {
+      const minInterval = itemsCountRef.current > 500 ? 1500 : 350;
+      if (immediate || elapsed >= minInterval) {
         if (pendingItemsTimerRef.current !== null) {
           window.clearTimeout(pendingItemsTimerRef.current);
           pendingItemsTimerRef.current = null;
@@ -263,7 +265,7 @@ export function ReclaimerPage({
           pendingItemsTimerRef.current = null;
           lastItemsFetchRef.current = Date.now();
           bridge.listReclaimItems(jobId).then(setItems).catch(() => {});
-        }, 350 - elapsed);
+        }, Math.max(100, minInterval - elapsed));
       }
     };
     bridge
@@ -635,6 +637,120 @@ export function ReclaimerPage({
     activeJob?.status === "running" || activeJob?.status === "reuploading";
   const [headerExpanded, setHeaderExpanded] = useState(() => isDesktopViewport());
   const [detectedFilterOpen, setDetectedFilterOpen] = useState(() => isDesktopViewport());
+  const [jobItemFilter, setJobItemFilter] = useState<"all" | "active" | "done" | "failed" | "skipped">("all");
+  const [jobItemSearch, setJobItemSearch] = useState("");
+  const itemsCountRef = useRef(0);
+  itemsCountRef.current = items.length;
+  const detectedScrollRef = useRef<HTMLDivElement>(null);
+  const detectedVirtualizer = useVirtualizer({
+    count: detectedItems.length,
+    getScrollElement: () => detectedScrollRef.current,
+    estimateSize: () => 68,
+    overscan: 8,
+  });
+
+  const jobItemCounts = useMemo(() => {
+    let active = 0;
+    let done = 0;
+    let failed = 0;
+    let skipped = 0;
+    for (const it of items) {
+      if (it.state === "done") done++;
+      else if (it.state === "failed") failed++;
+      else if (it.state === "skipped") skipped++;
+      else active++;
+    }
+    return { all: items.length, active, done, failed, skipped };
+  }, [items]);
+
+  const errorSummary = useMemo(() => {
+    const counts = new Map<string, number>();
+    const failedItems: ReclaimItemRecord[] = [];
+    for (const it of items) {
+      if (it.state === "failed") {
+        failedItems.push(it);
+        const key = (it.error || "Unknown error").trim();
+        counts.set(key, (counts.get(key) || 0) + 1);
+      }
+    }
+    const topErrors = Array.from(counts.entries())
+      .sort((a, b) => b[1] - a[1])
+      .slice(0, 3);
+    return { failedItems, topErrors };
+  }, [items]);
+
+  const filteredJobItems = useMemo(() => {
+    const q = jobItemSearch.trim().toLowerCase();
+    return items.filter((it) => {
+      if (jobItemFilter === "done" && it.state !== "done") return false;
+      if (jobItemFilter === "failed" && it.state !== "failed") return false;
+      if (jobItemFilter === "skipped" && it.state !== "skipped") return false;
+      if (jobItemFilter === "active" && ["done", "failed", "skipped"].includes(it.state)) return false;
+      if (q) {
+        const hay = `${it.filename || ""} ${it.mediaKey} ${it.error || ""}`.toLowerCase();
+        if (!hay.includes(q)) return false;
+      }
+      return true;
+    });
+  }, [items, jobItemFilter, jobItemSearch]);
+
+  const jobItemsScrollRef = useRef<HTMLDivElement>(null);
+  const jobItemsVirtualizer = useVirtualizer({
+    count: filteredJobItems.length,
+    getScrollElement: () => jobItemsScrollRef.current,
+    estimateSize: () => 56,
+    overscan: 10,
+  });
+
+  const copyErrorReport = async () => {
+    if (!activeJob || errorSummary.failedItems.length === 0) return;
+    const lines = [
+      `ZeroQuota Reclaim Error Report`,
+      `Job: ${activeJob.id} (${activeJob.status})`,
+      `Summary: ${activeJob.completedItems} done / ${activeJob.failedItems} failed / ${activeJob.totalItems} total`,
+      `Generated: ${new Date().toISOString()}`,
+      `---`,
+      ...errorSummary.failedItems.map(
+        (it) => `${it.filename || it.mediaKey} | ${it.state} | ${it.error || "Unknown error"}`
+      ),
+    ];
+    await copyTextToClipboard(lines.join("\n"));
+    onToast?.(t("reclaim.errorReportCopied", { count: errorSummary.failedItems.length }));
+  };
+
+  const openJobItemDetail = (it: ReclaimItemRecord, el: HTMLElement) => {
+    const r = el.getBoundingClientRect();
+    const origin = { left: r.left, top: r.top, width: r.width, height: r.height };
+    if (
+      it.newMediaKey ||
+      (it.mediaKey && it.state !== "skipped" && !(it.state === "failed" && it.error))
+    ) {
+      const viewable = filteredJobItems.filter(
+        (row) =>
+          Boolean(row.newMediaKey) ||
+          (Boolean(row.mediaKey) &&
+            row.state !== "skipped" &&
+            !(row.state === "failed" && row.error))
+      );
+      const idx = viewable.findIndex((row) => row.id === it.id);
+      setLightboxPhotos(viewable.map(reclaimItemToPhotoRecord));
+      setLightboxOrigin(origin);
+      setLightboxIdx(idx >= 0 ? idx : 0);
+    } else {
+      setLocalPreview({
+        item: {
+          filename: it.filename || it.mediaKey,
+          localPath: it.localPath,
+          sizeBytes: it.sizeBytes,
+          isVideo: it.isVideo,
+          status: it.state,
+          error: it.error,
+          timestampMs: it.timestampMs,
+        },
+        originRect: origin,
+      });
+    }
+  };
 
   return (
     <div className="h-full overflow-y-auto overscroll-y-contain p-4 pb-[calc(4.5rem+env(safe-area-inset-bottom))] sm:p-6 sm:pb-8 space-y-4 sm:space-y-5">
@@ -867,124 +983,149 @@ export function ReclaimerPage({
             </div>
           ) : (
             <>
-              <div className="max-h-[520px] overflow-auto rounded-xl border border-zinc-800">
-                <table className="w-full text-left text-xs">
-                  <thead className="sticky top-0 z-10 bg-zinc-900 text-[11px] uppercase text-zinc-500">
-                    <tr>
-                      <th className="w-10 px-3 py-2">
-                        <input
-                          type="checkbox"
-                          checked={detectedItems.length > 0 && detectedItems.every((it) => selectedKeys.has(it.mediaKey))}
-                          onChange={(e) => (e.target.checked ? selectAllLoaded() : clearSelection())}
-                          className="h-3.5 w-3.5 rounded border-zinc-600 accent-emerald-500 cursor-pointer"
-                        />
-                      </th>
-                      <th className="px-3 py-2">{t("reclaim.colFile")}</th>
-                      <th className="px-3 py-2">{t("reclaim.colDate")}</th>
-                      <th className="px-3 py-2">{t("reclaim.colQuality")}</th>
-                      <th className="px-3 py-2 text-right">{t("reclaim.colSize")}</th>
-                    </tr>
-                  </thead>
-                  <tbody className="divide-y divide-zinc-800/80">
-                    {detectedItems.map((it, idx) => {
-                      const checked = selectedKeys.has(it.mediaKey);
-                      const bytes = it.spaceTaken > 0 ? it.spaceTaken : it.sizeBytes;
-                      const openDetectedDetail = (el: HTMLElement) => {
-                        const r = el.getBoundingClientRect();
-                        setLightboxPhotos(detectedItems);
-                        setLightboxOrigin({
-                          left: r.left,
-                          top: r.top,
-                          width: r.width,
-                          height: r.height,
-                        });
-                        setLightboxIdx(idx);
-                      };
-                      return (
-                        <tr
-                          key={it.mediaKey}
-                          onClick={() => toggleSelect(it.mediaKey)}
-                          onContextMenu={(e) => {
-                            e.preventDefault();
-                            e.stopPropagation();
-                            const rowEl = e.currentTarget;
-                            setMenu({
-                              x: e.clientX,
-                              y: e.clientY,
-                              header: it.filename || it.mediaKey,
-                              items: [
-                                {
-                                  id: "det-open",
-                                  label: t("lightbox.openItem"),
-                                  icon: <Maximize2 className="h-3.5 w-3.5" />,
-                                  onSelect: () => openDetectedDetail(rowEl),
-                                },
-                                {
-                                  id: "det-toggle",
-                                  label: checked ? t("common.deselect") : t("common.select"),
-                                  icon: <CheckSquare className="h-3.5 w-3.5" />,
-                                  onSelect: () => toggleSelect(it.mediaKey),
-                                },
-                                { id: "sep-det", separator: true },
-                                {
-                                  id: "det-copy-key",
-                                  label: t("common.copy") + " mediaKey",
-                                  icon: <Copy className="h-3.5 w-3.5" />,
-                                  onSelect: () =>
-                                    void copyTextToClipboard(it.mediaKey),
-                                },
-                              ],
-                            });
-                          }}
-                          className={`cursor-pointer transition ${
-                            checked ? "bg-emerald-500/10" : "hover:bg-zinc-900/50"
-                          }`}
-                        >
-                          <td className="px-3 py-2" onClick={(e) => e.stopPropagation()}>
+              <div
+                ref={detectedScrollRef}
+                className="h-[520px] overflow-auto rounded-xl border border-zinc-800"
+              >
+                <div className="sticky top-0 z-10 flex items-center justify-between gap-2 border-b border-zinc-800 bg-zinc-900 px-3 py-2 text-[11px] font-medium uppercase text-zinc-500">
+                  <div className="flex items-center gap-3 min-w-0">
+                    <input
+                      type="checkbox"
+                      checked={detectedItems.length > 0 && detectedItems.every((it) => selectedKeys.has(it.mediaKey))}
+                      onChange={(e) => (e.target.checked ? selectAllLoaded() : clearSelection())}
+                      className="h-3.5 w-3.5 rounded border-zinc-600 accent-emerald-500 cursor-pointer shrink-0"
+                    />
+                    <span>{t("reclaim.colFile")}</span>
+                  </div>
+                  <div className="flex items-center gap-6 shrink-0">
+                    <span className="hidden md:inline w-32">{t("reclaim.colDate")}</span>
+                    <span className="hidden sm:inline w-24">{t("reclaim.colQuality")}</span>
+                    <span className="w-20 text-right">{t("reclaim.colSize")}</span>
+                  </div>
+                </div>
+                <div
+                  style={{
+                    height: `${detectedVirtualizer.getTotalSize()}px`,
+                    width: "100%",
+                    position: "relative",
+                  }}
+                >
+                  {detectedVirtualizer.getVirtualItems().map((vRow) => {
+                    const it = detectedItems[vRow.index];
+                    if (!it) return null;
+                    const idx = vRow.index;
+                    const checked = selectedKeys.has(it.mediaKey);
+                    const bytes = it.spaceTaken > 0 ? it.spaceTaken : it.sizeBytes;
+                    const openDetectedDetail = (el: HTMLElement) => {
+                      const r = el.getBoundingClientRect();
+                      setLightboxPhotos(detectedItems);
+                      setLightboxOrigin({
+                        left: r.left,
+                        top: r.top,
+                        width: r.width,
+                        height: r.height,
+                      });
+                      setLightboxIdx(idx);
+                    };
+                    return (
+                      <div
+                        key={it.mediaKey}
+                        data-index={idx}
+                        ref={detectedVirtualizer.measureElement}
+                        style={{
+                          position: "absolute",
+                          top: 0,
+                          left: 0,
+                          width: "100%",
+                          transform: `translateY(${vRow.start}px)`,
+                        }}
+                        onClick={() => toggleSelect(it.mediaKey)}
+                        onContextMenu={(e) => {
+                          e.preventDefault();
+                          e.stopPropagation();
+                          const rowEl = e.currentTarget;
+                          setMenu({
+                            x: e.clientX,
+                            y: e.clientY,
+                            header: it.filename || it.mediaKey,
+                            items: [
+                              {
+                                id: "det-open",
+                                label: t("lightbox.openItem"),
+                                icon: <Maximize2 className="h-3.5 w-3.5" />,
+                                onSelect: () => openDetectedDetail(rowEl),
+                              },
+                              {
+                                id: "det-toggle",
+                                label: checked ? t("common.deselect") : t("common.select"),
+                                icon: <CheckSquare className="h-3.5 w-3.5" />,
+                                onSelect: () => toggleSelect(it.mediaKey),
+                              },
+                              { id: "sep-det", separator: true },
+                              {
+                                id: "det-copy-key",
+                                label: t("common.copy") + " mediaKey",
+                                icon: <Copy className="h-3.5 w-3.5" />,
+                                onSelect: () =>
+                                  void copyTextToClipboard(it.mediaKey),
+                              },
+                            ],
+                          });
+                        }}
+                        className={`flex items-center justify-between gap-2 sm:gap-4 border-b border-zinc-800/80 px-3 py-2.5 text-xs cursor-pointer transition ${
+                          checked ? "bg-emerald-500/10" : "hover:bg-zinc-900/50"
+                        }`}
+                      >
+                        <div className="flex items-center gap-2.5 sm:gap-3 min-w-0 flex-1">
+                          <div onClick={(e) => e.stopPropagation()} className="shrink-0">
                             <input
                               type="checkbox"
                               checked={checked}
                               onChange={() => toggleSelect(it.mediaKey)}
                               className="h-3.5 w-3.5 rounded border-zinc-600 accent-emerald-500 cursor-pointer"
                             />
-                          </td>
-                          <td className="px-3 py-2">
-                            <div className="flex items-center gap-2.5 min-w-0">
-                              <MediaThumb
-                                mediaKey={it.mediaKey}
-                                isVideo={it.isVideo}
-                                size="md"
-                                alt={it.filename || it.mediaKey}
-                                onClick={(e) => {
-                                  e.stopPropagation();
-                                  openDetectedDetail(e.currentTarget);
-                                }}
-                              />
-                              <div className="min-w-0">
-                                <button
-                                  type="button"
-                                  onClick={(e) => {
-                                    e.stopPropagation();
-                                    openDetectedDetail(e.currentTarget);
-                                  }}
-                                  className="block truncate text-left font-medium text-zinc-100 hover:text-emerald-400 hover:underline max-w-[320px] cursor-pointer"
-                                >
-                                  {it.filename || it.mediaKey}
-                                </button>
-                                <div className="text-[11px] text-zinc-500">
-                                  {it.resWidth > 0 && it.resHeight > 0
-                                    ? `${it.resWidth}×${it.resHeight}`
-                                    : it.isVideo
-                                    ? "Video"
-                                    : "Photo"}
-                                </div>
-                              </div>
+                          </div>
+                          <MediaThumb
+                            mediaKey={it.mediaKey}
+                            isVideo={it.isVideo}
+                            size="md"
+                            alt={it.filename || it.mediaKey}
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              openDetectedDetail(e.currentTarget);
+                            }}
+                          />
+                          <div className="min-w-0 flex-1">
+                            <button
+                              type="button"
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                openDetectedDetail(e.currentTarget);
+                              }}
+                              className="block max-w-full truncate text-left font-medium text-zinc-100 hover:text-emerald-400 hover:underline cursor-pointer"
+                            >
+                              {it.filename || it.mediaKey}
+                            </button>
+                            <div className="flex flex-wrap items-center gap-x-2 text-[11px] text-zinc-500">
+                              <span>
+                                {it.resWidth > 0 && it.resHeight > 0
+                                  ? `${it.resWidth}×${it.resHeight}`
+                                  : it.isVideo
+                                  ? "Video"
+                                  : "Photo"}
+                              </span>
+                              <span className="md:hidden">
+                                {it.timestampMs > 0 ? formatDate(it.timestampMs, lang) : ""}
+                              </span>
                             </div>
-                          </td>
-                          <td className="px-3 py-2 text-zinc-400 whitespace-nowrap">
+                          </div>
+                        </div>
+
+                        <div className="flex items-center gap-3 sm:gap-6 shrink-0">
+                          <span className="hidden md:inline w-32 truncate text-zinc-400">
                             {it.timestampMs > 0 ? formatDate(it.timestampMs, lang) : "—"}
-                          </td>
-                          <td className="px-3 py-2 whitespace-nowrap">
+                          </span>
+                          <span className="hidden sm:inline w-24">
                             <span
                               className={`rounded-md px-2 py-0.5 text-[10px] font-medium ${
                                 it.isOriginalQuality
@@ -996,15 +1137,15 @@ export function ReclaimerPage({
                                 ? t("reclaim.qualityOriginal")
                                 : t("reclaim.qualitySaver")}
                             </span>
-                          </td>
-                          <td className="px-3 py-2 text-right font-semibold text-amber-300 whitespace-nowrap">
+                          </span>
+                          <span className="w-20 text-right font-semibold text-amber-300 whitespace-nowrap tabular-nums">
                             {formatBytes(bytes)}
-                          </td>
-                        </tr>
-                      );
-                    })}
-                  </tbody>
-                </table>
+                          </span>
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
               </div>
               <div className="flex items-center justify-between text-xs text-zinc-400">
                 <span>
@@ -1332,6 +1473,13 @@ export function ReclaimerPage({
                   </div>
                 )}
 
+              {activeJob.status === "paused" && (
+                <div className="rounded-xl border border-sky-500/30 bg-sky-500/10 p-3 text-xs text-sky-200">
+                  {t("reclaim.pausedBannerBefore")} <strong>{t("reclaim.resume")}</strong>{" "}
+                  {t("reclaim.pausedBannerAfter")}
+                </div>
+              )}
+
               {activeJob.status === "paused_offline" && (
                 <div className="rounded-xl border border-rose-500/30 bg-rose-500/10 p-3 text-xs text-rose-200">
                   {t("reclaim.offlineBannerBefore")} <strong>{t("reclaim.resume")}</strong>{" "}
@@ -1346,62 +1494,157 @@ export function ReclaimerPage({
                 </div>
               )}
 
-              <div className="max-h-96 overflow-auto rounded-xl border border-zinc-800">
-                <table className="w-full text-left text-xs">
-                  <thead className="sticky top-0 bg-zinc-900 text-[11px] uppercase text-zinc-500">
-                    <tr>
-                      <th className="px-3 py-2">{t("reclaim.colFile")}</th>
-                      <th className="px-3 py-2">{t("reclaim.colSize")}</th>
-                      <th className="px-3 py-2">{t("reclaim.colSteps")}</th>
-                      <th className="px-3 py-2">{t("reclaim.colStatus")}</th>
-                    </tr>
-                  </thead>
-                  <tbody className="divide-y divide-zinc-800/80">
-                    {items.map((it) => {
+              {(errorSummary.failedItems.length > 0 ||
+                activeJob.status === "failed" ||
+                activeJob.status === "completed_with_errors") && (
+                <div className="rounded-xl border border-rose-500/35 bg-rose-500/10 p-3 space-y-2 text-xs text-rose-200">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="flex items-center gap-2 font-medium">
+                      <AlertTriangle className="h-4 w-4 shrink-0 text-rose-400" />
+                      <span>
+                        {t("reclaim.errorBannerTitle", {
+                          count: Math.max(activeJob.failedItems, errorSummary.failedItems.length),
+                        })}
+                      </span>
+                    </div>
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      {errorSummary.failedItems.length > 0 && (
+                        <button
+                          type="button"
+                          onClick={() => setJobItemFilter("failed")}
+                          className="rounded-lg border border-rose-500/40 bg-rose-500/15 px-2.5 py-1 text-[11px] font-medium hover:bg-rose-500/25 cursor-pointer"
+                        >
+                          {t("reclaim.filterFailedOnly")}
+                        </button>
+                      )}
+                      {errorSummary.failedItems.length > 0 && (
+                        <button
+                          type="button"
+                          onClick={() => void copyErrorReport()}
+                          className="flex items-center gap-1 rounded-lg border border-rose-500/40 bg-rose-500/15 px-2.5 py-1 text-[11px] font-medium hover:bg-rose-500/25 cursor-pointer"
+                        >
+                          <Copy className="h-3 w-3" /> {t("reclaim.copyErrorReport")}
+                        </button>
+                      )}
+                      {!isRunning && (
+                        <button
+                          type="button"
+                          onClick={() => void resume(activeJob.id)}
+                          disabled={busy}
+                          className="flex items-center gap-1 rounded-lg bg-emerald-500 px-2.5 py-1 text-[11px] font-semibold text-zinc-950 hover:bg-emerald-400 disabled:opacity-50 cursor-pointer"
+                        >
+                          <Play className="h-3 w-3" /> {t("reclaim.retryFailed")}
+                        </button>
+                      )}
+                    </div>
+                  </div>
+                  {errorSummary.topErrors.length > 0 && (
+                    <ul className="space-y-1 text-[11px] text-rose-200/90 pl-6 list-disc">
+                      {errorSummary.topErrors.map(([msg, count]) => (
+                        <li key={msg} className="break-words">
+                          <span className="font-semibold">{count}×</span> — {msg}
+                        </li>
+                      ))}
+                    </ul>
+                  )}
+                </div>
+              )}
+
+              {/* Job Items Filter & Search Bar */}
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex flex-wrap items-center gap-1.5">
+                  {(
+                    [
+                      ["all", t("reclaim.filterAll", { count: jobItemCounts.all })],
+                      ["active", t("reclaim.filterActive", { count: jobItemCounts.active })],
+                      ["done", t("reclaim.filterDone", { count: jobItemCounts.done })],
+                      ["failed", t("reclaim.filterFailed", { count: jobItemCounts.failed })],
+                      ["skipped", t("reclaim.filterSkipped", { count: jobItemCounts.skipped })],
+                    ] as const
+                  ).map(([id, label]) => (
+                    <button
+                      key={id}
+                      type="button"
+                      onClick={() => setJobItemFilter(id)}
+                      className={`rounded-lg border px-2.5 py-1 text-[11px] font-medium transition cursor-pointer ${
+                        jobItemFilter === id
+                          ? id === "failed"
+                            ? "border-rose-500/50 bg-rose-500/20 text-rose-300"
+                            : "border-emerald-500/50 bg-emerald-500/15 text-emerald-300"
+                          : "border-zinc-800 bg-zinc-900/50 text-zinc-400 hover:text-zinc-200 hover:bg-zinc-800"
+                      }`}
+                    >
+                      {label}
+                    </button>
+                  ))}
+                </div>
+                <div className="relative min-w-[160px] flex-1 sm:flex-none sm:w-56">
+                  <Search className="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-zinc-500" />
+                  <input
+                    type="text"
+                    value={jobItemSearch}
+                    onChange={(e) => setJobItemSearch(e.target.value)}
+                    placeholder={t("reclaim.searchPlaceholder")}
+                    className="w-full rounded-lg border border-zinc-800 bg-zinc-950/70 pl-8 pr-7 py-1 text-xs text-zinc-100 placeholder:text-zinc-500 focus:border-emerald-500 focus:outline-none"
+                  />
+                  {jobItemSearch && (
+                    <button
+                      type="button"
+                      onClick={() => setJobItemSearch("")}
+                      className="absolute right-2 top-1/2 -translate-y-1/2 text-zinc-500 hover:text-zinc-200 cursor-pointer"
+                    >
+                      <X className="h-3 w-3" />
+                    </button>
+                  )}
+                </div>
+              </div>
+
+              {/* Virtualized Responsive Job Items Container (handles 15,000+ rows smoothly) */}
+              <div
+                ref={jobItemsScrollRef}
+                className="max-h-[440px] overflow-auto rounded-xl border border-zinc-800"
+              >
+                <div className="hidden sm:grid grid-cols-[minmax(180px,2.2fr)_90px_170px_minmax(140px,1.5fr)] sticky top-0 z-10 bg-zinc-900 px-3 py-2 text-[11px] font-medium uppercase text-zinc-500 border-b border-zinc-800">
+                  <div>{t("reclaim.colFile")}</div>
+                  <div>{t("reclaim.colSize")}</div>
+                  <div>{t("reclaim.colSteps")}</div>
+                  <div>{t("reclaim.colStatus")}</div>
+                </div>
+                {filteredJobItems.length === 0 ? (
+                  <div className="py-10 text-center text-xs text-zinc-500">
+                    {t("reclaim.noMatchingItems")}
+                  </div>
+                ) : (
+                  <div
+                    className="relative w-full"
+                    style={{ height: `${jobItemsVirtualizer.getTotalSize()}px` }}
+                  >
+                    {jobItemsVirtualizer.getVirtualItems().map((vRow) => {
+                      const it = filteredJobItems[vRow.index];
+                      if (!it) return null;
                       const f = itemStepFlags(it.state);
                       const preferredKey = it.newMediaKey || it.mediaKey;
-                      const openJobItemDetail = (el: HTMLElement) => {
-                        const r = el.getBoundingClientRect();
-                        const origin = {
-                          left: r.left,
-                          top: r.top,
-                          width: r.width,
-                          height: r.height,
-                        };
-                        if (
-                          it.newMediaKey ||
-                          (it.mediaKey && it.state !== "skipped" && !(it.state === "failed" && it.error))
-                        ) {
-                          const viewable = items.filter(
-                            (row) =>
-                              Boolean(row.newMediaKey) ||
-                              (Boolean(row.mediaKey) &&
-                                row.state !== "skipped" &&
-                                !(row.state === "failed" && row.error))
-                          );
-                          const idx = viewable.findIndex((row) => row.id === it.id);
-                          setLightboxPhotos(viewable.map(reclaimItemToPhotoRecord));
-                          setLightboxOrigin(origin);
-                          setLightboxIdx(idx >= 0 ? idx : 0);
-                        } else {
-                          setLocalPreview({
-                            item: {
-                              filename: it.filename || it.mediaKey,
-                              localPath: it.localPath,
-                              sizeBytes: it.sizeBytes,
-                              isVideo: it.isVideo,
-                              status: it.state,
-                              error: it.error,
-                              timestampMs: it.timestampMs,
-                            },
-                            originRect: origin,
-                          });
-                        }
-                      };
+                      const badgeCls =
+                        it.state === "done"
+                          ? "bg-emerald-500/20 text-emerald-300"
+                          : it.state === "skipped"
+                          ? "bg-amber-500/20 text-amber-300"
+                          : it.state === "failed"
+                          ? "bg-rose-500/20 text-rose-300"
+                          : "bg-zinc-800 text-zinc-200";
                       return (
-                        <tr
+                        <div
                           key={it.id}
-                          onClick={(e) => openJobItemDetail(e.currentTarget)}
+                          data-index={vRow.index}
+                          ref={jobItemsVirtualizer.measureElement}
+                          style={{
+                            position: "absolute",
+                            top: 0,
+                            left: 0,
+                            width: "100%",
+                            transform: `translateY(${vRow.start}px)`,
+                          }}
+                          onClick={(e) => openJobItemDetail(it, e.currentTarget)}
                           onContextMenu={(e) => {
                             e.preventDefault();
                             e.stopPropagation();
@@ -1411,16 +1654,26 @@ export function ReclaimerPage({
                                 id: "item-open",
                                 label: t("lightbox.openItem"),
                                 icon: <Maximize2 className="h-3.5 w-3.5" />,
-                                onSelect: () => openJobItemDetail(rowEl),
+                                onSelect: () => openJobItemDetail(it, rowEl),
                               },
                             ];
+                            if (it.error) {
+                              menuItems.push({
+                                id: "item-copy-error",
+                                label: t("reclaim.copyErrorReport"),
+                                icon: <Copy className="h-3.5 w-3.5" />,
+                                onSelect: () => {
+                                  void copyTextToClipboard(`${it.filename || it.mediaKey}: ${it.error}`);
+                                  onToast?.(t("common.copied"));
+                                },
+                              });
+                            }
                             if (it.localPath) {
                               menuItems.push({
                                 id: "item-copy-path",
                                 label: t("sync.copyPath"),
                                 icon: <Copy className="h-3.5 w-3.5" />,
-                                onSelect: () =>
-                                  void copyTextToClipboard(it.localPath!),
+                                onSelect: () => void copyTextToClipboard(it.localPath!),
                               });
                             }
                             if (preferredKey) {
@@ -1428,8 +1681,7 @@ export function ReclaimerPage({
                                 id: "item-copy-key",
                                 label: t("common.copy") + " mediaKey",
                                 icon: <Copy className="h-3.5 w-3.5" />,
-                                onSelect: () =>
-                                  void copyTextToClipboard(preferredKey),
+                                onSelect: () => void copyTextToClipboard(preferredKey),
                               });
                             }
                             setMenu({
@@ -1439,10 +1691,45 @@ export function ReclaimerPage({
                               items: menuItems,
                             });
                           }}
-                          className="hover:bg-zinc-900/60 cursor-pointer transition"
+                          className="border-b border-zinc-800/80 px-3 py-2 text-xs hover:bg-zinc-900/60 cursor-pointer transition"
                         >
-                          <td className="px-3 py-2 text-zinc-200 max-w-[260px]">
-                            <div className="flex items-center gap-2.5 min-w-0">
+                          {/* Mobile card layout */}
+                          <div className="flex sm:hidden items-start gap-2.5">
+                            <MediaThumb
+                              mediaKey={preferredKey}
+                              localPath={it.localPath}
+                              isVideo={it.isVideo}
+                              size="sm"
+                              alt={it.filename || it.mediaKey}
+                            />
+                            <div className="min-w-0 flex-1 space-y-0.5">
+                              <div className="truncate font-medium text-zinc-100">
+                                {it.filename || it.mediaKey}
+                              </div>
+                              <div className="flex flex-wrap items-center gap-x-2 text-[10px]">
+                                <span className="text-zinc-400">{formatBytes(it.sizeBytes)}</span>
+                                {it.state !== "skipped" && (
+                                  <span className="space-x-1">
+                                    <span className={f.dl ? "text-emerald-400" : "text-zinc-600"}>{t("reclaim.pillDl")}</span>
+                                    <span className={f.exif ? "text-emerald-400" : "text-zinc-600"}>{t("reclaim.pillExif")}</span>
+                                    <span className={f.trash ? "text-emerald-400" : "text-zinc-600"}>{t("reclaim.pillTrash")}</span>
+                                    <span className={f.up ? "text-emerald-400" : "text-zinc-600"}>{t("reclaim.pillUp")}</span>
+                                  </span>
+                                )}
+                              </div>
+                              {it.error && (
+                                <div className="whitespace-normal break-words text-[10px] text-rose-400">
+                                  {it.error}
+                                </div>
+                              )}
+                            </div>
+                            <span className={`shrink-0 rounded-md px-2 py-0.5 text-[10px] font-medium ${badgeCls}`}>
+                              {tStatus(it.state)}
+                            </span>
+                          </div>
+                          {/* Desktop row layout */}
+                          <div className="hidden sm:grid grid-cols-[minmax(180px,2.2fr)_90px_170px_minmax(140px,1.5fr)] items-center gap-2">
+                            <div className="flex items-center gap-2.5 min-w-0 text-zinc-200">
                               <MediaThumb
                                 mediaKey={preferredKey}
                                 localPath={it.localPath}
@@ -1454,41 +1741,35 @@ export function ReclaimerPage({
                                 {it.filename || it.mediaKey}
                               </span>
                             </div>
-                          </td>
-                          <td className="px-3 py-2 text-zinc-400">{formatBytes(it.sizeBytes)}</td>
-                          <td className="px-3 py-2 text-[10px] whitespace-nowrap space-x-1.5">
-                            {it.state === "skipped" ? (
-                              <span className="text-zinc-500">—</span>
-                            ) : (
-                              <>
-                                <span className={f.dl ? "text-emerald-400" : "text-zinc-600"}>{t("reclaim.pillDl")}{f.dl ? " ✓" : ""}</span>
-                                <span className={f.exif ? "text-emerald-400" : "text-zinc-600"}>{t("reclaim.pillExif")}{f.exif ? " ✓" : ""}</span>
-                                <span className={f.trash ? "text-emerald-400" : "text-zinc-600"}>{t("reclaim.pillTrash")}{f.trash ? " ✓" : ""}</span>
-                                <span className={f.up ? "text-emerald-400" : "text-zinc-600"}>{t("reclaim.pillUp")}{f.up ? " ✓" : ""}</span>
-                              </>
-                            )}
-                          </td>
-                          <td className="px-3 py-2">
-                            <span
-                              className={`rounded-md px-2 py-0.5 text-[10px] font-medium ${
-                                it.state === "done"
-                                  ? "bg-emerald-500/20 text-emerald-300"
-                                  : it.state === "skipped"
-                                  ? "bg-amber-500/20 text-amber-300"
-                                  : it.state === "failed"
-                                  ? "bg-rose-500/20 text-rose-300"
-                                  : "bg-zinc-800 text-zinc-200"
-                              }`}
-                            >
-                              {tStatus(it.state)}
-                            </span>
-                            {it.error && <div className="mt-1 text-[10px] text-rose-400">{it.error}</div>}
-                          </td>
-                        </tr>
+                            <div className="text-zinc-400">{formatBytes(it.sizeBytes)}</div>
+                            <div className="text-[10px] whitespace-nowrap space-x-1.5">
+                              {it.state === "skipped" ? (
+                                <span className="text-zinc-500">—</span>
+                              ) : (
+                                <>
+                                  <span className={f.dl ? "text-emerald-400" : "text-zinc-600"}>{t("reclaim.pillDl")}{f.dl ? " ✓" : ""}</span>
+                                  <span className={f.exif ? "text-emerald-400" : "text-zinc-600"}>{t("reclaim.pillExif")}{f.exif ? " ✓" : ""}</span>
+                                  <span className={f.trash ? "text-emerald-400" : "text-zinc-600"}>{t("reclaim.pillTrash")}{f.trash ? " ✓" : ""}</span>
+                                  <span className={f.up ? "text-emerald-400" : "text-zinc-600"}>{t("reclaim.pillUp")}{f.up ? " ✓" : ""}</span>
+                                </>
+                              )}
+                            </div>
+                            <div className="min-w-0">
+                              <span className={`inline-block rounded-md px-2 py-0.5 text-[10px] font-medium ${badgeCls}`}>
+                                {tStatus(it.state)}
+                              </span>
+                              {it.error && (
+                                <div className="mt-1 whitespace-normal break-words text-[10px] text-rose-400">
+                                  {it.error}
+                                </div>
+                              )}
+                            </div>
+                          </div>
+                        </div>
                       );
                     })}
-                  </tbody>
-                </table>
+                  </div>
+                )}
               </div>
             </>
           )}

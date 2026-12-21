@@ -523,7 +523,9 @@ pub fn create_job_from_space_consuming(
     let mut items: Vec<PhotoRecord> = db.list_space_consuming_keys(account_email)?;
     if let Some(keys) = explicit_keys {
         if !keys.is_empty() {
-            items.retain(|i| keys.iter().any(|k| k == &i.media_key));
+            let key_set: std::collections::HashSet<&str> =
+                keys.iter().map(|s| s.as_str()).collect();
+            items.retain(|i| key_set.contains(i.media_key.as_str()));
         }
     }
     if items.is_empty() {
@@ -580,7 +582,13 @@ pub async fn run_reclaim_stage_to_trash(
     for item in items {
         if matches!(
             item.state.as_str(),
-            "done" | "trashed" | "await_trash_purge" | "reuploading" | "restoring" | "restoring_albums"
+            "done"
+                | "skipped"
+                | "trashed"
+                | "await_trash_purge"
+                | "reuploading"
+                | "restoring"
+                | "restoring_albums"
         ) {
             continue;
         }
@@ -606,6 +614,16 @@ pub async fn run_reclaim_stage_to_trash(
             }
             "verified" => {
                 exif_queue.push((item, local_path, display_name));
+            }
+            "failed" => {
+                // Retry failed Phase 1 items safely: reuse verified local file if present.
+                failed_cnt.fetch_sub(1, Ordering::Relaxed);
+                let _ = db.update_reclaim_item(item.id, "pending", None, None, None, None);
+                if item.local_sha1.is_some() && local_path.is_file() {
+                    exif_queue.push((item, local_path, display_name));
+                } else {
+                    download_queue.push((item, local_path, display_name));
+                }
             }
             _ => {
                 download_queue.push((item, local_path, display_name));
@@ -1275,17 +1293,105 @@ pub async fn run_reclaim_stage_to_trash(
             })
             .collect();
         let mut trash_stream = futures_util::stream::iter(chunks)
-            .map(|(keys, ids)| async move {
-                cloud.move_to_trash(&keys).await?;
-                Ok::<Vec<i64>, ReclaimError>(ids)
+            .map(|(keys, ids)| {
+                let pause_w = pause_flag.clone();
+                let stop_w = stop_flag.clone();
+                let offline_w = offline_flag.clone();
+                async move {
+                    if stop_w.load(Ordering::Relaxed)
+                        || pause_w.load(Ordering::Relaxed)
+                        || offline_w.load(Ordering::Relaxed)
+                    {
+                        return Ok::<Option<Vec<i64>>, ReclaimError>(None);
+                    }
+                    match cloud.move_to_trash(&keys).await {
+                        Ok(()) => Ok(Some(ids)),
+                        Err(e) if is_network_error(&e) => {
+                            offline_w.store(true, Ordering::Relaxed);
+                            Ok(None)
+                        }
+                        Err(e) => Err(e),
+                    }
+                }
             })
             .buffer_unordered(3);
         while let Some(res) = trash_stream.next().await {
-            let ids = res?;
-            for id in ids {
-                db.update_reclaim_item(id, "await_trash_purge", None, None, None, None)?;
+            if let Some(ids) = res? {
+                for id in ids {
+                    db.update_reclaim_item(id, "await_trash_purge", None, None, None, None)?;
+                }
             }
         }
+    }
+
+    if stop_flag.load(Ordering::Relaxed) {
+        let _ = db.reconcile_reclaim_job_counts(job_id);
+        db.update_reclaim_job_status(job_id, "stopped")?;
+        emit_progress(
+            &on_progress,
+            ReclaimProgressEvent {
+                job_id: job_id.to_string(),
+                status: "stopped".to_string(),
+                item_id: None,
+                filename: None,
+                is_video: false,
+                step: "stopped".to_string(),
+                item_percent: 0,
+                downloaded_bytes: 0,
+                total_bytes: None,
+                completed,
+                failed: failed_cnt.load(Ordering::Relaxed),
+                total,
+                message: "Stopped by user".to_string(),
+            },
+        );
+        return Ok(db.get_reclaim_job(job_id)?.unwrap_or(job));
+    }
+    if offline_flag.load(Ordering::Relaxed) {
+        let _ = db.reconcile_reclaim_job_counts(job_id);
+        db.update_reclaim_job_status(job_id, "paused_offline")?;
+        emit_progress(
+            &on_progress,
+            ReclaimProgressEvent {
+                job_id: job_id.to_string(),
+                status: "paused_offline".to_string(),
+                item_id: None,
+                filename: None,
+                is_video: false,
+                step: "paused_offline".to_string(),
+                item_percent: 0,
+                downloaded_bytes: 0,
+                total_bytes: None,
+                completed,
+                failed: failed_cnt.load(Ordering::Relaxed),
+                total,
+                message: "Network offline — job paused, will auto-resume when online".to_string(),
+            },
+        );
+        return Ok(db.get_reclaim_job(job_id)?.unwrap_or(job));
+    }
+    if pause_flag.load(Ordering::Relaxed) {
+        let _ = db.reconcile_reclaim_job_counts(job_id);
+        db.update_reclaim_job_status(job_id, "paused")?;
+        emit_progress(
+            &on_progress,
+            ReclaimProgressEvent {
+                job_id: job_id.to_string(),
+                status: "paused".to_string(),
+                item_id: None,
+                filename: None,
+                is_video: false,
+                step: "paused".to_string(),
+                item_percent: 0,
+                downloaded_bytes: 0,
+                total_bytes: None,
+                completed,
+                failed: failed_cnt.load(Ordering::Relaxed),
+                total,
+                message: "Paused".to_string(),
+            },
+        );
+        return Ok(db.get_reclaim_job(job_id)?.unwrap_or(job));
     }
 
     let skipped = skipped_cnt.load(Ordering::Relaxed);
@@ -1300,6 +1406,7 @@ pub async fn run_reclaim_stage_to_trash(
     } else {
         "await_trash_purge"
     };
+    let _ = db.reconcile_reclaim_job_counts(job_id);
     db.update_reclaim_job_status(job_id, final_status)?;
     emit_progress(
         &on_progress,
@@ -1494,75 +1601,56 @@ pub async fn run_reclaim_finalize(
                         return Ok(());
                     }
 
-                    db_w.update_reclaim_item(item.id, "reuploading", None, None, None, None)?;
-                    emit_progress(
-                        &cb_w,
-                        ReclaimProgressEvent {
-                            job_id: jid.clone(),
-                            status: "reuploading".to_string(),
-                            item_id: Some(item.id),
-                            filename: Some(display_name.clone()),
-                            is_video: item.is_video,
-                            step: "reuploading".to_string(),
-                            item_percent: 30,
-                            downloaded_bytes: 0,
-                            total_bytes: None,
-                            completed: completed_w.load(Ordering::Relaxed),
-                            failed: failed_w.load(Ordering::Relaxed),
-                            total,
-                            message: format!("Re-uploading {display_name}"),
-                        },
-                    );
+                    let (upload_ok, new_key, upload_err) = if let Some(existing_nk) = item.new_media_key.clone() {
+                        // Already uploaded before a crash/pause — skip re-uploading to avoid duplicates.
+                        (true, Some(existing_nk), None)
+                    } else {
+                        db_w.update_reclaim_item(item.id, "reuploading", None, None, None, None)?;
+                        emit_progress(
+                            &cb_w,
+                            ReclaimProgressEvent {
+                                job_id: jid.clone(),
+                                status: "reuploading".to_string(),
+                                item_id: Some(item.id),
+                                filename: Some(display_name.clone()),
+                                is_video: item.is_video,
+                                step: "reuploading".to_string(),
+                                item_percent: 30,
+                                downloaded_bytes: 0,
+                                total_bytes: None,
+                                completed: completed_w.load(Ordering::Relaxed),
+                                failed: failed_w.load(Ordering::Relaxed),
+                                total,
+                                message: format!("Re-uploading {display_name}"),
+                            },
+                        );
 
-                    let summary = match uploader.upload_paths(std::slice::from_ref(&path), &opts).await {
-                        Ok(s) => s,
-                        Err(e) => {
-                            if is_network_error_msg(&e.to_string()) {
-                                offline_w.store(true, Ordering::Relaxed);
-                                let _ = db_w.update_reclaim_item(
-                                    item.id,
-                                    "await_trash_purge",
-                                    None,
-                                    None,
-                                    None,
-                                    Some("paused: network offline"),
-                                );
-                                return Ok(());
+                        match uploader.upload_paths(std::slice::from_ref(&path), &opts).await {
+                            Ok(s) => {
+                                let nk = s.results.first().and_then(|r| r.media_key.clone());
+                                let ok = s.succeeded > 0 || s.skipped > 0;
+                                let err = s.results.first().and_then(|r| r.error.clone());
+                                (ok, nk, err)
                             }
-                            let f = failed_w.fetch_add(1, Ordering::Relaxed) + 1;
-                            let msg = e.to_string();
-                            let _ = db_w.update_reclaim_item(
-                                item.id,
-                                "failed",
-                                None,
-                                None,
-                                None,
-                                Some(&msg),
-                            );
-                            emit_progress(
-                                &cb_w,
-                                ReclaimProgressEvent {
-                                    job_id: jid,
-                                    status: "reuploading".to_string(),
-                                    item_id: Some(item.id),
-                                    filename: Some(display_name),
-                                    is_video: item.is_video,
-                                    step: "failed".to_string(),
-                                    item_percent: 0,
-                                    downloaded_bytes: 0,
-                                    total_bytes: None,
-                                    completed: completed_w.load(Ordering::Relaxed),
-                                    failed: f,
-                                    total,
-                                    message: msg,
-                                },
-                            );
-                            return Ok(());
+                            Err(e) => {
+                                if is_network_error_msg(&e.to_string()) {
+                                    offline_w.store(true, Ordering::Relaxed);
+                                    let _ = db_w.update_reclaim_item(
+                                        item.id,
+                                        "await_trash_purge",
+                                        None,
+                                        None,
+                                        None,
+                                        Some("paused: network offline"),
+                                    );
+                                    return Ok(());
+                                }
+                                (false, None, Some(e.to_string()))
+                            }
                         }
                     };
 
-                    let new_key = summary.results.first().and_then(|r| r.media_key.clone());
-                    if summary.succeeded > 0 || summary.skipped > 0 {
+                    if upload_ok {
                         db_w.update_reclaim_item(
                             item.id,
                             "restoring",
@@ -1685,11 +1773,7 @@ pub async fn run_reclaim_finalize(
                         );
                     } else {
                         let f = failed_w.fetch_add(1, Ordering::Relaxed) + 1;
-                        let err = summary
-                            .results
-                            .first()
-                            .and_then(|r| r.error.clone())
-                            .unwrap_or_else(|| "reupload failed".into());
+                        let err = upload_err.unwrap_or_else(|| "reupload failed".into());
                         db_w.update_reclaim_item(item.id, "failed", None, None, None, Some(&err))?;
                         emit_progress(
                             &cb_w,
@@ -1810,6 +1894,7 @@ pub async fn run_reclaim_finalize(
         let _ = &staging_dirs_seen;
         "done"
     };
+    let _ = db.reconcile_reclaim_job_counts(job_id);
     db.update_reclaim_job_status(job_id, final_status)?;
     emit_progress(
         &on_progress,
@@ -2689,5 +2774,122 @@ mod tests {
         let items = db.list_reclaim_items(&job.id).unwrap();
         assert_eq!(items.len(), 1);
         assert_eq!(items[0].state, "skipped");
+    }
+
+    #[tokio::test]
+    async fn test_resume_skips_reupload_when_new_key_exists_and_keeps_skipped() {
+        struct CountingUploader {
+            calls: Arc<AtomicI64>,
+        }
+        #[async_trait]
+        impl UploadEngine for CountingUploader {
+            async fn creds_add_stdin(&self, _s: &str, _p: Option<&str>) -> Result<String, crate::uploader::UploadError> {
+                Ok("op@gmail.com".into())
+            }
+            async fn creds_list(&self) -> Result<Vec<(String, bool)>, crate::uploader::UploadError> {
+                Ok(vec![])
+            }
+            async fn creds_set(&self, _e: &str) -> Result<(), crate::uploader::UploadError> {
+                Ok(())
+            }
+            async fn creds_remove(&self, _e: &str) -> Result<(), crate::uploader::UploadError> {
+                Ok(())
+            }
+            async fn upload_paths(
+                &self,
+                paths: &[PathBuf],
+                _opts: &UploadOptions,
+            ) -> Result<crate::uploader::UploadSummary, crate::uploader::UploadError> {
+                self.calls.fetch_add(1, Ordering::Relaxed);
+                Ok(crate::uploader::UploadSummary {
+                    total: paths.len(),
+                    succeeded: paths.len(),
+                    failed: 0,
+                    skipped: 0,
+                    results: vec![crate::uploader::UploadItemResult {
+                        path: paths[0].to_string_lossy().to_string(),
+                        success: true,
+                        skipped: false,
+                        media_key: Some("fresh-mk".into()),
+                        error: None,
+                    }],
+                })
+            }
+        }
+
+        let db = Database::open_in_memory().unwrap();
+        db.upsert_account("op@gmail.com", Some(true), Some(true), true)
+            .unwrap();
+        db.upsert_media_items(
+            "op@gmail.com",
+            &[
+                MediaItem {
+                    media_key: "mk_uploaded".into(),
+                    dedup_key: Some("dk_uploaded".into()),
+                    timestamp: Some(1_700_000_000_000),
+                    ..Default::default()
+                },
+                MediaItem {
+                    media_key: "mk_skipped".into(),
+                    dedup_key: Some("dk_skipped".into()),
+                    timestamp: Some(1_700_000_000_000),
+                    ..Default::default()
+                },
+            ],
+        )
+        .unwrap();
+        db.update_media_enrichment("mk_uploaded", Some("u.jpg"), Some(100), Some(true), Some(100), Some(true)).unwrap();
+        db.update_media_enrichment("mk_skipped", Some("s.jpg"), Some(100), Some(true), Some(100), Some(true)).unwrap();
+        let job = create_job_from_space_consuming(&db, "op@gmail.com", None).unwrap();
+        let items = db.list_reclaim_items(&job.id).unwrap();
+        let tmp = tempfile::tempdir().unwrap();
+        let staged = tmp.path().join("u.jpg");
+        std::fs::write(&staged, b"\xff\xd8\xff\xe0\x00\x10JFIF\x00\x01").unwrap();
+
+        let uploaded_item = items.iter().find(|i| i.media_key == "mk_uploaded").unwrap();
+        let skipped_item = items.iter().find(|i| i.media_key == "mk_skipped").unwrap();
+        db.update_reclaim_item(
+            uploaded_item.id,
+            "await_trash_purge",
+            Some(&staged.to_string_lossy()),
+            Some("deadbeef"),
+            Some("already-uploaded-mk"),
+            None,
+        )
+        .unwrap();
+        db.update_reclaim_item(skipped_item.id, "skipped", None, None, None, Some("deleted on cloud"))
+            .unwrap();
+
+        let calls = Arc::new(AtomicI64::new(0));
+        let uploader = CountingUploader { calls: calls.clone() };
+        let cloud = MockCloud {
+            trashed: Mutex::new(Vec::new()),
+            permanently_deleted: Mutex::new(Vec::new()),
+            restored_albums: Mutex::new(Vec::new()),
+            restored_favorites: Mutex::new(Vec::new()),
+            restored_archived: Mutex::new(Vec::new()),
+            restored_descriptions: Mutex::new(Vec::new()),
+            restored_timestamps: Mutex::new(Vec::new()),
+            trash_empty: AtomicBool::new(true),
+        };
+        let done = run_reclaim_finalize(
+            &db,
+            &cloud,
+            &uploader,
+            &job.id,
+            true,
+            &UploadOptions::default(),
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(AtomicBool::new(false)),
+            2,
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(calls.load(Ordering::Relaxed), 0, "must NOT re-upload item with existing new_media_key");
+        assert_eq!(done.status, "done");
+        let after = db.list_reclaim_items(&job.id).unwrap();
+        assert_eq!(after.iter().find(|i| i.media_key == "mk_uploaded").unwrap().state, "done");
+        assert_eq!(after.iter().find(|i| i.media_key == "mk_skipped").unwrap().state, "skipped");
     }
 }

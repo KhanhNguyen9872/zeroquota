@@ -519,6 +519,7 @@ pub struct AppState {
     pub events_tx: broadcast::Sender<AppEvent>,
     pub reclaim_pause: Arc<AtomicBool>,
     pub reclaim_stop: Arc<AtomicBool>,
+    pub reclaim_running_job: std::sync::Mutex<Option<String>>,
     pub queue_pause: Arc<AtomicBool>,
     pub queue_stop: Arc<AtomicBool>,
     pub is_offline: Arc<AtomicBool>,
@@ -573,6 +574,7 @@ impl AppState {
             events_tx,
             reclaim_pause: Arc::new(AtomicBool::new(false)),
             reclaim_stop: Arc::new(AtomicBool::new(false)),
+            reclaim_running_job: std::sync::Mutex::new(None),
             queue_pause: Arc::new(AtomicBool::new(false)),
             queue_stop: Arc::new(AtomicBool::new(false)),
             is_offline: Arc::new(AtomicBool::new(false)),
@@ -610,6 +612,7 @@ impl AppState {
             events_tx,
             reclaim_pause: Arc::new(AtomicBool::new(false)),
             reclaim_stop: Arc::new(AtomicBool::new(false)),
+            reclaim_running_job: std::sync::Mutex::new(None),
             queue_pause: Arc::new(AtomicBool::new(false)),
             queue_stop: Arc::new(AtomicBool::new(false)),
             is_offline: Arc::new(AtomicBool::new(false)),
@@ -1429,6 +1432,43 @@ impl AppState {
             let paused = self.queue_pause.load(Ordering::Relaxed);
             if has_queued && !paused {
                 let _ = self.resume_queue();
+            }
+            // Auto-resume any reclaim job that was paused due to network loss
+            let has_running_reclaim = self
+                .reclaim_running_job
+                .lock()
+                .map(|g| g.is_some())
+                .unwrap_or(false);
+            if !has_running_reclaim
+                && !self.reclaim_pause.load(Ordering::Relaxed)
+                && !self.reclaim_stop.load(Ordering::Relaxed)
+            {
+                if let Ok(email) = self.active_email() {
+                    if let Ok(jobs) = self.db.list_reclaim_jobs(Some(&email)) {
+                        if let Some(offline_job) = jobs.into_iter().find(|j| j.status == "paused_offline") {
+                            let jid = offline_job.id;
+                            self.emit(
+                                "reclaim:progress",
+                                json!({
+                                    "jobId": jid,
+                                    "status": "running",
+                                    "itemId": null,
+                                    "filename": null,
+                                    "isVideo": false,
+                                    "step": "resuming",
+                                    "itemPercent": 0,
+                                    "downloadedBytes": 0,
+                                    "totalBytes": null,
+                                    "completed": offline_job.completed_items,
+                                    "failed": offline_job.failed_items,
+                                    "total": offline_job.total_items,
+                                    "message": "Connection restored — auto-resuming reclaim...",
+                                }),
+                            );
+                            let _ = self.spawn_reclaim_job(jid, false, false);
+                        }
+                    }
+                }
             }
         }
         online
@@ -2770,6 +2810,573 @@ impl AppState {
             .await
             .remove(&email.trim().to_lowercase());
     }
+
+    /// Spawns (or resumes) a reclaim job with a duplicate-run guard, offline guard,
+    /// full error logging, auto-empty-trash chaining, and automatic count reconciliation.
+    /// Returns the next status string (`"running"` or `"reuploading"`).
+    pub fn spawn_reclaim_job(
+        self: &Arc<Self>,
+        job_id: String,
+        force_phase2: bool,
+        skip_trash_check: bool,
+    ) -> Result<String, String> {
+        if self.is_offline.load(Ordering::Relaxed) {
+            let _ = self.db.update_reclaim_job_status(&job_id, "paused_offline");
+            self.emit("reclaim:updated", json!({ "jobId": job_id, "status": "paused_offline" }));
+            return Err("Offline — job will resume automatically when internet connection is restored.".to_string());
+        }
+        let email = self.active_email()?;
+        if self
+            .secrets
+            .load_web_session(&email)
+            .map_err(|e| e.to_string())?
+            .is_none()
+        {
+            return Err(format!("No web session saved for {email}. Sign in via Google first."));
+        }
+        {
+            let mut guard = self
+                .reclaim_running_job
+                .lock()
+                .map_err(|_| "reclaim lock poisoned".to_string())?;
+            if let Some(ref running_id) = *guard {
+                if running_id == &job_id {
+                    return Ok("running".to_string());
+                }
+                return Err(format!("Another reclaim job ({running_id}) is already running."));
+            }
+            *guard = Some(job_id.clone());
+        }
+
+        self.reclaim_pause.store(false, Ordering::Relaxed);
+        self.reclaim_stop.store(false, Ordering::Relaxed);
+        let items = self.db.list_reclaim_items(&job_id).unwrap_or_default();
+        let is_phase2 = force_phase2 || crate::reclaimer::should_resume_phase2(&items);
+        let next_status = if is_phase2 { "reuploading" } else { "running" };
+        let _ = self.db.update_reclaim_job_status(&job_id, next_status);
+        self.emit(
+            "reclaim:updated",
+            json!({ "jobId": job_id, "status": next_status }),
+        );
+        let total_items = items.len() as i64;
+        let st = self.clone();
+        let jid = job_id.clone();
+
+        struct ReclaimRunGuard(Arc<AppState>);
+        impl Drop for ReclaimRunGuard {
+            fn drop(&mut self) {
+                if let Ok(mut g) = self.0.reclaim_running_job.lock() {
+                    *g = None;
+                }
+            }
+        }
+
+        self.spawn_bg(async move {
+            let _run_guard = ReclaimRunGuard(st.clone());
+            let email_for_reconcile = email.clone();
+            let cloud = crate::reclaimer::LiveReclaimCloudClient::new(st.clone(), email.clone());
+            let et = st.exiftool_path();
+            let settings = st.settings();
+            let tz = settings.default_timezone_offset_hours;
+            let concurrency = settings.reclaim_threads.clamp(1, 16) as usize;
+            let st_cb = st.clone();
+            let cb: crate::reclaimer::ReclaimProgressCallback = Arc::new(move |ev| {
+                st_cb.emit(
+                    "reclaim:progress",
+                    serde_json::to_value(&ev).unwrap_or(json!({})),
+                );
+            });
+            let res = if is_phase2 {
+                let mut opts = settings.to_upload_options(Some(email), None);
+                opts.use_quota = false;
+                opts.saver = false;
+                opts.recursive = false;
+                opts.delete_from_host = false;
+                crate::reclaimer::run_reclaim_finalize(
+                    &st.db,
+                    &cloud,
+                    st.uploader.as_ref(),
+                    &jid,
+                    skip_trash_check,
+                    &opts,
+                    st.reclaim_pause.clone(),
+                    st.reclaim_stop.clone(),
+                    concurrency,
+                    Some(cb),
+                )
+                .await
+            } else {
+                let stage_res = crate::reclaimer::run_reclaim_stage_to_trash(
+                    &st.db,
+                    &cloud,
+                    et.as_deref(),
+                    &st.paths.reclaim_staging_dir,
+                    &jid,
+                    st.reclaim_pause.clone(),
+                    st.reclaim_stop.clone(),
+                    tz,
+                    concurrency,
+                    Some(cb.clone()),
+                )
+                .await;
+                match stage_res {
+                    Ok(job_after)
+                        if job_after.status == "await_trash_purge"
+                            && settings.reclaim_auto_empty_trash
+                            && !st.reclaim_stop.load(Ordering::Relaxed)
+                            && !st.reclaim_pause.load(Ordering::Relaxed) =>
+                    {
+                        match crate::reclaimer::purge_job_items_from_trash(
+                            &st.db,
+                            &cloud,
+                            &jid,
+                            Some(cb.clone()),
+                        )
+                        .await
+                        {
+                            Ok(_) => {
+                                let mut opts = settings.to_upload_options(Some(email), None);
+                                opts.use_quota = false;
+                                opts.saver = false;
+                                opts.recursive = false;
+                                opts.delete_from_host = false;
+                                crate::reclaimer::run_reclaim_finalize(
+                                    &st.db,
+                                    &cloud,
+                                    st.uploader.as_ref(),
+                                    &jid,
+                                    true,
+                                    &opts,
+                                    st.reclaim_pause.clone(),
+                                    st.reclaim_stop.clone(),
+                                    concurrency,
+                                    Some(cb),
+                                )
+                                .await
+                            }
+                            Err(e) => {
+                                let _ = crate::diagnostics::append_error_log(
+                                    &st.paths.logs_dir,
+                                    "reclaimer:auto_empty_trash",
+                                    &e.to_string(),
+                                    None,
+                                    Some(&format!("job_id={jid}")),
+                                );
+                                Ok(job_after)
+                            }
+                        }
+                    }
+                    other => other,
+                }
+            };
+            match res {
+                Ok(fin_job) => {
+                    let _ = st.db.reconcile_reclaim_job_counts(&jid);
+                    if fin_job.status == "done"
+                        || (fin_job.status == "completed_with_errors" && fin_job.completed_items > 0)
+                    {
+                        let _ = st
+                            .reconcile_space_consuming_after_reclaim(&email_for_reconcile)
+                            .await;
+                    }
+                    st.emit("reclaim:updated", json!({ "jobId": jid, "ok": true }));
+                }
+                Err(e) => {
+                    let msg = e.to_string();
+                    let next_err_status = if crate::reclaimer::is_network_error_msg(&msg) {
+                        "paused_offline"
+                    } else {
+                        "failed"
+                    };
+                    let _ = st.db.reconcile_reclaim_job_counts(&jid);
+                    let _ = st.db.update_reclaim_job_status(&jid, next_err_status);
+                    let _ = crate::diagnostics::append_error_log(
+                        &st.paths.logs_dir,
+                        "reclaimer",
+                        &msg,
+                        None,
+                        Some(&format!("job_id={jid}")),
+                    );
+                    st.emit(
+                        "reclaim:progress",
+                        json!({
+                            "jobId": jid,
+                            "status": next_err_status,
+                            "itemId": null,
+                            "filename": null,
+                            "isVideo": false,
+                            "step": next_err_status,
+                            "itemPercent": 0,
+                            "downloadedBytes": 0,
+                            "totalBytes": null,
+                            "completed": 0,
+                            "failed": 0,
+                            "total": total_items,
+                            "message": msg,
+                        }),
+                    );
+                    st.emit(
+                        "reclaim:updated",
+                        json!({ "jobId": jid, "ok": false, "error": msg }),
+                    );
+                }
+            }
+        });
+        Ok(next_status.to_string())
+    }
+
+    /// Saves an edited photo (copy or replace-original) with optional EXIF/GPS/album/metadata
+    /// preservation and zero-quota upload. Original is ONLY trashed when `mode == "replace"`
+    /// AND the new upload strictly succeeded.
+    pub async fn save_edited_photo(
+        self: &Arc<Self>,
+        source_media_key: &str,
+        filename: &str,
+        image_bytes: Vec<u8>,
+        mode: &str,
+        preserve_metadata: bool,
+    ) -> Result<SaveEditedPhotoResult, String> {
+        let mode_norm = mode.trim().to_ascii_lowercase();
+        if mode_norm != "copy" && mode_norm != "replace" {
+            return Err("Invalid save mode: expected 'copy' or 'replace'".to_string());
+        }
+        if image_bytes.is_empty() {
+            return Err("Edited image data is empty".to_string());
+        }
+        if image_bytes.len() > 100 * 1024 * 1024 {
+            return Err("Edited image exceeds 100 MiB limit".to_string());
+        }
+        let ext = detect_supported_image_ext(&image_bytes)
+            .ok_or_else(|| "Unsupported image format (expected JPEG, PNG, or WebP)".to_string())?;
+
+        let email = self.active_email()?;
+        let details = self
+            .get_photo_details_cached(&email, source_media_key)
+            .await
+            .ok();
+        let db_rec = self.db.get_media_record(source_media_key).ok().flatten();
+
+        let source_dedup_key = details
+            .as_ref()
+            .and_then(|d| d.dedup_key.clone())
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| db_rec.as_ref().map(|r| r.dedup_key.clone()).filter(|s| !s.trim().is_empty()));
+        let timestamp_ms = details
+            .as_ref()
+            .map(|d| d.timestamp_ms)
+            .filter(|t| *t > 0)
+            .or_else(|| db_rec.as_ref().map(|r| r.timestamp_ms))
+            .unwrap_or(0);
+        let tz_offset_ms = details
+            .as_ref()
+            .map(|d| d.timezone_offset_ms)
+            .filter(|t| *t != 0)
+            .or_else(|| db_rec.as_ref().map(|r| r.timezone_offset_ms))
+            .unwrap_or(0);
+        let is_favorite = details
+            .as_ref()
+            .map(|d| d.is_favorite)
+            .or_else(|| db_rec.as_ref().map(|r| r.is_favorite))
+            .unwrap_or(false);
+        let description = details
+            .as_ref()
+            .map(|d| d.description.clone())
+            .unwrap_or_default();
+        let album_keys: Vec<String> = if let Some(ref d) = details {
+            d.albums.iter().map(|a| a.album_key.clone()).collect()
+        } else {
+            db_rec.as_ref().map(|r| r.albums.clone()).unwrap_or_default()
+        };
+        let orig_name = details
+            .as_ref()
+            .map(|d| d.filename.clone())
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| db_rec.as_ref().map(|r| r.filename.clone()).filter(|s| !s.trim().is_empty()))
+            .unwrap_or_else(|| "photo".to_string());
+
+        let base_name = if !filename.trim().is_empty() {
+            filename.trim().to_string()
+        } else {
+            orig_name.clone()
+        };
+        let sanitized_name = sanitize_edited_filename(&base_name, ext, mode_norm == "copy");
+
+        let staging_dir = self
+            .paths
+            .data_dir
+            .join("edited_uploads")
+            .join(uuid::Uuid::new_v4().to_string());
+        tokio::fs::create_dir_all(&staging_dir)
+            .await
+            .map_err(|e| format!("Failed creating staging dir: {e}"))?;
+        let edited_path = staging_dir.join(&sanitized_name);
+        tokio::fs::write(&edited_path, &image_bytes)
+            .await
+            .map_err(|e| {
+                let _ = std::fs::remove_dir_all(&staging_dir);
+                format!("Failed writing edited image: {e}")
+            })?;
+
+        let settings = self.settings();
+        if preserve_metadata {
+            let fallback_dt = chrono::DateTime::from_timestamp_millis(timestamp_ms).map(|dt_utc| {
+                let off_sec = if tz_offset_ms != 0 {
+                    (tz_offset_ms / 1000) as i32
+                } else {
+                    settings.default_timezone_offset_hours * 3600
+                };
+                let tz = chrono::FixedOffset::east_opt(off_sec)
+                    .unwrap_or_else(|| chrono::FixedOffset::east_opt(7 * 3600).unwrap());
+                dt_utc.with_timezone(&tz)
+            });
+
+            if let Some(et) = self.exiftool_path() {
+                let orig_tmp = staging_dir.join(format!("__orig_{}.bin", uuid::Uuid::new_v4().simple()));
+                let orig_ok = self
+                    .download_original_to_path(source_media_key, &orig_tmp)
+                    .await
+                    .is_ok();
+                let edited_c = edited_path.clone();
+                if orig_ok {
+                    let orig_c = orig_tmp.clone();
+                    let _ = tokio::task::spawn_blocking(move || {
+                        crate::exif::copy_exif_from_original(&et, &orig_c, &edited_c, fallback_dt)
+                    })
+                    .await;
+                    let _ = tokio::fs::remove_file(&orig_tmp).await;
+                } else if let Some(dt) = fallback_dt {
+                    let file_type = match ext {
+                        "png" => "PNG",
+                        "webp" => "WEBP",
+                        _ => "JPEG",
+                    }
+                    .to_string();
+                    let _ = tokio::task::spawn_blocking(move || {
+                        crate::exif::write_dates_batch(
+                            &et,
+                            &[crate::exif::ExifWriteItem {
+                                path: edited_c,
+                                file_type,
+                                dt,
+                            }],
+                        )
+                    })
+                    .await;
+                }
+            }
+            if let Some(dt) = fallback_dt {
+                let _ = crate::exif::set_file_mtime(&edited_path, dt.timestamp());
+            }
+        }
+
+        let mut opts = settings.to_upload_options(Some(email.clone()), None);
+        opts.use_quota = false;
+        opts.saver = false;
+        opts.recursive = false;
+        opts.delete_from_host = false;
+        opts.force = true;
+        opts.date_from_filename = false;
+
+        let upload_res = self
+            .uploader
+            .upload_paths(std::slice::from_ref(&edited_path), &opts)
+            .await;
+
+        let summary = match upload_res {
+            Ok(s) => s,
+            Err(e) => {
+                let _ = std::fs::remove_dir_all(&staging_dir);
+                return Err(format!("Upload failed: {e}"));
+            }
+        };
+        let first_ok = summary.results.first().map(|r| r.success).unwrap_or(false);
+        if summary.succeeded == 0 && !first_ok {
+            let err_msg = summary
+                .results
+                .first()
+                .and_then(|r| r.error.clone())
+                .unwrap_or_else(|| "upload failed".to_string());
+            let _ = std::fs::remove_dir_all(&staging_dir);
+            return Err(format!("Upload failed: {err_msg}"));
+        }
+
+        let new_media_key = summary.results.first().and_then(|r| r.media_key.clone());
+        let mut restored_albums = 0usize;
+        let mut restored_favorite = false;
+        let mut restored_description = false;
+
+        if preserve_metadata {
+            if let Some(ref new_mk) = new_media_key {
+                for ak in &album_keys {
+                    let is_shared = self.db.is_album_shared(ak).unwrap_or(false);
+                    let mk_c = new_mk.clone();
+                    let ak_c = ak.clone();
+                    let ok = self
+                        .rpc_with_refresh(&email, move |rpc| {
+                            let mk_c = mk_c.clone();
+                            let ak_c = ak_c.clone();
+                            async move {
+                                if is_shared {
+                                    rpc.add_items_to_shared_album(&[mk_c], &ak_c).await
+                                } else {
+                                    rpc.add_items_to_album(&[mk_c], &ak_c).await
+                                }
+                            }
+                        })
+                        .await
+                        .is_ok();
+                    if ok {
+                        let _ = self
+                            .db
+                            .add_items_to_album_local(ak, std::slice::from_ref(new_mk));
+                        restored_albums += 1;
+                    }
+                }
+                if is_favorite || !description.trim().is_empty() {
+                    let mk_c = new_mk.clone();
+                    if let Ok(info) = self
+                        .rpc_with_refresh(&email, move |rpc| {
+                            let mk_c = mk_c.clone();
+                            async move { rpc.get_item_info_ext(&mk_c, None).await }
+                        })
+                        .await
+                    {
+                        if let Some(new_dk) = info.dedup_key.filter(|s| !s.trim().is_empty()) {
+                            if is_favorite {
+                                let dk_c = new_dk.clone();
+                                if self
+                                    .rpc_with_refresh(&email, move |rpc| {
+                                        let dk_c = dk_c.clone();
+                                        async move { rpc.set_favorite(&[dk_c], true).await }
+                                    })
+                                    .await
+                                    .is_ok()
+                                {
+                                    restored_favorite = true;
+                                }
+                            }
+                            if !description.trim().is_empty() {
+                                let dk_c = new_dk.clone();
+                                let desc_c = description.clone();
+                                if self
+                                    .rpc_with_refresh(&email, move |rpc| {
+                                        let dk_c = dk_c.clone();
+                                        let desc_c = desc_c.clone();
+                                        async move { rpc.set_item_description(&dk_c, &desc_c).await }
+                                    })
+                                    .await
+                                    .is_ok()
+                                {
+                                    restored_description = true;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        let mut trashed_original = false;
+        if mode_norm == "replace" {
+            if let Some(dk) = source_dedup_key {
+                let dk_c = dk.clone();
+                if self
+                    .rpc_with_refresh(&email, move |rpc| {
+                        let dk_c = dk_c.clone();
+                        async move { rpc.move_items_to_trash(&[dk_c]).await }
+                    })
+                    .await
+                    .is_ok()
+                {
+                    let _ = self
+                        .db
+                        .delete_media_by_keys(&[source_media_key.to_string()]);
+                    self.invalidate_photo_details(&[source_media_key.to_string()])
+                        .await;
+                    trashed_original = true;
+                }
+            }
+        }
+
+        let _ = tokio::fs::remove_dir_all(&staging_dir).await;
+        self.emit(
+            "upload:done",
+            serde_json::to_value(&summary).unwrap_or(json!({})),
+        );
+        let st_bg = self.clone();
+        self.spawn_bg(async move {
+            let _ = st_bg.smart_resync_library(0, false).await;
+        });
+
+        Ok(SaveEditedPhotoResult {
+            mode: mode_norm,
+            filename: sanitized_name,
+            new_media_key,
+            trashed_original,
+            restored_albums,
+            restored_favorite,
+            restored_description,
+        })
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SaveEditedPhotoResult {
+    pub mode: String,
+    pub filename: String,
+    pub new_media_key: Option<String>,
+    pub trashed_original: bool,
+    pub restored_albums: usize,
+    pub restored_favorite: bool,
+    pub restored_description: bool,
+}
+
+/// Decodes a standard base64 string (stripping any optional `data:...;base64,` URL prefix).
+pub fn decode_base64_bytes(b64: &str) -> Result<Vec<u8>, String> {
+    use base64::Engine as _;
+    let trimmed = b64.trim();
+    let raw = trimmed
+        .split_once(";base64,")
+        .map(|(_, rest)| rest)
+        .unwrap_or(trimmed);
+    base64::engine::general_purpose::STANDARD
+        .decode(raw)
+        .map_err(|e| format!("Invalid base64 image data: {e}"))
+}
+
+fn detect_supported_image_ext(bytes: &[u8]) -> Option<&'static str> {
+    if bytes.len() >= 3 && bytes[0] == 0xFF && bytes[1] == 0xD8 && bytes[2] == 0xFF {
+        Some("jpg")
+    } else if bytes.len() >= 8 && bytes.starts_with(&[0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A]) {
+        Some("png")
+    } else if bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+        Some("webp")
+    } else {
+        None
+    }
+}
+
+fn sanitize_edited_filename(raw: &str, ext: &str, append_edited: bool) -> String {
+    let base = raw.rsplit(['/', '\\']).next().unwrap_or(raw).trim();
+    let cleaned: String = base
+        .chars()
+        .filter(|c| {
+            !c.is_control()
+                && !matches!(c, '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*')
+        })
+        .collect();
+    let stem = Path::new(&cleaned)
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .map(|s| s.trim_matches('.').trim())
+        .filter(|s| !s.is_empty())
+        .unwrap_or("photo");
+    if append_edited && !stem.to_ascii_lowercase().ends_with("_edited") {
+        format!("{stem}_edited.{ext}")
+    } else {
+        format!("{stem}.{ext}")
+    }
 }
 
 async fn run_queue_worker(state: Arc<AppState>) {
@@ -3274,5 +3881,48 @@ mod tests {
             Some(("session_expired", false))
         );
         assert_eq!(classify_auth_or_account_error("disk full", None), None);
+    }
+
+    #[tokio::test]
+    async fn test_save_edited_photo_validation_and_copy() {
+        let base = std::env::temp_dir().join(format!("zq_edit_test_{}", uuid::Uuid::new_v4()));
+        let paths = AppPaths::from_base_dir(&base);
+        let db = Database::open_in_memory().unwrap();
+        db.upsert_account("ed@gmail.com", Some(true), Some(true), true)
+            .unwrap();
+        let state = AppState::for_tests(paths, db, Arc::new(crate::uploader::MockUploadEngine));
+
+        // Invalid mode
+        let bad_mode = state
+            .save_edited_photo("mk1", "a.jpg", b"\xff\xd8\xff\xe0\x00\x10JFIF".to_vec(), "delete", true)
+            .await;
+        assert!(bad_mode.is_err());
+
+        // Invalid magic bytes
+        let bad_bytes = state
+            .save_edited_photo("mk1", "a.jpg", b"not an image".to_vec(), "copy", true)
+            .await;
+        assert!(bad_bytes.is_err());
+
+        // Valid JPEG copy mode
+        let ok = state
+            .save_edited_photo(
+                "mk1",
+                "vacation.jpg",
+                b"\xff\xd8\xff\xe0\x00\x10JFIF\x00\x01".to_vec(),
+                "copy",
+                false,
+            )
+            .await
+            .unwrap();
+        assert_eq!(ok.mode, "copy");
+        assert_eq!(ok.filename, "vacation_edited.jpg");
+        assert!(!ok.trashed_original);
+
+        // Base64 helper strips data URL prefix
+        let decoded = decode_base64_bytes("data:image/jpeg;base64,/9j/4AAQ").unwrap();
+        assert_eq!(&decoded[0..3], &[0xFF, 0xD8, 0xFF]);
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

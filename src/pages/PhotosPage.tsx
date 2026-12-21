@@ -3,12 +3,14 @@ import { useVirtualizer } from "@tanstack/react-virtual";
 import {
   AlertTriangle,
   Archive,
+  Calendar,
   Check,
   CheckSquare,
   ChevronDown,
   ChevronUp,
   Copy,
   Download,
+  FileSpreadsheet,
   Film,
   FolderMinus,
   FolderPlus,
@@ -49,6 +51,7 @@ const PhotoTile = memo(function PhotoTile({
   tileWidth,
   tileHeight,
   isSelected,
+  selectMode,
   onOpen,
   onToggleSelect,
   onContextMenu,
@@ -57,6 +60,7 @@ const PhotoTile = memo(function PhotoTile({
   tileWidth: number;
   tileHeight: number;
   isSelected: boolean;
+  selectMode: boolean;
   onOpen: (p: PhotoRecord, origin?: LightboxOriginRect) => void;
   onToggleSelect: (mk: string, shiftKey: boolean) => void;
   onContextMenu: (e: { clientX: number; clientY: number; preventDefault?: () => void; stopPropagation?: () => void }, p: PhotoRecord) => void;
@@ -91,8 +95,8 @@ const PhotoTile = memo(function PhotoTile({
       style={{ width: `${tileWidth}px`, height: `${tileHeight}px` }}
       onClick={(e) => {
         if (wasLongPressed()) return;
-        if (e.shiftKey) {
-          onToggleSelect(photo.mediaKey, true);
+        if (e.shiftKey || selectMode) {
+          onToggleSelect(photo.mediaKey, e.shiftKey);
           return;
         }
         const r = e.currentTarget.getBoundingClientRect();
@@ -142,6 +146,8 @@ const PhotoTile = memo(function PhotoTile({
         className={`absolute left-2 top-2 flex h-5 w-5 items-center justify-center rounded-full border transition cursor-pointer ${
           isSelected
             ? "border-emerald-400 bg-emerald-400 text-zinc-950"
+            : selectMode
+            ? "border-white/80 bg-black/45 text-transparent opacity-95"
             : "border-white/70 bg-black/45 text-transparent opacity-0 group-hover:opacity-100"
         }`}
       >
@@ -341,6 +347,9 @@ export function PhotosPage({
   const [debouncedMinH, setDebouncedMinH] = useState("");
   const [toolbarExpanded, setToolbarExpanded] = useState(() => isDesktopViewport());
   const [filtersOpen, setFiltersOpen] = useState(false);
+  const [selectMode, setSelectMode] = useState(false);
+  const [batchDateOpen, setBatchDateOpen] = useState(false);
+  const [batchDateDraft, setBatchDateDraft] = useState("");
   const searchInputRef = useRef<HTMLInputElement>(null);
   const [mediaType, setMediaType] = useState<NonNullable<PhotoFilter["mediaType"]>>("");
   const [quality, setQuality] = useState<NonNullable<PhotoFilter["quality"]>>("");
@@ -842,6 +851,95 @@ export function PhotosPage({
   const handleBatchFavorite = () => applyFavorite(selectedItems, !allSelectedFav);
   const handleBatchArchive = () => applyArchive(selectedItems, !allSelectedArchived);
 
+  const handleExportCsv = () => {
+    if (selectedItems.length === 0) return;
+    const esc = (v: unknown) => {
+      const s = String(v ?? "");
+      return /[",\n\r]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s;
+    };
+    const header = [
+      "mediaKey",
+      "dedupKey",
+      "filename",
+      "capturedIso",
+      "uploadedIso",
+      "width",
+      "height",
+      "sizeBytes",
+      "spaceTaken",
+      "takesUpSpace",
+      "isOriginalQuality",
+      "isVideo",
+      "durationMs",
+      "isFavorite",
+      "isArchived",
+      "albums",
+    ];
+    const rows = selectedItems.map((p) =>
+      [
+        p.mediaKey,
+        p.dedupKey,
+        p.filename,
+        p.timestampMs > 0 ? new Date(p.timestampMs).toISOString() : "",
+        p.creationTimestampMs > 0 ? new Date(p.creationTimestampMs).toISOString() : "",
+        p.resWidth,
+        p.resHeight,
+        p.sizeBytes,
+        p.spaceTaken,
+        p.takesUpSpace ?? "",
+        p.isOriginalQuality ?? "",
+        p.isVideo,
+        p.durationMs,
+        p.isFavorite,
+        p.isArchived,
+        (p.albums || []).join(";"),
+      ]
+        .map(esc)
+        .join(",")
+    );
+    const csv = `\uFEFF${header.join(",")}\r\n${rows.join("\r\n")}`;
+    const blob = new Blob([csv], { type: "text/csv;charset=utf-8;" });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    const stamp = new Date().toISOString().slice(0, 10).replace(/-/g, "");
+    a.href = url;
+    a.download = `zeroquota-metadata-${stamp}.csv`;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    URL.revokeObjectURL(url);
+    onToast?.(t("photos.exportedCsv", { count: selectedItems.length }));
+  };
+
+  const handleBatchDateSave = async () => {
+    if (!batchDateDraft) return;
+    const ms = new Date(batchDateDraft).getTime();
+    if (Number.isNaN(ms)) return;
+    const targets = selectedItems.filter((p) => Boolean(p.dedupKey));
+    if (targets.length === 0) return;
+    const tzSec = -new Date().getTimezoneOffset() * 60;
+    const tsSec = Math.floor(ms / 1000);
+    setBatchBusy(true);
+    let updated = 0;
+    try {
+      for (const p of targets) {
+        await bridge.setPhotoTimestamp(p.dedupKey, tsSec, tzSec, p.mediaKey);
+        updated += 1;
+      }
+      setBatchDateOpen(false);
+      setBatchDateDraft("");
+      onToast?.(t("photos.batchDateUpdated", { count: updated }));
+      setSelected(new Set());
+      setSelectMode(false);
+      loadPage(0, false);
+      onChanged();
+    } catch (e) {
+      onToast?.(t("photos.batchDateFailed", { error: String(e) }));
+    } finally {
+      setBatchBusy(false);
+    }
+  };
+
   const handleTrashTargets = async (targets: PhotoRecord[]) => {
     const dks = targets.map((t) => t.dedupKey).filter(Boolean);
     const mks = targets.map((t) => t.mediaKey);
@@ -1099,6 +1197,28 @@ export function PhotosPage({
         </div>
 
         <div className="flex items-center gap-1.5 shrink-0">
+          <button
+            type="button"
+            onClick={() => {
+              if (selectMode) {
+                setSelectMode(false);
+                setSelected(new Set());
+              } else {
+                setSelectMode(true);
+              }
+            }}
+            className={`inline-flex items-center gap-1 rounded-lg border px-2 py-1 text-[11px] font-medium transition cursor-pointer ${
+              selectMode || selected.size > 0
+                ? "border-emerald-500/50 bg-emerald-500/15 text-emerald-300"
+                : "border-zinc-800 bg-zinc-900 text-zinc-300 hover:bg-zinc-800"
+            }`}
+            title={selectMode ? t("photos.exitSelectMode") : t("photos.selectMode")}
+          >
+            <CheckSquare className="h-3.5 w-3.5 shrink-0" />
+            <span className="hidden sm:inline">
+              {selectMode ? t("photos.exitSelectMode") : t("photos.selectMode")}
+            </span>
+          </button>
           {!toolbarExpanded ? (
             <button
               type="button"
@@ -1482,6 +1602,23 @@ export function PhotosPage({
             )}
             <button
               disabled={batchBusy}
+              onClick={() => {
+                setBatchDateDraft(new Date().toISOString().slice(0, 16));
+                setBatchDateOpen(true);
+              }}
+              className="flex items-center gap-1.5 rounded-lg border border-zinc-700 bg-zinc-900 px-2.5 py-1 font-medium text-zinc-200 hover:bg-zinc-800 disabled:opacity-50 cursor-pointer"
+            >
+              <Calendar className="h-3.5 w-3.5" /> {t("photos.batchEditDate")}
+            </button>
+            <button
+              disabled={batchBusy}
+              onClick={handleExportCsv}
+              className="flex items-center gap-1.5 rounded-lg border border-zinc-700 bg-zinc-900 px-2.5 py-1 font-medium text-zinc-200 hover:bg-zinc-800 disabled:opacity-50 cursor-pointer"
+            >
+              <FileSpreadsheet className="h-3.5 w-3.5" /> {t("photos.exportCsv")}
+            </button>
+            <button
+              disabled={batchBusy}
               onClick={() => setConfirmAction({ kind: "lock", targets: selectedItems })}
               className="flex items-center gap-1.5 rounded-lg border border-amber-500/40 bg-amber-500/15 px-2.5 py-1 font-medium text-amber-200 hover:bg-amber-500/25 disabled:opacity-50 cursor-pointer"
             >
@@ -1495,7 +1632,10 @@ export function PhotosPage({
               <Trash2 className="h-3.5 w-3.5" /> {t("photos.moveToTrash")}
             </button>
             <button
-              onClick={() => setSelected(new Set())}
+              onClick={() => {
+                setSelected(new Set());
+                setSelectMode(false);
+              }}
               className="px-2 py-1 text-zinc-400 hover:text-zinc-100 cursor-pointer"
             >
               {t("common.clear")}
@@ -1595,6 +1735,7 @@ export function PhotosPage({
                           tileWidth={t.width}
                           tileHeight={t.height}
                           isSelected={selected.has(t.photo.mediaKey)}
+                          selectMode={selectMode || selected.size > 0}
                           onOpen={handleOpenPhoto}
                           onToggleSelect={toggleSelect}
                           onContextMenu={openPhotoContextMenu}
@@ -1736,6 +1877,50 @@ export function PhotosPage({
           await handleReclaimTargets(targets);
         }}
       />
+
+      {batchDateOpen && (
+        <div
+          className="fixed inset-0 z-[70] flex items-center justify-center bg-black/60 p-4 backdrop-blur-sm zq-animate-fade"
+          onClick={() => !batchBusy && setBatchDateOpen(false)}
+        >
+          <div
+            onClick={(e) => e.stopPropagation()}
+            className="zq-animate-scale w-full max-w-sm rounded-2xl border border-zinc-800 bg-zinc-950 p-5 space-y-4 shadow-2xl"
+          >
+            <div>
+              <h3 className="text-sm font-semibold text-zinc-100">
+                {t("photos.batchDateTitle", { count: selectedItems.length })}
+              </h3>
+              <p className="mt-1 text-xs text-zinc-400">{t("photos.batchDateDesc")}</p>
+            </div>
+            <input
+              type="datetime-local"
+              value={batchDateDraft}
+              onChange={(e) => setBatchDateDraft(e.target.value)}
+              className="w-full rounded-xl border border-zinc-700 bg-zinc-900 px-3 py-2 text-xs text-zinc-100 outline-none focus:border-emerald-500/60"
+            />
+            <div className="flex items-center justify-end gap-2">
+              <button
+                type="button"
+                disabled={batchBusy}
+                onClick={() => setBatchDateOpen(false)}
+                className="rounded-xl border border-zinc-700 bg-zinc-900 px-3.5 py-2 text-xs font-medium text-zinc-200 hover:bg-zinc-800 cursor-pointer"
+              >
+                {t("common.cancel")}
+              </button>
+              <button
+                type="button"
+                disabled={batchBusy || !batchDateDraft}
+                onClick={() => void handleBatchDateSave()}
+                className="inline-flex items-center gap-1.5 rounded-xl bg-emerald-500 px-4 py-2 text-xs font-semibold text-zinc-950 hover:bg-emerald-400 disabled:opacity-50 cursor-pointer"
+              >
+                {batchBusy && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
+                {t("common.save")}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 }

@@ -1,5 +1,6 @@
 import { useState } from "react";
 import {
+  CopyCheck,
   Folder,
   FolderSync,
   Images,
@@ -38,6 +39,7 @@ const NAV_ITEMS: Array<{ id: PageId; labelKey: TranslationKey; icon: typeof Imag
   { id: "albums", labelKey: "nav.albums", icon: Folder },
   { id: "trash", labelKey: "nav.trash", icon: Trash2 },
   { id: "locked", labelKey: "nav.locked", icon: Lock },
+  { id: "duplicates", labelKey: "nav.duplicates", icon: CopyCheck },
   { id: "reclaimer", labelKey: "nav.reclaimer", icon: Sparkles },
   { id: "sync", labelKey: "nav.sync", icon: FolderSync },
   { id: "takeout", labelKey: "nav.takeout", icon: PackageOpen },

@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import { Bug, Check, Copy, FolderOpen, Globe, HardDrive, HelpCircle, Languages, Loader2, Minus, Moon, Palette, Plus, RefreshCw, RotateCcw, Save, Sparkles, Sun, Trash2, UploadCloud, Wrench } from "lucide-react";
+import { Bug, Check, Copy, FolderOpen, Globe, HardDrive, HelpCircle, Languages, Loader2, Minus, Moon, Palette, Plus, RefreshCw, RotateCcw, Save, Smartphone, Sparkles, Sun, Trash2, UploadCloud, Wrench } from "lucide-react";
 import { bridge, isTauri } from "../lib/bridge";
 import { copyTextToClipboard } from "../lib/clipboard";
 import { buildBlankBugReportUrl } from "../lib/errorReporter";
@@ -7,6 +7,7 @@ import { formatBytes } from "../lib/format";
 import { useI18n, type Language, type ThemeMode } from "../lib/i18n";
 import type { AppSettings, CacheStats, ToolsStatus, UpdateCheckState, UpdateInfo } from "../lib/types";
 import { ConfirmDialog } from "../components/ConfirmDialog";
+import { QrCodeSvg } from "../components/QrCodeSvg";
 
 interface SettingsPageProps {
   isActive?: boolean;
@@ -77,6 +78,8 @@ export function SettingsPage({
 }: SettingsPageProps) {
   const { lang, setLang, theme, setTheme, t } = useI18n();
   const [checkingUpdate, setCheckingUpdate] = useState(false);
+  const [selectedLanIp, setSelectedLanIp] = useState("");
+  const [qrUrlCopied, setQrUrlCopied] = useState(false);
   const [updateMsg, setUpdateMsg] = useState("");
   const [tokenCopied, setTokenCopied] = useState(false);
   const [form, setForm] = useState<AppSettings | null>(settings);
@@ -508,6 +511,88 @@ export function SettingsPage({
             </div>
           </label>
         </div>
+
+        {form.webEnabled && (() => {
+          const lanIps = tools?.lanIps || [];
+          const isBindAll = form.webHost.trim() === "0.0.0.0" || form.webHost.trim() === "::" || !form.webHost.trim();
+          const isLoopback = form.webHost.trim() === "127.0.0.1" || form.webHost.trim() === "localhost";
+          const activeHost = isBindAll
+            ? (selectedLanIp && lanIps.includes(selectedLanIp) ? selectedLanIp : lanIps[0] || "127.0.0.1")
+            : form.webHost.trim();
+          const tok = form.webToken.trim();
+          const connectUrl = `http://${activeHost}:${form.webPort || 47821}${tok ? `/?token=${encodeURIComponent(tok)}` : ""}`;
+
+          return (
+            <div className="flex flex-col sm:flex-row items-start sm:items-center gap-4 rounded-xl border border-zinc-800 bg-zinc-900/40 p-4">
+              <QrCodeSvg value={connectUrl} size={132} />
+              <div className="min-w-0 flex-1 space-y-2 text-xs">
+                <div className="flex items-center gap-1.5 font-semibold text-zinc-100">
+                  <Smartphone className="h-4 w-4 text-emerald-400 shrink-0" />
+                  {t("settings.qrTitle")}
+                </div>
+                <p className="text-zinc-400">{t("settings.qrDesc")}</p>
+                {isBindAll && lanIps.length > 1 && (
+                  <div className="flex flex-wrap gap-1.5">
+                    {lanIps.map((ip) => (
+                      <button
+                        key={ip}
+                        type="button"
+                        onClick={() => setSelectedLanIp(ip)}
+                        className={`rounded-md border px-2 py-0.5 font-mono text-[11px] cursor-pointer ${
+                          activeHost === ip
+                            ? "border-emerald-500/50 bg-emerald-500/15 text-emerald-300"
+                            : "border-zinc-700 bg-zinc-900 text-zinc-400 hover:text-zinc-200"
+                        }`}
+                      >
+                        {ip}
+                      </button>
+                    ))}
+                  </div>
+                )}
+                <div className="flex flex-wrap items-center gap-2">
+                  <code className="max-w-full truncate rounded-lg border border-zinc-800 bg-zinc-950 px-2.5 py-1.5 font-mono text-[11px] text-emerald-300">
+                    {connectUrl}
+                  </code>
+                  <button
+                    type="button"
+                    onClick={async () => {
+                      const ok = await copyTextToClipboard(connectUrl);
+                      if (ok) {
+                        setQrUrlCopied(true);
+                        window.setTimeout(() => setQrUrlCopied(false), 1800);
+                      }
+                    }}
+                    className="inline-flex items-center gap-1 rounded-lg border border-zinc-700 bg-zinc-900 px-2.5 py-1.5 text-[11px] font-medium text-zinc-200 hover:bg-zinc-800 cursor-pointer"
+                  >
+                    {qrUrlCopied ? (
+                      <>
+                        <Check className="h-3 w-3 text-emerald-400" />
+                        {t("settings.qrCopied")}
+                      </>
+                    ) : (
+                      <>
+                        <Copy className="h-3 w-3" />
+                        {t("settings.qrCopyUrl")}
+                      </>
+                    )}
+                  </button>
+                </div>
+                {isLoopback && (
+                  <div className="flex flex-wrap items-center gap-2 rounded-lg border border-amber-500/30 bg-amber-500/10 px-2.5 py-1.5 text-[11px] text-amber-300">
+                    <span>{t("settings.qrBindAllHint")}</span>
+                    <button
+                      type="button"
+                      onClick={() => patchForm({ ...form, webHost: "0.0.0.0" })}
+                      className="rounded-md bg-amber-400 px-2 py-0.5 text-[10px] font-semibold text-zinc-950 hover:bg-amber-300 cursor-pointer"
+                    >
+                      {t("settings.qrSwitchToAll")}
+                    </button>
+                  </div>
+                )}
+              </div>
+            </div>
+          );
+        })()}
 
         <div className="flex items-center gap-3 pt-2">
           <button

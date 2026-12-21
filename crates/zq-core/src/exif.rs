@@ -424,6 +424,66 @@ pub fn set_file_mtime(path: &Path, unix_secs: i64) -> std::io::Result<()> {
     f.set_modified(dur)
 }
 
+/// Copies EXIF/GPS/IPTC/XMP tags from `src` to `dst`, forcing `Orientation=1` and clearing
+/// `ThumbnailImage` so cropped/rotated edited images never render sideways or show stale previews.
+/// Falls back to `write_dates_batch` with `fallback_dt` if copying fails.
+pub fn copy_exif_from_original(
+    exiftool: &Path,
+    src: &Path,
+    dst: &Path,
+    fallback_dt: Option<DateTime<FixedOffset>>,
+) -> Result<(), ExifError> {
+    let mut cmd = Command::new(exiftool);
+    cmd.args([
+        "-charset",
+        "filename=utf8",
+        "-overwrite_original",
+        "-m",
+        "-TagsFromFile",
+    ])
+    .arg(src)
+    .args([
+        "-EXIF:all",
+        "-GPS:all",
+        "-IPTC:all",
+        "-XMP:all",
+        "-Orientation=1",
+        "-ThumbnailImage=",
+    ])
+    .arg(dst);
+    let copy_ok = no_window(&mut cmd)
+        .output()
+        .map(|o| o.status.success())
+        .unwrap_or(false);
+
+    if let Some(dt) = fallback_dt {
+        if !copy_ok {
+            let ext = dst
+                .extension()
+                .and_then(|e| e.to_str())
+                .unwrap_or("jpg")
+                .to_uppercase();
+            let file_type = match ext.as_str() {
+                "JPG" | "JPEG" => "JPEG",
+                "PNG" => "PNG",
+                "WEBP" => "WEBP",
+                _ => "JPEG",
+            }
+            .to_string();
+            let _ = write_dates_batch(
+                exiftool,
+                &[ExifWriteItem {
+                    path: dst.to_path_buf(),
+                    file_type,
+                    dt,
+                }],
+            );
+        }
+        let _ = set_file_mtime(dst, dt.timestamp());
+    }
+    Ok(())
+}
+
 pub fn has_valid_media_magic(path: &Path) -> std::io::Result<bool> {
     use std::io::Read;
     let mut f = std::fs::File::open(path)?;

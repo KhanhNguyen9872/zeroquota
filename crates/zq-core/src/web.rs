@@ -1,7 +1,7 @@
 use axum::{
     extract::{
         ws::{Message, WebSocket, WebSocketUpgrade},
-        Path as AxumPath, Query, Request, State,
+        DefaultBodyLimit, Multipart, Path as AxumPath, Query, Request, State,
     },
     http::{header, HeaderValue, Method, StatusCode},
     middleware::{self, Next},
@@ -11,10 +11,11 @@ use axum::{
 };
 use serde::{Deserialize, Serialize};
 use serde_json::json;
-use std::net::SocketAddr;
+use std::net::{SocketAddr, UdpSocket};
 use std::path::PathBuf;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
+use tokio::io::AsyncWriteExt;
 use tower_http::cors::{AllowOrigin, CorsLayer};
 use tower_http::services::{ServeDir, ServeFile};
 
@@ -33,6 +34,65 @@ pub fn is_loopback_host(host: &str) -> bool {
         host.trim().to_ascii_lowercase().as_str(),
         "127.0.0.1" | "localhost" | "::1" | "[::1]"
     )
+}
+
+pub fn detect_lan_ips() -> Vec<String> {
+    let mut ips: Vec<String> = Vec::new();
+    for target in ["8.8.8.8:80", "1.1.1.1:80"] {
+        if let Ok(sock) = UdpSocket::bind("0.0.0.0:0") {
+            if sock.connect(target).is_ok() {
+                if let Ok(local) = sock.local_addr() {
+                    let ip = local.ip();
+                    if ip.is_ipv4() && !ip.is_loopback() && !ip.is_unspecified() {
+                        let s = ip.to_string();
+                        if !ips.contains(&s) {
+                            ips.push(s);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    ips
+}
+
+fn sanitize_upload_filename(raw: &str) -> String {
+    let base = raw.rsplit(['/', '\\']).next().unwrap_or(raw).trim();
+    let cleaned: String = base
+        .chars()
+        .filter(|c| !c.is_control() && !matches!(c, '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*'))
+        .collect();
+    let trimmed = cleaned.trim_matches('.').trim();
+    if trimmed.is_empty() {
+        format!("upload_{}.bin", uuid::Uuid::new_v4().simple())
+    } else {
+        trimmed.to_string()
+    }
+}
+
+fn prune_old_web_uploads(root: &std::path::Path) {
+    let Ok(entries) = std::fs::read_dir(root) else {
+        return;
+    };
+    let cutoff = std::time::SystemTime::now()
+        .checked_sub(std::time::Duration::from_secs(24 * 3600));
+    let Some(cutoff) = cutoff else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if let Ok(meta) = entry.metadata() {
+            if let Ok(modified) = meta.modified() {
+                if modified < cutoff {
+                    let _ = if meta.is_dir() {
+                        std::fs::remove_dir_all(&path)
+                    } else {
+                        std::fs::remove_file(&path)
+                    };
+                }
+            }
+        }
+    }
 }
 
 #[derive(Debug, Serialize)]
@@ -100,6 +160,7 @@ pub fn build_router(state: Arc<AppState>, dist_dir: Option<PathBuf>) -> Router {
         .route("/quota/details", get(api_get_quota_details))
         .route("/photos", get(api_query_photos))
         .route("/photos/details", get(api_photo_details))
+        .route("/photos/duplicates", get(api_find_duplicates))
         .route("/photos/sync", post(api_sync_library))
         .route("/photos/trash", post(api_trash_photos))
         .route("/photos/timestamp", post(api_set_timestamp))
@@ -108,6 +169,10 @@ pub fn build_router(state: Arc<AppState>, dist_dir: Option<PathBuf>) -> Router {
         .route("/photos/description", post(api_set_description))
         .route("/photos/album", post(api_add_to_album))
         .route("/photos/album/remove", post(api_remove_from_album))
+        .route(
+            "/photos/edit/save",
+            post(api_save_edited_photo).layer(DefaultBodyLimit::max(100 * 1024 * 1024)),
+        )
         .route("/photos/download/{media_key}", get(api_download_original))
         .route("/thumb/{media_key}", get(api_thumb))
         .route("/local-media", get(api_local_media))
@@ -124,6 +189,10 @@ pub fn build_router(state: Arc<AppState>, dist_dir: Option<PathBuf>) -> Router {
         .route("/locked/remove", post(api_remove_from_locked_folder))
         .route("/diagnostics/error", post(api_report_error))
         .route("/upload", post(api_upload_paths))
+        .route(
+            "/upload/multipart",
+            post(api_upload_multipart).layer(DefaultBodyLimit::max(2 * 1024 * 1024 * 1024)),
+        )
         .route("/queue", get(api_get_queue))
         .route("/queue/enqueue", post(api_enqueue_queue))
         .route("/queue/pause", post(api_pause_queue))
@@ -162,6 +231,9 @@ pub fn build_router(state: Arc<AppState>, dist_dir: Option<PathBuf>) -> Router {
         .route("/ws", get(api_ws));
 
     let settings_for_cors = state.settings();
+    let bind_all = settings_for_cors.web_host.trim() == "0.0.0.0"
+        || settings_for_cors.web_host.trim() == "::";
+    let port_suffix = format!(":{}", settings_for_cors.web_port);
     let configured_origin = format!(
         "http://{}:{}",
         settings_for_cors.web_host.trim(),
@@ -174,6 +246,7 @@ pub fn build_router(state: Arc<AppState>, dist_dir: Option<PathBuf>) -> Router {
             };
             let low = s.to_ascii_lowercase();
             low == configured_origin.to_ascii_lowercase()
+                || (bind_all && low.starts_with("http://") && low.ends_with(&port_suffix))
                 || low.starts_with("http://localhost")
                 || low.starts_with("http://127.0.0.1")
                 || low.starts_with("http://[::1]")
@@ -1275,6 +1348,173 @@ struct UploadReq {
     date_from_filename: Option<bool>,
 }
 
+async fn api_save_edited_photo(
+    State(state): State<Arc<AppState>>,
+    mut multipart: Multipart,
+) -> impl IntoResponse {
+    let mut source_media_key = String::new();
+    let mut mode = "copy".to_string();
+    let mut preserve_metadata = true;
+    let mut filename = "edited.jpg".to_string();
+    let mut image_bytes: Vec<u8> = Vec::new();
+
+    while let Ok(Some(field)) = multipart.next_field().await {
+        let name = field.name().unwrap_or("").to_string();
+        match name.as_str() {
+            "sourceMediaKey" => {
+                if let Ok(t) = field.text().await {
+                    source_media_key = t.trim().to_string();
+                }
+            }
+            "mode" => {
+                if let Ok(t) = field.text().await {
+                    let v = t.trim().to_ascii_lowercase();
+                    if !v.is_empty() {
+                        mode = v;
+                    }
+                }
+            }
+            "preserveMetadata" => {
+                if let Ok(t) = field.text().await {
+                    let v = t.trim().to_ascii_lowercase();
+                    preserve_metadata = !(v == "false" || v == "0" || v == "no");
+                }
+            }
+            "file" => {
+                if let Some(fn_raw) = field.file_name() {
+                    if !fn_raw.trim().is_empty() {
+                        filename = fn_raw.trim().to_string();
+                    }
+                }
+                match field.bytes().await {
+                    Ok(b) => image_bytes = b.to_vec(),
+                    Err(e) => return bad_req(format!("failed reading image bytes: {e}")).into_response(),
+                }
+            }
+            _ => {}
+        }
+    }
+
+    if source_media_key.is_empty() {
+        return bad_req("missing sourceMediaKey").into_response();
+    }
+    if image_bytes.is_empty() {
+        return bad_req("missing image file").into_response();
+    }
+
+    match state
+        .save_edited_photo(&source_media_key, &filename, image_bytes, &mode, preserve_metadata)
+        .await
+    {
+        Ok(res) => Json(res).into_response(),
+        Err(e) => internal_err(e).into_response(),
+    }
+}
+
+async fn api_find_duplicates(State(state): State<Arc<AppState>>) -> impl IntoResponse {
+    let email = match state.active_email() {
+        Ok(e) => e,
+        Err(e) => return bad_req(e).into_response(),
+    };
+    let db = state.db.clone();
+    match tokio::task::spawn_blocking(move || db.find_duplicate_groups(&email)).await {
+        Ok(Ok(res)) => Json(res).into_response(),
+        Ok(Err(e)) => internal_err(e.to_string()).into_response(),
+        Err(e) => internal_err(e.to_string()).into_response(),
+    }
+}
+
+async fn api_upload_multipart(
+    State(state): State<Arc<AppState>>,
+    mut multipart: Multipart,
+) -> impl IntoResponse {
+    let email = match state.active_email() {
+        Ok(e) => e,
+        Err(e) => return bad_req(e).into_response(),
+    };
+    let uploads_root = state.paths.data_dir.join("web_uploads");
+    let prune_root = uploads_root.clone();
+    tokio::task::spawn_blocking(move || prune_old_web_uploads(&prune_root));
+
+    let batch_dir = uploads_root.join(uuid::Uuid::new_v4().to_string());
+    if let Err(e) = tokio::fs::create_dir_all(&batch_dir).await {
+        return internal_err(format!("failed creating upload dir: {e}")).into_response();
+    }
+
+    let mut album: Option<String> = None;
+    let mut saved_paths: Vec<PathBuf> = Vec::new();
+    let mut used_names: std::collections::HashSet<String> = std::collections::HashSet::new();
+
+    while let Ok(Some(mut field)) = multipart.next_field().await {
+        let field_name = field.name().unwrap_or("").to_string();
+        if field_name == "album" {
+            if let Ok(txt) = field.text().await {
+                let t = txt.trim().to_string();
+                if !t.is_empty() {
+                    album = Some(t);
+                }
+            }
+            continue;
+        }
+        let raw_name = field
+            .file_name()
+            .map(|s| s.to_string())
+            .unwrap_or_else(|| format!("upload_{}.bin", uuid::Uuid::new_v4().simple()));
+        let base_name = sanitize_upload_filename(&raw_name);
+        let mut final_name = base_name.clone();
+        if used_names.contains(&final_name.to_ascii_lowercase()) {
+            let p = std::path::Path::new(&base_name);
+            let stem = p.file_stem().and_then(|s| s.to_str()).unwrap_or("file");
+            let ext = p.extension().and_then(|s| s.to_str()).unwrap_or("");
+            let mut idx = 1usize;
+            loop {
+                let candidate = if ext.is_empty() {
+                    format!("{stem}_{idx}")
+                } else {
+                    format!("{stem}_{idx}.{ext}")
+                };
+                if !used_names.contains(&candidate.to_ascii_lowercase()) {
+                    final_name = candidate;
+                    break;
+                }
+                idx += 1;
+            }
+        }
+        used_names.insert(final_name.to_ascii_lowercase());
+        let dest = batch_dir.join(&final_name);
+
+        let mut file = match tokio::fs::File::create(&dest).await {
+            Ok(f) => f,
+            Err(e) => return internal_err(format!("failed creating file: {e}")).into_response(),
+        };
+        let mut wrote_any = false;
+        while let Ok(Some(chunk)) = field.chunk().await {
+            if chunk.is_empty() {
+                continue;
+            }
+            wrote_any = true;
+            if let Err(e) = file.write_all(&chunk).await {
+                let _ = tokio::fs::remove_file(&dest).await;
+                return internal_err(format!("failed writing upload chunk: {e}")).into_response();
+            }
+        }
+        let _ = file.flush().await;
+        if wrote_any {
+            saved_paths.push(dest);
+        } else {
+            let _ = tokio::fs::remove_file(&dest).await;
+        }
+    }
+
+    if saved_paths.is_empty() {
+        let _ = tokio::fs::remove_dir_all(&batch_dir).await;
+        return bad_req("no files received").into_response();
+    }
+
+    let snap = state.enqueue_upload_paths(saved_paths, album, "web_upload", None, Some(email));
+    Json(snap).into_response()
+}
+
 async fn api_upload_paths(
     State(state): State<Arc<AppState>>,
     Json(req): Json<UploadReq>,
@@ -1412,137 +1652,9 @@ async fn api_reclaim_start(
         Ok(j) => j,
         Err(e) => return bad_req(e.to_string()).into_response(),
     };
-    state.reclaim_pause.store(false, Ordering::Relaxed);
-    state.reclaim_stop.store(false, Ordering::Relaxed);
-    let st = state.clone();
-    let jid = job.id.clone();
-    let total_items = job.total_items;
-    tokio::spawn(async move {
-        let cloud = LiveReclaimCloudClient::new(st.clone(), email.clone());
-        let settings = st.settings();
-        let et = st.exiftool_path();
-        let tz = settings.default_timezone_offset_hours;
-        let concurrency = settings.reclaim_threads.clamp(1, 16) as usize;
-        let st_cb = st.clone();
-        let cb: ReclaimProgressCallback = Arc::new(move |ev| {
-            st_cb.emit("reclaim:progress", serde_json::to_value(&ev).unwrap_or(json!({})));
-        });
-        match reclaimer::run_reclaim_stage_to_trash(
-            &st.db,
-            &cloud,
-            et.as_deref(),
-            &st.paths.reclaim_staging_dir,
-            &jid,
-            st.reclaim_pause.clone(),
-            st.reclaim_stop.clone(),
-            tz,
-            concurrency,
-            Some(cb.clone()),
-        )
-        .await
-        {
-            Ok(job_after) => {
-                if job_after.status == "await_trash_purge"
-                    && settings.reclaim_auto_empty_trash
-                    && !st.reclaim_stop.load(Ordering::Relaxed)
-                    && !st.reclaim_pause.load(Ordering::Relaxed)
-                {
-                    match reclaimer::purge_job_items_from_trash(
-                        &st.db,
-                        &cloud,
-                        &jid,
-                        Some(cb.clone()),
-                    )
-                    .await
-                    {
-                        Ok(_) => {
-                            let email_for_reconcile = email.clone();
-                            let mut opts = settings.to_upload_options(Some(email), None);
-                            opts.use_quota = false;
-                            opts.saver = false;
-                            opts.recursive = false;
-                            opts.delete_from_host = false;
-                            match reclaimer::run_reclaim_finalize(
-                                &st.db,
-                                &cloud,
-                                st.uploader.as_ref(),
-                                &jid,
-                                true,
-                                &opts,
-                                st.reclaim_pause.clone(),
-                                st.reclaim_stop.clone(),
-                                concurrency,
-                                Some(cb),
-                            )
-                            .await
-                            {
-                                Ok(fin_job) => {
-                                    if fin_job.status == "done"
-                                        || (fin_job.status == "completed_with_errors" && fin_job.completed_items > 0)
-                                    {
-                                        let _ = st.reconcile_space_consuming_after_reclaim(&email_for_reconcile).await;
-                                    }
-                                }
-                                Err(e) => {
-                                    let msg = e.to_string();
-                                    let _ = st.db.update_reclaim_job_status(&jid, "failed");
-                                    let _ = crate::diagnostics::append_error_log(
-                                        &st.paths.logs_dir,
-                                        "reclaimer",
-                                        &msg,
-                                        None,
-                                        Some(&format!("job_id={jid}")),
-                                    );
-                                    st.emit("reclaim:updated", json!({ "jobId": jid, "ok": false, "error": msg }));
-                                    return;
-                                }
-                            }
-                        }
-                        Err(e) => {
-                            let _ = crate::diagnostics::append_error_log(
-                                &st.paths.logs_dir,
-                                "reclaimer:auto_empty_trash",
-                                &e.to_string(),
-                                None,
-                                Some(&format!("job_id={jid}")),
-                            );
-                        }
-                    }
-                }
-                st.emit("reclaim:updated", json!({ "jobId": jid, "ok": true }));
-            }
-            Err(e) => {
-                let msg = e.to_string();
-                let _ = st.db.update_reclaim_job_status(&jid, "failed");
-                let _ = crate::diagnostics::append_error_log(
-                    &st.paths.logs_dir,
-                    "reclaimer",
-                    &msg,
-                    None,
-                    Some(&format!("job_id={jid}")),
-                );
-                st.emit(
-                    "reclaim:progress",
-                    json!({
-                        "jobId": jid,
-                        "status": "failed",
-                        "itemId": null,
-                        "filename": null,
-                        "isVideo": false,
-                        "step": "failed",
-                        "itemPercent": 0,
-                        "downloadedBytes": 0,
-                        "totalBytes": null,
-                        "completed": 0,
-                        "failed": 0,
-                        "total": total_items,
-                        "message": msg,
-                    }),
-                );
-                st.emit("reclaim:updated", json!({ "jobId": jid, "ok": false, "error": msg }));
-            }
-        }
-    });
+    if let Err(e) = state.spawn_reclaim_job(job.id.clone(), false, false) {
+        return bad_req(e).into_response();
+    }
     Json(job).into_response()
 }
 
@@ -1561,161 +1673,10 @@ async fn api_reclaim_resume(
     State(state): State<Arc<AppState>>,
     Json(req): Json<JobIdReq>,
 ) -> impl IntoResponse {
-    let email = match state.active_email() {
-        Ok(e) => e,
-        Err(e) => return bad_req(e).into_response(),
-    };
-    match state.secrets.load_web_session(&email) {
-        Ok(Some(_)) => {}
-        Ok(None) => return bad_req(format!("No web session saved for {email}. Sign in via Google first.")).into_response(),
-        Err(e) => return bad_req(e.to_string()).into_response(),
+    match state.spawn_reclaim_job(req.job_id, false, false) {
+        Ok(status) => Json(json!({ "ok": true, "status": status })).into_response(),
+        Err(e) => bad_req(e).into_response(),
     }
-    state.reclaim_pause.store(false, Ordering::Relaxed);
-    state.reclaim_stop.store(false, Ordering::Relaxed);
-    let items = state.db.list_reclaim_items(&req.job_id).unwrap_or_default();
-    let is_phase2 = reclaimer::should_resume_phase2(&items);
-    let next_status = if is_phase2 { "reuploading" } else { "running" };
-    let _ = state.db.update_reclaim_job_status(&req.job_id, next_status);
-    state.emit("reclaim:updated", json!({ "jobId": req.job_id, "status": next_status }));
-    let total_items = items.len() as i64;
-    let st = state.clone();
-    let jid = req.job_id.clone();
-    tokio::spawn(async move {
-        let email_for_reconcile = email.clone();
-        let cloud = LiveReclaimCloudClient::new(st.clone(), email.clone());
-        let et = st.exiftool_path();
-        let settings = st.settings();
-        let tz = settings.default_timezone_offset_hours;
-        let concurrency = settings.reclaim_threads.clamp(1, 16) as usize;
-        let st_cb = st.clone();
-        let cb: ReclaimProgressCallback = Arc::new(move |ev| {
-            st_cb.emit("reclaim:progress", serde_json::to_value(&ev).unwrap_or(json!({})));
-        });
-        let res = if is_phase2 {
-            let mut opts = settings.to_upload_options(Some(email), None);
-            opts.use_quota = false;
-            opts.saver = false;
-            opts.recursive = false;
-            opts.delete_from_host = false;
-            reclaimer::run_reclaim_finalize(
-                &st.db,
-                &cloud,
-                st.uploader.as_ref(),
-                &jid,
-                false,
-                &opts,
-                st.reclaim_pause.clone(),
-                st.reclaim_stop.clone(),
-                concurrency,
-                Some(cb),
-            )
-            .await
-        } else {
-            let stage_res = reclaimer::run_reclaim_stage_to_trash(
-                &st.db,
-                &cloud,
-                et.as_deref(),
-                &st.paths.reclaim_staging_dir,
-                &jid,
-                st.reclaim_pause.clone(),
-                st.reclaim_stop.clone(),
-                tz,
-                concurrency,
-                Some(cb.clone()),
-            )
-            .await;
-            match stage_res {
-                Ok(job_after)
-                    if job_after.status == "await_trash_purge"
-                        && settings.reclaim_auto_empty_trash
-                        && !st.reclaim_stop.load(Ordering::Relaxed)
-                        && !st.reclaim_pause.load(Ordering::Relaxed) =>
-                {
-                    match reclaimer::purge_job_items_from_trash(
-                        &st.db,
-                        &cloud,
-                        &jid,
-                        Some(cb.clone()),
-                    )
-                    .await
-                    {
-                        Ok(_) => {
-                            let mut opts = settings.to_upload_options(Some(email), None);
-                            opts.use_quota = false;
-                            opts.saver = false;
-                            opts.recursive = false;
-                            opts.delete_from_host = false;
-                            reclaimer::run_reclaim_finalize(
-                                &st.db,
-                                &cloud,
-                                st.uploader.as_ref(),
-                                &jid,
-                                true,
-                                &opts,
-                                st.reclaim_pause.clone(),
-                                st.reclaim_stop.clone(),
-                                concurrency,
-                                Some(cb),
-                            )
-                            .await
-                        }
-                        Err(e) => {
-                            let _ = crate::diagnostics::append_error_log(
-                                &st.paths.logs_dir,
-                                "reclaimer:auto_empty_trash",
-                                &e.to_string(),
-                                None,
-                                Some(&format!("job_id={jid}")),
-                            );
-                            Ok(job_after)
-                        }
-                    }
-                }
-                other => other,
-            }
-        };
-        match res {
-            Ok(fin_job) => {
-                if fin_job.status == "done"
-                    || (fin_job.status == "completed_with_errors" && fin_job.completed_items > 0)
-                {
-                    let _ = st.reconcile_space_consuming_after_reclaim(&email_for_reconcile).await;
-                }
-                st.emit("reclaim:updated", json!({ "jobId": jid, "ok": true }));
-            }
-            Err(e) => {
-                let msg = e.to_string();
-                let _ = st.db.update_reclaim_job_status(&jid, "failed");
-                let _ = crate::diagnostics::append_error_log(
-                    &st.paths.logs_dir,
-                    "reclaimer",
-                    &msg,
-                    None,
-                    Some(&format!("job_id={jid}")),
-                );
-                st.emit(
-                    "reclaim:progress",
-                    json!({
-                        "jobId": jid,
-                        "status": "failed",
-                        "itemId": null,
-                        "filename": null,
-                        "isVideo": false,
-                        "step": "failed",
-                        "itemPercent": 0,
-                        "downloadedBytes": 0,
-                        "totalBytes": null,
-                        "completed": 0,
-                        "failed": 0,
-                        "total": total_items,
-                        "message": msg,
-                    }),
-                );
-                st.emit("reclaim:updated", json!({ "jobId": jid, "ok": false, "error": msg }));
-            }
-        }
-    });
-    Json(json!({ "ok": true })).into_response()
 }
 
 async fn api_reclaim_finalize(
@@ -2062,6 +2023,7 @@ async fn api_tools_status(State(state): State<Arc<AppState>>) -> impl IntoRespon
         "gotohpPath": gotohp_path.map(|p| p.to_string_lossy().to_string()),
         "syncRunning": state.sync_manager.is_running(),
         "dataDir": state.paths.data_dir.to_string_lossy().to_string(),
+        "lanIps": detect_lan_ips(),
     }))
 }
 

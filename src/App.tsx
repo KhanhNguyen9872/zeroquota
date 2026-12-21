@@ -30,13 +30,29 @@ import type {
 } from "./lib/types";
 import { Sidebar } from "./components/Sidebar";
 import { TopBar } from "./components/TopBar";
-import { QuotaModal } from "./components/QuotaModal";
-import { UpdateModal } from "./components/UpdateModal";
-import { WebTokenModal } from "./components/WebTokenModal";
-import { SetupWizard } from "./components/SetupWizard";
-import { ProductTour } from "./components/ProductTour";
+import { MobileBottomNav } from "./components/MobileBottomNav";
 import { ErrorBanner } from "./components/ErrorBanner";
 import { PhotosPage } from "./pages/PhotosPage";
+
+const QuotaModal = lazy(() =>
+  import("./components/QuotaModal").then((m) => ({ default: m.QuotaModal }))
+);
+const UpdateModal = lazy(() =>
+  import("./components/UpdateModal").then((m) => ({ default: m.UpdateModal }))
+);
+const WebTokenModal = lazy(() =>
+  import("./components/WebTokenModal").then((m) => ({ default: m.WebTokenModal }))
+);
+const SetupWizard = lazy(() =>
+  import("./components/SetupWizard").then((m) => ({ default: m.SetupWizard }))
+);
+const ProductTour = lazy(() =>
+  import("./components/ProductTour").then((m) => ({ default: m.ProductTour }))
+);
+
+const DuplicatesPage = lazy(() =>
+  import("./pages/DuplicatesPage").then((m) => ({ default: m.DuplicatesPage }))
+);
 
 const AlbumsPage = lazy(() =>
   import("./pages/AlbumsPage").then((m) => ({ default: m.AlbumsPage }))
@@ -151,6 +167,7 @@ export function App() {
   const [wizardOpen, setWizardOpen] = useState(false);
   const [tourOpen, setTourOpen] = useState(false);
   const onboardingCheckedRef = useRef(false);
+  const browserUploadInputRef = useRef<HTMLInputElement>(null);
 
   const liveActivity = useMemo<LiveActivity>(
     () => ({
@@ -501,7 +518,27 @@ export function App() {
     void handleSyncLibrary();
   }, [activeAccount, online, cachedTotal, handleSyncLibrary, showToast]);
 
+  const handleBrowserUploadFiles = useCallback(
+    async (files: File[]) => {
+      if (files.length === 0) return;
+      showToast(tRef.current("photos.uploadingBrowserFiles", { count: files.length }));
+      try {
+        const snap = await bridge.uploadBrowserFiles(files);
+        setUploadQueue(snap);
+        showToast(tRef.current("app.queuedItems", { count: files.length }));
+        setPage("sync");
+      } catch (e) {
+        showToast(tRef.current("app.queueFailed", { error: String(e) }));
+      }
+    },
+    [showToast]
+  );
+
   const handleQuickUpload = async () => {
+    if (!isTauri()) {
+      browserUploadInputRef.current?.click();
+      return;
+    }
     const files = await bridge.pickFiles(true);
     if (files.length === 0) {
       setPage("sync");
@@ -648,7 +685,12 @@ export function App() {
         if (!isTauri()) {
           e.preventDefault();
           setDragging(false);
-          setPage("sync");
+          const dropped = e.dataTransfer?.files ? Array.from(e.dataTransfer.files) : [];
+          if (dropped.length > 0) {
+            void handleBrowserUploadFiles(dropped);
+          } else {
+            setPage("sync");
+          }
         }
       }}
     >
@@ -847,6 +889,17 @@ export function App() {
                 />
               </KeepAlivePane>
             )}
+            {mountedPages.has("duplicates") && (
+              <KeepAlivePane active={page === "duplicates"}>
+                <DuplicatesPage
+                  isActive={page === "duplicates"}
+                  activeAccountEmail={activeAccount?.email || ""}
+                  refreshSignal={refreshSignal}
+                  onChanged={refreshAll}
+                  onToast={showToast}
+                />
+              </KeepAlivePane>
+            )}
             {mountedPages.has("reclaimer") && (
               <KeepAlivePane active={page === "reclaimer"}>
                 <ReclaimerPage
@@ -938,7 +991,28 @@ export function App() {
             )}
           </Suspense>
         </main>
+
+        <MobileBottomNav
+          active={page}
+          spaceConsumingCount={spaceCount}
+          liveActivity={liveActivity}
+          onSelect={setPage}
+          onOpenMore={() => setMobileMenuOpen(true)}
+        />
       </div>
+
+      <input
+        ref={browserUploadInputRef}
+        type="file"
+        multiple
+        accept="image/*,video/*,.heic,.heif,.dng,.raw,.zip"
+        className="hidden"
+        onChange={(e) => {
+          const picked = e.target.files ? Array.from(e.target.files) : [];
+          e.target.value = "";
+          if (picked.length > 0) void handleBrowserUploadFiles(picked);
+        }}
+      />
 
       {dragging && (
         <div className="pointer-events-none absolute inset-0 z-50 flex flex-col items-center justify-center bg-zinc-950/85 backdrop-blur-sm">
@@ -959,101 +1033,113 @@ export function App() {
 
       <ErrorBanner />
 
-      <WebTokenModal
-        open={webTokenModalOpen}
-        required={webTokenRequired}
-        reason={webTokenReason}
-        onClose={() => setWebTokenModalOpen(false)}
-        onAuthenticated={() => {
-          setWebTokenModalOpen(false);
-          setWebTokenRequired(false);
-          setWebTokenReason("");
-          showToast(t("webAuth.connectedToast"));
-          setRefreshSignal((n) => n + 1);
-          void refreshAll();
-        }}
-      />
+      <Suspense fallback={null}>
+        {webTokenModalOpen && (
+          <WebTokenModal
+            open={webTokenModalOpen}
+            required={webTokenRequired}
+            reason={webTokenReason}
+            onClose={() => setWebTokenModalOpen(false)}
+            onAuthenticated={() => {
+              setWebTokenModalOpen(false);
+              setWebTokenRequired(false);
+              setWebTokenReason("");
+              showToast(t("webAuth.connectedToast"));
+              setRefreshSignal((n) => n + 1);
+              void refreshAll();
+            }}
+          />
+        )}
 
-      <QuotaModal
-        open={quotaModalOpen}
-        initialDetails={quotaDetails}
-        spaceConsumingCount={spaceCount}
-        spaceConsumingBytes={spaceBytes}
-        onClose={() => setQuotaModalOpen(false)}
-        onLoaded={setQuotaDetails}
-        onOpenReclaimer={() => setPage("reclaimer")}
-      />
+        {quotaModalOpen && (
+          <QuotaModal
+            open={quotaModalOpen}
+            initialDetails={quotaDetails}
+            spaceConsumingCount={spaceCount}
+            spaceConsumingBytes={spaceBytes}
+            onClose={() => setQuotaModalOpen(false)}
+            onLoaded={setQuotaDetails}
+            onOpenReclaimer={() => setPage("reclaimer")}
+          />
+        )}
 
-      <UpdateModal
-        open={updateModalOpen}
-        update={updateInfo}
-        progress={updateProgress}
-        onClose={() => setUpdateModalOpen(false)}
-        onResetProgress={() => setUpdateProgress(null)}
-        onSkipVersion={(tag) => {
-          try {
-            localStorage.setItem("zq_skipped_update_version", tag);
-          } catch {
-            // ignore
-          }
-          if (settings) {
-            const next = { ...settings, skippedUpdateVersion: tag };
-            setSettings(next);
-            void bridge.saveSettings(next).catch(() => {});
-          }
-          setUpdateModalOpen(false);
-        }}
-      />
+        {updateModalOpen && (
+          <UpdateModal
+            open={updateModalOpen}
+            update={updateInfo}
+            progress={updateProgress}
+            onClose={() => setUpdateModalOpen(false)}
+            onResetProgress={() => setUpdateProgress(null)}
+            onSkipVersion={(tag) => {
+              try {
+                localStorage.setItem("zq_skipped_update_version", tag);
+              } catch {
+                // ignore
+              }
+              if (settings) {
+                const next = { ...settings, skippedUpdateVersion: tag };
+                setSettings(next);
+                void bridge.saveSettings(next).catch(() => {});
+              }
+              setUpdateModalOpen(false);
+            }}
+          />
+        )}
 
-      <SetupWizard
-        open={wizardOpen && !webTokenModalOpen}
-        accounts={accounts}
-        settings={settings}
-        onChangeTheme={handleChangeTheme}
-        onChangeLang={handleChangeLang}
-        onAccountsChanged={() => {
-          setRefreshSignal((n) => n + 1);
-          void refreshAll();
-        }}
-        onSaveAutoStart={async (enabled) => {
-          if (!settings) return;
-          const next = { ...settings, autoStartEnabled: enabled };
-          setSettings(next);
-          await bridge.saveSettings(next);
-        }}
-        onFinish={({ startTour, startSync }) => {
-          try {
-            localStorage.setItem("zq_onboarding_done", "1");
-          } catch {
-            // ignore
-          }
-          setWizardOpen(false);
-          if (startSync) {
-            void handleSyncLibrary();
-          }
-          if (startTour) {
-            window.setTimeout(() => setTourOpen(true), 220);
-          }
-        }}
-        onSkip={() => {
-          try {
-            localStorage.setItem("zq_onboarding_done", "1");
-          } catch {
-            // ignore
-          }
-          setWizardOpen(false);
-        }}
-      />
+        {wizardOpen && !webTokenModalOpen && (
+          <SetupWizard
+            open={wizardOpen && !webTokenModalOpen}
+            accounts={accounts}
+            settings={settings}
+            onChangeTheme={handleChangeTheme}
+            onChangeLang={handleChangeLang}
+            onAccountsChanged={() => {
+              setRefreshSignal((n) => n + 1);
+              void refreshAll();
+            }}
+            onSaveAutoStart={async (enabled) => {
+              if (!settings) return;
+              const next = { ...settings, autoStartEnabled: enabled };
+              setSettings(next);
+              await bridge.saveSettings(next);
+            }}
+            onFinish={({ startTour, startSync }) => {
+              try {
+                localStorage.setItem("zq_onboarding_done", "1");
+              } catch {
+                // ignore
+              }
+              setWizardOpen(false);
+              if (startSync) {
+                void handleSyncLibrary();
+              }
+              if (startTour) {
+                window.setTimeout(() => setTourOpen(true), 220);
+              }
+            }}
+            onSkip={() => {
+              try {
+                localStorage.setItem("zq_onboarding_done", "1");
+              } catch {
+                // ignore
+              }
+              setWizardOpen(false);
+            }}
+          />
+        )}
 
-      <ProductTour
-        open={tourOpen}
-        onClose={() => {
-          setTourOpen(false);
-          setMobileMenuOpen(false);
-        }}
-        onNavigate={setPage}
-        onSetMobileMenu={setMobileMenuOpen}
-      />
+        {tourOpen && (
+          <ProductTour
+            open={tourOpen}
+            onClose={() => {
+              setTourOpen(false);
+              setMobileMenuOpen(false);
+            }}
+            onNavigate={setPage}
+            onSetMobileMenu={setMobileMenuOpen}
+          />
+        )}
+      </Suspense>
     </div>
   );
 }

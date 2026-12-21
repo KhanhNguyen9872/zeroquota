@@ -105,6 +105,26 @@ pub struct PhotoQueryResult {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct DuplicateGroup {
+    pub id: String,
+    /// "exact_hash" | "same_file_size" | "same_resolution_time"
+    pub reason: String,
+    pub items: Vec<PhotoRecord>,
+    pub reclaimable_bytes: i64,
+    pub recommended_keep_key: String,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DuplicateScanResult {
+    pub groups: Vec<DuplicateGroup>,
+    pub total_duplicate_items: usize,
+    pub total_wasted_bytes: i64,
+    pub scanned_items: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct AlbumRecord {
     pub account_email: String,
     pub album_key: String,
@@ -1465,14 +1485,357 @@ impl Database {
         })
     }
 
+    pub fn find_duplicate_groups(&self, account_email: &str) -> Result<DuplicateScanResult, DbError> {
+        let conn = self.read_conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT m.account_email, m.media_key, m.dedup_key, m.filename, m.thumb_url,
+                    m.res_width, m.res_height, m.timestamp_ms, m.timezone_offset_ms,
+                    m.creation_timestamp_ms, m.size_bytes, m.takes_up_space, m.space_taken,
+                    m.is_original_quality, m.is_archived, m.is_favorite, m.is_video,
+                    m.duration_ms, m.is_live_photo, m.is_owned, m.sha1_hex, m.dhash_hex
+             FROM media_items m
+             WHERE m.account_email = ?1",
+        )?;
+        let mut all_items: Vec<PhotoRecord> = stmt
+            .query_map(params![account_email], |r| {
+                Ok(PhotoRecord {
+                    account_email: r.get(0)?,
+                    media_key: r.get(1)?,
+                    dedup_key: r.get(2)?,
+                    filename: r.get(3)?,
+                    thumb_url: r.get(4)?,
+                    res_width: r.get(5)?,
+                    res_height: r.get(6)?,
+                    timestamp_ms: r.get(7)?,
+                    timezone_offset_ms: r.get(8)?,
+                    creation_timestamp_ms: r.get(9)?,
+                    size_bytes: r.get(10)?,
+                    takes_up_space: r.get::<_, Option<i64>>(11)?.map(|v| v != 0),
+                    space_taken: r.get(12)?,
+                    is_original_quality: r.get::<_, Option<i64>>(13)?.map(|v| v != 0),
+                    is_archived: r.get::<_, i64>(14)? != 0,
+                    is_favorite: r.get::<_, i64>(15)? != 0,
+                    is_video: r.get::<_, i64>(16)? != 0,
+                    duration_ms: r.get(17)?,
+                    is_live_photo: r.get::<_, i64>(18)? != 0,
+                    is_owned: r.get::<_, i64>(19)? != 0,
+                    sha1_hex: r.get(20)?,
+                    dhash_hex: r.get(21)?,
+                    albums: Vec::new(),
+                })
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        drop(stmt);
+
+        if !all_items.is_empty() {
+            let mut album_map: std::collections::HashMap<String, Vec<String>> =
+                std::collections::HashMap::new();
+            for chunk in all_items.chunks(400) {
+                let placeholders = (1..=chunk.len())
+                    .map(|i| format!("?{i}"))
+                    .collect::<Vec<_>>()
+                    .join(",");
+                let sql = format!(
+                    "SELECT media_key, album_key FROM album_items WHERE media_key IN ({placeholders})"
+                );
+                let mut album_stmt = conn.prepare(&sql)?;
+                let vals: Vec<rusqlite::types::Value> = chunk
+                    .iter()
+                    .map(|it| rusqlite::types::Value::Text(it.media_key.clone()))
+                    .collect();
+                let rows = album_stmt.query_map(rusqlite::params_from_iter(vals.iter()), |r| {
+                    Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+                })?;
+                for row in rows.flatten() {
+                    album_map.entry(row.0).or_default().push(row.1);
+                }
+            }
+            for item in &mut all_items {
+                if let Some(keys) = album_map.remove(&item.media_key) {
+                    item.albums = keys;
+                }
+            }
+        }
+        drop(conn);
+
+        let scanned_items = all_items.len();
+        let mut used_keys: std::collections::HashSet<String> = std::collections::HashSet::new();
+        let mut groups: Vec<DuplicateGroup> = Vec::new();
+        let mut next_group_id = 1usize;
+
+        let finalize_group = |mut items: Vec<PhotoRecord>, reason: &str, id: String| -> DuplicateGroup {
+            items.sort_by(|a, b| {
+                let qa = if a.takes_up_space == Some(false) { 0 } else { 1 };
+                let qb = if b.takes_up_space == Some(false) { 0 } else { 1 };
+                let oa = if a.is_original_quality == Some(true) { 0 } else { 1 };
+                let ob = if b.is_original_quality == Some(true) { 0 } else { 1 };
+                let fa = if a.is_favorite { 0 } else { 1 };
+                let fb = if b.is_favorite { 0 } else { 1 };
+                let area_a = a.res_width.max(0) * a.res_height.max(0);
+                let area_b = b.res_width.max(0) * b.res_height.max(0);
+                qa.cmp(&qb)
+                    .then_with(|| oa.cmp(&ob))
+                    .then_with(|| fa.cmp(&fb))
+                    .then_with(|| b.albums.len().cmp(&a.albums.len()))
+                    .then_with(|| area_b.cmp(&area_a))
+                    .then_with(|| a.creation_timestamp_ms.cmp(&b.creation_timestamp_ms))
+                    .then_with(|| a.media_key.cmp(&b.media_key))
+            });
+            let recommended_keep_key = items[0].media_key.clone();
+            let reclaimable_bytes: i64 = items[1..]
+                .iter()
+                .map(|i| if i.space_taken > 0 { i.space_taken } else { i.size_bytes.max(0) })
+                .sum();
+            DuplicateGroup {
+                id,
+                reason: reason.to_string(),
+                items,
+                reclaimable_bytes,
+                recommended_keep_key,
+            }
+        };
+
+        // Pass 1a: exact SHA-1
+        let mut by_sha1: std::collections::HashMap<String, Vec<PhotoRecord>> =
+            std::collections::HashMap::new();
+        for item in &all_items {
+            if let Some(sha) = item.sha1_hex.as_deref() {
+                let s = sha.trim().to_ascii_lowercase();
+                if !s.is_empty() {
+                    by_sha1.entry(s).or_default().push(item.clone());
+                }
+            }
+        }
+        for (_k, list) in by_sha1 {
+            if list.len() >= 2 {
+                for it in &list {
+                    used_keys.insert(it.media_key.clone());
+                }
+                groups.push(finalize_group(list, "exact_hash", format!("dup-{next_group_id}")));
+                next_group_id += 1;
+            }
+        }
+
+        // Pass 1b: perceptual dHash
+        let mut by_dhash: std::collections::HashMap<String, Vec<PhotoRecord>> =
+            std::collections::HashMap::new();
+        for item in &all_items {
+            if used_keys.contains(&item.media_key) {
+                continue;
+            }
+            if let Some(dh) = item.dhash_hex.as_deref() {
+                let s = dh.trim().to_ascii_lowercase();
+                if !s.is_empty() {
+                    by_dhash.entry(s).or_default().push(item.clone());
+                }
+            }
+        }
+        for (_k, list) in by_dhash {
+            if list.len() >= 2 {
+                for it in &list {
+                    used_keys.insert(it.media_key.clone());
+                }
+                groups.push(finalize_group(list, "exact_hash", format!("dup-{next_group_id}")));
+                next_group_id += 1;
+            }
+        }
+
+        // Pass 2: same filename (case-insensitive) + same exact byte size
+        let mut by_name_size: std::collections::HashMap<(String, i64), Vec<PhotoRecord>> =
+            std::collections::HashMap::new();
+        for item in &all_items {
+            if used_keys.contains(&item.media_key) {
+                continue;
+            }
+            let name = item.filename.trim().to_ascii_lowercase();
+            if !name.is_empty() && item.size_bytes > 0 {
+                by_name_size
+                    .entry((name, item.size_bytes))
+                    .or_default()
+                    .push(item.clone());
+            }
+        }
+        for (_k, list) in by_name_size {
+            if list.len() >= 2 {
+                for it in &list {
+                    used_keys.insert(it.media_key.clone());
+                }
+                groups.push(finalize_group(list, "same_file_size", format!("dup-{next_group_id}")));
+                next_group_id += 1;
+            }
+        }
+
+        // Pass 3: same resolution + exact byte size + same 2-second capture bucket
+        let mut by_res_time: std::collections::HashMap<(i64, i64, i64, i64), Vec<PhotoRecord>> =
+            std::collections::HashMap::new();
+        for item in &all_items {
+            if used_keys.contains(&item.media_key) {
+                continue;
+            }
+            if item.res_width > 0
+                && item.res_height > 0
+                && item.size_bytes > 0
+                && item.timestamp_ms > 0
+            {
+                by_res_time
+                    .entry((
+                        item.res_width,
+                        item.res_height,
+                        item.size_bytes,
+                        item.timestamp_ms / 2000,
+                    ))
+                    .or_default()
+                    .push(item.clone());
+            }
+        }
+        for (_k, list) in by_res_time {
+            if list.len() >= 2 {
+                for it in &list {
+                    used_keys.insert(it.media_key.clone());
+                }
+                groups.push(finalize_group(
+                    list,
+                    "same_resolution_time",
+                    format!("dup-{next_group_id}"),
+                ));
+                next_group_id += 1;
+            }
+        }
+
+        groups.sort_by(|a, b| {
+            b.reclaimable_bytes
+                .cmp(&a.reclaimable_bytes)
+                .then_with(|| b.items.len().cmp(&a.items.len()))
+        });
+
+        let total_duplicate_items: usize = groups.iter().map(|g| g.items.len().saturating_sub(1)).sum();
+        let total_wasted_bytes: i64 = groups.iter().map(|g| g.reclaimable_bytes).sum();
+
+        Ok(DuplicateScanResult {
+            groups,
+            total_duplicate_items,
+            total_wasted_bytes,
+            scanned_items,
+        })
+    }
+
     pub fn list_space_consuming_keys(&self, account_email: &str) -> Result<Vec<PhotoRecord>, DbError> {
-        let res = self.query_photos(&PhotoFilter {
-            account_email: Some(account_email.to_string()),
-            mode: Some("space_consuming".to_string()),
-            limit: Some(2000),
-            ..Default::default()
-        })?;
-        Ok(res.items)
+        let conn = self.read_conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT m.account_email, m.media_key, m.dedup_key, m.filename, m.thumb_url,
+                    m.res_width, m.res_height, m.timestamp_ms, m.timezone_offset_ms,
+                    m.creation_timestamp_ms, m.size_bytes, m.takes_up_space, m.space_taken,
+                    m.is_original_quality, m.is_archived, m.is_favorite, m.is_video,
+                    m.duration_ms, m.is_live_photo, m.is_owned, m.sha1_hex, m.dhash_hex
+             FROM media_items m
+             WHERE m.account_email = ?1 AND m.takes_up_space = 1
+             ORDER BY m.space_taken DESC, m.size_bytes DESC, m.timestamp_ms DESC",
+        )?;
+        let mut items: Vec<PhotoRecord> = stmt
+            .query_map(params![account_email], |r| {
+                Ok(PhotoRecord {
+                    account_email: r.get(0)?,
+                    media_key: r.get(1)?,
+                    dedup_key: r.get(2)?,
+                    filename: r.get(3)?,
+                    thumb_url: r.get(4)?,
+                    res_width: r.get(5)?,
+                    res_height: r.get(6)?,
+                    timestamp_ms: r.get(7)?,
+                    timezone_offset_ms: r.get(8)?,
+                    creation_timestamp_ms: r.get(9)?,
+                    size_bytes: r.get(10)?,
+                    takes_up_space: r.get::<_, Option<i64>>(11)?.map(|v| v != 0),
+                    space_taken: r.get(12)?,
+                    is_original_quality: r.get::<_, Option<i64>>(13)?.map(|v| v != 0),
+                    is_archived: r.get::<_, i64>(14)? != 0,
+                    is_favorite: r.get::<_, i64>(15)? != 0,
+                    is_video: r.get::<_, i64>(16)? != 0,
+                    duration_ms: r.get(17)?,
+                    is_live_photo: r.get::<_, i64>(18)? != 0,
+                    is_owned: r.get::<_, i64>(19)? != 0,
+                    sha1_hex: r.get(20)?,
+                    dhash_hex: r.get(21)?,
+                    albums: Vec::new(),
+                })
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        drop(stmt);
+
+        if !items.is_empty() {
+            let mut album_map: std::collections::HashMap<String, Vec<String>> =
+                std::collections::HashMap::new();
+            let mut alb_stmt = conn.prepare(
+                "SELECT a.media_key, a.album_key
+                 FROM album_items a
+                 JOIN media_items m ON m.media_key = a.media_key
+                 WHERE m.account_email = ?1 AND m.takes_up_space = 1",
+            )?;
+            let rows = alb_stmt.query_map(params![account_email], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+            })?;
+            for row in rows.flatten() {
+                album_map.entry(row.0).or_default().push(row.1);
+            }
+            for item in &mut items {
+                if let Some(keys) = album_map.remove(&item.media_key) {
+                    item.albums = keys;
+                }
+            }
+        }
+        Ok(items)
+    }
+
+    pub fn get_media_record(&self, media_key: &str) -> Result<Option<PhotoRecord>, DbError> {
+        let conn = self.read_conn.lock().unwrap();
+        let mut item = conn
+            .query_row(
+                "SELECT m.account_email, m.media_key, m.dedup_key, m.filename, m.thumb_url,
+                        m.res_width, m.res_height, m.timestamp_ms, m.timezone_offset_ms,
+                        m.creation_timestamp_ms, m.size_bytes, m.takes_up_space, m.space_taken,
+                        m.is_original_quality, m.is_archived, m.is_favorite, m.is_video,
+                        m.duration_ms, m.is_live_photo, m.is_owned, m.sha1_hex, m.dhash_hex
+                 FROM media_items m WHERE m.media_key = ?1",
+                params![media_key],
+                |r| {
+                    Ok(PhotoRecord {
+                        account_email: r.get(0)?,
+                        media_key: r.get(1)?,
+                        dedup_key: r.get(2)?,
+                        filename: r.get(3)?,
+                        thumb_url: r.get(4)?,
+                        res_width: r.get(5)?,
+                        res_height: r.get(6)?,
+                        timestamp_ms: r.get(7)?,
+                        timezone_offset_ms: r.get(8)?,
+                        creation_timestamp_ms: r.get(9)?,
+                        size_bytes: r.get(10)?,
+                        takes_up_space: r.get::<_, Option<i64>>(11)?.map(|v| v != 0),
+                        space_taken: r.get(12)?,
+                        is_original_quality: r.get::<_, Option<i64>>(13)?.map(|v| v != 0),
+                        is_archived: r.get::<_, i64>(14)? != 0,
+                        is_favorite: r.get::<_, i64>(15)? != 0,
+                        is_video: r.get::<_, i64>(16)? != 0,
+                        duration_ms: r.get(17)?,
+                        is_live_photo: r.get::<_, i64>(18)? != 0,
+                        is_owned: r.get::<_, i64>(19)? != 0,
+                        sha1_hex: r.get(20)?,
+                        dhash_hex: r.get(21)?,
+                        albums: Vec::new(),
+                    })
+                },
+            )
+            .optional()?;
+        if let Some(ref mut rec) = item {
+            let mut stmt = conn.prepare(
+                "SELECT album_key FROM album_items WHERE media_key = ?1",
+            )?;
+            let albums = stmt
+                .query_map(params![media_key], |r| r.get::<_, String>(0))?
+                .collect::<Result<Vec<_>, _>>()?;
+            rec.albums = albums;
+        }
+        Ok(item)
     }
 
     pub fn get_media_filename(&self, media_key: &str) -> Result<Option<String>, DbError> {
@@ -2189,6 +2552,20 @@ impl Database {
         Ok(())
     }
 
+    pub fn reconcile_reclaim_job_counts(&self, job_id: &str) -> Result<(), DbError> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "UPDATE reclaim_jobs SET
+                completed_items = (SELECT COUNT(*) FROM reclaim_items WHERE job_id = ?1 AND state = 'done'),
+                failed_items = (SELECT COUNT(*) FROM reclaim_items WHERE job_id = ?1 AND state = 'failed'),
+                bytes_reclaimed = COALESCE((SELECT SUM(size_bytes) FROM reclaim_items WHERE job_id = ?1 AND state = 'done'), 0),
+                updated_at = ?2
+             WHERE id = ?1",
+            params![job_id, Self::now_ms()],
+        )?;
+        Ok(())
+    }
+
     /// Recovers interrupted upload queue items & reclaimer jobs after a crash/power-loss.
     pub fn recover_interrupted_on_boot(&self) -> Result<(usize, usize), DbError> {
         let conn = self.conn.lock().unwrap();
@@ -2202,11 +2579,15 @@ impl Database {
             params![now],
         )?;
         conn.execute(
-            "UPDATE reclaim_items SET state = 'await_trash_purge', updated_at = ?1 WHERE state IN ('reuploading', 'restoring')",
+            "UPDATE reclaim_items SET state = 'exif_fixed', updated_at = ?1 WHERE state = 'trashing'",
+            params![now],
+        )?;
+        conn.execute(
+            "UPDATE reclaim_items SET state = 'await_trash_purge', updated_at = ?1 WHERE state IN ('reuploading', 'restoring', 'restoring_albums')",
             params![now],
         )?;
         let reclaim_recovered = conn.execute(
-            "UPDATE reclaim_jobs SET status = 'paused', updated_at = ?1 WHERE status IN ('running', 'reuploading')",
+            "UPDATE reclaim_jobs SET status = 'paused', updated_at = ?1 WHERE status IN ('running', 'reuploading', 'emptying_trash', 'trashing')",
             params![now],
         )?;
         Ok((queue_recovered, reclaim_recovered))
@@ -2900,5 +3281,113 @@ mod tests {
         db.remove_account("b@gmail.com").unwrap();
         assert!(db.active_account().unwrap().is_none());
         assert_eq!(db.get_space_consuming_stats(None).unwrap(), (0, 0));
+    }
+
+    #[test]
+    fn test_find_duplicate_groups_all_passes() {
+        let db = Database::open_in_memory().unwrap();
+        db.upsert_account("dup@gmail.com", Some(true), Some(false), true).unwrap();
+        {
+            let conn = db.conn.lock().unwrap();
+            // Pass 1: exact_hash (keep zero-quota copy over space-consuming copy)
+            conn.execute(
+                "INSERT INTO media_items (account_email, media_key, dedup_key, filename, thumb_url, res_width, res_height, timestamp_ms, timezone_offset_ms, creation_timestamp_ms, size_bytes, takes_up_space, space_taken, is_original_quality, is_archived, is_favorite, is_video, duration_ms, is_live_photo, is_owned, sha1_hex, dhash_hex, updated_at)
+                 VALUES ('dup@gmail.com', 'h1', 'dh1', 'a.jpg', '', 4000, 3000, 10000, 0, 1000, 5000, 1, 5000, 1, 0, 0, 0, 0, 0, 1, 'deadbeef', NULL, 0),
+                        ('dup@gmail.com', 'h2', 'dh2', 'a_copy.jpg', '', 4000, 3000, 10000, 0, 2000, 5000, 0, 0, 1, 0, 0, 0, 0, 0, 1, 'DEADBEEF', NULL, 0)",
+                [],
+            )
+            .unwrap();
+            // Pass 2: same_file_size (no hash)
+            conn.execute(
+                "INSERT INTO media_items (account_email, media_key, dedup_key, filename, thumb_url, res_width, res_height, timestamp_ms, timezone_offset_ms, creation_timestamp_ms, size_bytes, takes_up_space, space_taken, is_original_quality, is_archived, is_favorite, is_video, duration_ms, is_live_photo, is_owned, sha1_hex, dhash_hex, updated_at)
+                 VALUES ('dup@gmail.com', 'f1', 'df1', 'IMG_01.JPG', '', 2000, 1500, 20000, 0, 1000, 8000, 1, 8000, 1, 0, 1, 0, 0, 0, 1, NULL, NULL, 0),
+                        ('dup@gmail.com', 'f2', 'df2', 'img_01.jpg', '', 2000, 1500, 25000, 0, 2000, 8000, 1, 8000, 1, 0, 0, 0, 0, 0, 1, NULL, NULL, 0)",
+                [],
+            )
+            .unwrap();
+            // Pass 3: same_resolution_time (different filename, same res/size/2s bucket)
+            conn.execute(
+                "INSERT INTO media_items (account_email, media_key, dedup_key, filename, thumb_url, res_width, res_height, timestamp_ms, timezone_offset_ms, creation_timestamp_ms, size_bytes, takes_up_space, space_taken, is_original_quality, is_archived, is_favorite, is_video, duration_ms, is_live_photo, is_owned, sha1_hex, dhash_hex, updated_at)
+                 VALUES ('dup@gmail.com', 'r1', 'dr1', 'one.jpg', '', 1920, 1080, 40100, 0, 1000, 3000, 1, 3000, 1, 0, 0, 0, 0, 0, 1, NULL, NULL, 0),
+                        ('dup@gmail.com', 'r2', 'dr2', 'two.jpg', '', 1920, 1080, 41200, 0, 2000, 3000, 1, 3000, 1, 0, 0, 0, 0, 0, 1, NULL, NULL, 0),
+                        ('dup@gmail.com', 'uniq', 'du', 'unique.jpg', '', 800, 600, 90000, 0, 3000, 999, 0, 0, 0, 0, 0, 0, 0, 0, 1, NULL, NULL, 0)",
+                [],
+            )
+            .unwrap();
+        }
+        let res = db.find_duplicate_groups("dup@gmail.com").unwrap();
+        assert_eq!(res.scanned_items, 7);
+        assert_eq!(res.groups.len(), 3);
+        assert_eq!(res.total_duplicate_items, 3);
+        assert_eq!(res.total_wasted_bytes, 5000 + 8000 + 3000);
+
+        let by_reason: std::collections::HashMap<&str, &DuplicateGroup> =
+            res.groups.iter().map(|g| (g.reason.as_str(), g)).collect();
+        assert_eq!(by_reason["exact_hash"].recommended_keep_key, "h2");
+        assert_eq!(by_reason["same_file_size"].recommended_keep_key, "f1");
+        assert_eq!(by_reason["same_resolution_time"].recommended_keep_key, "r1");
+    }
+
+    #[test]
+    fn test_list_space_consuming_keys_exceeds_2000() {
+        let db = Database::open_in_memory().unwrap();
+        let email = "big@gmail.com";
+        db.upsert_account(email, Some(true), Some(true), true).unwrap();
+        {
+            let mut conn = db.conn.lock().unwrap();
+            let tx = conn.transaction().unwrap();
+            for i in 0..2050 {
+                tx.execute(
+                    "INSERT INTO media_items (account_email, media_key, dedup_key, filename, thumb_url, size_bytes, takes_up_space, space_taken, updated_at)
+                     VALUES (?1, ?2, ?3, ?4, '', 1024, 1, 1024, 0)",
+                    params![email, format!("mk-{i}"), format!("dk-{i}"), format!("img_{i}.jpg")],
+                )
+                .unwrap();
+            }
+            tx.commit().unwrap();
+        }
+        let all = db.list_space_consuming_keys(email).unwrap();
+        assert_eq!(all.len(), 2050);
+    }
+
+    #[test]
+    fn test_recover_interrupted_on_boot_all_states() {
+        let db = Database::open_in_memory().unwrap();
+        let email = "rec@gmail.com";
+        db.upsert_account(email, Some(true), Some(true), true).unwrap();
+        {
+            let conn = db.conn.lock().unwrap();
+            conn.execute(
+                "INSERT INTO reclaim_jobs (id, account_email, status, total_items, completed_items, failed_items, bytes_reclaimed, created_at, updated_at)
+                 VALUES ('j1', ?1, 'running', 5, 0, 0, 0, 100, 100),
+                        ('j2', ?1, 'emptying_trash', 1, 0, 0, 0, 100, 100)",
+                params![email],
+            )
+            .unwrap();
+            for (i, st) in ["downloading", "trashing", "reuploading", "restoring", "restoring_albums"].iter().enumerate() {
+                conn.execute(
+                    "INSERT INTO reclaim_items (job_id, media_key, dedup_key, filename, timestamp_ms, timezone_offset_ms, state, new_media_key, updated_at)
+                     VALUES ('j1', ?1, ?2, 'x.jpg', 0, 0, ?3, ?4, 100)",
+                    params![
+                        format!("m{i}"),
+                        format!("d{i}"),
+                        st,
+                        if *st == "restoring" { Some("new-mk-1") } else { None }
+                    ],
+                )
+                .unwrap();
+            }
+        }
+        let (_, rec_jobs) = db.recover_interrupted_on_boot().unwrap();
+        assert_eq!(rec_jobs, 2);
+        assert_eq!(db.get_reclaim_job("j1").unwrap().unwrap().status, "paused");
+        assert_eq!(db.get_reclaim_job("j2").unwrap().unwrap().status, "paused");
+        let items = db.list_reclaim_items("j1").unwrap();
+        assert_eq!(items[0].state, "pending");
+        assert_eq!(items[1].state, "exif_fixed");
+        assert_eq!(items[2].state, "await_trash_purge");
+        assert_eq!(items[3].state, "await_trash_purge");
+        assert_eq!(items[3].new_media_key.as_deref(), Some("new-mk-1"));
+        assert_eq!(items[4].state, "await_trash_purge");
     }
 }

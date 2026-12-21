@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import {
   CheckCircle2,
   Copy,
@@ -17,7 +17,7 @@ import {
   UploadCloud,
   XCircle,
 } from "lucide-react";
-import { bridge } from "../lib/bridge";
+import { bridge, isTauri } from "../lib/bridge";
 import { copyTextToClipboard } from "../lib/clipboard";
 import { formatBytes, formatDate } from "../lib/format";
 import { useI18n } from "../lib/i18n";
@@ -114,6 +114,7 @@ export function SyncPage({
   const [queue, setQueue] = useState<UploadQueueSnapshot>(sharedQueue || EMPTY_QUEUE);
   const [manualPath, setManualPath] = useState("");
   const [albumName, setAlbumName] = useState("");
+  const webUploadInputRef = useRef<HTMLInputElement>(null);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
   const [confirmStopQueue, setConfirmStopQueue] = useState(false);
@@ -205,6 +206,10 @@ export function SyncPage({
   };
 
   const handleManualUpload = async () => {
+    if (!isTauri()) {
+      webUploadInputRef.current?.click();
+      return;
+    }
     try {
       const files = await bridge.pickFiles(true);
       const paths = files.length > 0 ? files : manualPath.trim() ? [manualPath.trim()] : [];
@@ -220,6 +225,26 @@ export function SyncPage({
       }
     } catch (e) {
       const msg = e instanceof Error ? e.message : String(e);
+      setError(msg);
+      onToast?.(msg);
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleBrowserUploadChange = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const picked = e.target.files ? Array.from(e.target.files) : [];
+    e.target.value = "";
+    if (picked.length === 0) return;
+    setBusy(true);
+    setError("");
+    onToast?.(t("photos.uploadingBrowserFiles", { count: picked.length }));
+    try {
+      const snap = await bridge.uploadBrowserFiles(picked, albumName || undefined);
+      applyQueue(snap);
+      onToast?.(t("sync.queuedAdded", { count: picked.length }));
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
       setError(msg);
       onToast?.(msg);
     } finally {
@@ -391,6 +416,14 @@ export function SyncPage({
             >
               {busy ? t("sync.adding") : t("sync.chooseFiles")}
             </button>
+            <input
+              ref={webUploadInputRef}
+              type="file"
+              multiple
+              accept="image/*,video/*,.heic,.heif,.dng,.raw,.zip"
+              className="hidden"
+              onChange={(e) => void handleBrowserUploadChange(e)}
+            />
           </div>
         </div>
       </div>
@@ -770,7 +803,80 @@ export function SyncPage({
         {history.length === 0 ? (
           <p className="text-xs text-zinc-500">{t("sync.noActivity")}</p>
         ) : (
-          <div className="max-h-72 overflow-auto rounded-xl border border-zinc-800">
+          <>
+          <div className="sm:hidden max-h-80 overflow-y-auto space-y-2">
+            {history.map((h) => {
+              const filename = basenameOf(h.filePath);
+              const isVideo = VIDEO_EXT_RE.test(filename);
+              return (
+                <div
+                  key={h.id}
+                  onClick={(e) => {
+                    const r = e.currentTarget.getBoundingClientRect();
+                    const origin = { left: r.left, top: r.top, width: r.width, height: r.height };
+                    if (h.mediaKey) {
+                      const withKeys = history.filter((row) => Boolean(row.mediaKey));
+                      const idx = withKeys.findIndex((row) => row.id === h.id);
+                      setLightboxPhotos(withKeys.map(historyToPhotoRecord));
+                      setLightboxOrigin(origin);
+                      setLightboxIdx(idx >= 0 ? idx : 0);
+                    } else {
+                      setLocalPreview({
+                        item: {
+                          filename,
+                          localPath: h.filePath,
+                          isVideo,
+                          status: h.status,
+                          error: h.error,
+                          timestampMs: h.uploadedAt,
+                        },
+                        originRect: origin,
+                      });
+                    }
+                  }}
+                  className="flex items-center gap-2.5 rounded-xl border border-zinc-800 bg-zinc-900/40 p-2.5 text-xs cursor-pointer"
+                >
+                  <MediaThumb
+                    mediaKey={h.mediaKey}
+                    localPath={h.filePath}
+                    isVideo={isVideo}
+                    size="sm"
+                    alt={filename}
+                  />
+                  <div className="min-w-0 flex-1 space-y-0.5">
+                    <div className="truncate font-medium text-zinc-100">{filename}</div>
+                    <div className="flex items-center gap-2 text-[10px] text-zinc-400">
+                      <span
+                        className={
+                          h.status === "uploaded"
+                            ? "text-emerald-400"
+                            : h.status === "skipped"
+                            ? "text-amber-300"
+                            : h.status === "failed"
+                            ? "text-rose-400"
+                            : "text-zinc-300"
+                        }
+                      >
+                        {tStatus(h.status)}
+                      </span>
+                      <span className="truncate">{formatDate(h.uploadedAt, lang)}</span>
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      setPendingDeleteHistory(h);
+                    }}
+                    className="shrink-0 rounded-lg p-1.5 text-zinc-500 hover:bg-zinc-800 hover:text-rose-400 cursor-pointer"
+                  >
+                    <Trash2 className="h-3.5 w-3.5" />
+                  </button>
+                </div>
+              );
+            })}
+          </div>
+          <div className="hidden sm:block max-h-72 overflow-auto rounded-xl border border-zinc-800">
             <table className="w-full text-left text-xs">
               <thead className="sticky top-0 bg-zinc-900 text-[11px] uppercase text-zinc-500">
                 <tr>
@@ -900,6 +1006,7 @@ export function SyncPage({
               </tbody>
             </table>
           </div>
+          </>
         )}
       </div>
 

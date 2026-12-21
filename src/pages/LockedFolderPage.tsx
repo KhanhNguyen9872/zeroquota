@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useVirtualizer } from "@tanstack/react-virtual";
 import {
   Check,
   CheckSquare,
@@ -221,9 +222,42 @@ export function LockedFolderPage({
     error.toLowerCase().includes("auth");
 
   const [headerExpanded, setHeaderExpanded] = useState(() => isDesktopViewport());
+  const gridScrollRef = useRef<HTMLDivElement>(null);
+  const [gridWidth, setGridWidth] = useState(960);
+
+  useEffect(() => {
+    const el = gridScrollRef.current;
+    if (!el) return;
+    const update = () => {
+      if (el.clientWidth > 0) setGridWidth(el.clientWidth);
+    };
+    update();
+    const ro = new ResizeObserver(update);
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, [items.length > 0]);
+
+  const colCount =
+    gridWidth >= 1280 ? 7 : gridWidth >= 1024 ? 6 : gridWidth >= 768 ? 4 : gridWidth >= 640 ? 3 : 2;
+  const gapPx = 12;
+  const tilePx = Math.max(96, Math.floor((gridWidth - gapPx * (colCount - 1)) / colCount));
+  const rowCount = Math.ceil(items.length / colCount);
+  const gridVirtualizer = useVirtualizer({
+    count: rowCount,
+    getScrollElement: () => gridScrollRef.current,
+    estimateSize: () => tilePx + gapPx,
+    overscan: 3,
+  });
+
+  useEffect(() => {
+    gridVirtualizer.measure();
+  }, [tilePx, colCount, gridVirtualizer]);
 
   return (
-    <div className="h-full overflow-y-auto overscroll-y-contain p-4 pb-[calc(4.5rem+env(safe-area-inset-bottom))] sm:p-6 sm:pb-8 space-y-4 sm:space-y-5">
+    <div
+      ref={gridScrollRef}
+      className="h-full overflow-y-auto overscroll-y-contain p-4 pb-[calc(4.5rem+env(safe-area-inset-bottom))] sm:p-6 sm:pb-8 space-y-4 sm:space-y-5"
+    >
       <div className="rounded-2xl border border-zinc-800 bg-zinc-900/60 p-3.5 sm:p-5 space-y-3">
         <div className="flex items-center justify-between gap-3">
           <div className="flex items-center gap-3 min-w-0">
@@ -367,149 +401,176 @@ export function LockedFolderPage({
         </div>
       ) : (
         <>
-          <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-6 xl:grid-cols-7 gap-3">
-            {items.map((it, idx) => {
-              const dk = it.dedupKey || "";
-              const checked = dk !== "" && selected.has(dk);
-              const isVideo = (it.duration ?? 0) > 0;
-              const thumbBroken = brokenThumbs.has(it.mediaKey);
+          <div
+            style={{
+              height: `${gridVirtualizer.getTotalSize()}px`,
+              width: "100%",
+              position: "relative",
+            }}
+          >
+            {gridVirtualizer.getVirtualItems().map((vRow) => {
+              const startIdx = vRow.index * colCount;
+              const slice = items.slice(startIdx, startIdx + colCount);
               return (
                 <div
-                  key={it.mediaKey}
-                  role="button"
-                  tabIndex={0}
-                  onClick={(e) => {
-                    if (e.shiftKey || e.ctrlKey || e.metaKey || selected.size > 0) {
-                      toggleSelect(it.dedupKey);
-                    } else {
-                      const r = e.currentTarget.getBoundingClientRect();
-                      setLightboxOrigin({ left: r.left, top: r.top, width: r.width, height: r.height });
-                      setLightboxIdx(idx);
-                    }
+                  key={vRow.index}
+                  style={{
+                    position: "absolute",
+                    top: 0,
+                    left: 0,
+                    width: "100%",
+                    transform: `translateY(${vRow.start}px)`,
+                    display: "grid",
+                    gridTemplateColumns: `repeat(${colCount}, minmax(0, 1fr))`,
+                    gap: `${gapPx}px`,
                   }}
-                  onKeyDown={(e) => {
-                    if (e.key === "Enter" || e.key === " ") {
-                      e.preventDefault();
-                      setLightboxIdx(idx);
-                    }
-                  }}
-                  onContextMenu={(e) => {
-                    e.preventDefault();
-                    e.stopPropagation();
-                    const ctxItems: ContextMenuItem[] = [
-                      {
-                        id: "open",
-                        label: t("lightbox.openItem"),
-                        icon: <Maximize2 className="h-3.5 w-3.5" />,
-                        onSelect: () => setLightboxIdx(idx),
-                      },
-                    ];
-                    if (!isVideo) {
-                      ctxItems.push({
-                        id: "copy-image",
-                        label: t("photos.copyImage"),
-                        icon: <ImageIcon className="h-3.5 w-3.5" />,
-                        onSelect: () => {
-                          onToast?.(t("photos.copyingImage"));
-                          bridge
-                            .copyImageToClipboard(it.mediaKey)
-                            .then(() => onToast?.(t("photos.copiedImage")))
-                            .catch((err) => onToast?.(t("photos.copyImageFailed", { error: String(err) })));
-                        },
-                      });
-                    }
-                    ctxItems.push({
-                      id: "dl",
-                      label: t("photos.downloadOriginal"),
-                      icon: <Download className="h-3.5 w-3.5" />,
-                      onSelect: () => void handleDownloadSingle(it),
-                    });
-                    if (dk) {
-                      ctxItems.push(
-                        { id: "sep", separator: true },
-                        {
-                          id: "unlock",
-                          label: t("locked.unlockSelected"),
-                          icon: <Unlock className="h-3.5 w-3.5" />,
-                          onSelect: () => {
-                            setSelected(new Set([dk]));
-                            setConfirmKind("unlock");
-                          },
-                        },
-                        {
-                          id: "trash",
-                          label: t("photos.moveToTrash"),
-                          icon: <Trash2 className="h-3.5 w-3.5" />,
-                          danger: true,
-                          onSelect: () => {
-                            setSelected(new Set([dk]));
-                            setConfirmKind("trash");
-                          },
-                        }
-                      );
-                    }
-                    setMenu({
-                      x: e.clientX,
-                      y: e.clientY,
-                      header: it.timestamp ? formatDate(it.timestamp, lang) : t("locked.title"),
-                      items: ctxItems,
-                    });
-                  }}
-                  className={`group relative aspect-square overflow-hidden rounded-xl border text-left transition cursor-pointer ${
-                    checked
-                      ? "border-emerald-400 ring-2 ring-emerald-400/40"
-                      : "border-zinc-800 bg-zinc-900 hover:border-zinc-600"
-                  }`}
                 >
-                  {!thumbBroken ? (
-                    <img
-                      src={bridge.thumbProxyUrl(it.mediaKey, 384, 384, true, false)}
-                      alt=""
-                      loading="lazy"
-                      onError={() =>
-                        setBrokenThumbs((prev) => {
-                          if (prev.has(it.mediaKey)) return prev;
-                          const next = new Set(prev);
-                          next.add(it.mediaKey);
-                          return next;
-                        })
-                      }
-                      className="h-full w-full object-cover"
-                    />
-                  ) : (
-                    <div className="flex h-full w-full flex-col items-center justify-center gap-1.5 bg-zinc-900 px-2 text-center text-zinc-400">
-                      <Lock className="h-6 w-6 text-amber-400/80" />
-                      <span className="text-[10px] font-medium truncate max-w-full">
-                        {isVideo ? "Video" : "Photo"}
-                      </span>
-                    </div>
-                  )}
-                  <button
-                    type="button"
-                    aria-label={t("reclaim.selectAll")}
-                    onClick={(e) => {
-                      e.stopPropagation();
-                      toggleSelect(it.dedupKey);
-                    }}
-                    className={`absolute left-2 top-2 flex h-5 w-5 items-center justify-center rounded-full border transition cursor-pointer ${
-                      checked
-                        ? "border-emerald-400 bg-emerald-500 text-zinc-950"
-                        : "border-white/60 bg-black/40 text-transparent group-hover:text-white/60"
-                    }`}
-                  >
-                    <Check className="h-3 w-3" />
-                  </button>
-                  {isVideo && (
-                    <span className="absolute right-2 top-2 flex items-center gap-1 rounded bg-black/70 px-1.5 py-0.5 text-[10px] font-medium text-white">
-                      <Film className="h-2.5 w-2.5" />
-                      {formatDuration(it.duration ?? 0)}
-                    </span>
-                  )}
-                  {it.timestamp && (
-                    <div className="absolute inset-x-0 bottom-0 bg-gradient-to-t from-black/80 to-transparent px-2 pb-1.5 pt-4 text-[10px] text-zinc-200 truncate">
-                      {formatDate(it.timestamp, lang)}
-                    </div>
-                  )}
+                  {slice.map((it, offset) => {
+                    const idx = startIdx + offset;
+                    const dk = it.dedupKey || "";
+                    const checked = dk !== "" && selected.has(dk);
+                    const isVideo = (it.duration ?? 0) > 0;
+                    const thumbBroken = brokenThumbs.has(it.mediaKey);
+                    return (
+                      <div
+                        key={it.mediaKey}
+                        role="button"
+                        tabIndex={0}
+                        onClick={(e) => {
+                          if (e.shiftKey || e.ctrlKey || e.metaKey || selected.size > 0) {
+                            toggleSelect(it.dedupKey);
+                          } else {
+                            const r = e.currentTarget.getBoundingClientRect();
+                            setLightboxOrigin({ left: r.left, top: r.top, width: r.width, height: r.height });
+                            setLightboxIdx(idx);
+                          }
+                        }}
+                        onKeyDown={(e) => {
+                          if (e.key === "Enter" || e.key === " ") {
+                            e.preventDefault();
+                            setLightboxIdx(idx);
+                          }
+                        }}
+                        onContextMenu={(e) => {
+                          e.preventDefault();
+                          e.stopPropagation();
+                          const ctxItems: ContextMenuItem[] = [
+                            {
+                              id: "open",
+                              label: t("lightbox.openItem"),
+                              icon: <Maximize2 className="h-3.5 w-3.5" />,
+                              onSelect: () => setLightboxIdx(idx),
+                            },
+                          ];
+                          if (!isVideo) {
+                            ctxItems.push({
+                              id: "copy-image",
+                              label: t("photos.copyImage"),
+                              icon: <ImageIcon className="h-3.5 w-3.5" />,
+                              onSelect: () => {
+                                onToast?.(t("photos.copyingImage"));
+                                bridge
+                                  .copyImageToClipboard(it.mediaKey)
+                                  .then(() => onToast?.(t("photos.copiedImage")))
+                                  .catch((err) => onToast?.(t("photos.copyImageFailed", { error: String(err) })));
+                              },
+                            });
+                          }
+                          ctxItems.push({
+                            id: "dl",
+                            label: t("photos.downloadOriginal"),
+                            icon: <Download className="h-3.5 w-3.5" />,
+                            onSelect: () => void handleDownloadSingle(it),
+                          });
+                          if (dk) {
+                            ctxItems.push(
+                              { id: "sep", separator: true },
+                              {
+                                id: "unlock",
+                                label: t("locked.unlockSelected"),
+                                icon: <Unlock className="h-3.5 w-3.5" />,
+                                onSelect: () => {
+                                  setSelected(new Set([dk]));
+                                  setConfirmKind("unlock");
+                                },
+                              },
+                              {
+                                id: "trash",
+                                label: t("photos.moveToTrash"),
+                                icon: <Trash2 className="h-3.5 w-3.5" />,
+                                danger: true,
+                                onSelect: () => {
+                                  setSelected(new Set([dk]));
+                                  setConfirmKind("trash");
+                                },
+                              }
+                            );
+                          }
+                          setMenu({
+                            x: e.clientX,
+                            y: e.clientY,
+                            header: it.timestamp ? formatDate(it.timestamp, lang) : t("locked.title"),
+                            items: ctxItems,
+                          });
+                        }}
+                        className={`group relative aspect-square overflow-hidden rounded-xl border text-left transition cursor-pointer ${
+                          checked
+                            ? "border-emerald-400 ring-2 ring-emerald-400/40"
+                            : "border-zinc-800 bg-zinc-900 hover:border-zinc-600"
+                        }`}
+                      >
+                        {!thumbBroken ? (
+                          <img
+                            src={bridge.thumbProxyUrl(it.mediaKey, 384, 384, true, false)}
+                            alt=""
+                            loading="lazy"
+                            onError={() =>
+                              setBrokenThumbs((prev) => {
+                                if (prev.has(it.mediaKey)) return prev;
+                                const next = new Set(prev);
+                                next.add(it.mediaKey);
+                                return next;
+                              })
+                            }
+                            className="h-full w-full object-cover"
+                          />
+                        ) : (
+                          <div className="flex h-full w-full flex-col items-center justify-center gap-1.5 bg-zinc-900 px-2 text-center text-zinc-400">
+                            <Lock className="h-6 w-6 text-amber-400/80" />
+                            <span className="text-[10px] font-medium truncate max-w-full">
+                              {isVideo ? "Video" : "Photo"}
+                            </span>
+                          </div>
+                        )}
+                        <button
+                          type="button"
+                          aria-label={t("reclaim.selectAll")}
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            toggleSelect(it.dedupKey);
+                          }}
+                          className={`absolute left-2 top-2 flex h-5 w-5 items-center justify-center rounded-full border transition cursor-pointer ${
+                            checked
+                              ? "border-emerald-400 bg-emerald-500 text-zinc-950"
+                              : "border-white/60 bg-black/40 text-transparent group-hover:text-white/60"
+                          }`}
+                        >
+                          <Check className="h-3 w-3" />
+                        </button>
+                        {isVideo && (
+                          <span className="absolute right-2 top-2 flex items-center gap-1 rounded bg-black/70 px-1.5 py-0.5 text-[10px] font-medium text-white">
+                            <Film className="h-2.5 w-2.5" />
+                            {formatDuration(it.duration ?? 0)}
+                          </span>
+                        )}
+                        {it.timestamp && (
+                          <div className="absolute inset-x-0 bottom-0 bg-gradient-to-t from-black/80 to-transparent px-2 pb-1.5 pt-4 text-[10px] text-zinc-200 truncate">
+                            {formatDate(it.timestamp, lang)}
+                          </div>
+                        )}
+                      </div>
+                    );
+                  })}
                 </div>
               );
             })}

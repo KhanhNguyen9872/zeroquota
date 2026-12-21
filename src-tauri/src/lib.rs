@@ -1035,137 +1035,7 @@ async fn start_reclaim(
     let _ = state.reconcile_space_consuming_after_reclaim(&email).await;
     let job = reclaimer::create_job_from_space_consuming(&state.db, &email, media_keys.as_deref())
         .map_err(|e| e.to_string())?;
-    state.reclaim_pause.store(false, Ordering::Relaxed);
-    state.reclaim_stop.store(false, Ordering::Relaxed);
-    let st = state.inner().clone();
-    let jid = job.id.clone();
-    let total_items = job.total_items;
-    tokio::spawn(async move {
-        let cloud = LiveReclaimCloudClient::new(st.clone(), email.clone());
-        let settings = st.settings();
-        let et = st.exiftool_path();
-        let tz = settings.default_timezone_offset_hours;
-        let concurrency = settings.reclaim_threads.clamp(1, 16) as usize;
-        let st_cb = st.clone();
-        let cb: ReclaimProgressCallback = Arc::new(move |ev| {
-            st_cb.emit("reclaim:progress", serde_json::to_value(&ev).unwrap_or(json!({})));
-        });
-        match reclaimer::run_reclaim_stage_to_trash(
-            &st.db,
-            &cloud,
-            et.as_deref(),
-            &st.paths.reclaim_staging_dir,
-            &jid,
-            st.reclaim_pause.clone(),
-            st.reclaim_stop.clone(),
-            tz,
-            concurrency,
-            Some(cb.clone()),
-        )
-        .await
-        {
-            Ok(job_after) => {
-                if job_after.status == "await_trash_purge"
-                    && settings.reclaim_auto_empty_trash
-                    && !st.reclaim_stop.load(Ordering::Relaxed)
-                    && !st.reclaim_pause.load(Ordering::Relaxed)
-                {
-                    match reclaimer::purge_job_items_from_trash(
-                        &st.db,
-                        &cloud,
-                        &jid,
-                        Some(cb.clone()),
-                    )
-                    .await
-                    {
-                        Ok(_) => {
-                            let email_for_reconcile = email.clone();
-                            let mut opts = settings.to_upload_options(Some(email), None);
-                            opts.use_quota = false;
-                            opts.saver = false;
-                            opts.recursive = false;
-                            opts.delete_from_host = false;
-                            match reclaimer::run_reclaim_finalize(
-                                &st.db,
-                                &cloud,
-                                st.uploader.as_ref(),
-                                &jid,
-                                true,
-                                &opts,
-                                st.reclaim_pause.clone(),
-                                st.reclaim_stop.clone(),
-                                concurrency,
-                                Some(cb),
-                            )
-                            .await
-                            {
-                                Ok(fin_job) => {
-                                    if fin_job.status == "done"
-                                        || (fin_job.status == "completed_with_errors" && fin_job.completed_items > 0)
-                                    {
-                                        let _ = st.reconcile_space_consuming_after_reclaim(&email_for_reconcile).await;
-                                    }
-                                }
-                                Err(e) => {
-                                    let msg = e.to_string();
-                                    let _ = st.db.update_reclaim_job_status(&jid, "failed");
-                                    let _ = zq_core::diagnostics::append_error_log(
-                                        &st.paths.logs_dir,
-                                        "reclaimer",
-                                        &msg,
-                                        None,
-                                        Some(&format!("job_id={jid}")),
-                                    );
-                                    st.emit("reclaim:updated", json!({ "jobId": jid, "ok": false, "error": msg }));
-                                    return;
-                                }
-                            }
-                        }
-                        Err(e) => {
-                            let _ = zq_core::diagnostics::append_error_log(
-                                &st.paths.logs_dir,
-                                "reclaimer:auto_empty_trash",
-                                &e.to_string(),
-                                None,
-                                Some(&format!("job_id={jid}")),
-                            );
-                        }
-                    }
-                }
-                st.emit("reclaim:updated", json!({ "jobId": jid, "ok": true }));
-            }
-            Err(e) => {
-                let msg = e.to_string();
-                let _ = st.db.update_reclaim_job_status(&jid, "failed");
-                let _ = zq_core::diagnostics::append_error_log(
-                    &st.paths.logs_dir,
-                    "reclaimer",
-                    &msg,
-                    None,
-                    Some(&format!("job_id={jid}")),
-                );
-                st.emit(
-                    "reclaim:progress",
-                    json!({
-                        "jobId": jid,
-                        "status": "failed",
-                        "itemId": null,
-                        "filename": null,
-                        "isVideo": false,
-                        "step": "failed",
-                        "itemPercent": 0,
-                        "downloadedBytes": 0,
-                        "totalBytes": null,
-                        "completed": 0,
-                        "failed": 0,
-                        "total": total_items,
-                        "message": msg,
-                    }),
-                );
-                st.emit("reclaim:updated", json!({ "jobId": jid, "ok": false, "error": msg }));
-            }
-        }
-    });
+    state.inner().spawn_reclaim_job(job.id.clone(), false, false)?;
     Ok(job)
 }
 
@@ -1182,154 +1052,7 @@ fn stop_reclaim(state: State<'_, Arc<AppState>>) {
 
 #[tauri::command]
 async fn resume_reclaim(state: State<'_, Arc<AppState>>, job_id: String) -> CmdResult<()> {
-    let email = state.active_email()?;
-    if state.secrets.load_web_session(&email).map_err(|e| e.to_string())?.is_none() {
-        return Err(format!("No web session saved for {email}. Sign in via Google first."));
-    }
-    state.reclaim_pause.store(false, Ordering::Relaxed);
-    state.reclaim_stop.store(false, Ordering::Relaxed);
-    let items = state.db.list_reclaim_items(&job_id).unwrap_or_default();
-    let is_phase2 = reclaimer::should_resume_phase2(&items);
-    let next_status = if is_phase2 { "reuploading" } else { "running" };
-    let _ = state.db.update_reclaim_job_status(&job_id, next_status);
-    state.emit("reclaim:updated", json!({ "jobId": job_id, "status": next_status }));
-    let total_items = items.len() as i64;
-    let st = state.inner().clone();
-    tokio::spawn(async move {
-        let email_for_reconcile = email.clone();
-        let cloud = LiveReclaimCloudClient::new(st.clone(), email.clone());
-        let et = st.exiftool_path();
-        let settings = st.settings();
-        let tz = settings.default_timezone_offset_hours;
-        let concurrency = settings.reclaim_threads.clamp(1, 16) as usize;
-        let st_cb = st.clone();
-        let cb: ReclaimProgressCallback = Arc::new(move |ev| {
-            st_cb.emit("reclaim:progress", serde_json::to_value(&ev).unwrap_or(json!({})));
-        });
-        let res = if is_phase2 {
-            let mut opts = settings.to_upload_options(Some(email), None);
-            opts.use_quota = false;
-            opts.saver = false;
-            opts.recursive = false;
-            opts.delete_from_host = false;
-            reclaimer::run_reclaim_finalize(
-                &st.db,
-                &cloud,
-                st.uploader.as_ref(),
-                &job_id,
-                false,
-                &opts,
-                st.reclaim_pause.clone(),
-                st.reclaim_stop.clone(),
-                concurrency,
-                Some(cb),
-            )
-            .await
-        } else {
-            let stage_res = reclaimer::run_reclaim_stage_to_trash(
-                &st.db,
-                &cloud,
-                et.as_deref(),
-                &st.paths.reclaim_staging_dir,
-                &job_id,
-                st.reclaim_pause.clone(),
-                st.reclaim_stop.clone(),
-                tz,
-                concurrency,
-                Some(cb.clone()),
-            )
-            .await;
-            match stage_res {
-                Ok(job_after)
-                    if job_after.status == "await_trash_purge"
-                        && settings.reclaim_auto_empty_trash
-                        && !st.reclaim_stop.load(Ordering::Relaxed)
-                        && !st.reclaim_pause.load(Ordering::Relaxed) =>
-                {
-                    match reclaimer::purge_job_items_from_trash(
-                        &st.db,
-                        &cloud,
-                        &job_id,
-                        Some(cb.clone()),
-                    )
-                    .await
-                    {
-                        Ok(_) => {
-                            let mut opts = settings.to_upload_options(Some(email), None);
-                            opts.use_quota = false;
-                            opts.saver = false;
-                            opts.recursive = false;
-                            opts.delete_from_host = false;
-                            reclaimer::run_reclaim_finalize(
-                                &st.db,
-                                &cloud,
-                                st.uploader.as_ref(),
-                                &job_id,
-                                true,
-                                &opts,
-                                st.reclaim_pause.clone(),
-                                st.reclaim_stop.clone(),
-                                concurrency,
-                                Some(cb),
-                            )
-                            .await
-                        }
-                        Err(e) => {
-                            let _ = zq_core::diagnostics::append_error_log(
-                                &st.paths.logs_dir,
-                                "reclaimer:auto_empty_trash",
-                                &e.to_string(),
-                                None,
-                                Some(&format!("job_id={job_id}")),
-                            );
-                            Ok(job_after)
-                        }
-                    }
-                }
-                other => other,
-            }
-        };
-        match res {
-            Ok(fin_job) => {
-                if fin_job.status == "done"
-                    || (fin_job.status == "completed_with_errors" && fin_job.completed_items > 0)
-                {
-                    let _ = st.reconcile_space_consuming_after_reclaim(&email_for_reconcile).await;
-                }
-                st.emit("reclaim:updated", json!({ "jobId": job_id, "ok": true }));
-            }
-            Err(e) => {
-                let msg = e.to_string();
-                let _ = st.db.update_reclaim_job_status(&job_id, "failed");
-                let _ = zq_core::diagnostics::append_error_log(
-                    &st.paths.logs_dir,
-                    "reclaimer",
-                    &msg,
-                    None,
-                    Some(&format!("job_id={job_id}")),
-                );
-                st.emit(
-                    "reclaim:progress",
-                    json!({
-                        "jobId": job_id,
-                        "status": "failed",
-                        "itemId": null,
-                        "filename": null,
-                        "isVideo": false,
-                        "step": "failed",
-                        "itemPercent": 0,
-                        "downloadedBytes": 0,
-                        "totalBytes": null,
-                        "completed": 0,
-                        "failed": 0,
-                        "total": total_items,
-                        "message": msg,
-                    }),
-                );
-                st.emit("reclaim:updated", json!({ "jobId": job_id, "ok": false, "error": msg }));
-            }
-        }
-    });
+    state.inner().spawn_reclaim_job(job_id, false, false)?;
     Ok(())
 }
 
@@ -1723,7 +1446,52 @@ fn tools_status(state: State<'_, Arc<AppState>>) -> CmdResult<serde_json::Value>
         "gotohpPath": gotohp_path.map(|p| p.to_string_lossy().to_string()),
         "syncRunning": state.sync_manager.is_running(),
         "dataDir": state.paths.data_dir.to_string_lossy().to_string(),
+        "lanIps": zq_core::web::detect_lan_ips(),
     }))
+}
+
+#[tauri::command]
+async fn save_edited_photo(
+    state: State<'_, Arc<AppState>>,
+    source_media_key: String,
+    filename: String,
+    data_base64: String,
+    mode: String,
+    preserve_metadata: bool,
+) -> CmdResult<zq_core::state::SaveEditedPhotoResult> {
+    let bytes = zq_core::state::decode_base64_bytes(&data_base64)?;
+    state
+        .inner()
+        .save_edited_photo(&source_media_key, &filename, bytes, &mode, preserve_metadata)
+        .await
+}
+
+#[tauri::command]
+async fn write_binary_file(path: String, data_base64: String) -> CmdResult<u64> {
+    let bytes = zq_core::state::decode_base64_bytes(&data_base64)?;
+    let len = bytes.len() as u64;
+    let p = std::path::PathBuf::from(&path);
+    if let Some(parent) = p.parent() {
+        tokio::fs::create_dir_all(parent)
+            .await
+            .map_err(|e| e.to_string())?;
+    }
+    tokio::fs::write(&p, &bytes)
+        .await
+        .map_err(|e| e.to_string())?;
+    Ok(len)
+}
+
+#[tauri::command]
+async fn find_duplicate_photos(
+    state: State<'_, Arc<AppState>>,
+) -> CmdResult<zq_core::db::DuplicateScanResult> {
+    let email = state.active_email()?;
+    let db = state.db.clone();
+    tokio::task::spawn_blocking(move || db.find_duplicate_groups(&email))
+        .await
+        .map_err(|e| e.to_string())?
+        .map_err(|e| e.to_string())
 }
 
 #[tauri::command]
@@ -2256,6 +2024,9 @@ pub fn run() {
             set_cache_dir,
             open_cache_dir,
             query_photos,
+            find_duplicate_photos,
+            save_edited_photo,
+            write_binary_file,
             sync_library,
             trash_photos,
             set_photo_timestamp,

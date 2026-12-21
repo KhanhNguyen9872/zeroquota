@@ -5,6 +5,7 @@ import type {
   AlbumRecord,
   AppSettings,
   CacheStats,
+  DuplicateScanResult,
   ErrorReportResult,
   LockedFolderPageResult,
   PhotoFilter,
@@ -14,6 +15,7 @@ import type {
   ReclaimJobRecord,
   ReclaimStagingStats,
   RichMediaDetails,
+  SaveEditedPhotoResult,
   StorageQuota,
   SyncFolderRecord,
   SyncHistoryRecord,
@@ -105,6 +107,19 @@ export function subscribeWebTokenChanged(fn: () => void): () => void {
 
 function notifyWebUnauthorized(reason: string): void {
   unauthorizedListeners.forEach((fn) => fn(reason));
+}
+
+function blobToBase64(blob: Blob): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onloadend = () => {
+      const result = typeof reader.result === "string" ? reader.result : "";
+      const comma = result.indexOf(",");
+      resolve(comma >= 0 ? result.slice(comma + 1) : result);
+    };
+    reader.onerror = () => reject(reader.error || new Error("Failed reading blob"));
+    reader.readAsDataURL(blob);
+  });
 }
 
 export async function verifyWebToken(
@@ -260,6 +275,123 @@ export const bridge = {
       if (v !== undefined && v !== null && v !== "") qs.set(k, String(v));
     });
     return apiFetch(`/api/photos?${qs.toString()}`);
+  },
+
+  findDuplicatePhotos: (): Promise<DuplicateScanResult> =>
+    isTauri()
+      ? tauriInvoke("find_duplicate_photos")
+      : apiFetch("/api/photos/duplicates"),
+
+  uploadBrowserFiles: async (
+    files: File[],
+    album?: string
+  ): Promise<UploadQueueSnapshot> => {
+    const form = new FormData();
+    if (album && album.trim()) {
+      form.append("album", album.trim());
+    }
+    for (const file of files) {
+      form.append("files", file, file.name);
+    }
+    const token = getWebToken();
+    const res = await fetch("/api/upload/multipart", {
+      method: "POST",
+      headers: token ? { Authorization: `Bearer ${token}` } : undefined,
+      body: form,
+    });
+    if (res.status === 401) {
+      const text = await res.text();
+      let msg = "unauthorized";
+      try {
+        msg = (JSON.parse(text) as { error?: string }).error || msg;
+      } catch {
+        // ignore
+      }
+      unauthorizedListeners.forEach((fn) => fn(msg));
+      throw new WebUnauthorizedError(msg);
+    }
+    if (!res.ok) {
+      const text = await res.text();
+      let msg = `HTTP ${res.status}`;
+      try {
+        msg = (JSON.parse(text) as { error?: string }).error || text || msg;
+      } catch {
+        msg = text || msg;
+      }
+      throw new Error(msg);
+    }
+    return res.json() as Promise<UploadQueueSnapshot>;
+  },
+
+  saveEditedPhoto: async (params: {
+    sourceMediaKey: string;
+    filename: string;
+    blob: Blob;
+    mode: "copy" | "replace";
+    preserveMetadata: boolean;
+  }): Promise<SaveEditedPhotoResult> => {
+    if (isTauri()) {
+      const dataBase64 = await blobToBase64(params.blob);
+      return tauriInvoke("save_edited_photo", {
+        sourceMediaKey: params.sourceMediaKey,
+        filename: params.filename,
+        dataBase64,
+        mode: params.mode,
+        preserveMetadata: params.preserveMetadata,
+      });
+    }
+    const form = new FormData();
+    form.append("sourceMediaKey", params.sourceMediaKey);
+    form.append("mode", params.mode);
+    form.append("preserveMetadata", params.preserveMetadata ? "true" : "false");
+    form.append("file", params.blob, params.filename);
+    const token = getWebToken();
+    const res = await fetch("/api/photos/edit/save", {
+      method: "POST",
+      headers: token ? { Authorization: `Bearer ${token}` } : undefined,
+      body: form,
+    });
+    if (res.status === 401) {
+      const text = await res.text();
+      let msg = "unauthorized";
+      try {
+        msg = (JSON.parse(text) as { error?: string }).error || msg;
+      } catch {
+        // ignore
+      }
+      unauthorizedListeners.forEach((fn) => fn(msg));
+      throw new WebUnauthorizedError(msg);
+    }
+    if (!res.ok) {
+      const text = await res.text();
+      let msg = `HTTP ${res.status}`;
+      try {
+        msg = (JSON.parse(text) as { error?: string }).error || text || msg;
+      } catch {
+        msg = text || msg;
+      }
+      throw new Error(msg);
+    }
+    return res.json() as Promise<SaveEditedPhotoResult>;
+  },
+
+  saveBlobLocally: async (defaultFilename: string, blob: Blob): Promise<string | null> => {
+    if (isTauri()) {
+      const dest = await bridge.saveFile(defaultFilename);
+      if (!dest) return null;
+      const dataBase64 = await blobToBase64(blob);
+      await tauriInvoke("write_binary_file", { path: dest, dataBase64 });
+      return dest;
+    }
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = defaultFilename;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+    return defaultFilename;
   },
 
   thumbProxyUrl: (

@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
+import { lazy, Suspense, useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import {
   AlignLeft,
@@ -47,6 +47,10 @@ import { isDesktopViewport } from "../lib/viewport";
 import { ConfirmDialog } from "./ConfirmDialog";
 import { AddToAlbumModal } from "./AddToAlbumModal";
 import { ContextMenu, type ContextMenuState } from "./ContextMenu";
+
+const PhotoEditorModal = lazy(() =>
+  import("./PhotoEditorModal").then((m) => ({ default: m.PhotoEditorModal }))
+);
 
 export interface LightboxOriginRect {
   left: number;
@@ -166,6 +170,7 @@ export function Lightbox({
       : "transform 240ms cubic-bezier(0.22, 1, 0.36, 1), opacity 200ms ease-out",
   };
   const [albumModalOpen, setAlbumModalOpen] = useState(false);
+  const [editorOpen, setEditorOpen] = useState(false);
   const [downloading, setDownloading] = useState(false);
 
   // Local optimistic state for favorite / archive
@@ -281,7 +286,7 @@ export function Lightbox({
     const onKey = (e: KeyboardEvent) => {
       const tag = (e.target as HTMLElement | null)?.tagName;
       if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") return;
-      if (confirmKind || albumModalOpen) return;
+      if (confirmKind || albumModalOpen || editorOpen) return;
 
       if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "c") {
         const sel = window.getSelection()?.toString();
@@ -303,6 +308,10 @@ export function Lightbox({
       else if (e.key === "-") changeZoom(zoom - 0.5);
       else if (e.key === "0") resetZoom();
       else if (e.key.toLowerCase() === "f" && mode === "library") toggleFavorite();
+      else if (e.key.toLowerCase() === "e" && mode === "library" && photo && !(details?.isVideo ?? photo.isVideo)) {
+        e.preventDefault();
+        setEditorOpen(true);
+      }
       else if (e.key.toLowerCase() === "i") setShowInfo((s) => !s);
     };
     window.addEventListener("keydown", onKey);
@@ -310,6 +319,7 @@ export function Lightbox({
   }, [
     confirmKind,
     albumModalOpen,
+    editorOpen,
     requestClose,
     hasPrev,
     hasNext,
@@ -505,6 +515,16 @@ export function Lightbox({
                 <span className="hidden sm:inline">{t("photos.reclaimStorage")}</span>
               </button>
             )}
+            {mode === "library" && !isVideo && (
+              <button
+                onClick={() => setEditorOpen(true)}
+                className="inline-flex shrink-0 items-center gap-1 rounded-lg border border-zinc-700 bg-zinc-900/80 px-2 py-2 sm:px-2.5 text-xs font-medium text-zinc-100 hover:bg-zinc-800 cursor-pointer"
+                title={`${t("editor.open")} (E)`}
+              >
+                <SlidersHorizontal className="h-4 w-4 text-emerald-400" />
+                <span className="hidden sm:inline">{t("editor.openShort")}</span>
+              </button>
+            )}
             {mode === "library" && (
               <>
                 <button
@@ -671,6 +691,15 @@ export function Lightbox({
               );
             }
             if (!isVideo) {
+              if (mode === "library") {
+                itemsList.push({
+                  id: "edit-photo",
+                  label: t("editor.open"),
+                  shortcut: "E",
+                  icon: <SlidersHorizontal className="h-3.5 w-3.5 text-emerald-400" />,
+                  onSelect: () => setEditorOpen(true),
+                });
+              }
               itemsList.push({
                 id: "copy-image",
                 label: t("photos.copyImage"),
@@ -1435,6 +1464,33 @@ export function Lightbox({
           onUnlock?.(photo);
         }}
       />
+
+      {editorOpen && !isVideo && (
+        <Suspense
+          fallback={
+            <div className="fixed inset-0 z-[70] flex items-center justify-center bg-zinc-950/95">
+              <Loader2 className="h-7 w-7 animate-spin text-emerald-400" />
+            </div>
+          }
+        >
+          <PhotoEditorModal
+            photo={photo}
+            onClose={() => setEditorOpen(false)}
+            onToast={onToast}
+            onSaved={(res) => {
+              setEditorOpen(false);
+              if (res.mode === "replace") {
+                onToast?.(t("editor.replacedToast", { name: res.filename }));
+                onChanged();
+                requestClose();
+              } else {
+                onToast?.(t("editor.savedCopyToast", { name: res.filename }));
+                onChanged();
+              }
+            }}
+          />
+        </Suspense>
+      )}
     </div>,
     document.body
   );

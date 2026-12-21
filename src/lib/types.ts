@@ -147,6 +147,16 @@ export interface PhotoQueryResult {
   bytesSpaceConsuming: number;
 }
 
+export interface SaveEditedPhotoResult {
+  mode: "copy" | "replace";
+  filename: string;
+  newMediaKey: string | null;
+  trashedOriginal: boolean;
+  restoredAlbums: number;
+  restoredFavorite: boolean;
+  restoredDescription: boolean;
+}
+
 export interface AlbumRecord {
   accountEmail: string;
   albumKey: string;
@@ -357,6 +367,7 @@ export interface ToolsStatus {
   gotohpPath: string | null;
   syncRunning: boolean;
   dataDir: string;
+  lanIps?: string[];
 }
 
 export interface UpdateInfo {
@@ -486,11 +497,27 @@ export interface AuthRequiredEvent {
   needsFullOauth: boolean;
 }
 
+export interface DuplicateGroup {
+  id: string;
+  reason: "exact_hash" | "same_file_size" | "same_resolution_time" | string;
+  items: PhotoRecord[];
+  reclaimableBytes: number;
+  recommendedKeepKey: string;
+}
+
+export interface DuplicateScanResult {
+  groups: DuplicateGroup[];
+  totalDuplicateItems: number;
+  totalWastedBytes: number;
+  scannedItems: number;
+}
+
 export type PageId =
   | "photos"
   | "albums"
   | "trash"
   | "locked"
+  | "duplicates"
   | "reclaimer"
   | "sync"
   | "takeout"

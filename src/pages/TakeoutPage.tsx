@@ -74,7 +74,7 @@ export function TakeoutPage({ initialPath, refreshSignal = 0 }: TakeoutPageProps
             value={sourcePath}
             onChange={(e) => setSourcePath(e.target.value)}
             placeholder={t("takeout.placeholder")}
-            className="min-w-[300px] flex-1 rounded-xl border border-zinc-700 bg-zinc-950 px-3 py-2 text-xs text-zinc-200 placeholder-zinc-500 outline-none focus:border-emerald-500/50"
+            className="min-w-0 w-full sm:min-w-[260px] sm:flex-1 rounded-xl border border-zinc-700 bg-zinc-950 px-3 py-2 text-xs text-zinc-200 placeholder-zinc-500 outline-none focus:border-emerald-500/50"
           />
           <button
             onClick={pickZip}
@@ -142,7 +142,37 @@ export function TakeoutPage({ initialPath, refreshSignal = 0 }: TakeoutPageProps
         {runs.length === 0 ? (
           <p className="text-xs text-zinc-500">{t("takeout.noImports")}</p>
         ) : (
-          <div className="overflow-auto rounded-xl border border-zinc-800">
+          <>
+            <div className="sm:hidden space-y-2">
+              {runs.map((r) => (
+                <div
+                  key={r.id}
+                  className="rounded-xl border border-zinc-800 bg-zinc-900/40 p-3 space-y-1.5 text-xs"
+                >
+                  <div className="flex items-start justify-between gap-2">
+                    <div className="min-w-0 font-medium text-zinc-200 break-all">
+                      {r.sourcePath.split(/[/\\]/).filter(Boolean).pop() || r.sourcePath}
+                    </div>
+                    <button
+                      type="button"
+                      title={t("takeout.deleteRun")}
+                      onClick={() => setPendingDeleteRun(r)}
+                      className="shrink-0 rounded-lg p-1 text-zinc-500 hover:bg-zinc-800 hover:text-rose-400 cursor-pointer"
+                    >
+                      <Trash2 className="h-3.5 w-3.5" />
+                    </button>
+                  </div>
+                  <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-[11px] text-zinc-400">
+                    <span>{tStatus(r.status)}</span>
+                    <span>{t("takeout.colMedia")}: {r.totalMedia}</span>
+                    <span>{t("takeout.colDuplicates")}: {r.dupesSkipped}</span>
+                    <span className="text-emerald-400">{t("takeout.colUploaded")}: {r.uploaded}</span>
+                  </div>
+                  <div className="text-[10px] text-zinc-500">{formatDate(r.createdAt, lang)}</div>
+                </div>
+              ))}
+            </div>
+            <div className="hidden sm:block overflow-auto rounded-xl border border-zinc-800">
             <table className="w-full text-left text-xs">
               <thead className="bg-zinc-900 text-[11px] uppercase text-zinc-500">
                 <tr>
@@ -212,6 +242,7 @@ export function TakeoutPage({ initialPath, refreshSignal = 0 }: TakeoutPageProps
               </tbody>
             </table>
           </div>
+          </>
         )}
       </div>
 
