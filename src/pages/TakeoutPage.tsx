@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import { PackageOpen, Search, Upload } from "lucide-react";
+import { History, PackageOpen, Search, Upload } from "lucide-react";
 import { bridge } from "../lib/bridge";
 import { formatDate } from "../lib/format";
 import { useI18n } from "../lib/i18n";
@@ -116,7 +116,10 @@ export function TakeoutPage({ initialPath, refreshSignal = 0 }: TakeoutPageProps
       )}
 
       <div className="rounded-2xl border border-zinc-800 bg-zinc-950 p-5">
-        <h3 className="mb-3 text-sm font-semibold text-zinc-100">{t("takeout.history")}</h3>
+        <h3 className="mb-3 flex items-center gap-2 text-sm font-semibold text-zinc-100">
+          <History className="h-4 w-4 text-emerald-400" />
+          {t("takeout.history")}
+        </h3>
         {runs.length === 0 ? (
           <p className="text-xs text-zinc-500">{t("takeout.noImports")}</p>
         ) : (

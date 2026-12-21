@@ -2,8 +2,9 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import {
   AlertTriangle,
   CheckCircle2,
-  Film,
-  Image as ImageIcon,
+  CheckSquare,
+  HardDrive,
+  ListChecks,
   Loader2,
   Pause,
   Play,
@@ -12,6 +13,7 @@ import {
   Sparkles,
   Square,
   Trash2,
+  X,
 } from "lucide-react";
 import { bridge } from "../lib/bridge";
 import { formatBytes, formatDate } from "../lib/format";
@@ -26,6 +28,37 @@ import type {
   ReclaimStagingStats,
 } from "../lib/types";
 import { ConfirmDialog } from "../components/ConfirmDialog";
+import { Lightbox, type LightboxOriginRect } from "../components/Lightbox";
+import { LocalMediaModal, type LocalMediaPreviewItem } from "../components/LocalMediaModal";
+import { MediaThumb } from "../components/MediaThumb";
+
+function reclaimItemToPhotoRecord(it: ReclaimItemRecord): PhotoRecord {
+  return {
+    accountEmail: "",
+    mediaKey: it.newMediaKey || it.mediaKey,
+    dedupKey: it.dedupKey || "",
+    filename: it.filename || it.newMediaKey || it.mediaKey,
+    thumbUrl: "",
+    resWidth: 0,
+    resHeight: 0,
+    timestampMs: it.timestampMs,
+    timezoneOffsetMs: it.timezoneOffsetMs,
+    creationTimestampMs: it.timestampMs,
+    sizeBytes: it.sizeBytes,
+    takesUpSpace: it.newMediaKey ? false : true,
+    spaceTaken: it.newMediaKey ? 0 : it.sizeBytes,
+    isOriginalQuality: null,
+    isArchived: it.isArchived,
+    isFavorite: it.isFavorite,
+    isVideo: it.isVideo,
+    durationMs: 0,
+    isLivePhoto: false,
+    isOwned: true,
+    sha1Hex: it.localSha1,
+    dhashHex: null,
+    albums: it.albumKeys || [],
+  };
+}
 
 interface ReclaimerPageProps {
   spaceConsumingCount: number;
@@ -131,7 +164,13 @@ export function ReclaimerPage({
   const [debouncedSearch, setDebouncedSearch] = useState("");
   const [sortBy, setSortBy] = useState<NonNullable<PhotoFilter["sortBy"]>>("largest");
   const [selectedKeys, setSelectedKeys] = useState<Set<string>>(new Set());
-  const [brokenThumbs, setBrokenThumbs] = useState<Set<string>>(new Set());
+  const [lightboxPhotos, setLightboxPhotos] = useState<PhotoRecord[]>([]);
+  const [lightboxIdx, setLightboxIdx] = useState(-1);
+  const [lightboxOrigin, setLightboxOrigin] = useState<LightboxOriginRect | null>(null);
+  const [localPreview, setLocalPreview] = useState<{
+    item: LocalMediaPreviewItem;
+    originRect: LightboxOriginRect | null;
+  } | null>(null);
 
   const DETECTED_PAGE_SIZE = 200;
 
@@ -667,6 +706,7 @@ export function ReclaimerPage({
               : "border-transparent text-zinc-400 hover:text-zinc-200"
           }`}
         >
+          <HardDrive className="h-3.5 w-3.5" />
           <span>{t("reclaim.tabDetected")}</span>
           <span className="rounded-full bg-amber-500/20 px-2 py-0.5 text-[10px] font-bold text-amber-300">
             {spaceConsumingCount}
@@ -680,6 +720,7 @@ export function ReclaimerPage({
               : "border-transparent text-zinc-400 hover:text-zinc-200"
           }`}
         >
+          <ListChecks className="h-3.5 w-3.5" />
           <span>{t("reclaim.tabJobs")}</span>
           <span className="rounded-full bg-zinc-800 px-2 py-0.5 text-[10px] font-bold text-zinc-300">
             {jobs.length}
@@ -723,15 +764,17 @@ export function ReclaimerPage({
               <button
                 onClick={selectAllLoaded}
                 disabled={detectedItems.length === 0}
-                className="rounded-lg border border-zinc-700 bg-zinc-900 px-2.5 py-1 text-zinc-200 hover:bg-zinc-800 disabled:opacity-40 cursor-pointer"
+                className="flex items-center gap-1.5 rounded-lg border border-zinc-700 bg-zinc-900 px-2.5 py-1 text-zinc-200 hover:bg-zinc-800 disabled:opacity-40 cursor-pointer"
               >
+                <CheckSquare className="h-3.5 w-3.5" />
                 {t("reclaim.selectAll")}
               </button>
               <button
                 onClick={clearSelection}
                 disabled={selectedStats.count === 0}
-                className="rounded-lg border border-zinc-700 bg-zinc-900 px-2.5 py-1 text-zinc-400 hover:bg-zinc-800 hover:text-zinc-200 disabled:opacity-40 cursor-pointer"
+                className="flex items-center gap-1.5 rounded-lg border border-zinc-700 bg-zinc-900 px-2.5 py-1 text-zinc-400 hover:bg-zinc-800 hover:text-zinc-200 disabled:opacity-40 cursor-pointer"
               >
+                <X className="h-3.5 w-3.5" />
                 {t("reclaim.clearSelection")}
               </button>
             </div>
@@ -766,10 +809,20 @@ export function ReclaimerPage({
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-zinc-800/80">
-                    {detectedItems.map((it) => {
+                    {detectedItems.map((it, idx) => {
                       const checked = selectedKeys.has(it.mediaKey);
                       const bytes = it.spaceTaken > 0 ? it.spaceTaken : it.sizeBytes;
-                      const thumbBroken = brokenThumbs.has(it.mediaKey);
+                      const openDetectedDetail = (el: HTMLElement) => {
+                        const r = el.getBoundingClientRect();
+                        setLightboxPhotos(detectedItems);
+                        setLightboxOrigin({
+                          left: r.left,
+                          top: r.top,
+                          width: r.width,
+                          height: r.height,
+                        });
+                        setLightboxIdx(idx);
+                      };
                       return (
                         <tr
                           key={it.mediaKey}
@@ -788,37 +841,27 @@ export function ReclaimerPage({
                           </td>
                           <td className="px-3 py-2">
                             <div className="flex items-center gap-2.5 min-w-0">
-                              <div className="relative h-10 w-10 shrink-0 overflow-hidden rounded-lg border border-zinc-800 bg-zinc-900 flex items-center justify-center">
-                                {!thumbBroken ? (
-                                  <img
-                                    src={bridge.thumbProxyUrl(it.mediaKey, 96, 96, true)}
-                                    alt=""
-                                    loading="lazy"
-                                    onError={() =>
-                                      setBrokenThumbs((prev) => {
-                                        if (prev.has(it.mediaKey)) return prev;
-                                        const next = new Set(prev);
-                                        next.add(it.mediaKey);
-                                        return next;
-                                      })
-                                    }
-                                    className="h-full w-full object-cover"
-                                  />
-                                ) : it.isVideo ? (
-                                  <Film className="h-4 w-4 text-sky-400" />
-                                ) : (
-                                  <ImageIcon className="h-4 w-4 text-zinc-500" />
-                                )}
-                                {it.isVideo && !thumbBroken && (
-                                  <span className="absolute bottom-0.5 right-0.5 rounded bg-black/75 p-0.5 text-sky-300">
-                                    <Film className="h-2.5 w-2.5" />
-                                  </span>
-                                )}
-                              </div>
+                              <MediaThumb
+                                mediaKey={it.mediaKey}
+                                isVideo={it.isVideo}
+                                size="md"
+                                alt={it.filename || it.mediaKey}
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  openDetectedDetail(e.currentTarget);
+                                }}
+                              />
                               <div className="min-w-0">
-                                <div className="truncate font-medium text-zinc-100 max-w-[320px]">
+                                <button
+                                  type="button"
+                                  onClick={(e) => {
+                                    e.stopPropagation();
+                                    openDetectedDetail(e.currentTarget);
+                                  }}
+                                  className="block truncate text-left font-medium text-zinc-100 hover:text-emerald-400 hover:underline max-w-[320px] cursor-pointer"
+                                >
                                   {it.filename || it.mediaKey}
-                                </div>
+                                </button>
                                 <div className="text-[11px] text-zinc-500">
                                   {it.resWidth > 0 && it.resHeight > 0
                                     ? `${it.resWidth}×${it.resHeight}`
@@ -1137,16 +1180,63 @@ export function ReclaimerPage({
                   <tbody className="divide-y divide-zinc-800/80">
                     {items.map((it) => {
                       const f = itemStepFlags(it.state);
+                      const preferredKey = it.newMediaKey || it.mediaKey;
+                      const openJobItemDetail = (el: HTMLElement) => {
+                        const r = el.getBoundingClientRect();
+                        const origin = {
+                          left: r.left,
+                          top: r.top,
+                          width: r.width,
+                          height: r.height,
+                        };
+                        if (
+                          it.newMediaKey ||
+                          (it.mediaKey && it.state !== "skipped" && !(it.state === "failed" && it.error))
+                        ) {
+                          const viewable = items.filter(
+                            (row) =>
+                              Boolean(row.newMediaKey) ||
+                              (Boolean(row.mediaKey) &&
+                                row.state !== "skipped" &&
+                                !(row.state === "failed" && row.error))
+                          );
+                          const idx = viewable.findIndex((row) => row.id === it.id);
+                          setLightboxPhotos(viewable.map(reclaimItemToPhotoRecord));
+                          setLightboxOrigin(origin);
+                          setLightboxIdx(idx >= 0 ? idx : 0);
+                        } else {
+                          setLocalPreview({
+                            item: {
+                              filename: it.filename || it.mediaKey,
+                              localPath: it.localPath,
+                              sizeBytes: it.sizeBytes,
+                              isVideo: it.isVideo,
+                              status: it.state,
+                              error: it.error,
+                              timestampMs: it.timestampMs,
+                            },
+                            originRect: origin,
+                          });
+                        }
+                      };
                       return (
-                        <tr key={it.id} className="hover:bg-zinc-900/40">
-                          <td className="px-3 py-2 text-zinc-200 max-w-[230px]">
-                            <div className="flex items-center gap-1.5 truncate">
-                              {it.isVideo ? (
-                                <Film className="h-3.5 w-3.5 text-sky-400 shrink-0" />
-                              ) : (
-                                <ImageIcon className="h-3.5 w-3.5 text-zinc-500 shrink-0" />
-                              )}
-                              <span className="truncate">{it.filename || it.mediaKey}</span>
+                        <tr
+                          key={it.id}
+                          onClick={(e) => openJobItemDetail(e.currentTarget)}
+                          className="hover:bg-zinc-900/60 cursor-pointer transition"
+                        >
+                          <td className="px-3 py-2 text-zinc-200 max-w-[260px]">
+                            <div className="flex items-center gap-2.5 min-w-0">
+                              <MediaThumb
+                                mediaKey={preferredKey}
+                                localPath={it.localPath}
+                                isVideo={it.isVideo}
+                                size="sm"
+                                alt={it.filename || it.mediaKey}
+                              />
+                              <span className="truncate font-medium">
+                                {it.filename || it.mediaKey}
+                              </span>
                             </div>
                           </td>
                           <td className="px-3 py-2 text-zinc-400">{formatBytes(it.sizeBytes)}</td>
@@ -1248,6 +1338,27 @@ export function ReclaimerPage({
           setCleanupTarget(null);
           if (target) await handleCleanupStaging(target.jobId);
         }}
+      />
+
+      {lightboxIdx >= 0 && lightboxIdx < lightboxPhotos.length && (
+        <Lightbox
+          photos={lightboxPhotos}
+          currentIndex={lightboxIdx}
+          originRect={lightboxOrigin}
+          onNavigate={setLightboxIdx}
+          onClose={() => setLightboxIdx(-1)}
+          onChanged={() => {
+            onChanged();
+            void loadDetected(0, false);
+          }}
+          onToast={onToast}
+        />
+      )}
+
+      <LocalMediaModal
+        item={localPreview?.item || null}
+        originRect={localPreview?.originRect || null}
+        onClose={() => setLocalPreview(null)}
       />
     </div>
   );

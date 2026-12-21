@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import { Bug, FolderOpen, HardDrive, Languages, Loader2, Minus, Moon, Palette, Plus, RefreshCw, RotateCcw, Save, Sun, Trash2, Wrench } from "lucide-react";
+import { Bug, FolderOpen, Globe, HardDrive, Languages, Loader2, Minus, Moon, Palette, Plus, RefreshCw, RotateCcw, Save, Sun, Trash2, UploadCloud, Wrench } from "lucide-react";
 import { bridge, isTauri } from "../lib/bridge";
 import { buildBlankBugReportUrl } from "../lib/errorReporter";
 import { formatBytes } from "../lib/format";
@@ -279,7 +279,10 @@ export function SettingsPage({
       {/* gotohp-style Upload Options */}
       <div className="rounded-2xl border border-zinc-800 bg-zinc-950 p-5 space-y-3">
         <div className="flex items-center justify-between pb-2 border-b border-zinc-800/80">
-          <h2 className="text-base font-semibold text-zinc-100">{t("settings.uploadOptions")}</h2>
+          <h2 className="flex items-center gap-2 text-base font-semibold text-zinc-100">
+            <UploadCloud className="h-4 w-4 text-emerald-400" />
+            {t("settings.uploadOptions")}
+          </h2>
           <div className="flex items-center gap-3">
             <span className="text-xs text-zinc-400">{t("settings.uploadThreads")}</span>
             <div className="flex items-center rounded-xl border border-emerald-500/40 bg-zinc-900">
@@ -420,9 +423,12 @@ export function SettingsPage({
 
       <div className="rounded-2xl border border-zinc-800 bg-zinc-950 p-5 space-y-4">
         <div className="flex items-center justify-between">
-          <div>
-            <h2 className="text-base font-semibold text-zinc-100">{t("settings.webAccess")}</h2>
-            <p className="text-xs text-zinc-400">{t("settings.webAccessDesc")}</p>
+          <div className="flex items-center gap-2">
+            <Globe className="h-4 w-4 text-emerald-400 shrink-0" />
+            <div>
+              <h2 className="text-base font-semibold text-zinc-100">{t("settings.webAccess")}</h2>
+              <p className="text-xs text-zinc-400">{t("settings.webAccessDesc")}</p>
+            </div>
           </div>
           <label className="flex items-center gap-2 text-xs font-medium text-zinc-200 cursor-pointer">
             <input

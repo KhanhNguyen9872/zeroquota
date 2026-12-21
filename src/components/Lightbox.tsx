@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import {
+  AlignLeft,
   Archive,
   Calendar,
   Camera,
@@ -9,6 +10,7 @@ import {
   ChevronRight,
   Copy,
   Download,
+  FileArchive,
   Film,
   Folder,
   FolderPlus,
@@ -16,12 +18,15 @@ import {
   Heart,
   Image as ImageIcon,
   Info,
+  KeyRound,
   Loader2,
   MapPin,
   Maximize2,
   Pencil,
   Play,
   RotateCcw,
+  ShieldCheck,
+  SlidersHorizontal,
   Smartphone,
   Sparkles,
   Trash2,
@@ -39,10 +44,18 @@ import { ConfirmDialog } from "./ConfirmDialog";
 import { AddToAlbumModal } from "./AddToAlbumModal";
 import { ContextMenu, type ContextMenuState } from "./ContextMenu";
 
+export interface LightboxOriginRect {
+  left: number;
+  top: number;
+  width: number;
+  height: number;
+}
+
 interface LightboxProps {
   photos: PhotoRecord[];
   currentIndex: number;
   mode?: "library" | "trash" | "locked";
+  originRect?: LightboxOriginRect | null;
   getPreviewUrl?: (p: PhotoRecord) => string;
   onNavigate: (index: number) => void;
   onClose: () => void;
@@ -66,6 +79,7 @@ export function Lightbox({
   photos,
   currentIndex,
   mode = "library",
+  originRect,
   getPreviewUrl,
   onNavigate,
   onClose,
@@ -93,6 +107,60 @@ export function Lightbox({
   const [showInfo, setShowInfo] = useState(true);
   const [confirmKind, setConfirmKind] = useState<null | "trash" | "reclaim" | "restore" | "delete" | "unlock">(null);
   const [menu, setMenu] = useState<ContextMenuState | null>(null);
+  const [stageReady, setStageReady] = useState(false);
+  const [closing, setClosing] = useState(false);
+  const [navDir, setNavDir] = useState<"next" | "prev" | null>(null);
+  const closeTimerRef = useRef<number | null>(null);
+  const prevIdxRef = useRef(currentIndex);
+
+  useEffect(() => {
+    let raf2 = 0;
+    const raf1 = requestAnimationFrame(() => {
+      raf2 = requestAnimationFrame(() => setStageReady(true));
+    });
+    return () => {
+      cancelAnimationFrame(raf1);
+      if (raf2) cancelAnimationFrame(raf2);
+      if (closeTimerRef.current !== null) window.clearTimeout(closeTimerRef.current);
+    };
+  }, []);
+
+  useEffect(() => {
+    if (currentIndex > prevIdxRef.current) setNavDir("next");
+    else if (currentIndex < prevIdxRef.current) setNavDir("prev");
+    prevIdxRef.current = currentIndex;
+  }, [currentIndex]);
+
+  const requestClose = useCallback(() => {
+    if (closing) return;
+    setClosing(true);
+    closeTimerRef.current = window.setTimeout(() => {
+      onClose();
+    }, 170);
+  }, [closing, onClose]);
+
+  const heroTransform = (() => {
+    if (originRect && originRect.width > 0 && originRect.height > 0 && typeof window !== "undefined") {
+      const cx = originRect.left + originRect.width / 2;
+      const cy = originRect.top + originRect.height / 2;
+      const dx = cx - window.innerWidth / 2;
+      const dy = cy - window.innerHeight / 2;
+      const s = Math.max(
+        0.18,
+        Math.min(0.9, Math.min(originRect.width / (window.innerWidth * 0.6), originRect.height / (window.innerHeight * 0.7)))
+      );
+      return `translate(${dx}px, ${dy}px) scale(${s})`;
+    }
+    return "translate(0px, 14px) scale(0.92)";
+  })();
+
+  const stageOpenStyle = {
+    transform: stageReady && !closing ? "translate(0px, 0px) scale(1)" : heroTransform,
+    opacity: stageReady && !closing ? 1 : 0,
+    transition: closing
+      ? "transform 170ms cubic-bezier(0.4, 0, 1, 1), opacity 160ms ease-in"
+      : "transform 240ms cubic-bezier(0.22, 1, 0.36, 1), opacity 200ms ease-out",
+  };
   const [albumModalOpen, setAlbumModalOpen] = useState(false);
   const [downloading, setDownloading] = useState(false);
 
@@ -227,10 +295,14 @@ export function Lightbox({
         return;
       }
 
-      if (e.key === "Escape") onClose();
-      else if (e.key === "ArrowLeft" && hasPrev) onNavigate(currentIndex - 1);
-      else if (e.key === "ArrowRight" && hasNext) onNavigate(currentIndex + 1);
-      else if (e.key === "+" || e.key === "=") changeZoom(zoom + 0.5);
+      if (e.key === "Escape") requestClose();
+      else if (e.key === "ArrowLeft" && hasPrev) {
+        setNavDir("prev");
+        onNavigate(currentIndex - 1);
+      } else if (e.key === "ArrowRight" && hasNext) {
+        setNavDir("next");
+        onNavigate(currentIndex + 1);
+      } else if (e.key === "+" || e.key === "=") changeZoom(zoom + 0.5);
       else if (e.key === "-") changeZoom(zoom - 0.5);
       else if (e.key === "0") resetZoom();
       else if (e.key.toLowerCase() === "f" && mode === "library") toggleFavorite();
@@ -241,7 +313,7 @@ export function Lightbox({
   }, [
     confirmKind,
     albumModalOpen,
-    onClose,
+    requestClose,
     hasPrev,
     hasNext,
     currentIndex,
@@ -410,8 +482,12 @@ export function Lightbox({
 
   return (
     <div
-      className="zq-animate-fade fixed inset-0 z-50 flex flex-col lg:flex-row bg-zinc-950/95 backdrop-blur-sm"
-      onClick={onClose}
+      style={{
+        opacity: stageReady && !closing ? 1 : 0,
+        transition: closing ? "opacity 170ms ease-in" : "opacity 190ms ease-out",
+      }}
+      className="fixed inset-0 z-50 flex flex-col lg:flex-row bg-zinc-950/95 backdrop-blur-sm"
+      onClick={requestClose}
     >
       {/* Media Viewport */}
       <div
@@ -654,7 +730,7 @@ export function Lightbox({
             <Info className="h-4 w-4" />
           </button>
           <button
-            onClick={onClose}
+            onClick={requestClose}
             className="rounded-lg border border-zinc-700 bg-zinc-900/80 p-2 text-zinc-200 hover:bg-zinc-800 cursor-pointer"
             title={t("lightbox.close")}
           >
@@ -670,7 +746,10 @@ export function Lightbox({
         {/* Prev / Next Navigation */}
         {hasPrev && (
           <button
-            onClick={() => onNavigate(currentIndex - 1)}
+            onClick={() => {
+              setNavDir("prev");
+              onNavigate(currentIndex - 1);
+            }}
             className="absolute left-3 top-1/2 z-20 -translate-y-1/2 rounded-full border border-zinc-700/80 bg-zinc-900/75 p-2.5 text-zinc-100 backdrop-blur hover:bg-zinc-800 cursor-pointer"
             title={t("lightbox.prev")}
           >
@@ -679,7 +758,10 @@ export function Lightbox({
         )}
         {hasNext && (
           <button
-            onClick={() => onNavigate(currentIndex + 1)}
+            onClick={() => {
+              setNavDir("next");
+              onNavigate(currentIndex + 1);
+            }}
             className="absolute right-3 top-1/2 z-20 -translate-y-1/2 rounded-full border border-zinc-700/80 bg-zinc-900/75 p-2.5 text-zinc-100 backdrop-blur hover:bg-zinc-800 cursor-pointer"
             title={t("lightbox.next")}
           >
@@ -784,9 +866,18 @@ export function Lightbox({
             </div>
           )
         ) : (
-          <div className="zq-animate-scale flex h-full w-full items-center justify-center">
+          <div
+            style={stageOpenStyle}
+            className="flex h-full w-full items-center justify-center"
+          >
             <div
-              style={photoFrameStyle}
+              key={photo.mediaKey}
+              className={`flex h-full w-full items-center justify-center ${
+                navDir === "next" ? "zq-slide-next" : navDir === "prev" ? "zq-slide-prev" : ""
+              }`}
+            >
+              <div
+                style={photoFrameStyle}
               className={`relative flex items-center justify-center max-h-[85vh] max-w-full ${
                 !hasDims && !fullLoaded && !previewLoaded ? "min-h-[220px] min-w-[260px]" : ""
               } ${zoom > 1 ? "cursor-grab active:cursor-grabbing" : "cursor-zoom-in"}`}
@@ -834,6 +925,7 @@ export function Lightbox({
                 </div>
               )}
             </div>
+            </div>
           </div>
         )}
 
@@ -874,7 +966,7 @@ export function Lightbox({
       {/* Rich Info Panel */}
       {showInfo && (
         <div
-          className="flex w-full lg:w-88 max-h-[45vh] lg:max-h-full shrink-0 flex-col border-t lg:border-t-0 lg:border-l border-zinc-800 bg-zinc-950 p-4 sm:p-5 overflow-y-auto"
+          className="zq-animate-panel-in flex w-full lg:w-88 max-h-[45vh] lg:max-h-full shrink-0 flex-col border-t lg:border-t-0 lg:border-l border-zinc-800 bg-zinc-950 p-4 sm:p-5 overflow-y-auto"
           onClick={(e) => e.stopPropagation()}
         >
           <div className="mb-4 flex items-center justify-between gap-2">
@@ -912,7 +1004,9 @@ export function Lightbox({
             {/* Editable Description */}
             <div className="rounded-xl border border-zinc-800 bg-zinc-900/40 p-3 space-y-2">
               <div className="flex items-center justify-between text-[11px] text-zinc-500">
-                <span>{t("lightbox.description")}</span>
+                <span className="flex items-center gap-1.5">
+                  <AlignLeft className="h-3.5 w-3.5" /> {t("lightbox.description")}
+                </span>
                 {effectiveDedupKey && !editingDesc && (
                   <button
                     onClick={() => {
@@ -1014,7 +1108,9 @@ export function Lightbox({
                 </div>
               )}
               <div className="flex items-center justify-between gap-2">
-                <span className="text-zinc-500">{t("lightbox.quality")}</span>
+                <span className="flex items-center gap-1.5 text-zinc-500">
+                  <ShieldCheck className="h-3.5 w-3.5" /> {t("lightbox.quality")}
+                </span>
                 <span className="text-zinc-200 font-medium">
                   {isOriginal === true
                     ? t("lightbox.originalQuality")
@@ -1024,14 +1120,18 @@ export function Lightbox({
                 </span>
               </div>
               <div className="flex items-center justify-between gap-2">
-                <span className="text-zinc-500">{t("lightbox.resolution")}</span>
+                <span className="flex items-center gap-1.5 text-zinc-500">
+                  <Maximize2 className="h-3.5 w-3.5" /> {t("lightbox.resolution")}
+                </span>
                 <span className="text-zinc-200">
                   {width} × {height}
                   {mp ? ` (${mp} MP)` : ""}
                 </span>
               </div>
               <div className="flex items-center justify-between gap-2">
-                <span className="text-zinc-500">{t("lightbox.fileSize")}</span>
+                <span className="flex items-center gap-1.5 text-zinc-500">
+                  <FileArchive className="h-3.5 w-3.5" /> {t("lightbox.fileSize")}
+                </span>
                 <span className="text-zinc-200">{formatBytes(sizeBytes)}</span>
               </div>
               {isVideo && (
@@ -1064,7 +1164,9 @@ export function Lightbox({
               )}
               {(details?.aperture || details?.exposureTime || details?.iso || details?.focalLength) && (
                 <div className="flex items-center justify-between gap-2 text-[11px] text-zinc-400 border-t border-zinc-800/80 pt-2">
-                  <span>EXIF</span>
+                  <span className="flex items-center gap-1.5 text-zinc-500">
+                    <SlidersHorizontal className="h-3.5 w-3.5" /> EXIF
+                  </span>
                   <span className="text-right text-zinc-300">
                     {[
                       details.focalLength ? `${details.focalLength.toFixed(1)}mm` : null,
@@ -1105,6 +1207,9 @@ export function Lightbox({
             </div>
 
             <div className="break-all rounded-xl border border-zinc-800 bg-zinc-900/40 p-2.5 font-mono text-[10px] text-zinc-500">
+              <div className="mb-1.5 flex items-center gap-1.5 font-sans text-[10.5px] font-medium text-zinc-400">
+                <KeyRound className="h-3 w-3" /> Identifiers
+              </div>
               <div>mediaKey: {photo.mediaKey}</div>
               {effectiveDedupKey && <div className="mt-1">dedupKey: {effectiveDedupKey}</div>}
             </div>

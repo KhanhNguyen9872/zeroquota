@@ -191,7 +191,10 @@ export function AlbumsPage({ activeAccountEmail = "", refreshSignal, onOpenAlbum
     <div className="h-full overflow-auto p-4 sm:p-6 space-y-5">
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div>
-          <h2 className="text-base font-semibold text-zinc-100">{t("albums.title")}</h2>
+          <h2 className="flex items-center gap-2 text-base font-semibold text-zinc-100">
+            <Folder className="h-4 w-4 text-emerald-400" />
+            {t("albums.title")}
+          </h2>
           <p className="text-xs text-zinc-500">
             {t("albums.subtitle", { count: albums.length })}
           </p>

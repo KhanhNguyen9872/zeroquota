@@ -110,6 +110,7 @@ pub fn build_router(state: Arc<AppState>, dist_dir: Option<PathBuf>) -> Router {
         .route("/photos/album/remove", post(api_remove_from_album))
         .route("/photos/download/{media_key}", get(api_download_original))
         .route("/thumb/{media_key}", get(api_thumb))
+        .route("/local-media", get(api_local_media))
         .route("/media/{media_key}", get(api_media_stream))
         .route("/albums", get(api_list_albums))
         .route("/albums/create", post(api_create_album))
@@ -585,6 +586,28 @@ async fn api_thumb(
                         "public, max-age=604800, immutable".to_string()
                     },
                 ),
+            ],
+            bytes,
+        )
+            .into_response(),
+        Err(_) => StatusCode::NOT_FOUND.into_response(),
+    }
+}
+
+#[derive(Deserialize)]
+struct LocalMediaQuery {
+    path: String,
+    thumb: Option<u8>,
+}
+
+async fn api_local_media(Query(q): Query<LocalMediaQuery>) -> Response {
+    let thumb = q.thumb.unwrap_or(1) != 0;
+    match crate::state::read_local_media_preview(&q.path, thumb).await {
+        Ok((bytes, mime)) => (
+            StatusCode::OK,
+            [
+                (header::CONTENT_TYPE, mime),
+                (header::CACHE_CONTROL, "private, max-age=300".to_string()),
             ],
             bytes,
         )
@@ -1326,6 +1349,8 @@ async fn api_reclaim_start(
         Ok(None) => return bad_req(format!("No web session saved for {email}. Sign in via Google first.")).into_response(),
         Err(e) => return bad_req(e.to_string()).into_response(),
     }
+    // Pre-flight reconcile so stale already-reclaimed keys don't trigger VrseUb error 5.
+    let _ = state.reconcile_space_consuming_after_reclaim(&email).await;
     let job = match reclaimer::create_job_from_space_consuming(&state.db, &email, req.media_keys.as_deref()) {
         Ok(j) => j,
         Err(e) => return bad_req(e.to_string()).into_response(),

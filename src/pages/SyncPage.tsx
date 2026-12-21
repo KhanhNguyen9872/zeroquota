@@ -2,9 +2,10 @@ import { useEffect, useState } from "react";
 import {
   CheckCircle2,
   Copy,
-  Film,
   FolderPlus,
-  Image as ImageIcon,
+  FolderSync,
+  History,
+  ListOrdered,
   Loader2,
   Pause,
   Play,
@@ -19,12 +20,53 @@ import { formatBytes, formatDate } from "../lib/format";
 import { useI18n } from "../lib/i18n";
 import type {
   ActiveReclaimSummary,
+  PhotoRecord,
   SyncFolderRecord,
   SyncHistoryRecord,
+  UploadQueueItem,
   UploadQueueSnapshot,
 } from "../lib/types";
 import { ConfirmDialog } from "../components/ConfirmDialog";
 import { ContextMenu, type ContextMenuState } from "../components/ContextMenu";
+import { Lightbox, type LightboxOriginRect } from "../components/Lightbox";
+import { LocalMediaModal, type LocalMediaPreviewItem } from "../components/LocalMediaModal";
+import { MediaThumb } from "../components/MediaThumb";
+
+const VIDEO_EXT_RE = /\.(mp4|mov|webm|mkv|m4v|avi)$/i;
+
+function basenameOf(p: string): string {
+  return p.split(/[/\\]/).filter(Boolean).pop() || p;
+}
+
+function historyToPhotoRecord(h: SyncHistoryRecord): PhotoRecord {
+  const filename = basenameOf(h.filePath);
+  const isVideo = VIDEO_EXT_RE.test(filename);
+  return {
+    accountEmail: h.accountEmail,
+    mediaKey: h.mediaKey || "",
+    dedupKey: "",
+    filename,
+    thumbUrl: "",
+    resWidth: 0,
+    resHeight: 0,
+    timestampMs: h.uploadedAt,
+    timezoneOffsetMs: 0,
+    creationTimestampMs: h.uploadedAt,
+    sizeBytes: 0,
+    takesUpSpace: null,
+    spaceTaken: 0,
+    isOriginalQuality: null,
+    isArchived: false,
+    isFavorite: false,
+    isVideo,
+    durationMs: 0,
+    isLivePhoto: false,
+    isOwned: true,
+    sha1Hex: h.sha1Hex || null,
+    dhashHex: null,
+    albums: [],
+  };
+}
 
 interface SyncPageProps {
   refreshSignal: number;
@@ -74,6 +116,14 @@ export function SyncPage({
   const [confirmStopQueue, setConfirmStopQueue] = useState(false);
   const [pendingRemoveFolder, setPendingRemoveFolder] = useState<SyncFolderRecord | null>(null);
   const [menu, setMenu] = useState<ContextMenuState | null>(null);
+  const [localPreview, setLocalPreview] = useState<{
+    item: LocalMediaPreviewItem;
+    originRect: LightboxOriginRect | null;
+    retryQueueItem?: UploadQueueItem;
+  } | null>(null);
+  const [lightboxPhotos, setLightboxPhotos] = useState<PhotoRecord[]>([]);
+  const [lightboxIdx, setLightboxIdx] = useState(-1);
+  const [lightboxOrigin, setLightboxOrigin] = useState<LightboxOriginRect | null>(null);
 
   const applyQueue = (snap: UploadQueueSnapshot) => {
     setQueue(snap);
@@ -228,6 +278,7 @@ export function SyncPage({
             )}
             <div className="min-w-0">
               <div className="flex items-center gap-2">
+                <FolderSync className="h-4 w-4 text-emerald-400 shrink-0" />
                 <h2 className="text-sm font-semibold text-zinc-100">{t("sync.controlsTitle")}</h2>
                 <span
                   className={`rounded-full px-2 py-0.5 text-[10px] font-semibold uppercase ${
@@ -343,7 +394,10 @@ export function SyncPage({
       <div className="rounded-2xl border border-zinc-800 bg-zinc-950 p-5 space-y-4">
         <div className="flex flex-wrap items-center justify-between gap-3">
           <div className="flex items-center gap-3">
-            <h3 className="text-sm font-semibold text-zinc-100">{t("sync.queueTitle")}</h3>
+            <h3 className="flex items-center gap-2 text-sm font-semibold text-zinc-100">
+              <ListOrdered className="h-4 w-4 text-emerald-400" />
+              {t("sync.queueTitle")}
+            </h3>
             <span
               className={`rounded-full px-2.5 py-0.5 text-[10px] font-semibold uppercase ${
                 queue.status === "running"
@@ -427,14 +481,32 @@ export function SyncPage({
         )}
 
         {activeItem && (
-          <div className="flex items-center justify-between rounded-xl border border-sky-500/30 bg-sky-500/10 px-4 py-2.5 text-xs">
-            <div className="flex items-center gap-2 min-w-0">
+          <div
+            onClick={(e) => {
+              const r = e.currentTarget.getBoundingClientRect();
+              setLocalPreview({
+                item: {
+                  filename: activeItem.filename,
+                  localPath: activeItem.path,
+                  sizeBytes: activeItem.sizeBytes,
+                  isVideo: activeItem.isVideo,
+                  status: activeItem.status,
+                  error: activeItem.error,
+                  timestampMs: activeItem.updatedAt,
+                },
+                originRect: { left: r.left, top: r.top, width: r.width, height: r.height },
+              });
+            }}
+            className="flex items-center justify-between rounded-xl border border-sky-500/30 bg-sky-500/10 px-4 py-2.5 text-xs cursor-pointer hover:bg-sky-500/15 transition"
+          >
+            <div className="flex items-center gap-2.5 min-w-0">
               <Loader2 className="h-3.5 w-3.5 animate-spin text-sky-400 shrink-0" />
-              {activeItem.isVideo ? (
-                <Film className="h-3.5 w-3.5 text-sky-300 shrink-0" />
-              ) : (
-                <ImageIcon className="h-3.5 w-3.5 text-emerald-300 shrink-0" />
-              )}
+              <MediaThumb
+                localPath={activeItem.path}
+                isVideo={activeItem.isVideo}
+                size="sm"
+                alt={activeItem.filename}
+              />
               <span className="truncate font-medium text-zinc-100">
                 {t("sync.syncingFile", { filename: activeItem.filename })}
               </span>
@@ -485,9 +557,26 @@ export function SyncPage({
                   );
                   setMenu({ x: e.clientX, y: e.clientY, header: it.filename, items });
                 }}
-                className="flex items-center justify-between gap-3 px-3 py-2 text-xs hover:bg-zinc-900/40"
+                onClick={(e) => {
+                  const r = e.currentTarget.getBoundingClientRect();
+                  setLocalPreview({
+                    item: {
+                      filename: it.filename,
+                      localPath: it.path,
+                      sizeBytes: it.sizeBytes,
+                      isVideo: it.isVideo,
+                      status: it.status,
+                      error: it.error,
+                      timestampMs: it.updatedAt,
+                    },
+                    originRect: { left: r.left, top: r.top, width: r.width, height: r.height },
+                    retryQueueItem:
+                      it.status === "failed" || it.status === "cancelled" ? it : undefined,
+                  });
+                }}
+                className="flex items-center justify-between gap-3 px-3 py-2 text-xs hover:bg-zinc-900/60 cursor-pointer transition"
               >
-                <div className="flex items-center gap-2 min-w-0">
+                <div className="flex items-center gap-2.5 min-w-0">
                   {it.status === "done" ? (
                     <CheckCircle2 className="h-4 w-4 text-emerald-400 shrink-0" />
                   ) : it.status === "uploading" ? (
@@ -497,13 +586,14 @@ export function SyncPage({
                   ) : (
                     <span className="h-2 w-2 rounded-full bg-zinc-600 shrink-0 mx-1" />
                   )}
-                  {it.isVideo ? (
-                    <Film className="h-3.5 w-3.5 text-sky-400 shrink-0" />
-                  ) : (
-                    <ImageIcon className="h-3.5 w-3.5 text-zinc-500 shrink-0" />
-                  )}
+                  <MediaThumb
+                    localPath={it.path}
+                    isVideo={it.isVideo}
+                    size="md"
+                    alt={it.filename}
+                  />
                   <div className="min-w-0">
-                    <div className="truncate text-zinc-200">{it.filename}</div>
+                    <div className="truncate font-medium text-zinc-200">{it.filename}</div>
                     {it.error && <div className="text-[10px] text-rose-400 truncate">{it.error}</div>}
                   </div>
                 </div>
@@ -532,7 +622,10 @@ export function SyncPage({
       <div className="rounded-2xl border border-zinc-800 bg-zinc-950 p-5 space-y-4">
         <div className="flex flex-wrap items-center justify-between gap-3">
           <div>
-            <h3 className="text-sm font-semibold text-zinc-100">{t("sync.watchedTitle")}</h3>
+            <h3 className="flex items-center gap-2 text-sm font-semibold text-zinc-100">
+              <FolderPlus className="h-4 w-4 text-emerald-400" />
+              {t("sync.watchedTitle")}
+            </h3>
             <p className="text-xs text-zinc-500 mt-0.5">
               {autoSyncEnabled ? t("sync.watchedDesc") : t("sync.masterOffHint")}
             </p>
@@ -649,7 +742,10 @@ export function SyncPage({
       </div>
 
       <div className="rounded-2xl border border-zinc-800 bg-zinc-950 p-5">
-        <h3 className="mb-3 text-sm font-semibold text-zinc-100">{t("sync.activityTitle")}</h3>
+        <h3 className="mb-3 flex items-center gap-2 text-sm font-semibold text-zinc-100">
+          <History className="h-4 w-4 text-emerald-400" />
+          {t("sync.activityTitle")}
+        </h3>
         {history.length === 0 ? (
           <p className="text-xs text-zinc-500">{t("sync.noActivity")}</p>
         ) : (
@@ -663,25 +759,76 @@ export function SyncPage({
                 </tr>
               </thead>
               <tbody className="divide-y divide-zinc-800/80">
-                {history.map((h) => (
-                  <tr key={h.id}>
-                    <td className="px-3 py-2 text-zinc-300 truncate max-w-[380px]">{h.filePath}</td>
-                    <td className="px-3 py-2">
-                      <span
-                        className={`rounded-md px-2 py-0.5 text-[10px] font-medium ${
-                          h.status === "uploaded"
-                            ? "bg-emerald-500/20 text-emerald-300"
-                            : h.status === "failed"
-                            ? "bg-rose-500/20 text-rose-300"
-                            : "bg-zinc-800 text-zinc-300"
-                        }`}
-                      >
-                        {tStatus(h.status)}
-                      </span>
-                    </td>
-                    <td className="px-3 py-2 text-zinc-500">{formatDate(h.uploadedAt, lang)}</td>
-                  </tr>
-                ))}
+                {history.map((h) => {
+                  const filename = basenameOf(h.filePath);
+                  const isVideo = VIDEO_EXT_RE.test(filename);
+                  return (
+                    <tr
+                      key={h.id}
+                      onClick={(e) => {
+                        const r = e.currentTarget.getBoundingClientRect();
+                        const origin = {
+                          left: r.left,
+                          top: r.top,
+                          width: r.width,
+                          height: r.height,
+                        };
+                        if (h.mediaKey) {
+                          const withKeys = history.filter((row) => Boolean(row.mediaKey));
+                          const idx = withKeys.findIndex((row) => row.id === h.id);
+                          setLightboxPhotos(withKeys.map(historyToPhotoRecord));
+                          setLightboxOrigin(origin);
+                          setLightboxIdx(idx >= 0 ? idx : 0);
+                        } else {
+                          setLocalPreview({
+                            item: {
+                              filename,
+                              localPath: h.filePath,
+                              isVideo,
+                              status: h.status,
+                              error: h.error,
+                              timestampMs: h.uploadedAt,
+                            },
+                            originRect: origin,
+                          });
+                        }
+                      }}
+                      className="hover:bg-zinc-900/60 cursor-pointer transition"
+                    >
+                      <td className="px-3 py-2 max-w-[420px]">
+                        <div className="flex items-center gap-2.5 min-w-0">
+                          <MediaThumb
+                            mediaKey={h.mediaKey}
+                            localPath={h.filePath}
+                            isVideo={isVideo}
+                            size="sm"
+                            alt={filename}
+                          />
+                          <div className="min-w-0">
+                            <div className="truncate font-medium text-zinc-200">{filename}</div>
+                            <div className="truncate text-[10.5px] text-zinc-500">{h.filePath}</div>
+                          </div>
+                        </div>
+                      </td>
+                      <td className="px-3 py-2">
+                        <span
+                          className={`rounded-md px-2 py-0.5 text-[10px] font-medium ${
+                            h.status === "uploaded"
+                              ? "bg-emerald-500/20 text-emerald-300"
+                              : h.status === "failed"
+                              ? "bg-rose-500/20 text-rose-300"
+                              : "bg-zinc-800 text-zinc-300"
+                          }`}
+                        >
+                          {tStatus(h.status)}
+                        </span>
+                      </td>
+                      <td className="px-3 py-2 text-zinc-500 whitespace-nowrap">
+                        {formatDate(h.uploadedAt, lang)}
+                      </td>
+                    </tr>
+                  );
+                })}
               </tbody>
             </table>
           </div>
@@ -689,6 +836,34 @@ export function SyncPage({
       </div>
 
       <ContextMenu menu={menu} onClose={() => setMenu(null)} />
+
+      <LocalMediaModal
+        item={localPreview?.item || null}
+        originRect={localPreview?.originRect || null}
+        onClose={() => setLocalPreview(null)}
+        onRetry={
+          localPreview?.retryQueueItem
+            ? () => {
+                const retryIt = localPreview.retryQueueItem!;
+                void bridge
+                  .enqueueUploads([retryIt.path], retryIt.album || undefined)
+                  .then(applyQueue);
+              }
+            : undefined
+        }
+      />
+
+      {lightboxIdx >= 0 && lightboxIdx < lightboxPhotos.length && (
+        <Lightbox
+          photos={lightboxPhotos}
+          currentIndex={lightboxIdx}
+          originRect={lightboxOrigin}
+          onNavigate={setLightboxIdx}
+          onClose={() => setLightboxIdx(-1)}
+          onChanged={() => load()}
+          onToast={onToast}
+        />
+      )}
 
       <ConfirmDialog
         open={confirmStopQueue}

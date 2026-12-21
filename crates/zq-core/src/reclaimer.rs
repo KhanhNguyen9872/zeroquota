@@ -483,6 +483,15 @@ fn is_network_error(err: &ReclaimError) -> bool {
         || is_network_error_msg(&err.to_string())
 }
 
+fn is_not_found_error(err: &ReclaimError) -> bool {
+    let s = err.to_string();
+    let lower = s.to_lowercase();
+    s.contains("code=Some(5)")
+        || s.contains("error 5 for VrseUb")
+        || lower.contains("not_found")
+        || lower.contains("not found")
+}
+
 /// Returns `true` when all Phase 1 items are finished and Phase 2 items remain
 /// (including items that failed during Phase 2 upload while their verified local copy
 /// still exists on disk).
@@ -561,6 +570,7 @@ pub async fn run_reclaim_stage_to_trash(
     let completed = items.iter().filter(|i| i.state == "done").count() as i64;
     let initial_failed = items.iter().filter(|i| i.state == "failed").count() as i64;
     let failed_cnt = Arc::new(AtomicI64::new(initial_failed));
+    let skipped_cnt = Arc::new(AtomicI64::new(0));
     let offline_flag = Arc::new(AtomicBool::new(false));
 
     let mut download_queue: Vec<(ReclaimItemRecord, PathBuf, String)> = Vec::new();
@@ -612,6 +622,7 @@ pub async fn run_reclaim_stage_to_trash(
                 let stop_w = stop_flag.clone();
                 let offline_w = offline_flag.clone();
                 let failed_w = failed_cnt.clone();
+                let skipped_w = skipped_cnt.clone();
                 let cb_w = on_progress.clone();
                 let jid = job_id.to_string();
                 async move {
@@ -669,6 +680,38 @@ pub async fn run_reclaim_stage_to_trash(
                                     None,
                                     None,
                                     Some("paused: network offline"),
+                                );
+                                return Ok(None);
+                            }
+                            if is_not_found_error(&e) {
+                                let _ = db_w.delete_media_by_keys(&[item.media_key.clone()]);
+                                let note = "Already deleted or reclaimed on cloud (cleaned from local cache)";
+                                let _ = db_w.update_reclaim_item(
+                                    item.id,
+                                    "skipped",
+                                    None,
+                                    None,
+                                    None,
+                                    Some(note),
+                                );
+                                skipped_w.fetch_add(1, Ordering::Relaxed);
+                                emit_progress(
+                                    &cb_w,
+                                    ReclaimProgressEvent {
+                                        job_id: jid,
+                                        status: "running".to_string(),
+                                        item_id: Some(item.id),
+                                        filename: Some(display_name),
+                                        is_video: item.is_video,
+                                        step: "skipped".to_string(),
+                                        item_percent: 100,
+                                        downloaded_bytes: 0,
+                                        total_bytes: None,
+                                        completed,
+                                        failed: failed_w.load(Ordering::Relaxed),
+                                        total,
+                                        message: note.to_string(),
+                                    },
                                 );
                                 return Ok(None);
                             }
@@ -1245,8 +1288,15 @@ pub async fn run_reclaim_stage_to_trash(
         }
     }
 
-    let final_status = if verified_for_trash.is_empty() && failed > 0 {
-        "failed"
+    let skipped = skipped_cnt.load(Ordering::Relaxed);
+    let final_status = if verified_for_trash.is_empty() {
+        if failed > 0 {
+            "failed"
+        } else if skipped > 0 {
+            "done"
+        } else {
+            "await_trash_purge"
+        }
     } else {
         "await_trash_purge"
     };
@@ -1268,6 +1318,8 @@ pub async fn run_reclaim_stage_to_trash(
             total,
             message: if final_status == "await_trash_purge" {
                 "Waiting for Trash to be emptied".to_string()
+            } else if final_status == "done" {
+                "All items were already deleted or reclaimed (local cache cleaned)".to_string()
             } else {
                 "Stage 1 failed for all items".to_string()
             },
@@ -1373,8 +1425,10 @@ pub async fn run_reclaim_finalize(
     let old_keys_to_drop = Arc::new(Mutex::new(Vec::<String>::new()));
     let staging_dirs_seen = Arc::new(Mutex::new(BTreeSet::<PathBuf>::new()));
 
-    let work_items: Vec<ReclaimItemRecord> =
-        items.into_iter().filter(|i| i.state != "done").collect();
+    let work_items: Vec<ReclaimItemRecord> = items
+        .into_iter()
+        .filter(|i| i.state != "done" && i.state != "skipped")
+        .collect();
 
     if !work_items.is_empty() {
         let account_email = job.account_email.clone();
@@ -2507,5 +2561,133 @@ mod tests {
         assert!(!p_ok.exists(), "done item local file should be deleted");
         assert!(p_bad.exists(), "failed item local file must be preserved");
         assert!(job_dir.exists(), "job dir should remain while failed file exists");
+    }
+
+    #[tokio::test]
+    async fn test_reclaim_not_found_prunes_stale_media_and_skips() {
+        struct NotFoundCloud;
+
+        #[async_trait]
+        impl ReclaimCloudClient for NotFoundCloud {
+            async fn resolve_download_url(&self, _media_key: &str) -> Result<String, ReclaimError> {
+                Err(ReclaimError::Rpc(crate::rpc::RpcError::Api {
+                    rpcid: "VrseUb".into(),
+                    code: Some(5),
+                    message: "Google API error 5 for VrseUb".into(),
+                    retryable: false,
+                }))
+            }
+            async fn fetch_item_metadata(
+                &self,
+                _media_key: &str,
+            ) -> Result<(Vec<String>, Option<String>), ReclaimError> {
+                Err(ReclaimError::Rpc(crate::rpc::RpcError::Api {
+                    rpcid: "fDcn4b".into(),
+                    code: Some(5),
+                    message: "Google API error 5 for fDcn4b".into(),
+                    retryable: false,
+                }))
+            }
+            async fn download_to_with_progress(
+                &self,
+                _url: &str,
+                _dest: &Path,
+                _on_progress: Box<dyn FnMut(u64, Option<u64>) + Send>,
+            ) -> Result<u64, ReclaimError> {
+                unreachable!("should not download missing cloud item")
+            }
+            async fn move_to_trash(&self, _dedup_keys: &[String]) -> Result<(), ReclaimError> {
+                Ok(())
+            }
+            async fn delete_permanently(&self, _dedup_keys: &[String]) -> Result<(), ReclaimError> {
+                Ok(())
+            }
+            async fn is_trash_empty(&self) -> Result<bool, ReclaimError> {
+                Ok(true)
+            }
+            async fn add_to_album(
+                &self,
+                _media_keys: &[String],
+                _album_key: &str,
+            ) -> Result<(), ReclaimError> {
+                Ok(())
+            }
+            async fn resolve_dedup_key(&self, _media_key: &str) -> Result<Option<String>, ReclaimError> {
+                Ok(None)
+            }
+            async fn set_favorite(&self, _dedup_key: &str, _favorite: bool) -> Result<(), ReclaimError> {
+                Ok(())
+            }
+            async fn set_archive(&self, _dedup_key: &str, _archived: bool) -> Result<(), ReclaimError> {
+                Ok(())
+            }
+            async fn set_description(
+                &self,
+                _dedup_key: &str,
+                _description: &str,
+            ) -> Result<(), ReclaimError> {
+                Ok(())
+            }
+            async fn set_timestamp(
+                &self,
+                _dedup_key: &str,
+                _ts_sec: i64,
+                _tz_sec: i64,
+            ) -> Result<(), ReclaimError> {
+                Ok(())
+            }
+        }
+
+        let db = Database::open_in_memory().unwrap();
+        db.upsert_account("op@gmail.com", Some(true), Some(true), true)
+            .unwrap();
+        db.upsert_media_items(
+            "op@gmail.com",
+            &[MediaItem {
+                media_key: "mk_stale".into(),
+                dedup_key: Some("dk_stale".into()),
+                timestamp: Some(1_700_000_000_000),
+                ..Default::default()
+            }],
+        )
+        .unwrap();
+        db.update_media_enrichment(
+            "mk_stale",
+            Some("IMG_0189.JPG"),
+            Some(100),
+            Some(true),
+            Some(100),
+            Some(true),
+        )
+        .unwrap();
+        let job = create_job_from_space_consuming(&db, "op@gmail.com", None).unwrap();
+        let tmp = tempfile::tempdir().unwrap();
+        let pause = Arc::new(AtomicBool::new(false));
+        let stop = Arc::new(AtomicBool::new(false));
+
+        let res = run_reclaim_stage_to_trash(
+            &db,
+            &NotFoundCloud,
+            None,
+            tmp.path(),
+            &job.id,
+            pause,
+            stop,
+            7,
+            2,
+            None,
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(res.status, "done");
+        assert_eq!(res.failed_items, 0);
+        assert_eq!(
+            db.get_space_consuming_stats(Some("op@gmail.com")).unwrap(),
+            (0, 0)
+        );
+        let items = db.list_reclaim_items(&job.id).unwrap();
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].state, "skipped");
     }
 }

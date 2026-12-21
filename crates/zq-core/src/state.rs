@@ -46,6 +46,51 @@ fn sniff_image_mime(bytes: &[u8]) -> &'static str {
     }
 }
 
+pub async fn read_local_media_preview(
+    raw_path: &str,
+    thumb: bool,
+) -> Result<(Vec<u8>, String), String> {
+    const MAX_PREVIEW_BYTES: u64 = 32 * 1024 * 1024;
+    let trimmed = raw_path.trim();
+    if trimmed.is_empty() {
+        return Err("empty path".into());
+    }
+    let path = PathBuf::from(trimmed);
+    let ext = path
+        .extension()
+        .and_then(|s| s.to_str())
+        .map(|s| s.to_ascii_lowercase())
+        .unwrap_or_default();
+    let (mime, is_video) = match ext.as_str() {
+        "jpg" | "jpeg" => ("image/jpeg", false),
+        "png" => ("image/png", false),
+        "webp" => ("image/webp", false),
+        "gif" => ("image/gif", false),
+        "bmp" => ("image/bmp", false),
+        "mp4" | "m4v" => ("video/mp4", true),
+        "mov" => ("video/quicktime", true),
+        "webm" => ("video/webm", true),
+        "mkv" => ("video/x-matroska", true),
+        _ => return Err("unsupported media extension".into()),
+    };
+    if thumb && is_video {
+        return Err("video thumbnail not available".into());
+    }
+    let meta = tokio::fs::metadata(&path)
+        .await
+        .map_err(|e| format!("file unavailable: {e}"))?;
+    if !meta.is_file() {
+        return Err("not a regular file".into());
+    }
+    if meta.len() > MAX_PREVIEW_BYTES {
+        return Err("file exceeds preview limit".into());
+    }
+    let bytes = tokio::fs::read(&path)
+        .await
+        .map_err(|e| format!("read failed: {e}"))?;
+    Ok((bytes, mime.to_string()))
+}
+
 fn sanitize_thumb_key(key: &str) -> String {
     key.chars()
         .filter(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-')

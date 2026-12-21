@@ -199,6 +199,19 @@ export const bridge = {
     return `/api/thumb/${encoded}?w=${width}&h=${height}&crop=${cropFlag}${fullParam}${token ? `&token=${encodeURIComponent(token)}` : ""}`;
   },
 
+  localMediaUrl: (filePath: string, thumb = true): string => {
+    const encoded = encodeURIComponent(filePath);
+    const thumbFlag = thumb ? 1 : 0;
+    if (isTauri()) {
+      const isWin = typeof navigator !== "undefined" && navigator.userAgent.includes("Windows");
+      return isWin
+        ? `http://zqthumb.localhost/__local__?path=${encoded}&thumb=${thumbFlag}`
+        : `zqthumb://localhost/__local__?path=${encoded}&thumb=${thumbFlag}`;
+    }
+    const token = getWebToken();
+    return `/api/local-media?path=${encoded}&thumb=${thumbFlag}${token ? `&token=${encodeURIComponent(token)}` : ""}`;
+  },
+
   mediaStreamUrl: (mediaKey: string): string => {
     const encoded = encodeURIComponent(mediaKey);
     if (isTauri()) {

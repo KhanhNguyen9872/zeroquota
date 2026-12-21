@@ -1,6 +1,7 @@
 import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type MouseEvent } from "react";
 import { useVirtualizer } from "@tanstack/react-virtual";
 import {
+  AlertTriangle,
   Archive,
   Check,
   CheckSquare,
@@ -25,7 +26,7 @@ import { bridge, isTauri } from "../lib/bridge";
 import { formatBytes, formatDayHeading, formatDuration } from "../lib/format";
 import { useI18n, type Language, type TranslationKey } from "../lib/i18n";
 import type { AlbumRecord, PhotoFilter, PhotoRecord } from "../lib/types";
-import { Lightbox } from "../components/Lightbox";
+import { Lightbox, type LightboxOriginRect } from "../components/Lightbox";
 import { ConfirmDialog } from "../components/ConfirmDialog";
 import { AddToAlbumModal } from "../components/AddToAlbumModal";
 import { ContextMenu, type ContextMenuState } from "../components/ContextMenu";
@@ -51,7 +52,7 @@ const PhotoTile = memo(function PhotoTile({
   tileWidth: number;
   tileHeight: number;
   isSelected: boolean;
-  onOpen: (p: PhotoRecord) => void;
+  onOpen: (p: PhotoRecord, origin?: LightboxOriginRect) => void;
   onToggleSelect: (mk: string, shiftKey: boolean) => void;
   onContextMenu: (e: MouseEvent, p: PhotoRecord) => void;
 }) {
@@ -83,7 +84,8 @@ const PhotoTile = memo(function PhotoTile({
           onToggleSelect(photo.mediaKey, true);
           return;
         }
-        onOpen(photo);
+        const r = e.currentTarget.getBoundingClientRect();
+        onOpen(photo, { left: r.left, top: r.top, width: r.width, height: r.height });
       }}
       onContextMenu={(e) => onContextMenu(e, photo)}
       className={`group relative shrink-0 overflow-hidden bg-zinc-900 cursor-pointer transition-all duration-150 ${
@@ -170,14 +172,18 @@ interface PhotosPageProps {
 
 const PAGE_SIZE = 300;
 
-const MODES: Array<{ id: NonNullable<PhotoFilter["mode"]>; labelKey: TranslationKey }> = [
-  { id: "all", labelKey: "photos.mode.all" },
-  { id: "space_consuming", labelKey: "photos.mode.space_consuming" },
-  { id: "free", labelKey: "photos.mode.free" },
-  { id: "videos", labelKey: "photos.mode.videos" },
-  { id: "favorites", labelKey: "photos.mode.favorites" },
-  { id: "archived", labelKey: "photos.mode.archived" },
-  { id: "missing_exif", labelKey: "photos.mode.missing_exif" },
+const MODES: Array<{
+  id: NonNullable<PhotoFilter["mode"]>;
+  labelKey: TranslationKey;
+  icon: typeof ImageIcon;
+}> = [
+  { id: "all", labelKey: "photos.mode.all", icon: ImageIcon },
+  { id: "space_consuming", labelKey: "photos.mode.space_consuming", icon: HardDrive },
+  { id: "free", labelKey: "photos.mode.free", icon: Sparkles },
+  { id: "videos", labelKey: "photos.mode.videos", icon: Film },
+  { id: "favorites", labelKey: "photos.mode.favorites", icon: Heart },
+  { id: "archived", labelKey: "photos.mode.archived", icon: Archive },
+  { id: "missing_exif", labelKey: "photos.mode.missing_exif", icon: AlertTriangle },
 ];
 
 const ROW_GAP = 4;
@@ -341,6 +347,7 @@ export function PhotosPage({
   const [selected, setSelected] = useState<Set<string>>(new Set());
   const [lastSelectedKey, setLastSelectedKey] = useState<string | null>(null);
   const [lightboxIndex, setLightboxIndex] = useState<number | null>(null);
+  const [lightboxOrigin, setLightboxOrigin] = useState<LightboxOriginRect | null>(null);
   const [albumModalKeys, setAlbumModalKeys] = useState<string[] | null>(null);
   const [batchBusy, setBatchBusy] = useState(false);
   const [loading, setLoading] = useState(false);
@@ -742,9 +749,12 @@ export function PhotosPage({
   );
 
   const handleOpenPhoto = useCallback(
-    (p: PhotoRecord) => {
+    (p: PhotoRecord, origin?: LightboxOriginRect) => {
       const idx = items.findIndex((x) => x.mediaKey === p.mediaKey);
-      if (idx !== -1) setLightboxIndex(idx);
+      if (idx !== -1) {
+        setLightboxOrigin(origin ?? null);
+        setLightboxIndex(idx);
+      }
     },
     [items]
   );
@@ -998,19 +1008,23 @@ export function PhotosPage({
     <div className="flex h-full flex-col">
       <div className="flex flex-wrap items-center gap-2 border-b border-zinc-800/80 bg-zinc-950/60 px-3 sm:px-5 py-2.5 sm:py-3">
         <div className="flex flex-wrap items-center gap-1.5">
-          {MODES.map((m) => (
-            <button
-              key={m.id}
-              onClick={() => setMode(m.id)}
-              className={`rounded-lg px-2.5 py-1 text-[11px] sm:text-xs font-medium transition cursor-pointer ${
-                mode === m.id
-                  ? "bg-emerald-500/20 text-emerald-300 border border-emerald-500/40"
-                  : "bg-zinc-900 text-zinc-400 border border-zinc-800 hover:text-zinc-200"
-              }`}
-            >
-              {t(m.labelKey)}
-            </button>
-          ))}
+          {MODES.map((m) => {
+            const Icon = m.icon;
+            return (
+              <button
+                key={m.id}
+                onClick={() => setMode(m.id)}
+                className={`flex items-center gap-1.5 rounded-lg px-2.5 py-1 text-[11px] sm:text-xs font-medium transition cursor-pointer ${
+                  mode === m.id
+                    ? "bg-emerald-500/20 text-emerald-300 border border-emerald-500/40"
+                    : "bg-zinc-900 text-zinc-400 border border-zinc-800 hover:text-zinc-200"
+                }`}
+              >
+                <Icon className="h-3.5 w-3.5 shrink-0" />
+                {t(m.labelKey)}
+              </button>
+            );
+          })}
         </div>
 
         <div className="flex w-full sm:w-auto sm:ml-auto flex-wrap items-center gap-2">
@@ -1484,6 +1498,7 @@ export function PhotosPage({
         <Lightbox
           photos={items}
           currentIndex={lightboxIndex}
+          originRect={lightboxOrigin}
           getPreviewUrl={getPreviewUrl}
           onNavigate={setLightboxIndex}
           onClose={() => setLightboxIndex(null)}

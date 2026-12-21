@@ -1,0 +1,473 @@
+import { useCallback, useEffect, useRef, useState } from "react";
+import {
+  AlertTriangle,
+  Calendar,
+  Check,
+  Copy,
+  FileArchive,
+  Film,
+  FolderOpen,
+  Image as ImageIcon,
+  Info,
+  RotateCw,
+  X,
+  ZoomIn,
+  ZoomOut,
+} from "lucide-react";
+import { bridge } from "../lib/bridge";
+import { formatBytes, formatDate } from "../lib/format";
+import { useI18n } from "../lib/i18n";
+import type { LightboxOriginRect } from "./Lightbox";
+
+export interface LocalMediaPreviewItem {
+  filename: string;
+  localPath?: string | null;
+  sizeBytes?: number;
+  isVideo?: boolean;
+  status?: string;
+  error?: string | null;
+  timestampMs?: number;
+}
+
+interface LocalMediaModalProps {
+  item: LocalMediaPreviewItem | null;
+  originRect?: LightboxOriginRect | null;
+  onClose: () => void;
+  onRetry?: () => void;
+}
+
+export function LocalMediaModal({
+  item,
+  originRect,
+  onClose,
+  onRetry,
+}: LocalMediaModalProps) {
+  const { lang, t, tStatus } = useI18n();
+  const [stageReady, setStageReady] = useState(false);
+  const [closing, setClosing] = useState(false);
+  const [showInfo, setShowInfo] = useState(true);
+  const [imgFailed, setImgFailed] = useState(false);
+  const [videoFailed, setVideoFailed] = useState(false);
+  const [copiedPath, setCopiedPath] = useState(false);
+  const [zoom, setZoom] = useState(1);
+  const [pan, setPan] = useState({ x: 0, y: 0 });
+  const dragRef = useRef<{ sx: number; sy: number; px: number; py: number } | null>(null);
+  const closeTimerRef = useRef<number | null>(null);
+
+  const requestClose = useCallback(() => {
+    if (closing) return;
+    setClosing(true);
+    setStageReady(false);
+    closeTimerRef.current = window.setTimeout(() => {
+      closeTimerRef.current = null;
+      onClose();
+    }, 170);
+  }, [closing, onClose]);
+
+  useEffect(() => {
+    return () => {
+      if (closeTimerRef.current !== null) {
+        window.clearTimeout(closeTimerRef.current);
+      }
+    };
+  }, []);
+
+  useEffect(() => {
+    if (!item) return;
+    setClosing(false);
+    setStageReady(false);
+    setImgFailed(false);
+    setVideoFailed(false);
+    setCopiedPath(false);
+    setZoom(1);
+    setPan({ x: 0, y: 0 });
+    let raf1 = 0;
+    let raf2 = 0;
+    raf1 = requestAnimationFrame(() => {
+      raf2 = requestAnimationFrame(() => {
+        setStageReady(true);
+      });
+    });
+    return () => {
+      cancelAnimationFrame(raf1);
+      cancelAnimationFrame(raf2);
+    };
+  }, [item]);
+
+  useEffect(() => {
+    if (!item) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") requestClose();
+      else if (e.key === "i" || e.key === "I") setShowInfo((v) => !v);
+      else if (e.key === "+" || e.key === "=") setZoom((z) => Math.min(4, +(z + 0.25).toFixed(2)));
+      else if (e.key === "-") {
+        setZoom((z) => {
+          const next = Math.max(1, +(z - 0.25).toFixed(2));
+          if (next === 1) setPan({ x: 0, y: 0 });
+          return next;
+        });
+      } else if (e.key === "0") {
+        setZoom(1);
+        setPan({ x: 0, y: 0 });
+      }
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [item, requestClose]);
+
+  if (!item) return null;
+
+  const hasLocalPath = Boolean(item.localPath && item.localPath.trim().length > 0);
+  const fullUrl = hasLocalPath ? bridge.localMediaUrl(item.localPath!, false) : "";
+
+  const computeHeroTransform = () => {
+    if (!originRect || typeof window === "undefined") {
+      return stageReady ? "translate3d(0,0,0) scale(1)" : "translate3d(0,12px,0) scale(0.95)";
+    }
+    if (stageReady) return "translate3d(0,0,0) scale(1)";
+    const cx = originRect.left + originRect.width / 2;
+    const cy = originRect.top + originRect.height / 2;
+    const vx = window.innerWidth / 2;
+    const vy = window.innerHeight / 2;
+    const dx = cx - vx;
+    const dy = cy - vy;
+    const s = Math.max(0.18, Math.min(0.9, Math.max(originRect.width, originRect.height) / Math.min(window.innerWidth, window.innerHeight)));
+    return `translate3d(${dx.toFixed(1)}px, ${dy.toFixed(1)}px, 0) scale(${s.toFixed(3)})`;
+  };
+
+  const handleCopyPath = async () => {
+    if (!item.localPath) return;
+    try {
+      await navigator.clipboard.writeText(item.localPath);
+      setCopiedPath(true);
+      window.setTimeout(() => setCopiedPath(false), 1800);
+    } catch {
+      // ignore clipboard failures
+    }
+  };
+
+  const statusBadgeClass =
+    item.status === "done" || item.status === "uploaded"
+      ? "bg-emerald-500/20 text-emerald-300 border-emerald-500/30"
+      : item.status === "failed"
+      ? "bg-rose-500/20 text-rose-300 border-rose-500/30"
+      : item.status === "uploading" || item.status === "running"
+      ? "bg-sky-500/20 text-sky-300 border-sky-500/30"
+      : "bg-zinc-800 text-zinc-200 border-zinc-700";
+
+  return (
+    <div
+      className={`fixed inset-0 z-50 flex flex-col lg:flex-row bg-black/90 backdrop-blur-md transition-opacity duration-200 ${
+        stageReady && !closing ? "opacity-100" : "opacity-0"
+      }`}
+      onClick={(e) => {
+        if (e.target === e.currentTarget) requestClose();
+      }}
+    >
+      {/* Main Media Stage */}
+      <div
+        className="relative flex flex-1 min-h-0 flex-col overflow-hidden"
+        onClick={(e) => {
+          if (e.target === e.currentTarget) requestClose();
+        }}
+      >
+        {/* Top Toolbar */}
+        <div className="z-10 flex items-center justify-between gap-2 px-4 py-3 bg-gradient-to-b from-black/70 to-transparent">
+          <div className="flex items-center gap-2 min-w-0">
+            {item.isVideo ? (
+              <Film className="h-4 w-4 shrink-0 text-sky-400" />
+            ) : (
+              <ImageIcon className="h-4 w-4 shrink-0 text-emerald-400" />
+            )}
+            <span className="truncate text-sm font-medium text-zinc-100">{item.filename}</span>
+          </div>
+          <div className="flex items-center gap-1.5 shrink-0">
+            {!item.isVideo && hasLocalPath && !imgFailed && (
+              <>
+                <button
+                  type="button"
+                  onClick={() =>
+                    setZoom((z) => {
+                      const next = Math.max(1, +(z - 0.5).toFixed(2));
+                      if (next === 1) setPan({ x: 0, y: 0 });
+                      return next;
+                    })
+                  }
+                  disabled={zoom <= 1}
+                  title={t("lightbox.zoomOut")}
+                  className="rounded-lg bg-zinc-900/80 p-2 text-zinc-200 hover:bg-zinc-800 disabled:opacity-40 cursor-pointer"
+                >
+                  <ZoomOut className="h-4 w-4" />
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setZoom(1);
+                    setPan({ x: 0, y: 0 });
+                  }}
+                  title={t("lightbox.resetZoom")}
+                  className="rounded-lg bg-zinc-900/80 px-2 py-1.5 text-[11px] font-medium text-zinc-200 hover:bg-zinc-800 tabular-nums cursor-pointer"
+                >
+                  {Math.round(zoom * 100)}%
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setZoom((z) => Math.min(4, +(z + 0.5).toFixed(2)))}
+                  disabled={zoom >= 4}
+                  title={t("lightbox.zoomIn")}
+                  className="rounded-lg bg-zinc-900/80 p-2 text-zinc-200 hover:bg-zinc-800 disabled:opacity-40 cursor-pointer"
+                >
+                  <ZoomIn className="h-4 w-4" />
+                </button>
+              </>
+            )}
+            <button
+              type="button"
+              onClick={() => setShowInfo((v) => !v)}
+              title={showInfo ? t("lightbox.hideInfo") : t("lightbox.showInfo")}
+              className={`rounded-lg p-2 transition cursor-pointer ${
+                showInfo
+                  ? "bg-emerald-500/20 text-emerald-300"
+                  : "bg-zinc-900/80 text-zinc-200 hover:bg-zinc-800"
+              }`}
+            >
+              <Info className="h-4 w-4" />
+            </button>
+            <button
+              type="button"
+              onClick={requestClose}
+              title={t("lightbox.close")}
+              className="rounded-lg bg-zinc-900/80 p-2 text-zinc-200 hover:bg-zinc-800 cursor-pointer"
+            >
+              <X className="h-4 w-4" />
+            </button>
+          </div>
+        </div>
+
+        {/* Media Viewport */}
+        <div
+          className="relative flex flex-1 min-h-0 items-center justify-center p-4 overflow-hidden select-none"
+          onWheel={(e) => {
+            if (item.isVideo || !hasLocalPath || imgFailed) return;
+            e.preventDefault();
+            const delta = e.deltaY < 0 ? 0.25 : -0.25;
+            setZoom((z) => {
+              const next = Math.min(4, Math.max(1, +(z + delta).toFixed(2)));
+              if (next === 1) setPan({ x: 0, y: 0 });
+              return next;
+            });
+          }}
+          onPointerDown={(e) => {
+            if (zoom <= 1 || item.isVideo) return;
+            dragRef.current = { sx: e.clientX, sy: e.clientY, px: pan.x, py: pan.y };
+            (e.currentTarget as HTMLElement).setPointerCapture(e.pointerId);
+          }}
+          onPointerMove={(e) => {
+            if (!dragRef.current) return;
+            setPan({
+              x: dragRef.current.px + (e.clientX - dragRef.current.sx),
+              y: dragRef.current.py + (e.clientY - dragRef.current.sy),
+            });
+          }}
+          onPointerUp={() => {
+            dragRef.current = null;
+          }}
+          onDoubleClick={() => {
+            if (item.isVideo) return;
+            if (zoom > 1) {
+              setZoom(1);
+              setPan({ x: 0, y: 0 });
+            } else {
+              setZoom(2);
+            }
+          }}
+          onClick={(e) => {
+            if (e.target === e.currentTarget) requestClose();
+          }}
+        >
+          <div
+            className="flex max-h-full max-w-full items-center justify-center transition-[transform,opacity] duration-200 ease-out"
+            style={{
+              transform: computeHeroTransform(),
+              opacity: stageReady && !closing ? 1 : 0.35,
+            }}
+          >
+            {hasLocalPath && item.isVideo && !videoFailed ? (
+              <video
+                key={fullUrl}
+                src={fullUrl}
+                controls
+                playsInline
+                autoPlay
+                onError={() => setVideoFailed(true)}
+                className="max-h-[82vh] max-w-full rounded-xl bg-black shadow-2xl"
+              />
+            ) : hasLocalPath && !item.isVideo && !imgFailed ? (
+              <img
+                src={fullUrl}
+                alt={item.filename}
+                draggable={false}
+                onError={() => setImgFailed(true)}
+                style={{
+                  transform: `translate3d(${pan.x}px, ${pan.y}px, 0) scale(${zoom})`,
+                  cursor: zoom > 1 ? "grab" : "zoom-in",
+                }}
+                className="max-h-[82vh] max-w-full rounded-xl object-contain shadow-2xl transition-transform duration-100"
+              />
+            ) : (
+              <div className="flex flex-col items-center justify-center gap-3 rounded-2xl border border-zinc-800 bg-zinc-950/90 px-10 py-12 text-center">
+                {item.isVideo ? (
+                  <Film className="h-12 w-12 text-sky-400/80" />
+                ) : (
+                  <ImageIcon className="h-12 w-12 text-zinc-500" />
+                )}
+                <div className="max-w-xs text-sm font-medium text-zinc-200 break-all">
+                  {item.filename}
+                </div>
+                {item.error && (
+                  <div className="max-w-sm rounded-lg border border-rose-500/30 bg-rose-500/10 px-3 py-2 text-xs text-rose-300">
+                    {item.error}
+                  </div>
+                )}
+              </div>
+            )}
+          </div>
+        </div>
+      </div>
+
+      {/* Right Info Panel */}
+      {showInfo && (
+        <aside className="zq-animate-panel-in flex w-full lg:w-80 shrink-0 flex-col border-t lg:border-t-0 lg:border-l border-zinc-800 bg-zinc-950 p-4 text-xs overflow-auto">
+          <div className="flex items-center justify-between pb-3 border-b border-zinc-800">
+            <div className="flex items-center gap-2 font-semibold text-zinc-100">
+              <Info className="h-4 w-4 text-emerald-400" />
+              <span className="truncate">{item.filename}</span>
+            </div>
+            <button
+              type="button"
+              onClick={() => setShowInfo(false)}
+              className="rounded-lg p-1 text-zinc-400 hover:bg-zinc-800 hover:text-zinc-100 cursor-pointer"
+            >
+              <X className="h-4 w-4" />
+            </button>
+          </div>
+
+          <div className="mt-4 space-y-3">
+            {item.status && (
+              <div className="flex items-center justify-between gap-2 rounded-xl border border-zinc-800 bg-zinc-900/50 p-3">
+                <span className="flex items-center gap-1.5 text-zinc-400">
+                  {item.status === "failed" ? (
+                    <AlertTriangle className="h-3.5 w-3.5 text-rose-400" />
+                  ) : (
+                    <Info className="h-3.5 w-3.5 text-zinc-500" />
+                  )}
+                  Status
+                </span>
+                <span className={`rounded-md border px-2 py-0.5 text-[10px] font-semibold ${statusBadgeClass}`}>
+                  {tStatus(item.status)}
+                </span>
+              </div>
+            )}
+
+            {item.error && (
+              <div className="rounded-xl border border-rose-500/30 bg-rose-500/10 p-3 space-y-1.5">
+                <div className="flex items-center gap-1.5 font-medium text-rose-300">
+                  <AlertTriangle className="h-3.5 w-3.5 shrink-0" />
+                  Error
+                </div>
+                <p className="break-words text-[11px] leading-relaxed text-rose-200/90">
+                  {item.error}
+                </p>
+              </div>
+            )}
+
+            <div className="space-y-2.5 rounded-xl border border-zinc-800 bg-zinc-900/50 p-3">
+              <div className="flex items-center justify-between gap-2">
+                <span className="flex items-center gap-1.5 text-zinc-500">
+                  {item.isVideo ? <Film className="h-3.5 w-3.5" /> : <ImageIcon className="h-3.5 w-3.5" />}
+                  File
+                </span>
+                <span className="truncate max-w-[165px] text-right font-medium text-zinc-200" title={item.filename}>
+                  {item.filename}
+                </span>
+              </div>
+              {typeof item.sizeBytes === "number" && item.sizeBytes > 0 && (
+                <div className="flex items-center justify-between gap-2">
+                  <span className="flex items-center gap-1.5 text-zinc-500">
+                    <FileArchive className="h-3.5 w-3.5" />
+                    {t("lightbox.fileSize")}
+                  </span>
+                  <span className="text-zinc-200">{formatBytes(item.sizeBytes)}</span>
+                </div>
+              )}
+              {typeof item.timestampMs === "number" && item.timestampMs > 0 && (
+                <div className="flex items-center justify-between gap-2">
+                  <span className="flex items-center gap-1.5 text-zinc-500">
+                    <Calendar className="h-3.5 w-3.5" />
+                    Time
+                  </span>
+                  <span className="text-zinc-200">{formatDate(item.timestampMs, lang)}</span>
+                </div>
+              )}
+            </div>
+
+            {item.localPath && (
+              <div className="space-y-2 rounded-xl border border-zinc-800 bg-zinc-900/50 p-3">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="flex items-center gap-1.5 text-zinc-500">
+                    <FolderOpen className="h-3.5 w-3.5" />
+                    Path
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => void handleCopyPath()}
+                    className="flex items-center gap-1 rounded-md px-1.5 py-0.5 text-[11px] text-zinc-300 hover:bg-zinc-800 cursor-pointer"
+                  >
+                    {copiedPath ? (
+                      <>
+                        <Check className="h-3 w-3 text-emerald-400" />
+                        {t("common.copied")}
+                      </>
+                    ) : (
+                      <>
+                        <Copy className="h-3 w-3" />
+                        {t("sync.copyPath")}
+                      </>
+                    )}
+                  </button>
+                </div>
+                <div className="break-all font-mono text-[10.5px] leading-relaxed text-zinc-400">
+                  {item.localPath}
+                </div>
+              </div>
+            )}
+          </div>
+
+          <div className="mt-auto pt-4 space-y-2">
+            {onRetry && (
+              <button
+                type="button"
+                onClick={() => {
+                  onRetry();
+                  requestClose();
+                }}
+                className="flex w-full items-center justify-center gap-2 rounded-xl bg-emerald-500 px-3 py-2 text-xs font-semibold text-zinc-950 hover:bg-emerald-400 cursor-pointer"
+              >
+                <RotateCw className="h-3.5 w-3.5" />
+                {t("common.retry")}
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={requestClose}
+              className="flex w-full items-center justify-center gap-2 rounded-xl border border-zinc-700 bg-zinc-900 px-3 py-2 text-xs font-medium text-zinc-200 hover:bg-zinc-800 cursor-pointer"
+            >
+              <X className="h-3.5 w-3.5" />
+              {t("common.close")}
+            </button>
+          </div>
+        </aside>
+      )}
+    </div>
+  );
+}

@@ -20,3 +20,9 @@ pub mod weblogin;
 pub use config::{AppPaths, AppSettings};
 pub use db::Database;
 pub use state::AppState;
+
+pub fn urlencoding_decode(input: &str) -> String {
+    urlencoding::decode(input)
+        .map(|s| s.into_owned())
+        .unwrap_or_else(|_| input.to_string())
+}

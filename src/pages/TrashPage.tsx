@@ -1,6 +1,7 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   Check,
+  CheckSquare,
   Download,
   Film,
   Image as ImageIcon,
@@ -9,6 +10,7 @@ import {
   RefreshCw,
   RotateCcw,
   Trash2,
+  X,
 } from "lucide-react";
 import { bridge, isTauri } from "../lib/bridge";
 import { formatBytes, formatDate, formatDuration } from "../lib/format";
@@ -16,7 +18,7 @@ import { useI18n } from "../lib/i18n";
 import type { CloudMediaItem, PhotoRecord } from "../lib/types";
 import { ConfirmDialog } from "../components/ConfirmDialog";
 import { ContextMenu, type ContextMenuItem, type ContextMenuState } from "../components/ContextMenu";
-import { Lightbox } from "../components/Lightbox";
+import { Lightbox, type LightboxOriginRect } from "../components/Lightbox";
 
 function cloudItemToPhotoRecord(item: CloudMediaItem, accountEmail: string): PhotoRecord {
   const ts = item.timestamp ?? item.creationTimestamp ?? 0;
@@ -72,7 +74,9 @@ export function TrashPage({
   const [brokenThumbs, setBrokenThumbs] = useState<Set<string>>(new Set());
   const [confirmKind, setConfirmKind] = useState<null | "empty" | "delete" | "restore">(null);
   const [lightboxIdx, setLightboxIdx] = useState<number | null>(null);
+  const [lightboxOrigin, setLightboxOrigin] = useState<LightboxOriginRect | null>(null);
   const [menu, setMenu] = useState<ContextMenuState | null>(null);
+  const loadedKeyRef = useRef("");
 
   const photoRecords = useMemo(
     () => items.map((it) => cloudItemToPhotoRecord(it, activeAccountEmail)),
@@ -117,9 +121,11 @@ export function TrashPage({
   );
 
   useEffect(() => {
-    if (isActive && activeAccountEmail) {
-      void loadPage(null, false);
-    }
+    if (!isActive || !activeAccountEmail) return;
+    const key = `${activeAccountEmail}::${refreshSignal}`;
+    if (loadedKeyRef.current === key) return;
+    loadedKeyRef.current = key;
+    void loadPage(null, false);
   }, [isActive, activeAccountEmail, refreshSignal, loadPage]);
 
   const toggleSelect = (dedupKey: string | null) => {
@@ -235,15 +241,17 @@ export function TrashPage({
           <div className="flex items-center gap-2">
             <button
               onClick={selectAll}
-              className="rounded-lg border border-zinc-700 bg-zinc-900 px-2.5 py-1 text-zinc-200 hover:bg-zinc-800 cursor-pointer"
+              className="flex items-center gap-1.5 rounded-lg border border-zinc-700 bg-zinc-900 px-2.5 py-1 text-zinc-200 hover:bg-zinc-800 cursor-pointer"
             >
+              <CheckSquare className="h-3.5 w-3.5" />
               {t("reclaim.selectAll")}
             </button>
             <button
               onClick={() => setSelected(new Set())}
               disabled={selected.size === 0}
-              className="rounded-lg border border-zinc-700 bg-zinc-900 px-2.5 py-1 text-zinc-400 hover:bg-zinc-800 hover:text-zinc-200 disabled:opacity-40 cursor-pointer"
+              className="flex items-center gap-1.5 rounded-lg border border-zinc-700 bg-zinc-900 px-2.5 py-1 text-zinc-400 hover:bg-zinc-800 hover:text-zinc-200 disabled:opacity-40 cursor-pointer"
             >
+              <X className="h-3.5 w-3.5" />
               {t("reclaim.clearSelection")}
             </button>
             {selected.size > 0 && (
@@ -302,6 +310,8 @@ export function TrashPage({
                     if (e.shiftKey || e.ctrlKey || e.metaKey || selected.size > 0) {
                       toggleSelect(it.dedupKey);
                     } else {
+                      const r = e.currentTarget.getBoundingClientRect();
+                      setLightboxOrigin({ left: r.left, top: r.top, width: r.width, height: r.height });
                       setLightboxIdx(idx);
                     }
                   }}
@@ -450,6 +460,7 @@ export function TrashPage({
           photos={photoRecords}
           currentIndex={lightboxIdx}
           mode="trash"
+          originRect={lightboxOrigin}
           onNavigate={setLightboxIdx}
           onClose={() => setLightboxIdx(null)}
           onChanged={() => {

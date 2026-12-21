@@ -205,8 +205,9 @@ export function TopBar({
           onClick={handleToggleLang}
           title={t("topbar.switchLang")}
           aria-label={t("topbar.switchLang")}
-          className="flex h-8 items-center justify-center rounded-lg border border-zinc-700 bg-zinc-900 px-2 text-[11px] font-semibold uppercase tracking-wide text-zinc-200 hover:bg-zinc-800 cursor-pointer"
+          className="flex h-8 items-center justify-center gap-1 rounded-lg border border-zinc-700 bg-zinc-900 px-2 text-[11px] font-semibold uppercase tracking-wide text-zinc-200 hover:bg-zinc-800 cursor-pointer"
         >
+          <Globe className="h-3.5 w-3.5" />
           {lang === "en" ? "EN" : "VI"}
         </button>
         <button

@@ -14,6 +14,7 @@ import {
   ShieldCheck,
   Trash2,
   Upload,
+  Users,
   X,
 } from "lucide-react";
 import { bridge, isTauri } from "../lib/bridge";
@@ -384,7 +385,10 @@ export function AccountsPage({
     <div className="h-full overflow-auto p-4 sm:p-6 space-y-6">
       <div className="flex flex-wrap items-center justify-between gap-4 rounded-2xl border border-zinc-800 bg-zinc-900/60 p-5">
         <div>
-          <h2 className="text-base font-semibold text-zinc-100">{t("accounts.title")}</h2>
+          <h2 className="flex items-center gap-2 text-base font-semibold text-zinc-100">
+            <Users className="h-4 w-4 text-emerald-400" />
+            {t("accounts.title")}
+          </h2>
           <p className="mt-0.5 text-xs text-zinc-400">
             {t("accounts.subtitle")}
           </p>
@@ -425,7 +429,10 @@ export function AccountsPage({
       )}
 
       <div className="rounded-2xl border border-zinc-800 bg-zinc-950 p-5 space-y-3">
-        <h3 className="text-sm font-semibold text-zinc-100">{t("accounts.connected")}</h3>
+        <h3 className="flex items-center gap-2 text-sm font-semibold text-zinc-100">
+          <ShieldCheck className="h-4 w-4 text-emerald-400" />
+          {t("accounts.connected")}
+        </h3>
         {accounts.length === 0 ? (
           <p className="text-xs text-zinc-500">{t("accounts.empty")}</p>
         ) : (

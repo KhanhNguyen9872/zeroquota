@@ -992,6 +992,8 @@ async fn start_reclaim(
     if state.secrets.load_web_session(&email).map_err(|e| e.to_string())?.is_none() {
         return Err(format!("No web session saved for {email}. Sign in via Google first."));
     }
+    // Pre-flight reconcile so stale already-reclaimed keys don't trigger VrseUb error 5.
+    let _ = state.reconcile_space_consuming_after_reclaim(&email).await;
     let job = reclaimer::create_job_from_space_consuming(&state.db, &email, media_keys.as_deref())
         .map_err(|e| e.to_string())?;
     state.reclaim_pause.store(false, Ordering::Relaxed);
@@ -1815,6 +1817,66 @@ pub fn run() {
             let st = thumb_state.clone();
             let raw_key = request.uri().path().trim_start_matches('/').to_string();
             let query = request.uri().query().unwrap_or("").to_string();
+
+            if raw_key == "__local__" {
+                let raw_path = parse_query_param(&query, "path").unwrap_or_default();
+                let thumb = parse_query_param(&query, "thumb")
+                    .map(|s| s != "0")
+                    .unwrap_or(true);
+                tauri::async_runtime::spawn(async move {
+                    let decoded_path = zq_core::urlencoding_decode(&raw_path);
+                    let res = zq_core::state::read_local_media_preview(&decoded_path, thumb).await;
+                    let response = match res {
+                        Ok((bytes, mime)) => {
+                            let (out_bytes, out_mime) = if thumb
+                                && mime.starts_with("image/")
+                                && bytes.len() > 300 * 1024
+                            {
+                                let scaled = tokio::task::spawn_blocking(move || {
+                                    let img = image::load_from_memory(&bytes).ok()?;
+                                    let small = img.thumbnail(160, 160);
+                                    let mut buf = Vec::new();
+                                    let mut cursor = std::io::Cursor::new(&mut buf);
+                                    small
+                                        .write_to(&mut cursor, image::ImageFormat::Jpeg)
+                                        .ok()?;
+                                    Some(buf)
+                                })
+                                .await
+                                .ok()
+                                .flatten();
+                                match scaled {
+                                    Some(buf) => (buf, "image/jpeg".to_string()),
+                                    None => (Vec::new(), mime),
+                                }
+                            } else {
+                                (bytes, mime)
+                            };
+                            if out_bytes.is_empty() {
+                                http::Response::builder()
+                                    .status(404)
+                                    .body(Vec::new())
+                                    .unwrap()
+                            } else {
+                                http::Response::builder()
+                                    .status(200)
+                                    .header("Content-Type", out_mime)
+                                    .header("Cache-Control", "private, max-age=300")
+                                    .header("Access-Control-Allow-Origin", "*")
+                                    .body(out_bytes)
+                                    .unwrap()
+                            }
+                        }
+                        Err(_) => http::Response::builder()
+                            .status(404)
+                            .body(Vec::new())
+                            .unwrap(),
+                    };
+                    responder.respond(response);
+                });
+                return;
+            }
+
             let w = parse_query_param(&query, "w")
                 .and_then(|s| s.parse::<u32>().ok())
                 .unwrap_or(280);
