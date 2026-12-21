@@ -694,6 +694,7 @@ pub struct AppState {
     thumb_write_counter: Arc<AtomicU64>,
     exiftool_ver_cache: std::sync::Mutex<Option<(String, Option<String>)>>,
     pub library_sync_lock: Arc<Mutex<()>>,
+    locked_live_refresh_ts: Mutex<i64>,
     sync_timestamps: std::sync::Mutex<HashMap<String, AccountSyncTimestamps>>,
     metrics_sampler: std::sync::Mutex<crate::metrics::MetricsSampler>,
     runtime_handle: std::sync::RwLock<Option<tokio::runtime::Handle>>,
@@ -777,6 +778,7 @@ impl AppState {
             thumb_write_counter: Arc::new(AtomicU64::new(0)),
             exiftool_ver_cache: std::sync::Mutex::new(None),
             library_sync_lock: Arc::new(Mutex::new(())),
+            locked_live_refresh_ts: Mutex::new(0),
             sync_timestamps: std::sync::Mutex::new(HashMap::new()),
             metrics_sampler: std::sync::Mutex::new(crate::metrics::MetricsSampler::default()),
             runtime_handle: std::sync::RwLock::new(None),
@@ -825,6 +827,7 @@ impl AppState {
             thumb_write_counter: Arc::new(AtomicU64::new(0)),
             exiftool_ver_cache: std::sync::Mutex::new(None),
             library_sync_lock: Arc::new(Mutex::new(())),
+            locked_live_refresh_ts: Mutex::new(0),
             sync_timestamps: std::sync::Mutex::new(HashMap::new()),
             metrics_sampler: std::sync::Mutex::new(crate::metrics::MetricsSampler::default()),
             runtime_handle: std::sync::RwLock::new(None),
@@ -3474,20 +3477,99 @@ impl AppState {
 
     pub fn get_pending_relock_count(&self) -> Result<usize, String> {
         let email = self.active_email()?;
-        self.db
-            .count_pending_relock(&email)
-            .map_err(|e| e.to_string())
-    }
-
-    /// Moves any crash-journaled `locked_probe_pending` dedup keys back into Locked Folder (`StLnCe`).
-    /// Individual keys that return Google API error 5 (`NOT_FOUND` in normal library) are already
-    /// back in Locked Folder or deleted, so they are cleanly cleared from the pending journal.
-    pub async fn recover_pending_relock(&self) -> Result<PendingRelockResult, String> {
-        let email = self.active_email()?;
         let pending = self
             .db
             .list_pending_relock(&email)
             .map_err(|e| e.to_string())?;
+        if pending.is_empty() {
+            return Ok(0);
+        }
+        let active_reclaim = self
+            .db
+            .list_active_reclaim_dedup_keys(&email)
+            .unwrap_or_default();
+        Ok(pending
+            .into_iter()
+            .filter(|dk| !active_reclaim.contains(dk))
+            .count())
+    }
+
+    /// Resolves a Locked Folder item's CURRENT live `(media_key, thumb_url)` by `dedup_key`,
+    /// refreshing `nMFwOc` at most once every 30s (serialized across concurrent workers) when
+    /// `force_refresh` is requested or the item is missing from the cached snapshot.
+    pub async fn resolve_live_locked_item_by_dedup_key(
+        &self,
+        email: &str,
+        dedup_key: &str,
+        force_refresh: bool,
+    ) -> Option<(String, Option<String>)> {
+        let dk = dedup_key.trim();
+        if dk.is_empty() {
+            return None;
+        }
+        if !force_refresh {
+            if let Ok(cached) = self.get_locked_folder_cache().await {
+                if let Some(it) = cached
+                    .items
+                    .iter()
+                    .find(|x| x.dedup_key.as_deref().map(str::trim) == Some(dk))
+                {
+                    return Some((it.media_key.clone(), it.thumb.clone()));
+                }
+            }
+        }
+        // Serialize and debounce full Locked Folder refresh across concurrent download workers
+        let mut last_ts = self.locked_live_refresh_ts.lock().await;
+        let now = Database::now_ms();
+        if now - *last_ts > 30_000 {
+            if let Ok((mut fresh_items, _)) = self.fetch_all_locked_folder_pages(email, false).await
+            {
+                let quota_map = self.load_locked_quota_map(email).await;
+                Self::apply_locked_quota_map(&mut fresh_items, &quota_map);
+                self.register_ephemeral_thumbs(email, &fresh_items).await;
+                let pending_cnt = self.get_pending_relock_count().unwrap_or(0);
+                let snap = Self::build_locked_snapshot(
+                    fresh_items,
+                    Database::now_ms(),
+                    false,
+                    pending_cnt,
+                );
+                self.save_locked_folder_snapshot(email, &snap).await;
+                *last_ts = Database::now_ms();
+            }
+        }
+        drop(last_ts);
+
+        if let Ok(cached) = self.get_locked_folder_cache().await {
+            if let Some(it) = cached
+                .items
+                .iter()
+                .find(|x| x.dedup_key.as_deref().map(str::trim) == Some(dk))
+            {
+                return Some((it.media_key.clone(), it.thumb.clone()));
+            }
+        }
+        None
+    }
+
+    /// Moves any crash-journaled `locked_probe_pending` dedup keys back into Locked Folder (`StLnCe`).
+    /// Never steals keys that are currently owned by an active or paused Reclaim job.
+    /// Individual keys that return Google API error 5 (`NOT_FOUND` in normal library) are already
+    /// back in Locked Folder or deleted, so they are cleanly cleared from the pending journal.
+    pub async fn recover_pending_relock(&self) -> Result<PendingRelockResult, String> {
+        let email = self.active_email()?;
+        let all_pending = self
+            .db
+            .list_pending_relock(&email)
+            .map_err(|e| e.to_string())?;
+        let active_reclaim = self
+            .db
+            .list_active_reclaim_dedup_keys(&email)
+            .unwrap_or_default();
+        let pending: Vec<String> = all_pending
+            .into_iter()
+            .filter(|dk| !active_reclaim.contains(dk))
+            .collect();
         if pending.is_empty() {
             return Ok(PendingRelockResult {
                 relocked: 0,
@@ -3530,7 +3612,7 @@ impl AppState {
                 }
             }
         }
-        let remaining = self.db.count_pending_relock(&email).unwrap_or(0);
+        let remaining = self.get_pending_relock_count().unwrap_or(0);
         self.emit(
             "locked:relock_recovered",
             json!({ "relocked": relocked, "remaining": remaining }),
@@ -4865,6 +4947,63 @@ impl AppState {
             }
         }
 
+        // Locked Folder / Trash / ephemeral videos: Google does NOT transcode Locked Folder videos
+        // into =m37/=m22/=m18, so try FIFE `=dv` (HTTP 200 video/mp4) and `pLFTfd(/lockedfolder)`.
+        if candidates.is_empty() {
+            let mut effective_mk = media_key.to_string();
+            let mut locked_thumb = if force_refresh {
+                None
+            } else {
+                self.ephemeral_thumb_url(media_key).await
+            };
+            let mut cached_dk: Option<String> = None;
+            if let Ok(cached) = self.get_locked_folder_cache().await {
+                if let Some(it) = cached.items.iter().find(|x| x.media_key == media_key) {
+                    if locked_thumb.is_none() {
+                        locked_thumb = it.thumb.clone();
+                    }
+                    cached_dk = it.dedup_key.clone();
+                }
+            }
+            // On retry (force_refresh=true), refresh live nMFwOc by dedup_key so stale Locked Folder
+            // media_keys or expired FIFE URLs self-heal automatically.
+            if force_refresh {
+                if let Some(ref dk) = cached_dk {
+                    if let Some((live_mk, live_thumb)) = self
+                        .resolve_live_locked_item_by_dedup_key(email, dk, true)
+                        .await
+                    {
+                        effective_mk = live_mk;
+                        if live_thumb.is_some() {
+                            locked_thumb = live_thumb;
+                        }
+                    }
+                }
+            }
+            if let Some(eph) = locked_thumb {
+                let t = eph.trim();
+                if !t.is_empty() {
+                    if t.contains('=') {
+                        candidates.push(t.to_string());
+                    } else {
+                        candidates.push(format!("{t}=dv"));
+                    }
+                }
+            }
+            let mk_dl = effective_mk;
+            if let Ok(Some(signed)) = self
+                .rpc_with_refresh(email, move |rpc| {
+                    let k = mk_dl.clone();
+                    async move { rpc.get_download_url_locked(&[k]).await }
+                })
+                .await
+            {
+                if !signed.trim().is_empty() && !candidates.iter().any(|u| u == &signed) {
+                    candidates.push(signed);
+                }
+            }
+        }
+
         if candidates.is_empty() {
             return Err("No stream URL available for this video".to_string());
         }
@@ -4909,7 +5048,60 @@ impl AppState {
         let meta_name = format!("v_{safe_key}_{range_tag}.meta");
         let chunk_bin_path = media_dir.join(&bin_name);
         let chunk_meta_path = media_dir.join(&meta_name);
+        let full_bin_path = media_dir.join(format!("v_{safe_key}_full.bin"));
+        let full_meta_path = media_dir.join(format!("v_{safe_key}_full.meta"));
+
+        // Helper to slice a full MP4 buffer into the requested bounded byte range (206 Partial Content)
+        let slice_full_for_range = |full_bytes: &[u8], ct: String| -> (u16, String, Option<String>, Option<String>, Vec<u8>) {
+            let total = full_bytes.len() as u64;
+            if total == 0 {
+                return (200, ct, None, Some("bytes".to_string()), Vec::new());
+            }
+            if let Some(spec) = bounded_range
+                .strip_prefix("bytes=")
+                .or_else(|| bounded_range.strip_prefix("BYTES="))
+            {
+                if let Some((start_s, end_s)) = spec.split_once('-') {
+                    if let Ok(start) = start_s.trim().parse::<u64>() {
+                        if start < total {
+                            let end = end_s
+                                .trim()
+                                .parse::<u64>()
+                                .unwrap_or(total - 1)
+                                .min(total - 1)
+                                .max(start);
+                            let slice = full_bytes[start as usize..=end as usize].to_vec();
+                            return (
+                                206,
+                                ct,
+                                Some(format!("bytes {start}-{end}/{total}")),
+                                Some("bytes".to_string()),
+                                slice,
+                            );
+                        }
+                    }
+                }
+            }
+            (200, ct, None, Some("bytes".to_string()), full_bytes.to_vec())
+        };
+
         if !safe_key.is_empty() {
+            // 1. Check cached full-video blob first (used for Locked Folder =dv / pLFTfd videos that ignore Range)
+            if let (Ok(meta_raw), Ok(bin_raw)) = (
+                tokio::fs::read(&full_meta_path).await,
+                tokio::fs::read(&full_bin_path).await,
+            ) {
+                if let (Ok(meta_plain), Ok(full_bytes)) = (
+                    self.vault.decrypt_or_plain(&meta_raw),
+                    self.vault.decrypt_or_plain(&bin_raw),
+                ) {
+                    if !full_bytes.is_empty() {
+                        if let Ok(meta) = serde_json::from_slice::<CachedVideoChunkMeta>(&meta_plain) {
+                            return Ok(slice_full_for_range(&full_bytes, meta.content_type));
+                        }
+                    }
+                }
+            }
             for (cand_meta, cand_bin) in [
                 (chunk_meta_path.clone(), chunk_bin_path.clone()),
                 (legacy_media_dir.join(&meta_name), legacy_media_dir.join(&bin_name)),
@@ -5007,6 +5199,31 @@ impl AppState {
                 if !safe_key.is_empty() {
                     let _ = tokio::fs::create_dir_all(&media_dir).await;
                     self.ensure_account_cache_tag(&email);
+                    if status == 200 && content_range.is_none() {
+                        // Upstream ignored Range and returned the full video (Locked Folder =dv / pLFTfd):
+                        // cache full MP4 once (up to 150 MiB) so subsequent seeks slice instantly as 206!
+                        if bytes.len() <= 150 * 1024 * 1024 {
+                            let meta = CachedVideoChunkMeta {
+                                status: 200,
+                                content_type: content_type.clone(),
+                                content_range: None,
+                                accept_ranges: Some("bytes".to_string()),
+                            };
+                            if let Ok(meta_json) = serde_json::to_vec(&meta) {
+                                if let (Ok(enc_bin), Ok(enc_meta)) = (
+                                    self.vault.encrypt_bytes(&bytes),
+                                    self.vault.encrypt_bytes(&meta_json),
+                                ) {
+                                    if tokio::fs::write(&full_bin_path, enc_bin).await.is_ok()
+                                        && tokio::fs::write(&full_meta_path, enc_meta).await.is_ok()
+                                    {
+                                        self.note_cache_write();
+                                    }
+                                }
+                            }
+                        }
+                        return Ok(slice_full_for_range(&bytes, content_type));
+                    }
                     let meta = CachedVideoChunkMeta {
                         status,
                         content_type: content_type.clone(),
@@ -5025,6 +5242,9 @@ impl AppState {
                             }
                         }
                     }
+                }
+                if status == 200 && content_range.is_none() {
+                    return Ok(slice_full_for_range(&bytes, content_type));
                 }
                 return Ok((status, content_type, content_range, accept_ranges, bytes));
             }
@@ -6916,6 +7136,7 @@ mod tests {
             thumb_write_counter: Arc::new(AtomicU64::new(0)),
             exiftool_ver_cache: std::sync::Mutex::new(None),
             library_sync_lock: Arc::new(Mutex::new(())),
+            locked_live_refresh_ts: Mutex::new(0),
             sync_timestamps: std::sync::Mutex::new(HashMap::new()),
             metrics_sampler: std::sync::Mutex::new(crate::metrics::MetricsSampler::default()),
             runtime_handle: std::sync::RwLock::new(None),

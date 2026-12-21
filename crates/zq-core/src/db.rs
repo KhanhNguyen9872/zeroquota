@@ -3178,6 +3178,30 @@ impl Database {
         Ok(n.max(0) as usize)
     }
 
+    /// Returns all `dedup_key`s currently owned by an active or paused Reclaim job for this account
+    /// so `recover_pending_relock()` never pulls unlocked items back into Locked Folder mid-reclaim.
+    pub fn list_active_reclaim_dedup_keys(
+        &self,
+        account_email: &str,
+    ) -> Result<std::collections::HashSet<String>, DbError> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT DISTINCT i.dedup_key
+             FROM reclaim_items i
+             INNER JOIN reclaim_jobs j ON j.id = i.job_id
+             WHERE j.account_email = ?1
+               AND j.status NOT IN ('completed', 'cancelled', 'failed')
+               AND i.state NOT IN ('done', 'skipped')
+               AND i.dedup_key != ''",
+        )?;
+        let rows = stmt.query_map(params![account_email], |r| r.get::<_, String>(0))?;
+        let mut set = std::collections::HashSet::new();
+        for dk in rows {
+            set.insert(dk?);
+        }
+        Ok(set)
+    }
+
     /// Recovers interrupted upload queue items & reclaimer jobs after a crash/power-loss.
     pub fn recover_interrupted_on_boot(&self) -> Result<(usize, usize), DbError> {
         let conn = self.conn.lock().unwrap();

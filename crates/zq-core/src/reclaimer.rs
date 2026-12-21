@@ -142,8 +142,10 @@ pub trait ReclaimCloudClient: Send + Sync {
     async fn resolve_download_url_for(
         &self,
         media_key: &str,
+        _dedup_key: &str,
         _is_locked: bool,
         _is_video: bool,
+        _force_refresh: bool,
     ) -> Result<String, ReclaimError> {
         self.resolve_download_url(media_key).await
     }
@@ -193,16 +195,81 @@ impl ReclaimCloudClient for LiveReclaimCloudClient {
     async fn resolve_download_url_for(
         &self,
         media_key: &str,
+        dedup_key: &str,
         is_locked: bool,
         is_video: bool,
+        force_refresh: bool,
     ) -> Result<String, ReclaimError> {
         if !is_locked {
             return self.resolve_download_url(media_key).await;
         }
-        // Locked Folder items often reject standard VrseUb with error 5; try locked-context
-        // VrseUb -> locked-context pLFTfd -> authenticated FIFE thumb URL (=d / =dv).
-        let mk1 = media_key.to_string();
         let mut last_err: Option<String> = None;
+
+        // 1. Smart Reclaim unlocks space-consuming items into normal library before Phase 1.
+        // Try standard normal-library VrseUb first unless force_refresh was triggered by a 404/403.
+        if !force_refresh {
+            match self.resolve_download_url(media_key).await {
+                Ok(u) => return Ok(u),
+                Err(e) => {
+                    last_err = Some(e.to_string());
+                }
+            }
+            // If media_key changed after unlock, resolve live normal-library key via swbisb(dedup_key).
+            let dk_trimmed = dedup_key.trim();
+            if !dk_trimmed.is_empty() {
+                let hash_b64 = crate::state::dedup_key_to_standard_b64(dk_trimmed);
+                if let Ok(matches) = self
+                    .state
+                    .rpc_with_refresh(&self.email, move |rpc| {
+                        let h = hash_b64.clone();
+                        async move { rpc.get_remote_matches_by_hash(&[h]).await }
+                    })
+                    .await
+                {
+                    if let Some(fresh_mk) = matches
+                        .into_iter()
+                        .find_map(|m| m.media_key)
+                        .filter(|k| !k.is_empty() && k != media_key)
+                    {
+                        if let Ok(u) = self.resolve_download_url(&fresh_mk).await {
+                            return Ok(u);
+                        }
+                    }
+                }
+            }
+        }
+
+        // 2. Item is currently inside Locked Folder (either never unlocked or re-locked earlier).
+        // Resolve its live (media_key, thumb) by dedup_key from the encrypted Locked Folder cache
+        // (or refresh nMFwOc once per 30s if missing / force_refresh=true), then sign via pLFTfd(/lockedfolder)
+        // or fall back to its authenticated FIFE =dv/=d URL.
+        if let Some((live_mk, live_thumb)) = self
+            .state
+            .resolve_live_locked_item_by_dedup_key(&self.email, dedup_key, force_refresh)
+            .await
+        {
+            let mk_live = live_mk.clone();
+            if let Ok(Some(signed)) = self
+                .state
+                .rpc_with_refresh(&self.email, move |rpc| {
+                    let mk = mk_live.clone();
+                    async move { rpc.get_download_url_locked(&[mk]).await }
+                })
+                .await
+            {
+                return Ok(signed);
+            }
+            if let Some(thumb) = live_thumb.filter(|t| !t.trim().is_empty()) {
+                if thumb.contains('=') {
+                    return Ok(thumb);
+                }
+                let suf = if is_video { "=dv" } else { "=d" };
+                return Ok(format!("{thumb}{suf}"));
+            }
+        }
+
+        // 3. Legacy fallback using the recorded media_key directly in locked context.
+        let mk1 = media_key.to_string();
         match self
             .state
             .rpc_with_refresh(&self.email, move |rpc| {
@@ -355,6 +422,7 @@ impl ReclaimCloudClient for LiveReclaimCloudClient {
             if !status.is_success() || content_type.contains("text/html") {
                 last_err = format!("HTTP {} ({})", status.as_u16(), content_type);
                 let should_retry = attempt == 0
+                    && status.as_u16() != 404
                     && (status.as_u16() == 401
                         || status.as_u16() == 403
                         || content_type.contains("text/html"));
@@ -818,13 +886,25 @@ pub async fn run_reclaim_stage_to_trash(
                         (
                             Ok((Vec::new(), None)),
                             cloud
-                                .resolve_download_url_for(&item.media_key, true, item.is_video)
+                                .resolve_download_url_for(
+                                    &item.media_key,
+                                    &item.dedup_key,
+                                    true,
+                                    item.is_video,
+                                    false,
+                                )
                                 .await,
                         )
                     } else {
                         tokio::join!(
                             cloud.fetch_item_metadata(&item.media_key),
-                            cloud.resolve_download_url_for(&item.media_key, false, item.is_video),
+                            cloud.resolve_download_url_for(
+                                &item.media_key,
+                                &item.dedup_key,
+                                false,
+                                item.is_video,
+                                false,
+                            ),
                         )
                     };
                     if let Ok((fetched_albums, fetched_desc)) = meta_res {
@@ -915,45 +995,114 @@ pub async fn run_reclaim_stage_to_trash(
                         }
                     };
 
-                    let cb_dl = cb_w.clone();
-                    let jid_dl = jid.clone();
-                    let fn_dl = display_name.clone();
-                    let item_id = item.id;
-                    let is_vid = item.is_video;
-                    let fallback_total = (item.size_bytes > 0).then_some(item.size_bytes as u64);
-                    let failed_dl = failed_w.clone();
-                    let dl_res = cloud
-                        .download_to_with_progress(
-                            &url,
-                            &local_path,
-                            Box::new(move |done, total_b| {
-                                let denom = total_b.or(fallback_total).unwrap_or(0);
-                                let pct = if denom > 0 {
-                                    ((done as f64 / denom as f64) * 100.0).clamp(0.0, 100.0) as u8
-                                } else {
-                                    0
-                                };
-                                emit_progress(
-                                    &cb_dl,
-                                    ReclaimProgressEvent {
-                                        job_id: jid_dl.clone(),
-                                        status: "running".to_string(),
-                                        item_id: Some(item_id),
-                                        filename: Some(fn_dl.clone()),
-                                        is_video: is_vid,
-                                        step: "downloading".to_string(),
-                                        item_percent: pct,
-                                        downloaded_bytes: done,
-                                        total_bytes: total_b.or(fallback_total),
-                                        completed,
-                                        failed: failed_dl.load(Ordering::Relaxed),
-                                        total,
-                                        message: format!("Downloading {fn_dl} ({pct}%)"),
-                                    },
-                                );
-                            }),
-                        )
-                        .await;
+                    let mut dl_res = {
+                        let cb_dl = cb_w.clone();
+                        let jid_dl = jid.clone();
+                        let fn_dl = display_name.clone();
+                        let item_id = item.id;
+                        let is_vid = item.is_video;
+                        let fallback_total = (item.size_bytes > 0).then_some(item.size_bytes as u64);
+                        let failed_dl = failed_w.clone();
+                        cloud
+                            .download_to_with_progress(
+                                &url,
+                                &local_path,
+                                Box::new(move |done, total_b| {
+                                    let denom = total_b.or(fallback_total).unwrap_or(0);
+                                    let pct = if denom > 0 {
+                                        ((done as f64 / denom as f64) * 100.0).clamp(0.0, 100.0) as u8
+                                    } else {
+                                        0
+                                    };
+                                    emit_progress(
+                                        &cb_dl,
+                                        ReclaimProgressEvent {
+                                            job_id: jid_dl.clone(),
+                                            status: "running".to_string(),
+                                            item_id: Some(item_id),
+                                            filename: Some(fn_dl.clone()),
+                                            is_video: is_vid,
+                                            step: "downloading".to_string(),
+                                            item_percent: pct,
+                                            downloaded_bytes: done,
+                                            total_bytes: total_b.or(fallback_total),
+                                            completed,
+                                            failed: failed_dl.load(Ordering::Relaxed),
+                                            total,
+                                            message: format!("Downloading {fn_dl} ({pct}%)"),
+                                        },
+                                    );
+                                }),
+                            )
+                            .await
+                    };
+
+                    // Self-heal stale Locked Folder URLs (HTTP 404/403) by refreshing live nMFwOc
+                    // media_keys once per 30s and retrying the download with the fresh signed URL.
+                    if let Err(ref first_err) = dl_res {
+                        let err_s = first_err.to_string();
+                        if item.is_locked
+                            && (err_s.contains("HTTP 404") || err_s.contains("HTTP 403"))
+                        {
+                            if let Ok(fresh_url) = cloud
+                                .resolve_download_url_for(
+                                    &item.media_key,
+                                    &item.dedup_key,
+                                    true,
+                                    item.is_video,
+                                    true,
+                                )
+                                .await
+                            {
+                                if fresh_url != url {
+                                    let cb_dl = cb_w.clone();
+                                    let jid_dl = jid.clone();
+                                    let fn_dl = display_name.clone();
+                                    let item_id = item.id;
+                                    let is_vid = item.is_video;
+                                    let fallback_total =
+                                        (item.size_bytes > 0).then_some(item.size_bytes as u64);
+                                    let failed_dl = failed_w.clone();
+                                    dl_res = cloud
+                                        .download_to_with_progress(
+                                            &fresh_url,
+                                            &local_path,
+                                            Box::new(move |done, total_b| {
+                                                let denom = total_b.or(fallback_total).unwrap_or(0);
+                                                let pct = if denom > 0 {
+                                                    ((done as f64 / denom as f64) * 100.0)
+                                                        .clamp(0.0, 100.0)
+                                                        as u8
+                                                } else {
+                                                    0
+                                                };
+                                                emit_progress(
+                                                    &cb_dl,
+                                                    ReclaimProgressEvent {
+                                                        job_id: jid_dl.clone(),
+                                                        status: "running".to_string(),
+                                                        item_id: Some(item_id),
+                                                        filename: Some(fn_dl.clone()),
+                                                        is_video: is_vid,
+                                                        step: "downloading".to_string(),
+                                                        item_percent: pct,
+                                                        downloaded_bytes: done,
+                                                        total_bytes: total_b.or(fallback_total),
+                                                        completed,
+                                                        failed: failed_dl.load(Ordering::Relaxed),
+                                                        total,
+                                                        message: format!(
+                                                            "Downloading {fn_dl} ({pct}%)"
+                                                        ),
+                                                    },
+                                                );
+                                            }),
+                                        )
+                                        .await;
+                                }
+                            }
+                        }
+                    }
 
                     if let Err(e) = dl_res {
                         if is_network_error(&e) {
