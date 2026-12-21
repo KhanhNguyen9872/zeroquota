@@ -62,8 +62,9 @@ pub async fn open_mobile_login_window(
     }
 
     if let Some(existing) = app.get_webview_window("google-login") {
-        let _ = existing.set_focus();
-        return Ok(());
+        delete_all_cookies(&existing).await;
+        let _ = existing.close();
+        tokio::time::sleep(std::time::Duration::from_millis(120)).await;
     }
 
     let url = if web_only {
@@ -154,8 +155,9 @@ pub async fn open_reauth_window(
     target_url: Option<String>,
 ) -> Result<(), String> {
     if let Some(existing) = app.get_webview_window("google-reauth") {
-        let _ = existing.set_focus();
-        return Ok(());
+        delete_all_cookies(&existing).await;
+        let _ = existing.close();
+        tokio::time::sleep(std::time::Duration::from_millis(120)).await;
     }
 
     let target = target_url

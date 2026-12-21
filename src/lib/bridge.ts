@@ -40,11 +40,90 @@ async function tauriInvoke<T>(cmd: string, args?: Record<string, unknown>): Prom
   return invoke<T>(cmd, args);
 }
 
-function getWebToken(): string {
+export class WebUnauthorizedError extends Error {
+  constructor(message = "unauthorized") {
+    super(message);
+    this.name = "WebUnauthorizedError";
+  }
+}
+
+const unauthorizedListeners = new Set<(reason: string) => void>();
+const tokenChangedListeners = new Set<() => void>();
+
+export function getWebToken(): string {
   try {
     return localStorage.getItem("zq_web_token") || "";
   } catch {
     return "";
+  }
+}
+
+export function setWebToken(token: string): void {
+  const cleaned = token.trim();
+  try {
+    if (cleaned) {
+      localStorage.setItem("zq_web_token", cleaned);
+    } else {
+      localStorage.removeItem("zq_web_token");
+    }
+  } catch {
+    // ignore storage errors
+  }
+  tokenChangedListeners.forEach((fn) => fn());
+}
+
+export function hydrateWebTokenFromUrl(): boolean {
+  if (isTauri() || typeof window === "undefined") return false;
+  try {
+    const url = new URL(window.location.href);
+    const tok = url.searchParams.get("token");
+    if (tok && tok.trim()) {
+      setWebToken(tok);
+      url.searchParams.delete("token");
+      window.history.replaceState({}, "", `${url.pathname}${url.search}${url.hash}`);
+      return true;
+    }
+  } catch {
+    // ignore invalid URL
+  }
+  return false;
+}
+
+export function subscribeWebUnauthorized(fn: (reason: string) => void): () => void {
+  unauthorizedListeners.add(fn);
+  return () => {
+    unauthorizedListeners.delete(fn);
+  };
+}
+
+export function subscribeWebTokenChanged(fn: () => void): () => void {
+  tokenChangedListeners.add(fn);
+  return () => {
+    tokenChangedListeners.delete(fn);
+  };
+}
+
+function notifyWebUnauthorized(reason: string): void {
+  unauthorizedListeners.forEach((fn) => fn(reason));
+}
+
+export async function verifyWebToken(
+  candidateToken: string
+): Promise<{ ok: boolean; error?: string }> {
+  const cleaned = candidateToken.trim();
+  const headers: Record<string, string> = {};
+  if (cleaned) {
+    headers.Authorization = `Bearer ${cleaned}`;
+  }
+  try {
+    const res = await fetch("/api/accounts", { headers });
+    if (res.ok) {
+      return { ok: true };
+    }
+    const err = await res.json().catch(() => ({ error: res.statusText }));
+    return { ok: false, error: err.error || `HTTP ${res.status}` };
+  } catch (e) {
+    return { ok: false, error: e instanceof Error ? e.message : String(e) };
   }
 }
 
@@ -60,7 +139,12 @@ async function apiFetch<T>(path: string, init?: RequestInit): Promise<T> {
   const res = await fetch(path, { ...init, headers });
   if (!res.ok) {
     const err = await res.json().catch(() => ({ error: res.statusText }));
-    throw new Error(err.error || `HTTP ${res.status}`);
+    const msg = err.error || `HTTP ${res.status}`;
+    if (res.status === 401 && !isTauri()) {
+      notifyWebUnauthorized(msg);
+      throw new WebUnauthorizedError(msg);
+    }
+    throw new Error(msg);
   }
   return res.json() as Promise<T>;
 }
@@ -316,6 +400,14 @@ export const bridge = {
     const pngBlob = await new Promise<Blob>((resolve, reject) => {
       canvas.toBlob((b) => (b ? resolve(b) : reject(new Error("PNG encode failed"))), "image/png");
     });
+    if (
+      typeof navigator === "undefined" ||
+      !navigator.clipboard ||
+      typeof navigator.clipboard.write !== "function" ||
+      typeof ClipboardItem === "undefined"
+    ) {
+      throw new Error("Copying images requires HTTPS or the Desktop app.");
+    }
     await navigator.clipboard.write([new ClipboardItem({ "image/png": pngBlob })]);
   },
 
@@ -701,19 +793,46 @@ export const bridge = {
       ]);
       return () => unsubs.forEach((u) => u());
     }
-    const proto = window.location.protocol === "https:" ? "wss" : "ws";
-    const token = getWebToken();
-    const ws = new WebSocket(
-      `${proto}://${window.location.host}/api/ws${token ? `?token=${encodeURIComponent(token)}` : ""}`
-    );
-    ws.onmessage = (ev) => {
-      try {
-        const msg = JSON.parse(ev.data) as { kind: string; payload: unknown };
-        onEvent(msg.kind, msg.payload);
-      } catch {
-        // ignore malformed frames
+    let closed = false;
+    let ws: WebSocket | null = null;
+    const connect = () => {
+      if (closed) return;
+      if (ws) {
+        try {
+          ws.close();
+        } catch {
+          // ignore
+        }
+      }
+      const proto = window.location.protocol === "https:" ? "wss" : "ws";
+      const token = getWebToken();
+      const socket = new WebSocket(
+        `${proto}://${window.location.host}/api/ws${token ? `?token=${encodeURIComponent(token)}` : ""}`
+      );
+      socket.onmessage = (ev) => {
+        try {
+          const msg = JSON.parse(ev.data) as { kind: string; payload: unknown };
+          onEvent(msg.kind, msg.payload);
+        } catch {
+          // ignore malformed frames
+        }
+      };
+      ws = socket;
+    };
+    connect();
+    const unsubToken = subscribeWebTokenChanged(() => {
+      connect();
+    });
+    return () => {
+      closed = true;
+      unsubToken();
+      if (ws) {
+        try {
+          ws.close();
+        } catch {
+          // ignore
+        }
       }
     };
-    return () => ws.close();
   },
 };

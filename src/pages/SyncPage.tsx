@@ -18,6 +18,7 @@ import {
   XCircle,
 } from "lucide-react";
 import { bridge } from "../lib/bridge";
+import { copyTextToClipboard } from "../lib/clipboard";
 import { formatBytes, formatDate } from "../lib/format";
 import { useI18n } from "../lib/i18n";
 import type {
@@ -549,7 +550,7 @@ export function SyncPage({
                       id: "copy-path",
                       label: t("sync.copyPath"),
                       icon: <Copy className="h-3.5 w-3.5" />,
-                      onSelect: () => void navigator.clipboard.writeText(it.path).catch(() => {}),
+                      onSelect: () => void copyTextToClipboard(it.path),
                     },
                     { id: "sep-q", separator: true },
                     {
@@ -690,7 +691,7 @@ export function SyncPage({
                         id: "copy-folder",
                         label: t("sync.copyFolderPath"),
                         icon: <Copy className="h-3.5 w-3.5" />,
-                        onSelect: () => void navigator.clipboard.writeText(f.folderPath).catch(() => {}),
+                        onSelect: () => void copyTextToClipboard(f.folderPath),
                       },
                       { id: "sep-f", separator: true },
                       {
@@ -835,7 +836,7 @@ export function SyncPage({
                               label: t("sync.copyPath"),
                               icon: <Copy className="h-3.5 w-3.5" />,
                               onSelect: () =>
-                                void navigator.clipboard.writeText(h.filePath).catch(() => {}),
+                                void copyTextToClipboard(h.filePath),
                             },
                             { id: "sep-h", separator: true },
                             {

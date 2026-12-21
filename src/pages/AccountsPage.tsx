@@ -18,6 +18,7 @@ import {
   X,
 } from "lucide-react";
 import { bridge, isTauri } from "../lib/bridge";
+import { copyTextToClipboard } from "../lib/clipboard";
 import { formatBytes } from "../lib/format";
 import { useI18n } from "../lib/i18n";
 import type { AccountHealthStatus, AccountRecord, LiveActivity } from "../lib/types";
@@ -359,9 +360,11 @@ export function AccountsPage({
 
   const handleCopyExport = async () => {
     if (!exportJson) return;
-    await navigator.clipboard.writeText(exportJson);
-    setCopied(true);
-    setTimeout(() => setCopied(false), 2000);
+    const ok = await copyTextToClipboard(exportJson);
+    if (ok) {
+      setCopied(true);
+      setTimeout(() => setCopied(false), 2000);
+    }
   };
 
   const handleSaveExportFile = async () => {
@@ -509,7 +512,7 @@ export function AccountsPage({
                       label: t("accounts.copyEmail"),
                       icon: <Copy className="h-3.5 w-3.5" />,
                       onSelect: () => {
-                        void navigator.clipboard.writeText(a.email).catch(() => {});
+                        void copyTextToClipboard(a.email);
                         setMsg(t("accounts.copiedEmail"));
                       },
                     },

@@ -1,6 +1,13 @@
 import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { AlertTriangle, KeyRound, Loader2, ShieldAlert, UploadCloud, WifiOff, X } from "lucide-react";
-import { bridge, isTauri } from "./lib/bridge";
+import {
+  bridge,
+  getWebToken,
+  hydrateWebTokenFromUrl,
+  isTauri,
+  subscribeWebTokenChanged,
+  subscribeWebUnauthorized,
+} from "./lib/bridge";
 import { captureAppError } from "./lib/errorReporter";
 import { formatBytes } from "./lib/format";
 import { useI18n, type Language, type ThemeMode } from "./lib/i18n";
@@ -25,6 +32,7 @@ import { Sidebar } from "./components/Sidebar";
 import { TopBar } from "./components/TopBar";
 import { QuotaModal } from "./components/QuotaModal";
 import { UpdateModal } from "./components/UpdateModal";
+import { WebTokenModal } from "./components/WebTokenModal";
 import { ErrorBanner } from "./components/ErrorBanner";
 import { PhotosPage } from "./pages/PhotosPage";
 
@@ -133,6 +141,11 @@ export function App() {
   const [dragging, setDragging] = useState(false);
   const [takeoutPrefill, setTakeoutPrefill] = useState("");
   const [toast, setToast] = useState("");
+  const toastTimerRef = useRef<number | null>(null);
+  const [webTokenModalOpen, setWebTokenModalOpen] = useState(false);
+  const [webTokenRequired, setWebTokenRequired] = useState(false);
+  const [webTokenReason, setWebTokenReason] = useState("");
+  const [hasWebToken, setHasWebToken] = useState(() => Boolean(getWebToken()));
 
   const liveActivity = useMemo<LiveActivity>(
     () => ({
@@ -157,7 +170,13 @@ export function App() {
 
   const showToast = useCallback((msg: string) => {
     setToast(msg);
-    setTimeout(() => setToast(""), 3500);
+    if (toastTimerRef.current !== null) {
+      window.clearTimeout(toastTimerRef.current);
+    }
+    toastTimerRef.current = window.setTimeout(() => {
+      toastTimerRef.current = null;
+      setToast("");
+    }, 3500);
   }, []);
 
   const refreshAll = useCallback(async () => {
@@ -219,6 +238,19 @@ export function App() {
   }, [dismissSplash]);
 
   useEffect(() => {
+    hydrateWebTokenFromUrl();
+    setHasWebToken(Boolean(getWebToken()));
+    const unsubToken = subscribeWebTokenChanged(() => {
+      setHasWebToken(Boolean(getWebToken()));
+    });
+    const unsubUnauth = !isTauri()
+      ? subscribeWebUnauthorized((reason) => {
+          setWebTokenReason(reason || "unauthorized");
+          setWebTokenRequired(true);
+          setWebTokenModalOpen(true);
+        })
+      : () => {};
+
     refreshAll();
     const splashFailsafe = window.setTimeout(() => dismissSplash(), 3500);
     bridge.toolsStatus().then(setTools).catch(() => {});
@@ -376,6 +408,12 @@ export function App() {
     }
 
     return () => {
+      unsubToken();
+      unsubUnauth();
+      if (toastTimerRef.current !== null) {
+        window.clearTimeout(toastTimerRef.current);
+        toastTimerRef.current = null;
+      }
       window.clearTimeout(splashFailsafe);
       window.removeEventListener("online", onBrowserOnline);
       window.removeEventListener("offline", onBrowserOffline);
@@ -525,7 +563,7 @@ export function App() {
         return null;
       }
     },
-    [showToast, settings?.skippedUpdateVersion]
+    [showToast]
   );
 
   // Automatic startup & periodic background update check (default ON; respects toggle)
@@ -533,8 +571,8 @@ export function App() {
     if (!settings || settings.autoCheckUpdates === false) return;
     let startupTimer: number | undefined;
     if (!startupUpdateCheckedRef.current) {
-      startupUpdateCheckedRef.current = true;
       startupTimer = window.setTimeout(() => {
+        startupUpdateCheckedRef.current = true;
         void handleCheckForUpdates(true);
       }, 3000);
     }
@@ -558,7 +596,7 @@ export function App() {
         showToast(String(e));
       }
     },
-    [showToast, settings?.skippedUpdateVersion]
+    [showToast]
   );
 
   return (
@@ -627,6 +665,12 @@ export function App() {
           onSyncLibrary={handleSyncLibrary}
           onQuickUpload={handleQuickUpload}
           onOpenQuotaDetails={() => setQuotaModalOpen(true)}
+          onOpenWebToken={() => {
+            setWebTokenRequired(false);
+            setWebTokenReason("");
+            setWebTokenModalOpen(true);
+          }}
+          hasWebToken={hasWebToken}
           onOpenMenu={() => setMobileMenuOpen(true)}
           onChangeTheme={handleChangeTheme}
           onChangeLang={handleChangeLang}
@@ -891,6 +935,21 @@ export function App() {
       )}
 
       <ErrorBanner />
+
+      <WebTokenModal
+        open={webTokenModalOpen}
+        required={webTokenRequired}
+        reason={webTokenReason}
+        onClose={() => setWebTokenModalOpen(false)}
+        onAuthenticated={() => {
+          setWebTokenModalOpen(false);
+          setWebTokenRequired(false);
+          setWebTokenReason("");
+          showToast(t("webAuth.connectedToast"));
+          setRefreshSignal((n) => n + 1);
+          void refreshAll();
+        }}
+      />
 
       <QuotaModal
         open={quotaModalOpen}

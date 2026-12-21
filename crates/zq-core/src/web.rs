@@ -320,10 +320,11 @@ async fn api_add_account_manual(
     if email.is_empty() {
         return bad_req("Provide oauthToken or webCookies to sign in").into_response();
     }
-    if has_mobile == Some(true) && has_web.is_none() {
-        if state.link_web_session_from_mobile(&email).await.is_ok() {
-            has_web = Some(true);
-        }
+    if has_mobile == Some(true)
+        && has_web.is_none()
+        && state.link_web_session_from_mobile(&email).await.is_ok()
+    {
+        has_web = Some(true);
     }
     let _ = state.db.upsert_account(&email, has_mobile, has_web, true);
     state.emit("auth:complete", json!({ "email": email }));
@@ -401,8 +402,7 @@ async fn api_remove_account(
 ) -> impl IntoResponse {
     let _ = state.uploader.creds_remove(&req.email).await;
     let _ = state.secrets.delete_web_session(&req.email);
-    state.clear_cached_session_client(&req.email).await;
-    state.clear_photo_details_cache().await;
+    state.purge_account_runtime(&req.email).await;
     match state.db.remove_account(&req.email) {
         Ok(()) => {
             let next_active = state.active_email().ok();
@@ -1279,8 +1279,12 @@ async fn api_upload_paths(
     State(state): State<Arc<AppState>>,
     Json(req): Json<UploadReq>,
 ) -> impl IntoResponse {
+    let email = match state.active_email() {
+        Ok(e) => e,
+        Err(e) => return bad_req(e).into_response(),
+    };
     let settings = state.settings();
-    let mut opts = settings.to_upload_options(state.active_email().ok(), req.album);
+    let mut opts = settings.to_upload_options(Some(email), req.album);
     if let Some(dff) = req.date_from_filename {
         opts.date_from_filename = dff;
     }
@@ -1310,9 +1314,12 @@ async fn api_enqueue_queue(
     State(state): State<Arc<AppState>>,
     Json(req): Json<EnqueueReq>,
 ) -> impl IntoResponse {
+    let email = match state.active_email() {
+        Ok(e) => e,
+        Err(e) => return bad_req(e).into_response(),
+    };
     let paths: Vec<PathBuf> = req.paths.into_iter().map(PathBuf::from).collect();
-    let email = state.active_email().ok();
-    Json(state.enqueue_upload_paths(paths, req.album, "manual", None, email))
+    Json(state.enqueue_upload_paths(paths, req.album, "manual", None, Some(email))).into_response()
 }
 
 async fn api_pause_queue(State(state): State<Arc<AppState>>) -> impl IntoResponse {
@@ -1328,8 +1335,10 @@ async fn api_stop_queue(State(state): State<Arc<AppState>>) -> impl IntoResponse
 }
 
 async fn api_clear_queue(State(state): State<Arc<AppState>>) -> impl IntoResponse {
-    let email = state.active_email().ok();
-    Json(state.clear_queue(email.as_deref()))
+    let Ok(email) = state.active_email() else {
+        return Json(state.queue_snapshot_for(None));
+    };
+    Json(state.clear_queue(Some(&email)))
 }
 
 async fn api_list_reclaim_jobs(State(state): State<Arc<AppState>>) -> impl IntoResponse {
@@ -1359,8 +1368,10 @@ async fn api_delete_reclaim_job(
 }
 
 async fn api_clear_reclaim_jobs(State(state): State<Arc<AppState>>) -> impl IntoResponse {
-    let email = state.active_email().ok();
-    match state.db.clear_reclaim_jobs(email.as_deref()) {
+    let Ok(email) = state.active_email() else {
+        return Json(json!({ "deleted": 0 })).into_response();
+    };
+    match state.db.clear_reclaim_jobs(Some(&email)) {
         Ok(deleted) => {
             state.emit("reclaim:updated", json!({ "cleared": deleted }));
             Json(json!({ "deleted": deleted })).into_response()
@@ -1901,8 +1912,10 @@ async fn api_delete_sync_history_entry(
 }
 
 async fn api_clear_sync_history(State(state): State<Arc<AppState>>) -> impl IntoResponse {
-    let email = state.active_email().ok();
-    match state.db.clear_sync_history(email.as_deref()) {
+    let Ok(email) = state.active_email() else {
+        return Json(json!({ "deleted": 0 })).into_response();
+    };
+    match state.db.clear_sync_history(Some(&email)) {
         Ok(deleted) => Json(json!({ "deleted": deleted })).into_response(),
         Err(e) => internal_err(e.to_string()).into_response(),
     }
@@ -1929,8 +1942,10 @@ async fn api_delete_takeout_run(
 }
 
 async fn api_clear_takeout_runs(State(state): State<Arc<AppState>>) -> impl IntoResponse {
-    let email = state.active_email().ok();
-    match state.db.clear_takeout_runs(email.as_deref()) {
+    let Ok(email) = state.active_email() else {
+        return Json(json!({ "deleted": 0 })).into_response();
+    };
+    match state.db.clear_takeout_runs(Some(&email)) {
         Ok(deleted) => Json(json!({ "deleted": deleted })).into_response(),
         Err(e) => internal_err(e.to_string()).into_response(),
     }

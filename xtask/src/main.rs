@@ -125,12 +125,7 @@ fn find_exiftool() -> Option<PathBuf> {
             }
         }
     }
-    for cand in candidates.into_iter().flatten() {
-        if cand.is_file() {
-            return Some(cand);
-        }
-    }
-    None
+    candidates.into_iter().flatten().find(|cand| cand.is_file())
 }
 
 fn cmd_check_tools(root: &Path) -> Result<(), String> {

@@ -37,6 +37,7 @@ import {
   ZoomOut,
 } from "lucide-react";
 import { bridge, isTauri } from "../lib/bridge";
+import { copyTextToClipboard } from "../lib/clipboard";
 import { formatBytes, formatDate, formatDuration } from "../lib/format";
 import { useI18n } from "../lib/i18n";
 import type { PhotoRecord, RichMediaDetails } from "../lib/types";
@@ -577,7 +578,7 @@ export function Lightbox({
               label: t("photos.copyFilename"),
               icon: <Copy className="h-3.5 w-3.5" />,
               onSelect: () => {
-                void navigator.clipboard.writeText(filename).catch(() => {});
+                void copyTextToClipboard(filename);
                 onToast?.(t("photos.copiedFilename"));
               },
             },

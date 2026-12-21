@@ -23,6 +23,7 @@ import {
   Trash2,
 } from "lucide-react";
 import { bridge, isTauri } from "../lib/bridge";
+import { copyTextToClipboard } from "../lib/clipboard";
 import { formatBytes, formatDayHeading, formatDuration } from "../lib/format";
 import { useI18n, type Language, type TranslationKey } from "../lib/i18n";
 import type { AlbumRecord, PhotoFilter, PhotoRecord } from "../lib/types";
@@ -962,7 +963,7 @@ export function PhotosPage({
             label: t("photos.copyFilename"),
             icon: <Copy className="h-3.5 w-3.5" />,
             onSelect: () => {
-              void navigator.clipboard.writeText(photo.filename || photo.mediaKey).catch(() => {});
+              void copyTextToClipboard(photo.filename || photo.mediaKey);
               onToast?.(t("photos.copiedFilename"));
             },
           }

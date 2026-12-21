@@ -400,8 +400,7 @@ async fn import_accounts_from_file(
 async fn remove_account(state: State<'_, Arc<AppState>>, email: String) -> CmdResult<()> {
     let _ = state.uploader.creds_remove(&email).await;
     let _ = state.secrets.delete_web_session(&email);
-    state.clear_cached_session_client(&email).await;
-    state.clear_photo_details_cache().await;
+    state.purge_account_runtime(&email).await;
     state.db.remove_account(&email).map_err(|e| e.to_string())?;
     let next_active = state.active_email().ok();
     if let Some(ref next) = next_active {
@@ -798,7 +797,7 @@ fn open_external_url(app: AppHandle, url: String) -> CmdResult<()> {
             .creation_flags(0x0800_0000)
             .spawn()
             .map_err(|e| e.to_string())?;
-        return Ok(());
+        Ok(())
     }
     #[cfg(target_os = "macos")]
     {
@@ -806,7 +805,7 @@ fn open_external_url(app: AppHandle, url: String) -> CmdResult<()> {
             .arg(trimmed)
             .spawn()
             .map_err(|e| e.to_string())?;
-        return Ok(());
+        Ok(())
     }
     #[cfg(all(unix, not(target_os = "macos")))]
     {
@@ -814,7 +813,7 @@ fn open_external_url(app: AppHandle, url: String) -> CmdResult<()> {
             .arg(trimmed)
             .spawn()
             .map_err(|e| e.to_string())?;
-        return Ok(());
+        Ok(())
     }
 }
 
@@ -831,7 +830,7 @@ fn open_folder_in_os(target: &std::path::Path) -> CmdResult<()> {
         cmd.creation_flags(0x0800_0000)
             .spawn()
             .map_err(|e| e.to_string())?;
-        return Ok(());
+        Ok(())
     }
     #[cfg(target_os = "macos")]
     {
@@ -842,7 +841,7 @@ fn open_folder_in_os(target: &std::path::Path) -> CmdResult<()> {
             cmd.arg(target);
         }
         cmd.spawn().map_err(|e| e.to_string())?;
-        return Ok(());
+        Ok(())
     }
     #[cfg(all(unix, not(target_os = "macos")))]
     {
@@ -855,7 +854,7 @@ fn open_folder_in_os(target: &std::path::Path) -> CmdResult<()> {
             .arg(dir)
             .spawn()
             .map_err(|e| e.to_string())?;
-        return Ok(());
+        Ok(())
     }
 }
 
@@ -892,8 +891,9 @@ async fn upload_paths(
     album: Option<String>,
     date_from_filename: Option<bool>,
 ) -> CmdResult<UploadSummary> {
+    let email = state.active_email()?;
     let settings = state.settings();
-    let mut opts = settings.to_upload_options(state.active_email().ok(), album);
+    let mut opts = settings.to_upload_options(Some(email), album);
     if let Some(dff) = date_from_filename {
         opts.date_from_filename = dff;
     }
@@ -913,11 +913,11 @@ async fn enqueue_uploads(
     paths: Vec<String>,
     album: Option<String>,
 ) -> CmdResult<UploadQueueSnapshot> {
+    let email = state.active_email()?;
     let pb: Vec<PathBuf> = paths.into_iter().map(PathBuf::from).collect();
-    let email = state.active_email().ok();
     let st = state.inner().clone();
     tokio::task::spawn_blocking(move || {
-        st.enqueue_upload_paths(pb, album, "manual", None, email)
+        st.enqueue_upload_paths(pb, album, "manual", None, Some(email))
     })
     .await
     .map_err(|e| e.to_string())
@@ -955,8 +955,10 @@ fn stop_upload_queue(state: State<'_, Arc<AppState>>) -> CmdResult<UploadQueueSn
 
 #[tauri::command]
 fn clear_upload_queue(state: State<'_, Arc<AppState>>) -> CmdResult<UploadQueueSnapshot> {
-    let email = state.active_email().ok();
-    Ok(state.clear_queue(email.as_deref()))
+    let Ok(email) = state.active_email() else {
+        return Ok(state.queue_snapshot_for(None));
+    };
+    Ok(state.clear_queue(Some(&email)))
 }
 
 #[tauri::command]
@@ -978,8 +980,10 @@ fn delete_reclaim_job(state: State<'_, Arc<AppState>>, job_id: String) -> CmdRes
 
 #[tauri::command]
 fn clear_reclaim_jobs(state: State<'_, Arc<AppState>>) -> CmdResult<usize> {
-    let email = state.active_email().ok();
-    let deleted = state.db.clear_reclaim_jobs(email.as_deref()).map_err(|e| e.to_string())?;
+    let Ok(email) = state.active_email() else {
+        return Ok(0);
+    };
+    let deleted = state.db.clear_reclaim_jobs(Some(&email)).map_err(|e| e.to_string())?;
     state.emit("reclaim:updated", json!({ "cleared": deleted }));
     Ok(deleted)
 }
@@ -1495,8 +1499,10 @@ fn delete_sync_history_entry(state: State<'_, Arc<AppState>>, id: i64) -> CmdRes
 
 #[tauri::command]
 fn clear_sync_history(state: State<'_, Arc<AppState>>) -> CmdResult<usize> {
-    let email = state.active_email().ok();
-    state.db.clear_sync_history(email.as_deref()).map_err(|e| e.to_string())
+    let Ok(email) = state.active_email() else {
+        return Ok(0);
+    };
+    state.db.clear_sync_history(Some(&email)).map_err(|e| e.to_string())
 }
 
 #[tauri::command]
@@ -1514,8 +1520,10 @@ fn delete_takeout_run(state: State<'_, Arc<AppState>>, id: String) -> CmdResult<
 
 #[tauri::command]
 fn clear_takeout_runs(state: State<'_, Arc<AppState>>) -> CmdResult<usize> {
-    let email = state.active_email().ok();
-    state.db.clear_takeout_runs(email.as_deref()).map_err(|e| e.to_string())
+    let Ok(email) = state.active_email() else {
+        return Ok(0);
+    };
+    state.db.clear_takeout_runs(Some(&email)).map_err(|e| e.to_string())
 }
 
 #[tauri::command]

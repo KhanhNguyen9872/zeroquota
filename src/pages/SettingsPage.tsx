@@ -1,6 +1,7 @@
 import { useEffect, useState } from "react";
-import { Bug, FolderOpen, Globe, HardDrive, Languages, Loader2, Minus, Moon, Palette, Plus, RefreshCw, RotateCcw, Save, Sun, Trash2, UploadCloud, Wrench } from "lucide-react";
+import { Bug, Check, Copy, FolderOpen, Globe, HardDrive, Languages, Loader2, Minus, Moon, Palette, Plus, RefreshCw, RotateCcw, Save, Sun, Trash2, UploadCloud, Wrench } from "lucide-react";
 import { bridge, isTauri } from "../lib/bridge";
+import { copyTextToClipboard } from "../lib/clipboard";
 import { buildBlankBugReportUrl } from "../lib/errorReporter";
 import { formatBytes } from "../lib/format";
 import { useI18n, type Language, type ThemeMode } from "../lib/i18n";
@@ -73,6 +74,7 @@ export function SettingsPage({
   const { lang, setLang, theme, setTheme, t } = useI18n();
   const [checkingUpdate, setCheckingUpdate] = useState(false);
   const [updateMsg, setUpdateMsg] = useState("");
+  const [tokenCopied, setTokenCopied] = useState(false);
   const [form, setForm] = useState<AppSettings | null>(settings);
   const [dirty, setDirty] = useState(false);
   const [tools, setTools] = useState<ToolsStatus | null>(null);
@@ -467,6 +469,26 @@ export function SettingsPage({
                 placeholder={t("settings.tokenPlaceholder")}
                 className="min-w-0 flex-1 rounded-lg border border-zinc-800 bg-zinc-900 px-3 py-2 text-zinc-100 outline-none focus:border-emerald-500/50"
               />
+              <button
+                type="button"
+                disabled={!form.webToken.trim()}
+                onClick={async () => {
+                  const ok = await copyTextToClipboard(form.webToken.trim());
+                  if (ok) {
+                    setTokenCopied(true);
+                    window.setTimeout(() => setTokenCopied(false), 1800);
+                  }
+                }}
+                title={t("common.copy")}
+                aria-label={t("common.copy")}
+                className="shrink-0 flex items-center justify-center rounded-lg border border-zinc-700 bg-zinc-900 px-2 py-2 text-zinc-200 hover:bg-zinc-800 disabled:opacity-40 cursor-pointer"
+              >
+                {tokenCopied ? (
+                  <Check className="h-3.5 w-3.5 text-emerald-400" />
+                ) : (
+                  <Copy className="h-3.5 w-3.5" />
+                )}
+              </button>
               <button
                 type="button"
                 onClick={() => {

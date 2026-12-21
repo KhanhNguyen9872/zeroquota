@@ -159,6 +159,9 @@ fn extract_zip_to(zip_path: &Path, dest: &Path) -> Result<(), TakeoutError> {
 ///   so Google Photos cloud SHA-1 deduplication continues to work.
 /// - Injects EXIF/QuickTime dates from Takeout `.json` (fallback filename parser) ONLY into
 ///   files missing valid internal dates.
+type DirMetadataCache = HashMap<PathBuf, (HashMap<String, DateTime<FixedOffset>>, Vec<String>)>;
+
+#[allow(clippy::too_many_arguments)]
 pub async fn run_smart_takeout_import(
     db: &Database,
     uploader: &dyn UploadEngine,
@@ -232,7 +235,7 @@ pub async fn run_smart_takeout_import(
         _ => HashMap::new(),
     };
 
-    let mut dir_cache: HashMap<PathBuf, (HashMap<String, DateTime<FixedOffset>>, Vec<String>)> = HashMap::new();
+    let mut dir_cache: DirMetadataCache = HashMap::new();
     let mut seen_hashes: HashSet<String> = HashSet::new();
     let mut intra_archive_dupes = 0usize;
     let mut cross_db_dupes = 0usize;

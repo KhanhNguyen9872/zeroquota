@@ -15,6 +15,7 @@ import {
   ZoomOut,
 } from "lucide-react";
 import { bridge } from "../lib/bridge";
+import { copyTextToClipboard } from "../lib/clipboard";
 import { formatBytes, formatDate } from "../lib/format";
 import { useI18n } from "../lib/i18n";
 import { ContextMenu, type ContextMenuState } from "./ContextMenu";
@@ -147,12 +148,10 @@ export function LocalMediaModal({
 
   const handleCopyPath = async () => {
     if (!item.localPath) return;
-    try {
-      await navigator.clipboard.writeText(item.localPath);
+    const ok = await copyTextToClipboard(item.localPath);
+    if (ok) {
       setCopiedPath(true);
       window.setTimeout(() => setCopiedPath(false), 1800);
-    } catch {
-      // ignore clipboard failures
     }
   };
 

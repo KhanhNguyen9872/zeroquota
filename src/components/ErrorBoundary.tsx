@@ -2,6 +2,7 @@ import React from "react";
 import { AlertTriangle, Bug, Copy, FolderOpen, RotateCw } from "lucide-react";
 import logoImg from "../assets/logo.png";
 import { bridge, isTauri } from "../lib/bridge";
+import { copyTextToClipboard } from "../lib/clipboard";
 import {
   captureAppError,
   openGitHubIssue,
@@ -119,9 +120,11 @@ export class ErrorBoundary extends React.Component<
             <button
               onClick={async () => {
                 if (!report) return;
-                await navigator.clipboard.writeText(report.markdownReport).catch(() => {});
-                this.setState({ copied: true });
-                setTimeout(() => this.setState({ copied: false }), 2000);
+                const ok = await copyTextToClipboard(report.markdownReport);
+                if (ok) {
+                  this.setState({ copied: true });
+                  setTimeout(() => this.setState({ copied: false }), 2000);
+                }
               }}
               disabled={!report}
               className="flex items-center gap-1.5 rounded-xl border border-zinc-700 bg-zinc-800 px-3 py-2 text-xs font-medium text-zinc-200 hover:bg-zinc-700 disabled:opacity-50 cursor-pointer"

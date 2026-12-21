@@ -324,11 +324,11 @@ where
         }
         downloaded = downloaded.saturating_add(chunk.len() as u64);
         if last_emit.elapsed() >= Duration::from_millis(120) {
-            let percent = if total_bytes > 0 {
-                ((downloaded.saturating_mul(100)) / total_bytes).min(99) as u8
-            } else {
-                0
-            };
+            let percent = downloaded
+                .saturating_mul(100)
+                .checked_div(total_bytes)
+                .map(|v| v.min(99) as u8)
+                .unwrap_or(0);
             on_progress(UpdateProgress {
                 stage: "downloading".to_string(),
                 downloaded_bytes: downloaded,
@@ -431,12 +431,12 @@ pub fn launch_installer(file_path: &Path) -> Result<bool, String> {
         match ext.as_str() {
             "exe" => {
                 shell_execute_elevated(file_path, None)?;
-                return Ok(true);
+                Ok(true)
             }
             "msi" => {
                 let args = format!("/i \"{}\"", file_path.display());
                 shell_execute_elevated(Path::new("msiexec"), Some(&args))?;
-                return Ok(true);
+                Ok(true)
             }
             _ => {
                 std::process::Command::new("explorer")
@@ -444,7 +444,7 @@ pub fn launch_installer(file_path: &Path) -> Result<bool, String> {
                     .creation_flags(0x0800_0000)
                     .spawn()
                     .map_err(|e| format!("Failed revealing update file: {e}"))?;
-                return Ok(false);
+                Ok(false)
             }
         }
     }
@@ -456,7 +456,7 @@ pub fn launch_installer(file_path: &Path) -> Result<bool, String> {
             .arg(file_path)
             .spawn()
             .map_err(|e| format!("Failed opening installer: {e}"))?;
-        return Ok(false);
+        Ok(false)
     }
 
     #[cfg(all(unix, not(target_os = "macos")))]
@@ -490,7 +490,7 @@ pub fn launch_installer(file_path: &Path) -> Result<bool, String> {
             .arg(file_path)
             .spawn()
             .map_err(|e| format!("Failed opening package: {e}"))?;
-        return Ok(false);
+        Ok(false)
     }
 }
 

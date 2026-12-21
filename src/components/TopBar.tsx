@@ -1,4 +1,5 @@
-import { ChevronRight, Globe, Loader2, Menu, Moon, RefreshCw, Sun, Trash2, Upload } from "lucide-react";
+import { ChevronRight, Globe, KeyRound, Loader2, Menu, Moon, RefreshCw, Sun, Trash2, Upload } from "lucide-react";
+import { isTauri } from "../lib/bridge";
 import { formatBytes } from "../lib/format";
 import { useI18n, type Language, type ThemeMode } from "../lib/i18n";
 import type {
@@ -24,6 +25,8 @@ interface TopBarProps {
   onSyncLibrary: () => void;
   onQuickUpload: () => void;
   onOpenQuotaDetails: () => void;
+  onOpenWebToken?: () => void;
+  hasWebToken?: boolean;
   onOpenMenu: () => void;
   onChangeTheme?: (next: ThemeMode) => void;
   onChangeLang?: (next: Language) => void;
@@ -43,6 +46,8 @@ export function TopBar({
   onSyncLibrary,
   onQuickUpload,
   onOpenQuotaDetails,
+  onOpenWebToken,
+  hasWebToken = false,
   onOpenMenu,
   onChangeTheme,
   onChangeLang,
@@ -200,12 +205,27 @@ export function TopBar({
             </span>
           </div>
         )}
+        {!isTauri() && onOpenWebToken && (
+          <button
+            type="button"
+            onClick={onOpenWebToken}
+            title={t("webAuth.openTooltip")}
+            aria-label={t("webAuth.openTooltip")}
+            className={`flex h-8 w-8 items-center justify-center rounded-lg border cursor-pointer ${
+              hasWebToken
+                ? "border-emerald-500/40 bg-emerald-500/15 text-emerald-400 hover:bg-emerald-500/25"
+                : "border-zinc-700 bg-zinc-900 text-zinc-200 hover:bg-zinc-800"
+            }`}
+          >
+            <KeyRound className="h-3.5 w-3.5" />
+          </button>
+        )}
         <button
           type="button"
           onClick={handleToggleLang}
           title={t("topbar.switchLang")}
           aria-label={t("topbar.switchLang")}
-          className="flex h-8 items-center justify-center gap-1 rounded-lg border border-zinc-700 bg-zinc-900 px-2 text-[11px] font-semibold uppercase tracking-wide text-zinc-200 hover:bg-zinc-800 cursor-pointer"
+          className="hidden sm:flex h-8 items-center justify-center gap-1 rounded-lg border border-zinc-700 bg-zinc-900 px-2 text-[11px] font-semibold uppercase tracking-wide text-zinc-200 hover:bg-zinc-800 cursor-pointer"
         >
           <Globe className="h-3.5 w-3.5" />
           {lang === "en" ? "EN" : "VI"}
@@ -215,7 +235,7 @@ export function TopBar({
           onClick={handleToggleTheme}
           title={theme === "light" ? t("topbar.toDark") : t("topbar.toLight")}
           aria-label={theme === "light" ? t("topbar.toDark") : t("topbar.toLight")}
-          className="flex h-8 w-8 items-center justify-center rounded-lg border border-zinc-700 bg-zinc-900 text-zinc-200 hover:bg-zinc-800 cursor-pointer"
+          className="hidden sm:flex h-8 w-8 items-center justify-center rounded-lg border border-zinc-700 bg-zinc-900 text-zinc-200 hover:bg-zinc-800 cursor-pointer"
         >
           {theme === "light" ? <Moon className="h-3.5 w-3.5" /> : <Sun className="h-3.5 w-3.5" />}
         </button>

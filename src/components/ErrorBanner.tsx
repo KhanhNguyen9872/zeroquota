@@ -1,6 +1,7 @@
 import { useEffect, useState } from "react";
 import { AlertTriangle, Bug, Copy, FolderOpen, X } from "lucide-react";
 import { bridge, isTauri } from "../lib/bridge";
+import { copyTextToClipboard } from "../lib/clipboard";
 import {
   openGitHubIssue,
   subscribeCapturedErrors,
@@ -51,9 +52,11 @@ export function ErrorBanner() {
             </button>
             <button
               onClick={async () => {
-                await navigator.clipboard.writeText(error.markdownReport).catch(() => {});
-                setCopied(true);
-                setTimeout(() => setCopied(false), 1800);
+                const ok = await copyTextToClipboard(error.markdownReport);
+                if (ok) {
+                  setCopied(true);
+                  setTimeout(() => setCopied(false), 1800);
+                }
               }}
               className="flex items-center gap-1 rounded-lg border border-zinc-700 bg-zinc-800 px-2 py-1 text-[11px] font-medium text-zinc-200 hover:bg-zinc-700 cursor-pointer"
             >

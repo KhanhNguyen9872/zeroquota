@@ -93,7 +93,10 @@ pub fn parse_gotohp_credential_for_email(
         }
     }
 
-    first_valid.ok_or_else(|| format!("no mobile credential found for '{email}' in gotohp.config"))
+    if target.is_empty() {
+        return first_valid.ok_or_else(|| "no mobile credential found in gotohp.config".to_string());
+    }
+    Err(format!("no mobile credential found for '{email}' in gotohp.config"))
 }
 
 /// Exchanges an Android master token (`aas_et/...`) for a live `photos.google.com` web session
@@ -334,5 +337,11 @@ account:
         assert_eq!(em2, "alice@gmail.com");
         assert_eq!(tok2, "aas_et/AK_SECRET_1");
         assert_eq!(aid2, "1111222233334444");
+
+        // Must NOT cross-contaminate by falling back to another account when email is non-empty
+        assert!(parse_gotohp_credential_for_email(&cfg, "charlie@gmail.com").is_err());
+
+        // Empty email selects the first valid entry
+        assert_eq!(parse_gotohp_credential_for_email(&cfg, "").unwrap().0, "alice@gmail.com");
     }
 }

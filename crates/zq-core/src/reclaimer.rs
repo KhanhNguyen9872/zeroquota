@@ -684,7 +684,7 @@ pub async fn run_reclaim_stage_to_trash(
                                 return Ok(None);
                             }
                             if is_not_found_error(&e) {
-                                let _ = db_w.delete_media_by_keys(&[item.media_key.clone()]);
+                                let _ = db_w.delete_media_by_keys(std::slice::from_ref(&item.media_key));
                                 let note = "Already deleted or reclaimed on cloud (cleaned from local cache)";
                                 let _ = db_w.update_reclaim_item(
                                     item.id,
@@ -1874,7 +1874,7 @@ mod tests {
             let bytes = [
                 0xFFu8, 0xD8, 0xFF, 0xE0, 0x00, 0x10, b'J', b'F', b'I', b'F', 0x00, 0x01, 0x02,
             ];
-            std::fs::write(dest, &bytes)?;
+            std::fs::write(dest, bytes)?;
             on_progress(bytes.len() as u64, Some(bytes.len() as u64));
             Ok(bytes.len() as u64)
         }
@@ -2248,7 +2248,7 @@ mod tests {
                 let bytes = [
                     0xFFu8, 0xD8, 0xFF, 0xE0, 0x00, 0x10, b'J', b'F', b'I', b'F', 0x00, 0x01, 0x02,
                 ];
-                std::fs::write(dest, &bytes)?;
+                std::fs::write(dest, bytes)?;
                 self.in_flight.fetch_sub(1, Ordering::SeqCst);
                 on_progress(bytes.len() as u64, Some(bytes.len() as u64));
                 Ok(bytes.len() as u64)

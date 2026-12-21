@@ -1,4 +1,5 @@
-import { bridge, isTauri } from "./bridge";
+import { bridge, isTauri, WebUnauthorizedError } from "./bridge";
+import { copyTextToClipboard } from "./clipboard";
 
 export const GITHUB_REPO_URL = "https://github.com/KhanhNguyen9872/zeroquota";
 
@@ -29,6 +30,17 @@ export function getClientMeta(): string {
     typeof window !== "undefined" ? `${window.innerWidth}x${window.innerHeight}` : "unknown";
   const tz = Intl.DateTimeFormat().resolvedOptions().timeZone || "UTC";
   return `${mode} | ${vp} | ${lang} | ${tz} | UA: ${ua}`;
+}
+
+function buildEmptyCapturedError(message: string, source: string): CapturedError {
+  return {
+    id: "ignored-auth",
+    source,
+    message,
+    timestamp: new Date().toISOString(),
+    issueUrl: `${GITHUB_REPO_URL}/issues/new`,
+    markdownReport: message,
+  };
 }
 
 function buildFallbackReport(
@@ -95,6 +107,12 @@ export async function captureAppError(
   context?: string,
   source = "ui:runtime"
 ): Promise<CapturedError> {
+  if (
+    err instanceof WebUnauthorizedError ||
+    (err instanceof Error && err.name === "WebUnauthorizedError")
+  ) {
+    return buildEmptyCapturedError(err.message || "unauthorized", source);
+  }
   const { message, stack } = normalizeError(err);
   const sig = `${source}:${message}`;
   const now = Date.now();
@@ -138,11 +156,7 @@ export async function captureAppError(
 }
 
 export async function openGitHubIssue(report: CapturedError): Promise<void> {
-  try {
-    await navigator.clipboard.writeText(report.markdownReport);
-  } catch {
-    // Clipboard may be blocked in non-secure WebUI context
-  }
+  await copyTextToClipboard(report.markdownReport);
   await bridge.openExternalUrl(report.issueUrl);
 }
 
@@ -181,6 +195,12 @@ export function installGlobalErrorHandlers(): void {
 
   window.addEventListener("unhandledrejection", (event) => {
     const reason = event.reason;
+    if (
+      reason instanceof WebUnauthorizedError ||
+      (reason instanceof Error && reason.name === "WebUnauthorizedError")
+    ) {
+      return;
+    }
     const msg = reason instanceof Error ? reason.message : String(reason || "");
     if (msg.includes("ResizeObserver loop")) return;
     void captureAppError(reason ?? "Unhandled promise rejection", undefined, "window:rejection");

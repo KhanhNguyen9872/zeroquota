@@ -1806,7 +1806,7 @@ impl AppState {
 
     fn note_cache_write(&self) {
         let count = self.thumb_write_counter.fetch_add(1, Ordering::Relaxed) + 1;
-        if count % 50 == 0 {
+        if count.is_multiple_of(50) {
             let dir = self.active_cache_dir();
             let max_bytes = self.cache_max_bytes();
             tokio::task::spawn_blocking(move || {
@@ -2474,17 +2474,53 @@ impl AppState {
     }
 
     pub fn queue_snapshot_for(&self, account_email: Option<&str>) -> UploadQueueSnapshot {
+        let Some(email) = account_email.map(str::trim).filter(|s| !s.is_empty()) else {
+            return UploadQueueSnapshot {
+                status: "idle".to_string(),
+                total: 0,
+                completed: 0,
+                skipped: 0,
+                failed: 0,
+                current_id: None,
+                items: Vec::new(),
+            };
+        };
         let mut snap = self.queue_snapshot();
-        if let Some(email) = account_email.filter(|s| !s.trim().is_empty()) {
-            let target = email.trim().to_lowercase();
-            snap.items
-                .retain(|i| i.account_email.is_empty() || i.account_email.to_lowercase() == target);
-            recompute_queue_stats(&mut snap);
-            if !snap.items.iter().any(|i| i.id == snap.current_id.as_deref().unwrap_or("")) {
-                snap.current_id = None;
-            }
+        snap.items
+            .retain(|i| i.account_email.eq_ignore_ascii_case(email));
+        recompute_queue_stats(&mut snap);
+        if !snap
+            .items
+            .iter()
+            .any(|i| i.id == snap.current_id.as_deref().unwrap_or(""))
+        {
+            snap.current_id = None;
         }
         snap
+    }
+
+    pub async fn purge_account_runtime(&self, email: &str) {
+        if self
+            .active_email()
+            .ok()
+            .is_some_and(|a| a.eq_ignore_ascii_case(email))
+        {
+            self.reclaim_stop.store(true, Ordering::Relaxed);
+            self.reclaim_pause.store(false, Ordering::Relaxed);
+        }
+        if let Ok(mut guard) = self.queue_state.lock() {
+            guard
+                .items
+                .retain(|i| !i.account_email.eq_ignore_ascii_case(email));
+            recompute_queue_stats(&mut guard);
+            if guard.items.is_empty() {
+                guard.status = "idle".to_string();
+                guard.current_id = None;
+            }
+        }
+        self.clear_cached_session_client(email).await;
+        self.clear_photo_details_cache().await;
+        self.emit_queue();
     }
 
     fn emit_queue(&self) {
@@ -2593,7 +2629,7 @@ impl AppState {
             }
         }
         self.emit_queue();
-        self.queue_snapshot()
+        self.queue_snapshot_for(self.active_email().ok().as_deref())
     }
 
     pub fn resume_queue(self: &Arc<Self>) -> UploadQueueSnapshot {
@@ -2618,7 +2654,7 @@ impl AppState {
             }
         }
         self.emit_queue();
-        self.queue_snapshot()
+        self.queue_snapshot_for(self.active_email().ok().as_deref())
     }
 
     pub fn stop_queue(&self) -> UploadQueueSnapshot {
@@ -2638,7 +2674,7 @@ impl AppState {
             recompute_queue_stats(&mut guard);
         }
         self.emit_queue();
-        self.queue_snapshot()
+        self.queue_snapshot_for(self.active_email().ok().as_deref())
     }
 
     pub fn clear_queue(&self, account_email: Option<&str>) -> UploadQueueSnapshot {
@@ -3111,6 +3147,61 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&base);
         let _ = std::fs::remove_dir_all(&new_dir);
+    }
+
+    #[tokio::test]
+    async fn test_queue_scoping_and_purge_account_runtime() {
+        let base = std::env::temp_dir().join(format!("zq_purge_{}", uuid::Uuid::new_v4()));
+        let paths = AppPaths::from_base_dir(&base);
+        let db = Database::open_in_memory().unwrap();
+        let state = AppState::for_tests(paths, db, Arc::new(crate::uploader::MockUploadEngine));
+
+        {
+            let mut q = state.queue_state.lock().unwrap();
+            q.status = "running".to_string();
+            q.items.push(UploadQueueItem {
+                id: "1".into(),
+                account_email: "a@gmail.com".into(),
+                path: "a.jpg".into(),
+                filename: "a.jpg".into(),
+                is_video: false,
+                size_bytes: 100,
+                source: "manual".into(),
+                album: None,
+                folder_id: None,
+                status: "queued".into(),
+                progress_pct: 0,
+                error: None,
+                updated_at: 1000,
+            });
+            q.items.push(UploadQueueItem {
+                id: "2".into(),
+                account_email: "b@gmail.com".into(),
+                path: "b.jpg".into(),
+                filename: "b.jpg".into(),
+                is_video: false,
+                size_bytes: 200,
+                source: "manual".into(),
+                album: None,
+                folder_id: None,
+                status: "queued".into(),
+                progress_pct: 0,
+                error: None,
+                updated_at: 1000,
+            });
+            recompute_queue_stats(&mut q);
+        }
+
+        // No active account must NEVER leak items
+        assert!(state.queue_snapshot_for(None).items.is_empty());
+        assert!(state.queue_snapshot_for(Some("")).items.is_empty());
+        assert_eq!(state.queue_snapshot_for(Some("a@gmail.com")).items.len(), 1);
+
+        state.purge_account_runtime("a@gmail.com").await;
+        assert!(state.queue_snapshot_for(Some("a@gmail.com")).items.is_empty());
+        assert_eq!(state.queue_snapshot_for(Some("b@gmail.com")).items.len(), 1);
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     #[tokio::test]

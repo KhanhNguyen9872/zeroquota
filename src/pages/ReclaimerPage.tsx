@@ -18,6 +18,7 @@ import {
   X,
 } from "lucide-react";
 import { bridge } from "../lib/bridge";
+import { copyTextToClipboard } from "../lib/clipboard";
 import { formatBytes, formatDate } from "../lib/format";
 import { useI18n, type TranslationKey } from "../lib/i18n";
 import type {
@@ -199,6 +200,9 @@ export function ReclaimerPage({
         limit: DETECTED_PAGE_SIZE,
         offset,
       });
+      if (!append) {
+        setSelectedKeys(new Set());
+      }
       setDetectedTotal(res.total);
       setDetectedItems((prev) => (append ? [...prev, ...res.items] : res.items));
     } catch (e) {
@@ -868,7 +872,7 @@ export function ReclaimerPage({
                                   label: t("common.copy") + " mediaKey",
                                   icon: <Copy className="h-3.5 w-3.5" />,
                                   onSelect: () =>
-                                    void navigator.clipboard.writeText(it.mediaKey).catch(() => {}),
+                                    void copyTextToClipboard(it.mediaKey),
                                 },
                               ],
                             });
@@ -1357,7 +1361,7 @@ export function ReclaimerPage({
                                 label: t("sync.copyPath"),
                                 icon: <Copy className="h-3.5 w-3.5" />,
                                 onSelect: () =>
-                                  void navigator.clipboard.writeText(it.localPath!).catch(() => {}),
+                                  void copyTextToClipboard(it.localPath!),
                               });
                             }
                             if (preferredKey) {
@@ -1366,7 +1370,7 @@ export function ReclaimerPage({
                                 label: t("common.copy") + " mediaKey",
                                 icon: <Copy className="h-3.5 w-3.5" />,
                                 onSelect: () =>
-                                  void navigator.clipboard.writeText(preferredKey).catch(() => {}),
+                                  void copyTextToClipboard(preferredKey),
                               });
                             }
                             setMenu({

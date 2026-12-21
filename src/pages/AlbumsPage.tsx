@@ -10,6 +10,7 @@ import {
   Users,
 } from "lucide-react";
 import { bridge } from "../lib/bridge";
+import { copyTextToClipboard } from "../lib/clipboard";
 import { useI18n } from "../lib/i18n";
 import type { AlbumRecord } from "../lib/types";
 import { ConfirmDialog } from "../components/ConfirmDialog";
@@ -167,7 +168,7 @@ export function AlbumsPage({ activeAccountEmail = "", refreshSignal, onOpenAlbum
           label: t("albums.copyName"),
           icon: <Copy className="h-3.5 w-3.5" />,
           onSelect: () => {
-            void navigator.clipboard.writeText(album.title).catch(() => {});
+            void copyTextToClipboard(album.title);
             onToast?.(t("albums.copiedName"));
           },
         },
