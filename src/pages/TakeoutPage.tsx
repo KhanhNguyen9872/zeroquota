@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import { Copy, FolderOpen, History, PackageOpen, Search, Trash2, Upload } from "lucide-react";
+import { Copy, FolderOpen, History, Loader2, PackageOpen, Search, Trash2, Upload } from "lucide-react";
 import { bridge } from "../lib/bridge";
 import { copyTextToClipboard } from "../lib/clipboard";
 import { formatDate } from "../lib/format";
@@ -18,7 +18,8 @@ export function TakeoutPage({ initialPath, refreshSignal = 0 }: TakeoutPageProps
   const [sourcePath, setSourcePath] = useState(initialPath || "");
   const [report, setReport] = useState<TakeoutReport | null>(null);
   const [runs, setRuns] = useState<TakeoutRunRecord[]>([]);
-  const [busy, setBusy] = useState(false);
+  const [busyMode, setBusyMode] = useState<null | "preview" | "import">(null);
+  const busy = busyMode !== null;
   const [error, setError] = useState("");
   const [menu, setMenu] = useState<ContextMenuState | null>(null);
   const [pendingDeleteRun, setPendingDeleteRun] = useState<TakeoutRunRecord | null>(null);
@@ -41,7 +42,7 @@ export function TakeoutPage({ initialPath, refreshSignal = 0 }: TakeoutPageProps
 
   const run = async (dryRun: boolean) => {
     if (!sourcePath.trim()) return;
-    setBusy(true);
+    setBusyMode(dryRun ? "preview" : "import");
     setError("");
     try {
       const rep = await bridge.importTakeout(sourcePath.trim(), dryRun);
@@ -50,7 +51,7 @@ export function TakeoutPage({ initialPath, refreshSignal = 0 }: TakeoutPageProps
     } catch (e) {
       setError(String(e));
     } finally {
-      setBusy(false);
+      setBusyMode(null);
     }
   };
 
@@ -88,14 +89,24 @@ export function TakeoutPage({ initialPath, refreshSignal = 0 }: TakeoutPageProps
             disabled={busy || !sourcePath.trim()}
             className="flex items-center gap-1.5 rounded-xl border border-sky-500/40 bg-sky-500/15 px-3 py-2 text-xs font-medium text-sky-200 hover:bg-sky-500/25 disabled:opacity-50 cursor-pointer"
           >
-            <Search className="h-3.5 w-3.5" /> {t("takeout.preview")}
+            {busyMode === "preview" ? (
+              <Loader2 className="h-3.5 w-3.5 animate-spin" />
+            ) : (
+              <Search className="h-3.5 w-3.5" />
+            )}{" "}
+            {t("takeout.preview")}
           </button>
           <button
             onClick={() => run(false)}
             disabled={busy || !sourcePath.trim()}
             className="flex items-center gap-1.5 rounded-xl bg-emerald-500 px-4 py-2 text-xs font-semibold text-zinc-950 hover:bg-emerald-400 disabled:opacity-50 cursor-pointer"
           >
-            <Upload className="h-3.5 w-3.5" /> {busy ? t("takeout.importing") : t("takeout.import")}
+            {busyMode === "import" ? (
+              <Loader2 className="h-3.5 w-3.5 animate-spin" />
+            ) : (
+              <Upload className="h-3.5 w-3.5" />
+            )}{" "}
+            {busyMode === "import" ? t("takeout.importing") : t("takeout.import")}
           </button>
         </div>
 

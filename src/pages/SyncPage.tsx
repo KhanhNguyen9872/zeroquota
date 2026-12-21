@@ -112,6 +112,9 @@ export function SyncPage({
   const [albumName, setAlbumName] = useState("");
   const webUploadInputRef = useRef<HTMLInputElement>(null);
   const [busy, setBusy] = useState(false);
+  const [queueAction, setQueueAction] = useState<
+    null | "pausing" | "resuming" | "stopping" | "clearing"
+  >(null);
   const [error, setError] = useState("");
   const [confirmStopQueue, setConfirmStopQueue] = useState(false);
   const [pendingRemoveFolder, setPendingRemoveFolder] = useState<SyncFolderRecord | null>(null);
@@ -425,43 +428,74 @@ export function SyncPage({
           <div className="flex items-center gap-2">
             {queue.status === "running" && (
               <button
-                onClick={() =>
-                  bridge
+                disabled={queueAction !== null}
+                onClick={() => {
+                  setQueueAction("pausing");
+                  void bridge
                     .pauseUploadQueue()
                     .then(applyQueue)
                     .catch((e) => setError(String(e)))
-                }
-                className="flex items-center gap-1 rounded-lg border border-zinc-700 bg-zinc-900 px-2.5 py-1.5 text-xs text-zinc-200 hover:bg-zinc-800 cursor-pointer"
+                    .finally(() => setQueueAction(null));
+                }}
+                className="flex items-center gap-1 rounded-lg border border-zinc-700 bg-zinc-900 px-2.5 py-1.5 text-xs text-zinc-200 hover:bg-zinc-800 disabled:opacity-50 cursor-pointer"
               >
-                <Pause className="h-3.5 w-3.5" /> {t("reclaim.pause")}
+                {queueAction === "pausing" ? (
+                  <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                ) : (
+                  <Pause className="h-3.5 w-3.5" />
+                )}{" "}
+                {t("reclaim.pause")}
               </button>
             )}
             {queue.status === "paused" && (
               <button
-                onClick={() =>
-                  bridge
+                disabled={queueAction !== null}
+                onClick={() => {
+                  setQueueAction("resuming");
+                  void bridge
                     .resumeUploadQueue()
                     .then(applyQueue)
                     .catch((e) => setError(String(e)))
-                }
-                className="flex items-center gap-1 rounded-lg bg-emerald-500 px-2.5 py-1.5 text-xs font-semibold text-zinc-950 hover:bg-emerald-400 cursor-pointer"
+                    .finally(() => setQueueAction(null));
+                }}
+                className="flex items-center gap-1 rounded-lg bg-emerald-500 px-2.5 py-1.5 text-xs font-semibold text-zinc-950 hover:bg-emerald-400 disabled:opacity-50 cursor-pointer"
               >
-                <Play className="h-3.5 w-3.5" /> {t("reclaim.resume")}
+                {queueAction === "resuming" ? (
+                  <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                ) : (
+                  <Play className="h-3.5 w-3.5" />
+                )}{" "}
+                {t("reclaim.resume")}
               </button>
             )}
             {(queue.status === "running" || queue.status === "paused" || queue.status === "waiting_network") && (
               <button
+                disabled={queueAction !== null}
                 onClick={() => setConfirmStopQueue(true)}
-                className="flex items-center gap-1 rounded-lg border border-rose-500/40 bg-rose-500/10 px-2.5 py-1.5 text-xs text-rose-200 hover:bg-rose-500/20 cursor-pointer"
+                className="flex items-center gap-1 rounded-lg border border-rose-500/40 bg-rose-500/10 px-2.5 py-1.5 text-xs text-rose-200 hover:bg-rose-500/20 disabled:opacity-50 cursor-pointer"
               >
-                <Square className="h-3.5 w-3.5" /> {t("reclaim.stop")}
+                {queueAction === "stopping" ? (
+                  <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                ) : (
+                  <Square className="h-3.5 w-3.5" />
+                )}{" "}
+                {t("reclaim.stop")}
               </button>
             )}
             {queue.items.length > 0 && (
               <button
-                onClick={() => bridge.clearUploadQueue().then(applyQueue)}
-                className="rounded-lg border border-zinc-800 bg-zinc-900 px-2.5 py-1.5 text-xs text-zinc-400 hover:text-zinc-100 cursor-pointer"
+                disabled={queueAction !== null}
+                onClick={() => {
+                  setQueueAction("clearing");
+                  void bridge
+                    .clearUploadQueue()
+                    .then(applyQueue)
+                    .catch((e) => setError(String(e)))
+                    .finally(() => setQueueAction(null));
+                }}
+                className="inline-flex items-center gap-1 rounded-lg border border-zinc-800 bg-zinc-900 px-2.5 py-1.5 text-xs text-zinc-400 hover:text-zinc-100 disabled:opacity-50 cursor-pointer"
               >
+                {queueAction === "clearing" && <Loader2 className="h-3 w-3 animate-spin" />}
                 {t("sync.clearDone")}
               </button>
             )}
@@ -1009,7 +1043,12 @@ export function SyncPage({
         onCancel={() => setConfirmStopQueue(false)}
         onConfirm={() => {
           setConfirmStopQueue(false);
-          bridge.stopUploadQueue().then(applyQueue);
+          setQueueAction("stopping");
+          void bridge
+            .stopUploadQueue()
+            .then(applyQueue)
+            .catch((e) => setError(String(e)))
+            .finally(() => setQueueAction(null));
         }}
       />
 

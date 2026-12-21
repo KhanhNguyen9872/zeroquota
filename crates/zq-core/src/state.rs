@@ -235,6 +235,20 @@ pub fn account_cache_slug(email: &str) -> String {
     format!("acc_{}", hex::encode(&digest[..8]))
 }
 
+/// Converts a Google Photos URL-safe base64 `dedup_key` (unpadded, `-`/`_`) into standard
+/// base64 (`+`/`/` with `=` padding) expected by the `swbisb` hash-lookup RPC.
+pub fn dedup_key_to_standard_b64(dk: &str) -> String {
+    let trimmed = dk.trim();
+    let mut s = trimmed.replace('-', "+").replace('_', "/");
+    let rem = s.len() & 3;
+    if rem != 0 {
+        for _ in 0..(4 - rem) {
+            s.push('=');
+        }
+    }
+    s
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
 pub struct LockedFolderCacheSnapshot {
@@ -243,8 +257,32 @@ pub struct LockedFolderCacheSnapshot {
     pub space_consuming_count: usize,
     pub space_consuming_bytes: i64,
     pub quota_metadata_available: bool,
+    #[serde(default)]
+    pub checked_count: usize,
+    #[serde(default)]
+    pub pending_relock_count: usize,
     pub synced_at_ms: i64,
     pub from_cache: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct LockedQuotaProbeResult {
+    pub snapshot: LockedFolderCacheSnapshot,
+    pub checked: usize,
+    pub matched: usize,
+    pub total_to_check: usize,
+    pub stopped: bool,
+    pub pending_relock_count: usize,
+    pub warning: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct PendingRelockResult {
+    pub relocked: usize,
+    pub remaining: usize,
+    pub error: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -406,6 +444,39 @@ pub fn prune_unified_cache_dir(root: &Path, max_bytes: u64, max_files: usize) ->
         }
     }
     removed
+}
+
+fn parse_content_disposition_filename(header: &str) -> Option<String> {
+    // Support RFC 5987 `filename*=UTF-8''...` first, then `filename="..."`
+    for part in header.split(';') {
+        let p = part.trim();
+        if let Some(rest) = p
+            .strip_prefix("filename*=")
+            .or_else(|| p.strip_prefix("FILENAME*="))
+        {
+            let val = rest.trim().trim_matches('"');
+            let encoded = val.split("''").nth(1).unwrap_or(val);
+            if let Ok(decoded) = urlencoding::decode(encoded) {
+                let s = decoded.trim().to_string();
+                if !s.is_empty() {
+                    return Some(s);
+                }
+            }
+        }
+    }
+    for part in header.split(';') {
+        let p = part.trim();
+        if let Some(rest) = p
+            .strip_prefix("filename=")
+            .or_else(|| p.strip_prefix("FILENAME="))
+        {
+            let s = rest.trim().trim_matches('"').trim_matches('\'').to_string();
+            if !s.is_empty() {
+                return Some(s);
+            }
+        }
+    }
+    None
 }
 
 fn format_bytes_simple(bytes: i64) -> String {
@@ -587,6 +658,8 @@ pub struct AppState {
     pub reclaim_pause: Arc<AtomicBool>,
     pub reclaim_stop: Arc<AtomicBool>,
     pub reclaim_running_job: std::sync::Mutex<Option<String>>,
+    pub locked_probe_running: Arc<AtomicBool>,
+    pub locked_probe_stop: Arc<AtomicBool>,
     pub queue_pause: Arc<AtomicBool>,
     pub queue_stop: Arc<AtomicBool>,
     pub is_offline: Arc<AtomicBool>,
@@ -655,6 +728,8 @@ impl AppState {
             reclaim_pause: Arc::new(AtomicBool::new(false)),
             reclaim_stop: Arc::new(AtomicBool::new(false)),
             reclaim_running_job: std::sync::Mutex::new(None),
+            locked_probe_running: Arc::new(AtomicBool::new(false)),
+            locked_probe_stop: Arc::new(AtomicBool::new(false)),
             queue_pause: Arc::new(AtomicBool::new(false)),
             queue_stop: Arc::new(AtomicBool::new(false)),
             is_offline: Arc::new(AtomicBool::new(false)),
@@ -700,6 +775,8 @@ impl AppState {
             reclaim_pause: Arc::new(AtomicBool::new(false)),
             reclaim_stop: Arc::new(AtomicBool::new(false)),
             reclaim_running_job: std::sync::Mutex::new(None),
+            locked_probe_running: Arc::new(AtomicBool::new(false)),
+            locked_probe_stop: Arc::new(AtomicBool::new(false)),
             queue_pause: Arc::new(AtomicBool::new(false)),
             queue_stop: Arc::new(AtomicBool::new(false)),
             is_offline: Arc::new(AtomicBool::new(false)),
@@ -1687,12 +1764,22 @@ impl AppState {
             }
         }
         let mk_rpc = media_key.to_string();
-        let details = self
+        let details = match self
             .rpc_with_refresh(email, move |rpc| {
                 let mk = mk_rpc.clone();
                 async move { rpc.get_rich_media_details(&mk).await }
             })
-            .await?;
+            .await
+        {
+            Ok(d) => d,
+            Err(rpc_err) => {
+                // Fallback for Locked Folder items (Google blocks VrseUb/fDcn4b with error 5):
+                // probe FIFE HEAD on the item's authenticated URL to extract real filename & file size.
+                self.probe_locked_item_details(email, media_key)
+                    .await
+                    .ok_or(rpc_err)?
+            }
+        };
         {
             let mut guard = self.photo_details_cache.lock().await;
             if guard.len() >= PHOTO_DETAILS_MAX_ENTRIES {
@@ -1723,6 +1810,109 @@ impl AppState {
             }
         }
         Ok(details)
+    }
+
+    /// Fallback metadata probe for Locked Folder items when `VrseUb`/`fDcn4b` reject the key:
+    /// merges cached `nMFwOc` item info with an authenticated FIFE `HEAD` request (`=d` / `=dv`)
+    /// to extract exact `filename` (`Content-Disposition`) and `size_bytes` (`Content-Length`).
+    async fn probe_locked_item_details(
+        &self,
+        email: &str,
+        media_key: &str,
+    ) -> Option<crate::rpc::types::RichMediaDetails> {
+        let cached_item = self
+            .get_locked_folder_cache()
+            .await
+            .ok()
+            .and_then(|snap| snap.items.into_iter().find(|it| it.media_key == media_key));
+        let thumb_url = cached_item
+            .as_ref()
+            .and_then(|it| it.thumb.clone())
+            .filter(|u| !u.trim().is_empty())
+            .or(self.ephemeral_thumb_url(media_key).await)?;
+
+        let is_video = cached_item
+            .as_ref()
+            .and_then(|it| it.duration)
+            .unwrap_or(0)
+            > 0;
+        let dl_url = if thumb_url.contains('=') {
+            thumb_url.clone()
+        } else if is_video {
+            format!("{thumb_url}=dv")
+        } else {
+            format!("{thumb_url}=d")
+        };
+
+        let mut probed_filename = String::new();
+        let mut probed_size: i64 = 0;
+        if let Ok(client) = self.ensure_media_client(email, false).await {
+            if let Ok(resp) = client
+                .head(&dl_url)
+                .header(USER_AGENT, THUMB_UA)
+                .send()
+                .await
+            {
+                if resp.status().is_success() {
+                    if let Some(cl) = resp.content_length() {
+                        probed_size = cl as i64;
+                    }
+                    if let Some(cd) = resp
+                        .headers()
+                        .get(reqwest::header::CONTENT_DISPOSITION)
+                        .and_then(|v| v.to_str().ok())
+                    {
+                        if let Some(name) = parse_content_disposition_filename(cd) {
+                            probed_filename = name;
+                        }
+                    }
+                }
+            }
+        }
+
+        let item = cached_item.unwrap_or_default();
+        let filename = if !probed_filename.is_empty() {
+            probed_filename
+        } else {
+            item.file_name
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_else(|| media_key.to_string())
+        };
+        let size_bytes = if probed_size > 0 {
+            probed_size
+        } else {
+            item.size.unwrap_or(0)
+        };
+        let ts = item.timestamp.or(item.creation_timestamp).unwrap_or(0);
+        Some(crate::rpc::types::RichMediaDetails {
+            media_key: media_key.to_string(),
+            dedup_key: item.dedup_key,
+            filename,
+            description: item.description_full.unwrap_or_default(),
+            timestamp_ms: ts,
+            timezone_offset_ms: item.timezone_offset.unwrap_or(25_200_000),
+            upload_timestamp_ms: item.creation_timestamp.unwrap_or(ts),
+            size_bytes,
+            res_width: item.res_width.unwrap_or(0),
+            res_height: item.res_height.unwrap_or(0),
+            takes_up_space: item.takes_up_space,
+            space_taken: item.space_taken.unwrap_or(0),
+            is_original_quality: item.is_original_quality,
+            is_video,
+            duration_ms: item.duration.unwrap_or(0),
+            is_favorite: false,
+            is_archived: false,
+            camera_make: None,
+            camera_model: None,
+            focal_length: None,
+            aperture: None,
+            iso: None,
+            exposure_time: None,
+            upload_source: Some("Locked Folder".to_string()),
+            location_name: None,
+            albums: Vec::new(),
+            download_url: Some(dl_url),
+        })
     }
 
     pub async fn invalidate_photo_details(&self, media_keys: &[String]) {
@@ -2675,7 +2865,61 @@ impl AppState {
         let mut info_map: HashMap<String, crate::rpc::types::BulkMediaInfo> = HashMap::new();
         let mut enriched_done = 0usize;
 
-        let mut futs = stream::iter(chunks)
+        // Fast-path probe for Locked Folder: Google often omits EWgK9e metadata for Locked Folder keys.
+        // Test the first batch of 100 before fanning out across dozens of batches so 3,000+ item syncs
+        // don't waste 30+ empty RPC round-trips.
+        let remaining_chunks: Vec<Vec<String>> = if locked_context && chunks.len() > 1 {
+            let mut iter = chunks.into_iter();
+            if let Some(first) = iter.next() {
+                let len = first.len();
+                let r1 = first.clone();
+                let mut res = self
+                    .rpc_with_refresh(email, move |rpc| {
+                        let k = r1.clone();
+                        async move { rpc.get_batch_media_info_locked(&k).await }
+                    })
+                    .await
+                    .unwrap_or_default();
+                if res.is_empty() {
+                    let r2 = first.clone();
+                    res = self
+                        .rpc_with_refresh(email, move |rpc| {
+                            let k = r2.clone();
+                            async move { rpc.get_batch_media_info(&k).await }
+                        })
+                        .await
+                        .unwrap_or_default();
+                }
+                enriched_done = len.min(total);
+                let got_any = !res.is_empty();
+                for info in res {
+                    info_map.insert(info.media_key.clone(), info);
+                }
+                if let Some(pages) = pages_done {
+                    self.emit(
+                        "locked:sync_progress",
+                        json!({
+                            "phase": "enriching",
+                            "pages": pages,
+                            "items": total,
+                            "enriched": if got_any { enriched_done } else { total },
+                            "total": total,
+                        }),
+                    );
+                }
+                if !got_any {
+                    Vec::new()
+                } else {
+                    iter.collect()
+                }
+            } else {
+                Vec::new()
+            }
+        } else {
+            chunks
+        };
+
+        let mut futs = stream::iter(remaining_chunks)
             .map(|req| async move {
                 let len = req.len();
                 let mut res = if locked_context {
@@ -2765,9 +3009,11 @@ impl AppState {
         items: Vec<crate::rpc::types::MediaItem>,
         synced_at_ms: i64,
         from_cache: bool,
+        pending_relock_count: usize,
     ) -> LockedFolderCacheSnapshot {
         let total_count = items.len();
-        let quota_metadata_available = items.iter().any(|it| it.takes_up_space.is_some());
+        let checked_count = items.iter().filter(|it| it.takes_up_space.is_some()).count();
+        let quota_metadata_available = checked_count > 0;
         let mut space_consuming_count = 0usize;
         let mut space_consuming_bytes = 0i64;
         for it in &items {
@@ -2782,8 +3028,33 @@ impl AppState {
             space_consuming_count,
             space_consuming_bytes,
             quota_metadata_available,
+            checked_count,
+            pending_relock_count,
             synced_at_ms,
             from_cache,
+        }
+    }
+
+    async fn save_locked_folder_snapshot(
+        &self,
+        email: &str,
+        snap: &LockedFolderCacheSnapshot,
+    ) {
+        let meta_dir = self.metadata_cache_dir_for(email);
+        let _ = tokio::fs::create_dir_all(&meta_dir).await;
+        self.ensure_account_cache_tag(email);
+        if let Ok(payload) = serde_json::to_vec(snap) {
+            if let Ok(enc) = self.vault.encrypt_bytes(&payload) {
+                let path = self.locked_folder_cache_path(email);
+                let tmp = path.with_extension("json.tmp");
+                if tokio::fs::write(&tmp, enc).await.is_ok()
+                    && tokio::fs::rename(&tmp, &path).await.is_ok()
+                {
+                    self.note_cache_write();
+                } else {
+                    let _ = tokio::fs::remove_file(&tmp).await;
+                }
+            }
         }
     }
 
@@ -2791,12 +3062,19 @@ impl AppState {
     /// and hydrates `ephemeral_thumbs` so thumbnails & downloads resolve immediately.
     pub async fn get_locked_folder_cache(&self) -> Result<LockedFolderCacheSnapshot, String> {
         let email = self.active_email()?;
+        let pending_relock_count = self.db.count_pending_relock(&email).unwrap_or(0);
         let path = self.locked_folder_cache_path(&email);
         if let Ok(raw) = tokio::fs::read(&path).await {
             match self.vault.decrypt_or_plain(&raw) {
                 Ok(plain) => {
                     if let Ok(mut snap) = serde_json::from_slice::<LockedFolderCacheSnapshot>(&plain) {
                         snap.from_cache = true;
+                        snap.checked_count = snap
+                            .items
+                            .iter()
+                            .filter(|it| it.takes_up_space.is_some())
+                            .count();
+                        snap.pending_relock_count = pending_relock_count;
                         self.register_ephemeral_thumbs(&email, &snap.items).await;
                         return Ok(snap);
                     }
@@ -2818,13 +3096,17 @@ impl AppState {
                 Err(_) => {}
             }
         }
-        Ok(LockedFolderCacheSnapshot::default())
+        Ok(LockedFolderCacheSnapshot {
+            pending_relock_count,
+            ..Default::default()
+        })
     }
 
-    /// Syncs ALL pages of Locked Folder + enriches full metadata in parallel batches in one shot,
-    /// emitting live `locked:sync_progress` events and persisting the encrypted snapshot per account.
-    pub async fn sync_locked_folder_full(&self) -> Result<LockedFolderCacheSnapshot, String> {
-        let email = self.active_email()?;
+    async fn fetch_all_locked_folder_pages(
+        &self,
+        email: &str,
+        emit_progress: bool,
+    ) -> Result<(Vec<crate::rpc::types::MediaItem>, usize), String> {
         let mut all_items: Vec<crate::rpc::types::MediaItem> = Vec::new();
         let mut seen_keys = std::collections::HashSet::<String>::new();
         let mut page_id: Option<String> = None;
@@ -2839,7 +3121,7 @@ impl AppState {
             }
             let pid_req = page_id.clone();
             let page = self
-                .rpc_with_refresh(&email, move |rpc| {
+                .rpc_with_refresh(email, move |rpc| {
                     let p = pid_req.clone();
                     async move { rpc.get_locked_folder_items(p.as_deref()).await }
                 })
@@ -2850,46 +3132,93 @@ impl AppState {
                     all_items.push(it);
                 }
             }
-            self.emit(
-                "locked:sync_progress",
-                json!({
-                    "phase": "pages",
-                    "pages": pages,
-                    "items": all_items.len(),
-                    "enriched": 0,
-                    "total": all_items.len(),
-                }),
-            );
+            if emit_progress {
+                self.emit(
+                    "locked:sync_progress",
+                    json!({
+                        "phase": "pages",
+                        "pages": pages,
+                        "items": all_items.len(),
+                        "enriched": 0,
+                        "total": all_items.len(),
+                    }),
+                );
+            }
             page_id = page.next_page_id.filter(|s| !s.is_empty());
             if page_id.is_none() {
                 break;
             }
         }
+        Ok((all_items, pages))
+    }
+
+    fn merge_cached_locked_quota(
+        fresh: &mut [crate::rpc::types::MediaItem],
+        previous: &[crate::rpc::types::MediaItem],
+    ) {
+        if previous.is_empty() {
+            return;
+        }
+        let by_dk: HashMap<&str, &crate::rpc::types::MediaItem> = previous
+            .iter()
+            .filter_map(|it| {
+                let dk = it.dedup_key.as_deref()?.trim();
+                if dk.is_empty() {
+                    None
+                } else {
+                    Some((dk, it))
+                }
+            })
+            .collect();
+        for it in fresh.iter_mut() {
+            let Some(dk) = it.dedup_key.as_deref().map(str::trim).filter(|s| !s.is_empty()) else {
+                continue;
+            };
+            let Some(prev) = by_dk.get(dk) else {
+                continue;
+            };
+            if it.takes_up_space.is_none() && prev.takes_up_space.is_some() {
+                it.takes_up_space = prev.takes_up_space;
+                it.space_taken = prev.space_taken.or(it.space_taken);
+                it.is_original_quality = prev.is_original_quality.or(it.is_original_quality);
+            }
+            if it.file_name.as_deref().map(str::trim).unwrap_or("").is_empty() {
+                if let Some(ref fnm) = prev.file_name {
+                    if !fnm.trim().is_empty() {
+                        it.file_name = Some(fnm.clone());
+                    }
+                }
+            }
+            if it.size.unwrap_or(0) <= 0 && prev.size.unwrap_or(0) > 0 {
+                it.size = prev.size;
+            }
+            if it.description_full.is_none() {
+                it.description_full = prev.description_full.clone();
+            }
+        }
+    }
+
+    /// Syncs ALL pages of Locked Folder + enriches full metadata in parallel batches in one shot,
+    /// emitting live `locked:sync_progress` events and persisting the encrypted snapshot per account.
+    /// Previously probed quota flags are preserved by `dedup_key` when Google omits them on `nMFwOc`.
+    pub async fn sync_locked_folder_full(&self) -> Result<LockedFolderCacheSnapshot, String> {
+        let email = self.active_email()?;
+        let prev_items = self
+            .get_locked_folder_cache()
+            .await
+            .map(|s| s.items)
+            .unwrap_or_default();
+        let (mut all_items, pages) = self.fetch_all_locked_folder_pages(&email, true).await?;
 
         self.register_ephemeral_thumbs(&email, &all_items).await;
         self.enrich_cloud_media_items_with_progress(&email, &mut all_items, true, Some(pages))
             .await;
+        Self::merge_cached_locked_quota(&mut all_items, &prev_items);
 
         let now = Database::now_ms();
-        let snap = Self::build_locked_snapshot(all_items, now, false);
-
-        // Persist encrypted snapshot inside this account's metadata cache folder
-        let meta_dir = self.metadata_cache_dir_for(&email);
-        let _ = tokio::fs::create_dir_all(&meta_dir).await;
-        self.ensure_account_cache_tag(&email);
-        if let Ok(payload) = serde_json::to_vec(&snap) {
-            if let Ok(enc) = self.vault.encrypt_bytes(&payload) {
-                let path = self.locked_folder_cache_path(&email);
-                let tmp = path.with_extension("json.tmp");
-                if tokio::fs::write(&tmp, enc).await.is_ok()
-                    && tokio::fs::rename(&tmp, &path).await.is_ok()
-                {
-                    self.note_cache_write();
-                } else {
-                    let _ = tokio::fs::remove_file(&tmp).await;
-                }
-            }
-        }
+        let pending_relock_count = self.db.count_pending_relock(&email).unwrap_or(0);
+        let snap = Self::build_locked_snapshot(all_items, now, false, pending_relock_count);
+        self.save_locked_folder_snapshot(&email, &snap).await;
 
         self.emit(
             "locked:synced",
@@ -2898,9 +3227,567 @@ impl AppState {
                 "spaceConsumingCount": snap.space_consuming_count,
                 "spaceConsumingBytes": snap.space_consuming_bytes,
                 "quotaMetadataAvailable": snap.quota_metadata_available,
+                "checkedCount": snap.checked_count,
+                "pendingRelockCount": snap.pending_relock_count,
             }),
         );
         Ok(snap)
+    }
+
+    pub fn stop_locked_folder_quota_probe(&self) {
+        self.locked_probe_stop.store(true, Ordering::SeqCst);
+    }
+
+    pub fn get_pending_relock_count(&self) -> Result<usize, String> {
+        let email = self.active_email()?;
+        self.db
+            .count_pending_relock(&email)
+            .map_err(|e| e.to_string())
+    }
+
+    /// Moves any crash-journaled `locked_probe_pending` dedup keys back into Locked Folder (`StLnCe`).
+    pub async fn recover_pending_relock(&self) -> Result<PendingRelockResult, String> {
+        let email = self.active_email()?;
+        let pending = self
+            .db
+            .list_pending_relock(&email)
+            .map_err(|e| e.to_string())?;
+        if pending.is_empty() {
+            return Ok(PendingRelockResult {
+                relocked: 0,
+                remaining: 0,
+                error: None,
+            });
+        }
+
+        let mut relocked = 0usize;
+        let mut last_err: Option<String> = None;
+        for chunk in pending.chunks(50) {
+            let chunk_vec = chunk.to_vec();
+            let res = self
+                .rpc_with_refresh(&email, move |rpc| {
+                    let d = chunk_vec.clone();
+                    async move { rpc.move_to_locked_folder(&d).await }
+                })
+                .await;
+            match res {
+                Ok(()) => {
+                    let _ = self.db.remove_pending_relock(&email, chunk);
+                    let _ = self.db.flush_encrypted(&self.vault, true);
+                    relocked += chunk.len();
+                }
+                Err(e) => {
+                    last_err = Some(e);
+                    break;
+                }
+            }
+        }
+        let remaining = self.db.count_pending_relock(&email).unwrap_or(0);
+        if relocked > 0 {
+            self.emit(
+                "locked:relock_recovered",
+                json!({ "relocked": relocked, "remaining": remaining }),
+            );
+        }
+        Ok(PendingRelockResult {
+            relocked,
+            remaining,
+            error: last_err,
+        })
+    }
+
+    /// Crash-safe micro-batch quota scanner for Locked Folder:
+    /// Processes 20 items at a time:
+    ///   1. Persists `dedup_key`s into encrypted SQLite `locked_probe_pending` BEFORE unlock.
+    ///   2. Temporarily unlocks the 20 items (`Pp2Xxe`).
+    ///   3. Reads real storage quota (`takes_up_space`, `space_taken`, `file_name`, `size`) via
+    ///      `EWgK9e` + `swbisb` hash lookup fallback (handles `media_key` rotation on unlock).
+    ///   4. Unconditionally re-locks the 20 items (`StLnCe`, up to 3 retries with backoff) and
+    ///      removes them from `locked_probe_pending` ONLY after `StLnCe` succeeds.
+    ///   5. Checkpoints encrypted `locked_folder_all.json` after every batch so stop/RAPT expiry
+    ///      resumes cleanly without re-unlocking already checked items.
+    pub async fn probe_locked_folder_quota(
+        &self,
+        rescan_all: bool,
+    ) -> Result<LockedQuotaProbeResult, String> {
+        struct ProbeGuard(Arc<AtomicBool>);
+        impl Drop for ProbeGuard {
+            fn drop(&mut self) {
+                self.0.store(false, Ordering::SeqCst);
+            }
+        }
+
+        if self
+            .locked_probe_running
+            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+            .is_err()
+        {
+            return Err("A Locked Folder quota scan is already running.".to_string());
+        }
+        let _guard = ProbeGuard(self.locked_probe_running.clone());
+        self.locked_probe_stop.store(false, Ordering::SeqCst);
+
+        let email = self.active_email()?;
+
+        // Step 0: Always clear any previously stranded pending-relock keys before unlocking anything new.
+        let pre_recover = self.recover_pending_relock().await?;
+        if pre_recover.remaining > 0 {
+            return Err(format!(
+                "Cannot start quota scan: {} item(s) from a previous interrupted run still need to be moved back into Locked Folder. Re-authorize Locked Folder and click 'Re-lock Pending Items' first. ({})",
+                pre_recover.remaining,
+                pre_recover.error.unwrap_or_default()
+            ));
+        }
+
+        // Load cached items or sync once if empty.
+        let mut snap = self.get_locked_folder_cache().await.unwrap_or_default();
+        if snap.items.is_empty() {
+            snap = self.sync_locked_folder_full().await?;
+        }
+        if snap.items.is_empty() {
+            return Ok(LockedQuotaProbeResult {
+                snapshot: snap,
+                checked: 0,
+                matched: 0,
+                total_to_check: 0,
+                stopped: false,
+                pending_relock_count: 0,
+                warning: None,
+            });
+        }
+
+        let target_indices: Vec<usize> = snap
+            .items
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, it)| {
+                let has_dk = it
+                    .dedup_key
+                    .as_deref()
+                    .map(str::trim)
+                    .is_some_and(|s| !s.is_empty());
+                if !has_dk {
+                    return None;
+                }
+                if rescan_all || it.takes_up_space.is_none() {
+                    Some(idx)
+                } else {
+                    None
+                }
+            })
+            .collect();
+
+        let total_to_check = target_indices.len();
+        if total_to_check == 0 {
+            return Ok(LockedQuotaProbeResult {
+                snapshot: snap,
+                checked: 0,
+                matched: 0,
+                total_to_check: 0,
+                stopped: false,
+                pending_relock_count: 0,
+                warning: None,
+            });
+        }
+
+        const PROBE_BATCH_SIZE: usize = 20;
+        let mut checked = 0usize;
+        let mut matched = 0usize;
+        let mut stopped = false;
+        let mut warning: Option<String> = None;
+
+        for batch_idxs in target_indices.chunks(PROBE_BATCH_SIZE) {
+            if self.locked_probe_stop.load(Ordering::SeqCst) {
+                stopped = true;
+                break;
+            }
+
+            let batch_dks: Vec<String> = batch_idxs
+                .iter()
+                .filter_map(|&i| snap.items[i].dedup_key.clone())
+                .filter(|s| !s.trim().is_empty())
+                .collect();
+            let batch_mks: Vec<String> = batch_idxs
+                .iter()
+                .map(|&i| snap.items[i].media_key.clone())
+                .collect();
+
+            if batch_dks.is_empty() {
+                continue;
+            }
+
+            // 1. Journal BEFORE unlock (flushed to encrypted SQLite on disk)
+            self.db
+                .add_pending_relock(&email, &batch_dks, "quota_probe")
+                .map_err(|e| e.to_string())?;
+            let _ = self.db.flush_encrypted(&self.vault, true);
+
+            self.emit(
+                "locked:probe_progress",
+                json!({
+                    "phase": "unlocking",
+                    "checked": checked,
+                    "matched": matched,
+                    "total": total_to_check,
+                    "batchSize": batch_dks.len(),
+                    "spaceConsumingCount": snap.space_consuming_count,
+                    "spaceConsumingBytes": snap.space_consuming_bytes,
+                }),
+            );
+
+            // 2. Temporarily unlock micro-batch (Pp2Xxe)
+            let unlock_dks = batch_dks.clone();
+            let unlock_res = self
+                .rpc_with_refresh(&email, move |rpc| {
+                    let d = unlock_dks.clone();
+                    async move { rpc.remove_from_locked_folder(&d).await }
+                })
+                .await;
+
+            if let Err(err) = unlock_res {
+                // If Google explicitly rejected auth/RAPT before mutating state, clean the journal;
+                // otherwise keep keys in journal so recovery can safely verify re-lock.
+                if let Some((kind, _)) = classify_auth_or_account_error(&err, None) {
+                    if matches!(kind, "rapt_required" | "session_expired") {
+                        let _ = self.db.remove_pending_relock(&email, &batch_dks);
+                        let _ = self.db.flush_encrypted(&self.vault, true);
+                    }
+                }
+                self.save_locked_folder_snapshot(&email, &snap).await;
+                self.emit(
+                    "locked:probe_progress",
+                    json!({
+                        "phase": "error",
+                        "checked": checked,
+                        "matched": matched,
+                        "total": total_to_check,
+                        "error": err,
+                    }),
+                );
+                return Err(err);
+            }
+
+            // 3. Query quota while temporarily unlocked (~0.5–1.5s exposure window)
+            self.emit(
+                "locked:probe_progress",
+                json!({
+                    "phase": "checking",
+                    "checked": checked,
+                    "matched": matched,
+                    "total": total_to_check,
+                    "batchSize": batch_dks.len(),
+                    "spaceConsumingCount": snap.space_consuming_count,
+                    "spaceConsumingBytes": snap.space_consuming_bytes,
+                }),
+            );
+
+            tokio::time::sleep(Duration::from_millis(250)).await;
+
+            // Resolve metadata via EWgK9e (direct media_key) + swbisb (dedup_key hash -> new media_key)
+            let mut batch_matched = 0usize;
+            for pass in 0..2u8 {
+                if pass == 1 {
+                    tokio::time::sleep(Duration::from_millis(550)).await;
+                }
+
+                // Pass A: Direct EWgK9e on original media_keys for any not-yet-matched in this batch
+                let unresolved_idxs: Vec<usize> = batch_idxs
+                    .iter()
+                    .copied()
+                    .filter(|&i| snap.items[i].takes_up_space.is_none() || (rescan_all && pass == 0))
+                    .collect();
+                if unresolved_idxs.is_empty() {
+                    break;
+                }
+
+                let direct_mks: Vec<String> = unresolved_idxs
+                    .iter()
+                    .map(|&i| snap.items[i].media_key.clone())
+                    .collect();
+                if let Ok(infos) = self
+                    .rpc_with_refresh(&email, move |rpc| {
+                        let k = direct_mks.clone();
+                        async move { rpc.get_batch_media_info(&k).await }
+                    })
+                    .await
+                {
+                    let info_map: HashMap<String, crate::rpc::types::BulkMediaInfo> = infos
+                        .into_iter()
+                        .filter(|b| !b.media_key.is_empty())
+                        .map(|b| (b.media_key.clone(), b))
+                        .collect();
+                    for &i in &unresolved_idxs {
+                        if let Some(info) = info_map.get(&snap.items[i].media_key) {
+                            Self::apply_bulk_info_to_item(&mut snap.items[i], info);
+                            if info.takes_up_space.is_some() {
+                                batch_matched += 1;
+                            }
+                        }
+                    }
+                }
+
+                // Pass B: For items where Google rotated media_key upon Pp2Xxe unlock,
+                // map dedup_key -> new normal media_key via `swbisb`, then fetch `EWgK9e`.
+                let still_missing: Vec<usize> = batch_idxs
+                    .iter()
+                    .copied()
+                    .filter(|&i| snap.items[i].takes_up_space.is_none())
+                    .collect();
+                if !still_missing.is_empty() {
+                    let mut hash_to_idx: HashMap<String, usize> = HashMap::new();
+                    let mut dk_to_idx: HashMap<String, usize> = HashMap::new();
+                    let mut hashes_b64: Vec<String> = Vec::with_capacity(still_missing.len());
+                    for &i in &still_missing {
+                        if let Some(ref dk) = snap.items[i].dedup_key {
+                            let std_b64 = dedup_key_to_standard_b64(dk);
+                            dk_to_idx.insert(dk.clone(), i);
+                            hash_to_idx.insert(std_b64.clone(), i);
+                            hashes_b64.push(std_b64);
+                        }
+                    }
+                    if !hashes_b64.is_empty() {
+                        let req_hashes = hashes_b64.clone();
+                        if let Ok(matches) = self
+                            .rpc_with_refresh(&email, move |rpc| {
+                                let h = req_hashes.clone();
+                                async move { rpc.get_remote_matches_by_hash(&h).await }
+                            })
+                            .await
+                        {
+                            let mut new_mk_to_idx: HashMap<String, usize> = HashMap::new();
+                            let mut new_mks: Vec<String> = Vec::new();
+                            for m in matches {
+                                let target_idx = m
+                                    .dedup_key
+                                    .as_deref()
+                                    .and_then(|dk| dk_to_idx.get(dk).copied())
+                                    .or_else(|| hash_to_idx.get(&m.hash).copied())
+                                    .or_else(|| {
+                                        let norm = dedup_key_to_standard_b64(&m.hash);
+                                        hash_to_idx.get(&norm).copied()
+                                    });
+                                if let (Some(idx), Some(nmk)) = (target_idx, m.media_key) {
+                                    if !nmk.is_empty() && new_mk_to_idx.insert(nmk.clone(), idx).is_none() {
+                                        new_mks.push(nmk);
+                                    }
+                                }
+                            }
+                            if !new_mks.is_empty() {
+                                let req_mks = new_mks.clone();
+                                if let Ok(infos) = self
+                                    .rpc_with_refresh(&email, move |rpc| {
+                                        let k = req_mks.clone();
+                                        async move { rpc.get_batch_media_info(&k).await }
+                                    })
+                                    .await
+                                {
+                                    for info in infos {
+                                        if let Some(&idx) = new_mk_to_idx.get(&info.media_key) {
+                                            let was_none = snap.items[idx].takes_up_space.is_none();
+                                            Self::apply_bulk_info_to_item(&mut snap.items[idx], &info);
+                                            if was_none && info.takes_up_space.is_some() {
+                                                batch_matched += 1;
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                if batch_matched >= batch_mks.len() || batch_matched > 0 {
+                    break;
+                }
+            }
+
+            // 4. GUARANTEED Re-lock (StLnCe) with 3 retries + backoff BEFORE touching any next batch
+            self.emit(
+                "locked:probe_progress",
+                json!({
+                    "phase": "relocking",
+                    "checked": checked,
+                    "matched": matched + batch_matched,
+                    "total": total_to_check,
+                    "batchSize": batch_dks.len(),
+                    "spaceConsumingCount": snap.space_consuming_count,
+                    "spaceConsumingBytes": snap.space_consuming_bytes,
+                }),
+            );
+
+            let mut relocked = false;
+            let mut last_relock_err = String::new();
+            for attempt in 0..3u64 {
+                let dks_req = batch_dks.clone();
+                match self
+                    .rpc_with_refresh(&email, move |rpc| {
+                        let d = dks_req.clone();
+                        async move { rpc.move_to_locked_folder(&d).await }
+                    })
+                    .await
+                {
+                    Ok(()) => {
+                        relocked = true;
+                        break;
+                    }
+                    Err(e) => {
+                        last_relock_err = e;
+                        if attempt < 2 {
+                            tokio::time::sleep(Duration::from_millis(700 * (attempt + 1))).await;
+                        }
+                    }
+                }
+            }
+
+            if !relocked {
+                // Keep batch_dks in SQLite pending journal and persist progress so far.
+                let pending_cnt = self.db.count_pending_relock(&email).unwrap_or(batch_dks.len());
+                snap = Self::build_locked_snapshot(
+                    snap.items,
+                    Database::now_ms(),
+                    false,
+                    pending_cnt,
+                );
+                self.save_locked_folder_snapshot(&email, &snap).await;
+                let msg = format!(
+                    "Re-lock interrupted for {} item(s) ({}). They are recorded in the crash-safe recovery journal — re-authorize Locked Folder and click 'Re-lock Pending Items' to move them back immediately.",
+                    pending_cnt, last_relock_err
+                );
+                self.emit(
+                    "locked:probe_progress",
+                    json!({
+                        "phase": "error",
+                        "checked": checked,
+                        "matched": matched,
+                        "total": total_to_check,
+                        "pendingRelockCount": pending_cnt,
+                        "error": msg,
+                    }),
+                );
+                return Err(msg);
+            }
+
+            // Re-lock succeeded: remove this micro-batch from crash journal!
+            let _ = self.db.remove_pending_relock(&email, &batch_dks);
+            let _ = self.db.flush_encrypted(&self.vault, true);
+
+            checked += batch_idxs.len();
+            matched += batch_matched;
+
+            // 5. Checkpoint updated snapshot after EVERY micro-batch
+            let pending_cnt = self.db.count_pending_relock(&email).unwrap_or(0);
+            snap = Self::build_locked_snapshot(snap.items, Database::now_ms(), false, pending_cnt);
+            self.save_locked_folder_snapshot(&email, &snap).await;
+
+            self.emit(
+                "locked:probe_progress",
+                json!({
+                    "phase": "progress",
+                    "checked": checked,
+                    "matched": matched,
+                    "total": total_to_check,
+                    "batchSize": batch_dks.len(),
+                    "spaceConsumingCount": snap.space_consuming_count,
+                    "spaceConsumingBytes": snap.space_consuming_bytes,
+                }),
+            );
+
+            if checked < total_to_check && !self.locked_probe_stop.load(Ordering::SeqCst) {
+                tokio::time::sleep(Duration::from_millis(150)).await;
+            }
+        }
+
+        // 6. Refresh fresh `nMFwOc` keys & thumb URLs after unlock/re-lock roundtrip and merge our probed quota!
+        if checked > 0 {
+            self.emit(
+                "locked:probe_progress",
+                json!({
+                    "phase": "refreshing",
+                    "checked": checked,
+                    "matched": matched,
+                    "total": total_to_check,
+                    "spaceConsumingCount": snap.space_consuming_count,
+                    "spaceConsumingBytes": snap.space_consuming_bytes,
+                }),
+            );
+            match self.fetch_all_locked_folder_pages(&email, false).await {
+                Ok((mut fresh_items, _)) => {
+                    Self::merge_cached_locked_quota(&mut fresh_items, &snap.items);
+                    self.register_ephemeral_thumbs(&email, &fresh_items).await;
+                    let pending_cnt = self.db.count_pending_relock(&email).unwrap_or(0);
+                    snap = Self::build_locked_snapshot(
+                        fresh_items,
+                        Database::now_ms(),
+                        false,
+                        pending_cnt,
+                    );
+                    self.save_locked_folder_snapshot(&email, &snap).await;
+                }
+                Err(e) => {
+                    warning = Some(format!("Quota scan finished, but refreshing Locked Folder keys failed: {e}"));
+                }
+            }
+        }
+
+        let pending_relock_count = self.db.count_pending_relock(&email).unwrap_or(0);
+        snap.pending_relock_count = pending_relock_count;
+
+        self.emit(
+            "locked:synced",
+            json!({
+                "totalCount": snap.total_count,
+                "spaceConsumingCount": snap.space_consuming_count,
+                "spaceConsumingBytes": snap.space_consuming_bytes,
+                "quotaMetadataAvailable": snap.quota_metadata_available,
+                "checkedCount": snap.checked_count,
+                "pendingRelockCount": snap.pending_relock_count,
+            }),
+        );
+
+        Ok(LockedQuotaProbeResult {
+            snapshot: snap,
+            checked,
+            matched,
+            total_to_check,
+            stopped,
+            pending_relock_count,
+            warning,
+        })
+    }
+
+    fn apply_bulk_info_to_item(
+        it: &mut crate::rpc::types::MediaItem,
+        info: &crate::rpc::types::BulkMediaInfo,
+    ) {
+        if let Some(ref fnm) = info.file_name {
+            if !fnm.trim().is_empty() {
+                it.file_name = Some(fnm.clone());
+            }
+        }
+        if info.description_full.is_some() {
+            it.description_full = info.description_full.clone();
+        }
+        if info.size.is_some() {
+            it.size = info.size;
+        }
+        if info.takes_up_space.is_some() {
+            it.takes_up_space = info.takes_up_space;
+        }
+        if info.space_taken.is_some() {
+            it.space_taken = info.space_taken;
+        }
+        if info.is_original_quality.is_some() {
+            it.is_original_quality = info.is_original_quality;
+        }
+        if it.timestamp.is_none() {
+            it.timestamp = info.timestamp;
+        }
+        if it.timezone_offset.is_none() {
+            it.timezone_offset = info.timezone_offset;
+        }
+        if it.creation_timestamp.is_none() {
+            it.creation_timestamp = info.creation_timestamp;
+        }
     }
 
     pub async fn list_trash_page_enriched(
@@ -3038,6 +3925,413 @@ impl AppState {
         if seeds.is_empty() {
             return Err("No space-consuming items found in Locked Folder.".to_string());
         }
+        let job = self
+            .db
+            .create_reclaim_job_with_locked(&email, &seeds, true)
+            .map_err(|e| e.to_string())?;
+        self.spawn_reclaim_job(job.id.clone(), false, false)?;
+        Ok(job)
+    }
+
+    /// Streamlined Smart Reclaim for Locked Folder (1-pass unlock -> filter -> reclaim -> re-lock):
+    /// Processes Locked Folder in micro-batches of 20 items:
+    ///   - Zero-quota items (`takes_up_space == Some(false)`) are IMMEDIATELY moved back into
+    ///     Locked Folder (`StLnCe`) and skipped (never downloaded, trashed, or re-uploaded).
+    ///   - Space-consuming items (`takes_up_space == Some(true)`) stay unlocked with their full
+    ///     metadata (real filename, size, active normal `media_key`), recorded in crash-safe
+    ///     `locked_probe_pending`, and are launched straight into the Reclaimer job (`is_locked=true`),
+    ///     which downloads -> fixes EXIF -> trashes -> empties Trash -> re-uploads zero-quota ->
+    ///     automatically moves every re-uploaded copy back into Locked Folder (`StLnCe`).
+    pub async fn smart_reclaim_locked_folder(
+        self: &Arc<Self>,
+    ) -> Result<crate::db::ReclaimJobRecord, String> {
+        struct ProbeGuard(Arc<AtomicBool>);
+        impl Drop for ProbeGuard {
+            fn drop(&mut self) {
+                self.0.store(false, Ordering::SeqCst);
+            }
+        }
+
+        if self
+            .locked_probe_running
+            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+            .is_err()
+        {
+            return Err("A Locked Folder quota scan is already running.".to_string());
+        }
+        let _guard = ProbeGuard(self.locked_probe_running.clone());
+        self.locked_probe_stop.store(false, Ordering::SeqCst);
+
+        let email = self.active_email()?;
+        if self
+            .secrets
+            .load_web_session(&email)
+            .map_err(|e| e.to_string())?
+            .is_none()
+        {
+            return Err(format!("No web session saved for {email}. Sign in via Google first."));
+        }
+
+        let pre_recover = self.recover_pending_relock().await?;
+        if pre_recover.remaining > 0 {
+            return Err(format!(
+                "Cannot start Smart Reclaim: {} item(s) from a previous interrupted run still need to be moved back into Locked Folder. Re-authorize Locked Folder and click 'Re-lock Pending Items' first. ({})",
+                pre_recover.remaining,
+                pre_recover.error.unwrap_or_default()
+            ));
+        }
+
+        let mut snap = self.get_locked_folder_cache().await.unwrap_or_default();
+        if snap.items.is_empty() {
+            snap = self.sync_locked_folder_full().await?;
+        }
+        if snap.items.is_empty() {
+            return Err("No items found in Locked Folder.".to_string());
+        }
+
+        let target_indices: Vec<usize> = snap
+            .items
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, it)| {
+                let has_dk = it
+                    .dedup_key
+                    .as_deref()
+                    .map(str::trim)
+                    .is_some_and(|s| !s.is_empty());
+                if !has_dk {
+                    return None;
+                }
+                // If an item was already verified as zero-quota in an earlier scan, skip it without unlocking!
+                if it.takes_up_space == Some(false) {
+                    return None;
+                }
+                Some(idx)
+            })
+            .collect();
+
+        let total_to_check = target_indices.len();
+        if total_to_check == 0 {
+            return Err("All Locked Folder items are already zero-quota (0 items use storage).".to_string());
+        }
+
+        const BATCH_SIZE: usize = 20;
+        let mut checked = 0usize;
+        let mut skipped_zero_quota = 0usize;
+        let mut space_items: Vec<crate::rpc::types::MediaItem> = Vec::new();
+        let mut space_bytes_found = 0i64;
+
+        for batch_idxs in target_indices.chunks(BATCH_SIZE) {
+            if self.locked_probe_stop.load(Ordering::SeqCst) {
+                // Safely re-lock any space-consuming items that were unlocked during this cancelled pass
+                let _ = self.recover_pending_relock().await;
+                self.save_locked_folder_snapshot(&email, &snap).await;
+                return Err("Smart Reclaim stopped by user. All items have been safely moved back to Locked Folder.".to_string());
+            }
+
+            let batch_dks: Vec<String> = batch_idxs
+                .iter()
+                .filter_map(|&i| snap.items[i].dedup_key.clone())
+                .filter(|s| !s.trim().is_empty())
+                .collect();
+            if batch_dks.is_empty() {
+                continue;
+            }
+
+            // 1. Record in crash-safe SQLite journal BEFORE unlock
+            self.db
+                .add_pending_relock(&email, &batch_dks, "smart_reclaim")
+                .map_err(|e| e.to_string())?;
+            let _ = self.db.flush_encrypted(&self.vault, true);
+
+            self.emit(
+                "locked:probe_progress",
+                json!({
+                    "phase": "unlocking",
+                    "checked": checked,
+                    "matched": space_items.len(),
+                    "skipped": skipped_zero_quota,
+                    "total": total_to_check,
+                    "batchSize": batch_dks.len(),
+                    "spaceConsumingCount": space_items.len(),
+                    "spaceConsumingBytes": space_bytes_found,
+                }),
+            );
+
+            // 2. Temporarily unlock micro-batch (Pp2Xxe)
+            let unlock_dks = batch_dks.clone();
+            if let Err(err) = self
+                .rpc_with_refresh(&email, move |rpc| {
+                    let d = unlock_dks.clone();
+                    async move { rpc.remove_from_locked_folder(&d).await }
+                })
+                .await
+            {
+                if let Some((kind, _)) = classify_auth_or_account_error(&err, None) {
+                    if matches!(kind, "rapt_required" | "session_expired") {
+                        let _ = self.db.remove_pending_relock(&email, &batch_dks);
+                        let _ = self.db.flush_encrypted(&self.vault, true);
+                    }
+                }
+                self.save_locked_folder_snapshot(&email, &snap).await;
+                return Err(err);
+            }
+
+            // 3. Query quota & active normal media_key while unlocked
+            self.emit(
+                "locked:probe_progress",
+                json!({
+                    "phase": "checking",
+                    "checked": checked,
+                    "matched": space_items.len(),
+                    "skipped": skipped_zero_quota,
+                    "total": total_to_check,
+                    "batchSize": batch_dks.len(),
+                    "spaceConsumingCount": space_items.len(),
+                    "spaceConsumingBytes": space_bytes_found,
+                }),
+            );
+
+            tokio::time::sleep(Duration::from_millis(250)).await;
+            let mut active_normal_mk: HashMap<usize, String> = HashMap::new();
+
+            for pass in 0..2u8 {
+                if pass == 1 {
+                    tokio::time::sleep(Duration::from_millis(550)).await;
+                }
+                let direct_mks: Vec<String> = batch_idxs
+                    .iter()
+                    .map(|&i| snap.items[i].media_key.clone())
+                    .collect();
+                if let Ok(infos) = self
+                    .rpc_with_refresh(&email, move |rpc| {
+                        let k = direct_mks.clone();
+                        async move { rpc.get_batch_media_info(&k).await }
+                    })
+                    .await
+                {
+                    let info_map: HashMap<String, crate::rpc::types::BulkMediaInfo> = infos
+                        .into_iter()
+                        .filter(|b| !b.media_key.is_empty())
+                        .map(|b| (b.media_key.clone(), b))
+                        .collect();
+                    for &i in batch_idxs {
+                        if let Some(info) = info_map.get(&snap.items[i].media_key) {
+                            Self::apply_bulk_info_to_item(&mut snap.items[i], info);
+                            active_normal_mk.insert(i, info.media_key.clone());
+                        }
+                    }
+                }
+
+                let still_missing: Vec<usize> = batch_idxs
+                    .iter()
+                    .copied()
+                    .filter(|&i| !active_normal_mk.contains_key(&i))
+                    .collect();
+                if !still_missing.is_empty() {
+                    let mut hash_to_idx: HashMap<String, usize> = HashMap::new();
+                    let mut dk_to_idx: HashMap<String, usize> = HashMap::new();
+                    let mut hashes_b64: Vec<String> = Vec::with_capacity(still_missing.len());
+                    for &i in &still_missing {
+                        if let Some(ref dk) = snap.items[i].dedup_key {
+                            let std_b64 = dedup_key_to_standard_b64(dk);
+                            dk_to_idx.insert(dk.clone(), i);
+                            hash_to_idx.insert(std_b64.clone(), i);
+                            hashes_b64.push(std_b64);
+                        }
+                    }
+                    if !hashes_b64.is_empty() {
+                        let req_hashes = hashes_b64.clone();
+                        if let Ok(matches) = self
+                            .rpc_with_refresh(&email, move |rpc| {
+                                let h = req_hashes.clone();
+                                async move { rpc.get_remote_matches_by_hash(&h).await }
+                            })
+                            .await
+                        {
+                            let mut new_mk_to_idx: HashMap<String, usize> = HashMap::new();
+                            let mut new_mks: Vec<String> = Vec::new();
+                            for m in matches {
+                                let target_idx = m
+                                    .dedup_key
+                                    .as_deref()
+                                    .and_then(|dk| dk_to_idx.get(dk).copied())
+                                    .or_else(|| hash_to_idx.get(&m.hash).copied())
+                                    .or_else(|| {
+                                        let norm = dedup_key_to_standard_b64(&m.hash);
+                                        hash_to_idx.get(&norm).copied()
+                                    });
+                                if let (Some(idx), Some(nmk)) = (target_idx, m.media_key) {
+                                    if !nmk.is_empty() && new_mk_to_idx.insert(nmk.clone(), idx).is_none() {
+                                        new_mks.push(nmk);
+                                    }
+                                }
+                            }
+                            if !new_mks.is_empty() {
+                                let req_mks = new_mks.clone();
+                                if let Ok(infos) = self
+                                    .rpc_with_refresh(&email, move |rpc| {
+                                        let k = req_mks.clone();
+                                        async move { rpc.get_batch_media_info(&k).await }
+                                    })
+                                    .await
+                                {
+                                    for info in infos {
+                                        if let Some(&idx) = new_mk_to_idx.get(&info.media_key) {
+                                            Self::apply_bulk_info_to_item(&mut snap.items[idx], &info);
+                                            active_normal_mk.insert(idx, info.media_key.clone());
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                if !active_normal_mk.is_empty() {
+                    break;
+                }
+            }
+
+            // 4. Split: zero-quota -> re-lock & skip immediately; space-consuming -> queue for reclaim!
+            let mut to_relock_skip: Vec<String> = Vec::new();
+            for &i in batch_idxs {
+                let it = &snap.items[i];
+                if it.takes_up_space == Some(true) {
+                    let mut seed_item = it.clone();
+                    if let Some(nmk) = active_normal_mk.get(&i) {
+                        seed_item.media_key = nmk.clone();
+                    }
+                    space_bytes_found += seed_item.space_taken.or(seed_item.size).unwrap_or(0).max(0);
+                    space_items.push(seed_item);
+                } else {
+                    if let Some(ref dk) = it.dedup_key {
+                        if !dk.trim().is_empty() {
+                            to_relock_skip.push(dk.clone());
+                        }
+                    }
+                    skipped_zero_quota += 1;
+                }
+            }
+
+            if !to_relock_skip.is_empty() {
+                self.emit(
+                    "locked:probe_progress",
+                    json!({
+                        "phase": "relocking",
+                        "checked": checked,
+                        "matched": space_items.len(),
+                        "skipped": skipped_zero_quota,
+                        "total": total_to_check,
+                        "batchSize": to_relock_skip.len(),
+                        "spaceConsumingCount": space_items.len(),
+                        "spaceConsumingBytes": space_bytes_found,
+                    }),
+                );
+                let mut relocked = false;
+                let mut last_err = String::new();
+                for attempt in 0..3u64 {
+                    let req = to_relock_skip.clone();
+                    match self
+                        .rpc_with_refresh(&email, move |rpc| {
+                            let d = req.clone();
+                            async move { rpc.move_to_locked_folder(&d).await }
+                        })
+                        .await
+                    {
+                        Ok(()) => {
+                            relocked = true;
+                            break;
+                        }
+                        Err(e) => {
+                            last_err = e;
+                            if attempt < 2 {
+                                tokio::time::sleep(Duration::from_millis(700 * (attempt + 1))).await;
+                            }
+                        }
+                    }
+                }
+                if !relocked {
+                    let pending_cnt = self.db.count_pending_relock(&email).unwrap_or(to_relock_skip.len());
+                    snap = Self::build_locked_snapshot(snap.items, Database::now_ms(), false, pending_cnt);
+                    self.save_locked_folder_snapshot(&email, &snap).await;
+                    return Err(format!(
+                        "Re-locking {} skipped zero-quota item(s) failed ({}). Re-authorize Locked Folder and click 'Re-lock Pending Items' to move all pending items back.",
+                        pending_cnt, last_err
+                    ));
+                }
+                let _ = self.db.remove_pending_relock(&email, &to_relock_skip);
+                let _ = self.db.flush_encrypted(&self.vault, true);
+            }
+
+            checked += batch_idxs.len();
+            let pending_cnt = self.db.count_pending_relock(&email).unwrap_or(0);
+            snap = Self::build_locked_snapshot(snap.items, Database::now_ms(), false, pending_cnt);
+            self.save_locked_folder_snapshot(&email, &snap).await;
+
+            self.emit(
+                "locked:probe_progress",
+                json!({
+                    "phase": "progress",
+                    "checked": checked,
+                    "matched": space_items.len(),
+                    "skipped": skipped_zero_quota,
+                    "total": total_to_check,
+                    "batchSize": batch_dks.len(),
+                    "spaceConsumingCount": space_items.len(),
+                    "spaceConsumingBytes": space_bytes_found,
+                }),
+            );
+
+            if checked < total_to_check && !self.locked_probe_stop.load(Ordering::SeqCst) {
+                tokio::time::sleep(Duration::from_millis(120)).await;
+            }
+        }
+
+        if space_items.is_empty() {
+            return Err("All Locked Folder items are already zero-quota (0 items use storage).".to_string());
+        }
+
+        self.register_ephemeral_thumbs(&email, &space_items).await;
+
+        let seeds: Vec<crate::db::PhotoRecord> = space_items
+            .into_iter()
+            .map(|it| {
+                let is_video = it.duration.unwrap_or(0) > 0;
+                let ext = if is_video { "mp4" } else { "jpg" };
+                let filename = it
+                    .file_name
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or_else(|| format!("{}.{ext}", it.media_key));
+                let size_bytes = it.size.unwrap_or(0);
+                let space_taken = it.space_taken.unwrap_or(size_bytes);
+                crate::db::PhotoRecord {
+                    account_email: email.clone(),
+                    media_key: it.media_key,
+                    dedup_key: it.dedup_key.unwrap_or_default(),
+                    filename,
+                    thumb_url: it.thumb.unwrap_or_default(),
+                    res_width: it.res_width.unwrap_or(0),
+                    res_height: it.res_height.unwrap_or(0),
+                    timestamp_ms: it.timestamp.or(it.creation_timestamp).unwrap_or(0),
+                    timezone_offset_ms: it.timezone_offset.unwrap_or(25_200_000),
+                    creation_timestamp_ms: it.creation_timestamp.or(it.timestamp).unwrap_or(0),
+                    size_bytes,
+                    takes_up_space: Some(true),
+                    space_taken,
+                    is_original_quality: it.is_original_quality,
+                    is_archived: false,
+                    is_favorite: false,
+                    is_video,
+                    duration_ms: it.duration.unwrap_or(0),
+                    is_live_photo: false,
+                    is_owned: true,
+                    sha1_hex: None,
+                    dhash_hex: None,
+                    albums: Vec::new(),
+                }
+            })
+            .collect();
+
         let job = self
             .db
             .create_reclaim_job_with_locked(&email, &seeds, true)
@@ -5427,6 +6721,8 @@ mod tests {
             reclaim_pause: Arc::new(AtomicBool::new(false)),
             reclaim_stop: Arc::new(AtomicBool::new(false)),
             reclaim_running_job: std::sync::Mutex::new(None),
+            locked_probe_running: Arc::new(AtomicBool::new(false)),
+            locked_probe_stop: Arc::new(AtomicBool::new(false)),
             queue_pause: Arc::new(AtomicBool::new(false)),
             queue_stop: Arc::new(AtomicBool::new(false)),
             is_offline: Arc::new(AtomicBool::new(false)),
@@ -5471,5 +6767,64 @@ mod tests {
         assert!(st.flush_db_if_dirty(true).unwrap());
 
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn test_dedup_key_to_standard_b64_and_pending_relock_journal() {
+        // 20-byte SHA1 URL-safe unpadded base64 -> 28-char padded standard base64
+        let url_safe = "abc-def_1234567890123456789";
+        let std_b64 = dedup_key_to_standard_b64(url_safe);
+        assert_eq!(std_b64, "abc+def/1234567890123456789=");
+        assert_eq!(std_b64.len() & 3, 0);
+
+        // Already padded standard base64 stays intact
+        assert_eq!(dedup_key_to_standard_b64("AAAA"), "AAAA");
+
+        // Crash-safe SQLite pending-relock journal roundtrip & per-account isolation
+        let db = Database::open_in_memory().unwrap();
+        db.add_pending_relock(
+            "a@gmail.com",
+            &["dk_1".to_string(), "dk_2".to_string()],
+            "quota_probe",
+        )
+        .unwrap();
+        db.add_pending_relock("b@gmail.com", &["dk_3".to_string()], "reclaim")
+            .unwrap();
+        assert_eq!(db.count_pending_relock("a@gmail.com").unwrap(), 2);
+        assert_eq!(db.count_pending_relock("b@gmail.com").unwrap(), 1);
+        assert_eq!(
+            db.list_pending_relock("a@gmail.com").unwrap(),
+            vec!["dk_1".to_string(), "dk_2".to_string()]
+        );
+
+        db.remove_pending_relock("a@gmail.com", &["dk_1".to_string()])
+            .unwrap();
+        assert_eq!(db.count_pending_relock("a@gmail.com").unwrap(), 1);
+        assert_eq!(
+            db.list_pending_relock("a@gmail.com").unwrap(),
+            vec!["dk_2".to_string()]
+        );
+
+        // Merging probed quota preserves takes_up_space & filename across fresh nMFwOc keys
+        let prev = vec![crate::rpc::types::MediaItem {
+            media_key: "OLD_MK".to_string(),
+            dedup_key: Some("dk_2".to_string()),
+            file_name: Some("secret.jpg".to_string()),
+            size: Some(4_200_000),
+            takes_up_space: Some(true),
+            space_taken: Some(4_200_000),
+            is_original_quality: Some(true),
+            ..Default::default()
+        }];
+        let mut fresh = vec![crate::rpc::types::MediaItem {
+            media_key: "NEW_MK_AFTER_RELOCK".to_string(),
+            dedup_key: Some("dk_2".to_string()),
+            ..Default::default()
+        }];
+        AppState::merge_cached_locked_quota(&mut fresh, &prev);
+        assert_eq!(fresh[0].media_key, "NEW_MK_AFTER_RELOCK");
+        assert_eq!(fresh[0].takes_up_space, Some(true));
+        assert_eq!(fresh[0].space_taken, Some(4_200_000));
+        assert_eq!(fresh[0].file_name.as_deref(), Some("secret.jpg"));
     }
 }

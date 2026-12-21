@@ -95,6 +95,9 @@ export function SettingsPage({
   const [cachePathInput, setCachePathInput] = useState("");
   const [migrateCache, setMigrateCache] = useState(true);
   const [changingCacheDir, setChangingCacheDir] = useState(false);
+  const [clearingTarget, setClearingTarget] = useState<string | null>(null);
+  const clearingCache = clearingTarget !== null;
+  const [savingSettings, setSavingSettings] = useState(false);
   const [clearScopeConfirm, setClearScopeConfirm] = useState<{
     scope: "all" | "thumbs" | "media" | "metadata";
     accountEmail?: string;
@@ -107,7 +110,10 @@ export function SettingsPage({
   const [vaultPw1, setVaultPw1] = useState("");
   const [vaultPw2, setVaultPw2] = useState("");
   const [vaultCurPw, setVaultCurPw] = useState("");
-  const [vaultBusy, setVaultBusy] = useState(false);
+  const [vaultAction, setVaultAction] = useState<
+    null | "enable" | "change" | "disable" | "lock" | "reset"
+  >(null);
+  const vaultBusy = vaultAction !== null;
   const [vaultMsg, setVaultMsg] = useState("");
   const [vaultErr, setVaultErr] = useState("");
   const [confirmVaultReset, setConfirmVaultReset] = useState(false);
@@ -144,7 +150,7 @@ export function SettingsPage({
       setVaultErr(t("vault.mismatchError"));
       return;
     }
-    setVaultBusy(true);
+    setVaultAction("enable");
     try {
       const next = await bridge.enableVaultPassword(vaultPw1);
       setVaultPw1("");
@@ -153,7 +159,7 @@ export function SettingsPage({
     } catch (e) {
       setVaultErr(e instanceof Error ? e.message : String(e));
     } finally {
-      setVaultBusy(false);
+      setVaultAction(null);
     }
   };
 
@@ -168,7 +174,7 @@ export function SettingsPage({
       setVaultErr(t("vault.mismatchError"));
       return;
     }
-    setVaultBusy(true);
+    setVaultAction("change");
     try {
       const next = await bridge.changeVaultPassword(vaultCurPw, vaultPw1);
       setVaultCurPw("");
@@ -178,14 +184,14 @@ export function SettingsPage({
     } catch (e) {
       setVaultErr(e instanceof Error ? e.message : String(e));
     } finally {
-      setVaultBusy(false);
+      setVaultAction(null);
     }
   };
 
   const handleDisableVaultPw = async () => {
     setVaultMsg("");
     setVaultErr("");
-    setVaultBusy(true);
+    setVaultAction("disable");
     try {
       const next = await bridge.disableVaultPassword(vaultCurPw);
       setVaultCurPw("");
@@ -195,17 +201,20 @@ export function SettingsPage({
     } catch (e) {
       setVaultErr(e instanceof Error ? e.message : String(e));
     } finally {
-      setVaultBusy(false);
+      setVaultAction(null);
     }
   };
 
   const handleLockVaultNow = async () => {
     setVaultErr("");
+    setVaultAction("lock");
     try {
       const next = await bridge.lockVault();
       applyVaultUpdate(next);
     } catch (e) {
       setVaultErr(e instanceof Error ? e.message : String(e));
+    } finally {
+      setVaultAction(null);
     }
   };
 
@@ -213,7 +222,7 @@ export function SettingsPage({
     setConfirmVaultReset(false);
     setVaultMsg("");
     setVaultErr("");
-    setVaultBusy(true);
+    setVaultAction("reset");
     try {
       const next = await bridge.resetVault();
       setVaultCurPw("");
@@ -223,7 +232,7 @@ export function SettingsPage({
     } catch (e) {
       setVaultErr(e instanceof Error ? e.message : String(e));
     } finally {
-      setVaultBusy(false);
+      setVaultAction(null);
     }
   };
 
@@ -272,20 +281,25 @@ export function SettingsPage({
       ...next,
       cacheMaxSizeMb: Math.max(500, Math.min(20480, Number(next.cacheMaxSizeMb) || 5120)),
     };
-    const res = await bridge.saveSettings(clamped);
-    setDirty(false);
-    setForm(res);
-    onSaved(res);
-    setSavedMsg(t("common.saved"));
-    setTimeout(() => setSavedMsg(""), 2000);
-    bridge.toolsStatus().then(setTools).catch(() => {});
-    bridge
-      .getCacheStats()
-      .then((cs) => {
-        setCacheStats(cs);
-        setCachePathInput(cs.path);
-      })
-      .catch(() => {});
+    setSavingSettings(true);
+    try {
+      const res = await bridge.saveSettings(clamped);
+      setDirty(false);
+      setForm(res);
+      onSaved(res);
+      setSavedMsg(t("common.saved"));
+      setTimeout(() => setSavedMsg(""), 2000);
+      bridge.toolsStatus().then(setTools).catch(() => {});
+      bridge
+        .getCacheStats()
+        .then((cs) => {
+          setCacheStats(cs);
+          setCachePathInput(cs.path);
+        })
+        .catch(() => {});
+    } finally {
+      setSavingSettings(false);
+    }
   };
 
   const applyCacheDir = async (nextDir: string) => {
@@ -313,6 +327,7 @@ export function SettingsPage({
     const { scope, accountEmail } = clearScopeConfirm;
     setClearScopeConfirm(null);
     setCacheError("");
+    setClearingTarget(accountEmail ? `account:${accountEmail}` : scope);
     try {
       const res = await bridge.clearCache(scope, accountEmail);
       setCacheStats(res.stats);
@@ -325,6 +340,8 @@ export function SettingsPage({
       setTimeout(() => setCacheMsg(""), 3000);
     } catch (e) {
       setCacheError(e instanceof Error ? e.message : String(e));
+    } finally {
+      setClearingTarget(null);
     }
   };
 
@@ -820,7 +837,7 @@ export function SettingsPage({
                               </span>
                               <button
                                 type="button"
-                                disabled={acc.totalFiles === 0}
+                                disabled={clearingCache || acc.totalFiles === 0}
                                 onClick={() =>
                                   setClearScopeConfirm({
                                     scope: "all",
@@ -830,7 +847,11 @@ export function SettingsPage({
                                 }
                                 className="inline-flex items-center gap-1 rounded-md border border-rose-500/30 bg-rose-500/10 px-2 py-0.5 text-[10px] font-medium text-rose-300 hover:bg-rose-500/20 cursor-pointer disabled:opacity-35 disabled:cursor-not-allowed"
                               >
-                                <Trash2 className="h-2.5 w-2.5" />
+                                {clearingTarget === `account:${acc.email}` ? (
+                                  <Loader2 className="h-2.5 w-2.5 animate-spin" />
+                                ) : (
+                                  <Trash2 className="h-2.5 w-2.5" />
+                                )}
                                 {t("settings.clearAccountCache")}
                               </button>
                             </div>
@@ -922,15 +943,21 @@ export function SettingsPage({
                 }}
                 className="flex items-center gap-1.5 rounded-lg border border-zinc-700 bg-zinc-900 px-3 py-2 text-xs font-medium text-zinc-100 hover:bg-zinc-800 cursor-pointer disabled:opacity-50"
               >
-                <FolderOpen className="h-3.5 w-3.5 text-emerald-400" /> {t("settings.changeFolder")}
+                {changingCacheDir ? (
+                  <Loader2 className="h-3.5 w-3.5 animate-spin text-emerald-400" />
+                ) : (
+                  <FolderOpen className="h-3.5 w-3.5 text-emerald-400" />
+                )}{" "}
+                {t("settings.changeFolder")}
               </button>
             ) : (
               <button
                 type="button"
                 disabled={changingCacheDir || !cachePathInput.trim()}
                 onClick={() => void applyCacheDir(cachePathInput.trim())}
-                className="rounded-lg border border-zinc-700 bg-zinc-900 px-3 py-2 text-xs font-medium text-zinc-100 hover:bg-zinc-800 cursor-pointer disabled:opacity-50"
+                className="inline-flex items-center gap-1.5 rounded-lg border border-zinc-700 bg-zinc-900 px-3 py-2 text-xs font-medium text-zinc-100 hover:bg-zinc-800 cursor-pointer disabled:opacity-50"
               >
+                {changingCacheDir && <Loader2 className="h-3.5 w-3.5 animate-spin text-emerald-400" />}
                 {t("settings.applyFolder")}
               </button>
             )}
@@ -950,7 +977,12 @@ export function SettingsPage({
                 onClick={() => void applyCacheDir("")}
                 className="flex items-center gap-1.5 rounded-lg border border-zinc-700 bg-zinc-900 px-3 py-2 text-xs font-medium text-zinc-200 hover:bg-zinc-800 cursor-pointer disabled:opacity-50"
               >
-                <RotateCcw className="h-3.5 w-3.5 text-zinc-400" /> {t("settings.resetFolder")}
+                {changingCacheDir ? (
+                  <Loader2 className="h-3.5 w-3.5 animate-spin text-zinc-400" />
+                ) : (
+                  <RotateCcw className="h-3.5 w-3.5 text-zinc-400" />
+                )}{" "}
+                {t("settings.resetFolder")}
               </button>
             )}
           </div>
@@ -1007,39 +1039,59 @@ export function SettingsPage({
         <div className="flex flex-wrap items-center gap-2 pt-2 border-t border-zinc-800/80">
           <button
             type="button"
-            disabled={!cacheStats || cacheStats.totalFiles === 0}
+            disabled={clearingCache || !cacheStats || cacheStats.totalFiles === 0}
             onClick={() => setClearScopeConfirm({ scope: "all" })}
             className="inline-flex items-center gap-1.5 rounded-lg border border-rose-500/30 bg-rose-500/10 px-3 py-1.5 text-xs font-medium text-rose-400 hover:bg-rose-500/20 cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed"
           >
-            <Trash2 className="h-3.5 w-3.5" /> {t("settings.clearAllCache")}
+            {clearingTarget === "all" ? (
+              <Loader2 className="h-3.5 w-3.5 animate-spin" />
+            ) : (
+              <Trash2 className="h-3.5 w-3.5" />
+            )}{" "}
+            {t("settings.clearAllCache")}
           </button>
           {cacheStats && cacheStats.thumbsFiles > 0 && (
             <button
               type="button"
+              disabled={clearingCache}
               onClick={() => setClearScopeConfirm({ scope: "thumbs" })}
-              className="inline-flex items-center gap-1 rounded-lg border border-zinc-700 bg-zinc-900 px-2.5 py-1.5 text-[11px] font-medium text-zinc-300 hover:bg-zinc-800 cursor-pointer"
+              className="inline-flex items-center gap-1 rounded-lg border border-zinc-700 bg-zinc-900 px-2.5 py-1.5 text-[11px] font-medium text-zinc-300 hover:bg-zinc-800 cursor-pointer disabled:opacity-40"
             >
-              <Trash2 className="h-3 w-3 text-zinc-400" />
+              {clearingTarget === "thumbs" ? (
+                <Loader2 className="h-3 w-3 animate-spin text-zinc-400" />
+              ) : (
+                <Trash2 className="h-3 w-3 text-zinc-400" />
+              )}
               {t("settings.clearThumbs")}
             </button>
           )}
           {cacheStats && cacheStats.mediaFiles > 0 && (
             <button
               type="button"
+              disabled={clearingCache}
               onClick={() => setClearScopeConfirm({ scope: "media" })}
-              className="inline-flex items-center gap-1 rounded-lg border border-zinc-700 bg-zinc-900 px-2.5 py-1.5 text-[11px] font-medium text-zinc-300 hover:bg-zinc-800 cursor-pointer"
+              className="inline-flex items-center gap-1 rounded-lg border border-zinc-700 bg-zinc-900 px-2.5 py-1.5 text-[11px] font-medium text-zinc-300 hover:bg-zinc-800 cursor-pointer disabled:opacity-40"
             >
-              <Trash2 className="h-3 w-3 text-zinc-400" />
+              {clearingTarget === "media" ? (
+                <Loader2 className="h-3 w-3 animate-spin text-zinc-400" />
+              ) : (
+                <Trash2 className="h-3 w-3 text-zinc-400" />
+              )}
               {t("settings.clearMedia")}
             </button>
           )}
           {cacheStats && cacheStats.metadataFiles > 0 && (
             <button
               type="button"
+              disabled={clearingCache}
               onClick={() => setClearScopeConfirm({ scope: "metadata" })}
-              className="inline-flex items-center gap-1 rounded-lg border border-zinc-700 bg-zinc-900 px-2.5 py-1.5 text-[11px] font-medium text-zinc-300 hover:bg-zinc-800 cursor-pointer"
+              className="inline-flex items-center gap-1 rounded-lg border border-zinc-700 bg-zinc-900 px-2.5 py-1.5 text-[11px] font-medium text-zinc-300 hover:bg-zinc-800 cursor-pointer disabled:opacity-40"
             >
-              <Trash2 className="h-3 w-3 text-zinc-400" />
+              {clearingTarget === "metadata" ? (
+                <Loader2 className="h-3 w-3 animate-spin text-zinc-400" />
+              ) : (
+                <Trash2 className="h-3 w-3 text-zinc-400" />
+              )}
               {t("settings.clearMetadata")}
             </button>
           )}
@@ -1103,8 +1155,11 @@ export function SettingsPage({
                     onClick={() => void handleEnableVaultPw()}
                     className="inline-flex items-center gap-1.5 rounded-lg bg-emerald-500 px-3.5 py-1.5 text-xs font-semibold text-zinc-950 hover:bg-emerald-400 disabled:opacity-50 cursor-pointer"
                   >
-                    {vaultBusy && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
-                    <Lock className="h-3.5 w-3.5" />
+                    {vaultAction === "enable" ? (
+                      <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                    ) : (
+                      <Lock className="h-3.5 w-3.5" />
+                    )}
                     {t("vault.enablePasswordBtn")}
                   </button>
                   <button
@@ -1113,7 +1168,11 @@ export function SettingsPage({
                     onClick={() => setConfirmVaultReset(true)}
                     className="inline-flex items-center gap-1.5 rounded-lg border border-rose-500/30 bg-rose-500/10 px-3 py-1.5 text-xs font-medium text-rose-300 hover:bg-rose-500/20 disabled:opacity-50 cursor-pointer"
                   >
-                    <Trash2 className="h-3.5 w-3.5" />
+                    {vaultAction === "reset" ? (
+                      <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                    ) : (
+                      <Trash2 className="h-3.5 w-3.5" />
+                    )}
                     {t("vault.resetBtn")}
                   </button>
                 </div>
@@ -1150,7 +1209,11 @@ export function SettingsPage({
                     onClick={() => void handleLockVaultNow()}
                     className="inline-flex items-center gap-1.5 rounded-lg bg-amber-400 px-3 py-1.5 text-xs font-semibold text-zinc-950 hover:bg-amber-300 disabled:opacity-50 cursor-pointer"
                   >
-                    <Lock className="h-3.5 w-3.5" />
+                    {vaultAction === "lock" ? (
+                      <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                    ) : (
+                      <Lock className="h-3.5 w-3.5" />
+                    )}
                     {t("vault.lockNowBtn")}
                   </button>
                   <button
@@ -1159,6 +1222,7 @@ export function SettingsPage({
                     onClick={() => void handleChangeVaultPw()}
                     className="inline-flex items-center gap-1.5 rounded-lg border border-zinc-700 bg-zinc-900 px-3 py-1.5 text-xs font-medium text-zinc-200 hover:bg-zinc-800 disabled:opacity-50 cursor-pointer"
                   >
+                    {vaultAction === "change" && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
                     {t("vault.changePasswordBtn")}
                   </button>
                   <button
@@ -1167,6 +1231,7 @@ export function SettingsPage({
                     onClick={() => void handleDisableVaultPw()}
                     className="inline-flex items-center gap-1.5 rounded-lg border border-zinc-700 bg-zinc-900 px-3 py-1.5 text-xs font-medium text-zinc-300 hover:bg-zinc-800 disabled:opacity-50 cursor-pointer"
                   >
+                    {vaultAction === "disable" && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
                     {t("vault.disablePasswordBtn")}
                   </button>
                   <button
@@ -1175,7 +1240,11 @@ export function SettingsPage({
                     onClick={() => setConfirmVaultReset(true)}
                     className="inline-flex items-center gap-1.5 rounded-lg border border-rose-500/30 bg-rose-500/10 px-3 py-1.5 text-xs font-medium text-rose-300 hover:bg-rose-500/20 disabled:opacity-50 cursor-pointer"
                   >
-                    <Trash2 className="h-3.5 w-3.5" />
+                    {vaultAction === "reset" ? (
+                      <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                    ) : (
+                      <Trash2 className="h-3.5 w-3.5" />
+                    )}
                     {t("vault.resetBtn")}
                   </button>
                 </div>
@@ -1342,10 +1411,16 @@ export function SettingsPage({
           {dirty && (
             <button
               type="button"
+              disabled={savingSettings}
               onClick={() => void save()}
-              className="flex items-center gap-2 rounded-xl bg-emerald-500 px-4 py-2 text-xs font-semibold text-zinc-950 hover:bg-emerald-400 cursor-pointer zq-press"
+              className="flex items-center gap-2 rounded-xl bg-emerald-500 px-4 py-2 text-xs font-semibold text-zinc-950 hover:bg-emerald-400 disabled:opacity-50 cursor-pointer zq-press"
             >
-              <Save className="h-3.5 w-3.5" /> {t("common.save")}
+              {savingSettings ? (
+                <Loader2 className="h-3.5 w-3.5 animate-spin" />
+              ) : (
+                <Save className="h-3.5 w-3.5" />
+              )}{" "}
+              {t("common.save")}
             </button>
           )}
         </div>

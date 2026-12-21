@@ -290,7 +290,10 @@ export function AlbumsPage({
   const [albumSelected, setAlbumSelected] = useState<Set<string>>(new Set());
   const [albumSelectMode, setAlbumSelectMode] = useState(false);
   const [albumLastKey, setAlbumLastKey] = useState<string | null>(null);
-  const [albumBusy, setAlbumBusy] = useState(false);
+  const [albumBusyAction, setAlbumBusyAction] = useState<
+    null | "fav" | "arch" | "remove" | "reclaim" | "lock" | "trash"
+  >(null);
+  const albumBusy = albumBusyAction !== null;
   const [albumDropOver, setAlbumDropOver] = useState(false);
   const [lightboxIdx, setLightboxIdx] = useState<number | null>(null);
   const [lightboxOrigin, setLightboxOrigin] = useState<LightboxOriginRect | null>(null);
@@ -560,7 +563,7 @@ export function AlbumsPage({
     const dks = targets.map((x) => x.dedupKey).filter(Boolean);
     const mks = targets.map((x) => x.mediaKey);
     if (dks.length === 0) return;
-    setAlbumBusy(true);
+    setAlbumBusyAction("fav");
     try {
       await bridge.setPhotoFavorite(dks, mks, fav);
       onToast?.(t(fav ? "photos.favoritedToast" : "photos.unfavoritedToast", { count: mks.length }));
@@ -568,7 +571,7 @@ export function AlbumsPage({
     } catch (e) {
       onToast?.(t("photos.favoriteFailed", { error: String(e) }));
     } finally {
-      setAlbumBusy(false);
+      setAlbumBusyAction(null);
     }
   };
 
@@ -576,7 +579,7 @@ export function AlbumsPage({
     const dks = targets.map((x) => x.dedupKey).filter(Boolean);
     const mks = targets.map((x) => x.mediaKey);
     if (dks.length === 0) return;
-    setAlbumBusy(true);
+    setAlbumBusyAction("arch");
     try {
       await bridge.setPhotoArchive(dks, mks, arch);
       onToast?.(t(arch ? "photos.archivedToast" : "photos.unarchivedToast", { count: mks.length }));
@@ -584,13 +587,13 @@ export function AlbumsPage({
     } catch (e) {
       onToast?.(t("photos.archiveFailed", { error: String(e) }));
     } finally {
-      setAlbumBusy(false);
+      setAlbumBusyAction(null);
     }
   };
 
   const handleRemoveTargetsFromAlbum = async (targets: PhotoRecord[]) => {
     if (!selectedAlbum || targets.length === 0) return;
-    setAlbumBusy(true);
+    setAlbumBusyAction("remove");
     try {
       await bridge.removeFromAlbum(
         selectedAlbum.albumKey,
@@ -602,7 +605,7 @@ export function AlbumsPage({
     } catch (e) {
       onToast?.(t("photos.removeFromAlbumFailed", { error: String(e) }));
     } finally {
-      setAlbumBusy(false);
+      setAlbumBusyAction(null);
     }
   };
 
@@ -610,7 +613,7 @@ export function AlbumsPage({
     const dks = targets.map((x) => x.dedupKey).filter(Boolean);
     const mks = targets.map((x) => x.mediaKey);
     if (dks.length === 0) return;
-    setAlbumBusy(true);
+    setAlbumBusyAction("trash");
     try {
       await bridge.trashPhotos(dks, mks);
       onToast?.(t("photos.trashedToast", { count: dks.length }));
@@ -619,7 +622,7 @@ export function AlbumsPage({
     } catch (e) {
       onToast?.(String(e));
     } finally {
-      setAlbumBusy(false);
+      setAlbumBusyAction(null);
     }
   };
 
@@ -627,7 +630,7 @@ export function AlbumsPage({
     const dks = targets.map((x) => x.dedupKey).filter(Boolean);
     const mks = targets.map((x) => x.mediaKey);
     if (dks.length === 0) return;
-    setAlbumBusy(true);
+    setAlbumBusyAction("lock");
     try {
       await bridge.moveToLockedFolder(dks, mks);
       onToast?.(t("photos.lockedToast", { count: dks.length }));
@@ -636,14 +639,14 @@ export function AlbumsPage({
     } catch (e) {
       onToast?.(String(e));
     } finally {
-      setAlbumBusy(false);
+      setAlbumBusyAction(null);
     }
   };
 
   const handleReclaimTargets = async (targets: PhotoRecord[]) => {
     const mks = targets.map((x) => x.mediaKey);
     if (mks.length === 0) return;
-    setAlbumBusy(true);
+    setAlbumBusyAction("reclaim");
     try {
       await bridge.startReclaim(mks);
       onToast?.(t("photos.reclaimQueuedToast", { count: mks.length }));
@@ -653,7 +656,7 @@ export function AlbumsPage({
     } catch (e) {
       onToast?.(String(e));
     } finally {
-      setAlbumBusy(false);
+      setAlbumBusyAction(null);
     }
   };
 
@@ -978,49 +981,76 @@ export function AlbumsPage({
               <button
                 disabled={albumBusy}
                 onClick={() => void applyFavorite(selectedItems, !allFav)}
-                className="flex items-center gap-1 rounded-lg border border-zinc-700 bg-zinc-900 px-2 py-1 text-zinc-200 hover:bg-zinc-800 cursor-pointer"
+                className="flex items-center gap-1 rounded-lg border border-zinc-700 bg-zinc-900 px-2 py-1 text-zinc-200 hover:bg-zinc-800 disabled:opacity-50 cursor-pointer"
               >
-                <Heart className={`h-3.5 w-3.5 ${allFav ? "fill-rose-400 text-rose-400" : ""}`} />
+                {albumBusyAction === "fav" ? (
+                  <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                ) : (
+                  <Heart className={`h-3.5 w-3.5 ${allFav ? "fill-rose-400 text-rose-400" : ""}`} />
+                )}
                 {allFav ? t("photos.unfavorite") : t("photos.favorite")}
               </button>
               <button
                 disabled={albumBusy}
                 onClick={() => void applyArchive(selectedItems, !allArch)}
-                className="flex items-center gap-1 rounded-lg border border-zinc-700 bg-zinc-900 px-2 py-1 text-zinc-200 hover:bg-zinc-800 cursor-pointer"
+                className="flex items-center gap-1 rounded-lg border border-zinc-700 bg-zinc-900 px-2 py-1 text-zinc-200 hover:bg-zinc-800 disabled:opacity-50 cursor-pointer"
               >
-                <Archive className="h-3.5 w-3.5" />
+                {albumBusyAction === "arch" ? (
+                  <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                ) : (
+                  <Archive className="h-3.5 w-3.5" />
+                )}
                 {allArch ? t("photos.unarchive") : t("photos.archive")}
               </button>
               <button
                 disabled={albumBusy}
                 onClick={() => setConfirmAction({ kind: "remove_from_album", targets: selectedItems })}
-                className="flex items-center gap-1 rounded-lg border border-zinc-700 bg-zinc-900 px-2 py-1 text-zinc-200 hover:bg-zinc-800 cursor-pointer"
+                className="flex items-center gap-1 rounded-lg border border-zinc-700 bg-zinc-900 px-2 py-1 text-zinc-200 hover:bg-zinc-800 disabled:opacity-50 cursor-pointer"
               >
-                <FolderMinus className="h-3.5 w-3.5" /> {t("photos.remove")}
+                {albumBusyAction === "remove" ? (
+                  <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                ) : (
+                  <FolderMinus className="h-3.5 w-3.5" />
+                )}{" "}
+                {t("photos.remove")}
               </button>
               {selectedSpace.length > 0 && (
                 <button
                   disabled={albumBusy}
                   onClick={() => setConfirmAction({ kind: "reclaim", targets: selectedSpace })}
-                  className="flex items-center gap-1 rounded-lg bg-emerald-500 px-2.5 py-1 font-semibold text-zinc-950 hover:bg-emerald-400 cursor-pointer"
+                  className="flex items-center gap-1 rounded-lg bg-emerald-500 px-2.5 py-1 font-semibold text-zinc-950 hover:bg-emerald-400 disabled:opacity-50 cursor-pointer"
                 >
-                  <Sparkles className="h-3.5 w-3.5" />
+                  {albumBusyAction === "reclaim" ? (
+                    <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                  ) : (
+                    <Sparkles className="h-3.5 w-3.5" />
+                  )}
                   {t("photos.reclaimStorage")} ({selectedSpace.length})
                 </button>
               )}
               <button
                 disabled={albumBusy}
                 onClick={() => setConfirmAction({ kind: "lock", targets: selectedItems })}
-                className="flex items-center gap-1 rounded-lg border border-amber-500/40 bg-amber-500/15 px-2 py-1 text-amber-200 hover:bg-amber-500/25 cursor-pointer"
+                className="flex items-center gap-1 rounded-lg border border-amber-500/40 bg-amber-500/15 px-2 py-1 text-amber-200 hover:bg-amber-500/25 disabled:opacity-50 cursor-pointer"
               >
-                <Lock className="h-3.5 w-3.5" /> {t("photos.moveToLocked")}
+                {albumBusyAction === "lock" ? (
+                  <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                ) : (
+                  <Lock className="h-3.5 w-3.5" />
+                )}{" "}
+                {t("photos.moveToLocked")}
               </button>
               <button
                 disabled={albumBusy}
                 onClick={() => setConfirmAction({ kind: "trash", targets: selectedItems })}
-                className="flex items-center gap-1 rounded-lg border border-rose-500/40 bg-rose-500/15 px-2 py-1 text-rose-200 hover:bg-rose-500/25 cursor-pointer"
+                className="flex items-center gap-1 rounded-lg border border-rose-500/40 bg-rose-500/15 px-2 py-1 text-rose-200 hover:bg-rose-500/25 disabled:opacity-50 cursor-pointer"
               >
-                <Trash2 className="h-3.5 w-3.5" /> {t("photos.moveToTrash")}
+                {albumBusyAction === "trash" ? (
+                  <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                ) : (
+                  <Trash2 className="h-3.5 w-3.5" />
+                )}{" "}
+                {t("photos.moveToTrash")}
               </button>
               <button
                 onClick={() => {
@@ -1338,7 +1368,8 @@ export function AlbumsPage({
               disabled={creating || !newTitle.trim()}
               className="flex items-center gap-1.5 rounded-lg bg-emerald-500 px-3 py-1.5 text-xs font-semibold text-zinc-950 hover:bg-emerald-400 disabled:opacity-50 cursor-pointer"
             >
-              <Plus className="h-3.5 w-3.5" /> {t("common.create")}
+              {creating ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Plus className="h-3.5 w-3.5" />}{" "}
+              {t("common.create")}
             </button>
           </div>
         </Collapsible>

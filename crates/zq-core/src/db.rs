@@ -808,6 +808,14 @@ impl Database {
                 key TEXT PRIMARY KEY,
                 value_json TEXT NOT NULL
             );
+
+            CREATE TABLE IF NOT EXISTS locked_probe_pending (
+                account_email TEXT NOT NULL,
+                dedup_key TEXT NOT NULL,
+                reason TEXT NOT NULL DEFAULT 'quota_probe',
+                created_at INTEGER NOT NULL,
+                PRIMARY KEY (account_email, dedup_key)
+            );
             ",
         )?;
         // Idempotent migrations for existing SQLite databases
@@ -1003,6 +1011,7 @@ impl Database {
         tx.execute("DELETE FROM sync_folders WHERE account_email = ?1", params![email])?;
         tx.execute("DELETE FROM sync_history WHERE account_email = ?1", params![email])?;
         tx.execute("DELETE FROM takeout_runs WHERE account_email = ?1", params![email])?;
+        tx.execute("DELETE FROM locked_probe_pending WHERE account_email = ?1", params![email])?;
         tx.execute("DELETE FROM accounts WHERE email = ?1", params![email])?;
         if was_active {
             let next_email: Option<String> = tx
@@ -3102,6 +3111,71 @@ impl Database {
             params![job_id, Self::now_ms()],
         )?;
         Ok(())
+    }
+
+    pub fn add_pending_relock(
+        &self,
+        account_email: &str,
+        dedup_keys: &[String],
+        reason: &str,
+    ) -> Result<(), DbError> {
+        if dedup_keys.is_empty() {
+            return Ok(());
+        }
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction()?;
+        let now = Self::now_ms();
+        for dk in dedup_keys {
+            if dk.trim().is_empty() {
+                continue;
+            }
+            tx.execute(
+                "INSERT OR REPLACE INTO locked_probe_pending (account_email, dedup_key, reason, created_at)
+                 VALUES (?1, ?2, ?3, ?4)",
+                params![account_email, dk, reason, now],
+            )?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn remove_pending_relock(
+        &self,
+        account_email: &str,
+        dedup_keys: &[String],
+    ) -> Result<(), DbError> {
+        if dedup_keys.is_empty() {
+            return Ok(());
+        }
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction()?;
+        for dk in dedup_keys {
+            tx.execute(
+                "DELETE FROM locked_probe_pending WHERE account_email = ?1 AND dedup_key = ?2",
+                params![account_email, dk],
+            )?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn list_pending_relock(&self, account_email: &str) -> Result<Vec<String>, DbError> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT dedup_key FROM locked_probe_pending WHERE account_email = ?1 ORDER BY created_at ASC",
+        )?;
+        let rows = stmt.query_map(params![account_email], |r| r.get::<_, String>(0))?;
+        Ok(rows.collect::<Result<Vec<_>, _>>()?)
+    }
+
+    pub fn count_pending_relock(&self, account_email: &str) -> Result<usize, DbError> {
+        let conn = self.conn.lock().unwrap();
+        let n: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM locked_probe_pending WHERE account_email = ?1",
+            params![account_email],
+            |r| r.get(0),
+        )?;
+        Ok(n.max(0) as usize)
     }
 
     /// Recovers interrupted upload queue items & reclaimer jobs after a crash/power-loss.

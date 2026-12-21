@@ -475,6 +475,8 @@ export interface LockedFolderCacheSnapshot {
   spaceConsumingCount: number;
   spaceConsumingBytes: number;
   quotaMetadataAvailable: boolean;
+  checkedCount?: number;
+  pendingRelockCount?: number;
   syncedAtMs: number;
   fromCache: boolean;
 }
@@ -485,6 +487,35 @@ export interface LockedSyncProgress {
   items: number;
   enriched: number;
   total: number;
+}
+
+export interface LockedQuotaProbeProgress {
+  phase: "unlocking" | "checking" | "relocking" | "progress" | "refreshing" | "error" | string;
+  checked: number;
+  matched: number;
+  skipped?: number;
+  total: number;
+  batchSize?: number;
+  spaceConsumingCount?: number;
+  spaceConsumingBytes?: number;
+  pendingRelockCount?: number;
+  error?: string;
+}
+
+export interface LockedQuotaProbeResult {
+  snapshot: LockedFolderCacheSnapshot;
+  checked: number;
+  matched: number;
+  totalToCheck: number;
+  stopped: boolean;
+  pendingRelockCount: number;
+  warning?: string | null;
+}
+
+export interface PendingRelockResult {
+  relocked: number;
+  remaining: number;
+  error?: string | null;
 }
 
 export interface ReclaimStagingStats {

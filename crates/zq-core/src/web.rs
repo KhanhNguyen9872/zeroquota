@@ -215,6 +215,11 @@ pub fn build_router(state: Arc<AppState>, dist_dir: Option<PathBuf>) -> Router {
         .route("/locked", get(api_list_locked_folder_items))
         .route("/locked/cache", get(api_get_locked_folder_cache))
         .route("/locked/sync", post(api_sync_locked_folder))
+        .route("/locked/probe-quota", post(api_probe_locked_folder_quota))
+        .route("/locked/probe-quota/stop", post(api_stop_locked_folder_quota_probe))
+        .route("/locked/smart-reclaim", post(api_smart_reclaim_locked_folder))
+        .route("/locked/pending-relock", get(api_get_pending_relock_count))
+        .route("/locked/recover-relock", post(api_recover_pending_relock))
         .route("/locked/move", post(api_move_to_locked_folder))
         .route("/locked/remove", post(api_remove_from_locked_folder))
         .route("/diagnostics/error", post(api_report_error))
@@ -1331,6 +1336,54 @@ async fn api_get_locked_folder_cache(State(state): State<Arc<AppState>>) -> impl
 async fn api_sync_locked_folder(State(state): State<Arc<AppState>>) -> impl IntoResponse {
     match state.sync_locked_folder_full().await {
         Ok(snap) => Json(snap).into_response(),
+        Err(e) => internal_err(e).into_response(),
+    }
+}
+
+#[derive(Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+struct ProbeLockedQuotaReq {
+    #[serde(default)]
+    rescan_all: bool,
+}
+
+async fn api_probe_locked_folder_quota(
+    State(state): State<Arc<AppState>>,
+    body: Option<Json<ProbeLockedQuotaReq>>,
+) -> impl IntoResponse {
+    let rescan_all = body.map(|b| b.0.rescan_all).unwrap_or(false);
+    match state.probe_locked_folder_quota(rescan_all).await {
+        Ok(res) => Json(res).into_response(),
+        Err(e) => internal_err(e).into_response(),
+    }
+}
+
+async fn api_stop_locked_folder_quota_probe(
+    State(state): State<Arc<AppState>>,
+) -> impl IntoResponse {
+    state.stop_locked_folder_quota_probe();
+    Json(json!({ "ok": true })).into_response()
+}
+
+async fn api_smart_reclaim_locked_folder(
+    State(state): State<Arc<AppState>>,
+) -> impl IntoResponse {
+    match state.smart_reclaim_locked_folder().await {
+        Ok(job) => Json(job).into_response(),
+        Err(e) => internal_err(e).into_response(),
+    }
+}
+
+async fn api_get_pending_relock_count(State(state): State<Arc<AppState>>) -> impl IntoResponse {
+    match state.get_pending_relock_count() {
+        Ok(count) => Json(json!({ "count": count })).into_response(),
+        Err(e) => internal_err(e).into_response(),
+    }
+}
+
+async fn api_recover_pending_relock(State(state): State<Arc<AppState>>) -> impl IntoResponse {
+    match state.recover_pending_relock().await {
+        Ok(res) => Json(res).into_response(),
         Err(e) => internal_err(e).into_response(),
     }
 }

@@ -11,6 +11,8 @@ import type {
   ErrorReportResult,
   LockedFolderCacheSnapshot,
   LockedFolderPageResult,
+  LockedQuotaProbeResult,
+  PendingRelockResult,
   PhotoFilter,
   PhotoQueryResult,
   QuotaDetails,
@@ -72,6 +74,11 @@ const BRIDGE_EVENT_NAMES = [
   "sync:state",
   "takeout:done",
   "update:progress",
+  "locked:sync_progress",
+  "locked:synced",
+  "locked:probe_progress",
+  "locked:relock_recovered",
+  "vault:recovery_required",
 ] as const;
 
 type EventSubscriber = (kind: string, payload: unknown) => void;
@@ -1096,6 +1103,34 @@ export const bridge = {
     isTauri()
       ? tauriInvoke("sync_locked_folder")
       : apiFetch("/api/locked/sync", { method: "POST" }),
+
+  probeLockedFolderQuota: (rescanAll = false): Promise<LockedQuotaProbeResult> =>
+    isTauri()
+      ? tauriInvoke("probe_locked_folder_quota", { rescanAll })
+      : apiFetch("/api/locked/probe-quota", {
+          method: "POST",
+          body: JSON.stringify({ rescanAll }),
+        }),
+
+  stopLockedFolderQuotaProbe: (): Promise<void> =>
+    isTauri()
+      ? tauriInvoke("stop_locked_folder_quota_probe")
+      : apiFetch("/api/locked/probe-quota/stop", { method: "POST" }).then(() => undefined),
+
+  smartReclaimLockedFolder: (): Promise<ReclaimJobRecord> =>
+    isTauri()
+      ? tauriInvoke("smart_reclaim_locked_folder")
+      : apiFetch("/api/locked/smart-reclaim", { method: "POST" }),
+
+  getPendingRelockCount: (): Promise<number> =>
+    isTauri()
+      ? tauriInvoke("get_pending_relock_count")
+      : apiFetch<{ count: number }>("/api/locked/pending-relock").then((r) => r.count),
+
+  recoverPendingRelock: (): Promise<PendingRelockResult> =>
+    isTauri()
+      ? tauriInvoke("recover_pending_relock")
+      : apiFetch("/api/locked/recover-relock", { method: "POST" }),
 
   moveToLockedFolder: (dedupKeys: string[], mediaKeys?: string[]): Promise<number> =>
     isTauri()

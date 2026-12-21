@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useVirtualizer } from "@tanstack/react-virtual";
 import {
+  AlertTriangle,
   Check,
   CheckSquare,
   Download,
@@ -12,8 +13,10 @@ import {
   Lock,
   Maximize2,
   RefreshCw,
+  ScanSearch,
   Search,
   Sparkles,
+  Square,
   Trash2,
   Unlock,
   X,
@@ -27,7 +30,12 @@ import {
   ROW_GAP,
   targetRowHeightFor,
 } from "../lib/justifiedLayout";
-import type { CloudMediaItem, LockedSyncProgress, PhotoRecord } from "../lib/types";
+import type {
+  CloudMediaItem,
+  LockedQuotaProbeProgress,
+  LockedSyncProgress,
+  PhotoRecord,
+} from "../lib/types";
 import { useCloudDrag } from "../lib/useCloudDrag";
 import { CloudActionDock } from "../components/CloudActionDock";
 import { ConfirmDialog } from "../components/ConfirmDialog";
@@ -91,14 +99,22 @@ export function LockedFolderPage({
   const [items, setItems] = useState<CloudMediaItem[]>([]);
   const [quotaMetaAvailable, setQuotaMetaAvailable] = useState(false);
   const [syncProgress, setSyncProgress] = useState<LockedSyncProgress | null>(null);
+  const [probeProgress, setProbeProgress] = useState<LockedQuotaProbeProgress | null>(null);
+  const [probeStopping, setProbeStopping] = useState(false);
+  const [pendingRelockCount, setPendingRelockCount] = useState(0);
   const [loading, setLoading] = useState(false);
-  const [busy, setBusy] = useState(false);
+  const [busyAction, setBusyAction] = useState<
+    null | "reclaim" | "smart_reclaim" | "scan_quota" | "recover_relock" | "unlock" | "trash"
+  >(null);
+  const busy = busyAction !== null;
   const [error, setError] = useState("");
   const [filterMode, setFilterMode] = useState<LockedFilterMode>("all");
   const [search, setSearch] = useState("");
   const [selectMode, setSelectMode] = useState(false);
   const [selected, setSelected] = useState<Set<string>>(new Set());
-  const [confirmKind, setConfirmKind] = useState<null | "unlock" | "trash" | "reclaim_selected" | "reclaim_all">(null);
+  const [confirmKind, setConfirmKind] = useState<
+    null | "unlock" | "trash" | "reclaim_selected" | "reclaim_all" | "scan_quota"
+  >(null);
   const [reclaimTargetKeys, setReclaimTargetKeys] = useState<string[]>([]);
   const [lightboxIdx, setLightboxIdx] = useState<number | null>(null);
   const [lightboxOrigin, setLightboxOrigin] = useState<LightboxOriginRect | null>(null);
@@ -153,6 +169,29 @@ export function LockedFolderPage({
     [onToast, t]
   );
 
+  const refreshPendingRelock = useCallback(
+    async (autoRecover = false) => {
+      if (!activeAccountEmail) {
+        setPendingRelockCount(0);
+        return;
+      }
+      try {
+        const cnt = await bridge.getPendingRelockCount();
+        setPendingRelockCount(cnt);
+        if (cnt > 0 && autoRecover) {
+          const res = await bridge.recoverPendingRelock();
+          setPendingRelockCount(res.remaining);
+          if (res.relocked > 0) {
+            onToast?.(t("locked.pendingRelockRecoveredToast", { count: res.relocked }));
+          }
+        }
+      } catch {
+        // ignore transient lookup failure
+      }
+    },
+    [activeAccountEmail, onToast, t]
+  );
+
   const syncFull = useCallback(
     async (silentToast = false) => {
       if (!activeAccountEmail) return;
@@ -163,6 +202,7 @@ export function LockedFolderPage({
         const snap = await bridge.syncLockedFolder();
         setItems(snap.items);
         setQuotaMetaAvailable(snap.quotaMetadataAvailable);
+        setPendingRelockCount(snap.pendingRelockCount ?? 0);
         setSelected(new Set());
         if (!silentToast) {
           onToast?.(t("locked.syncedToast", { count: snap.totalCount }));
@@ -180,8 +220,10 @@ export function LockedFolderPage({
   const loadInitialOrCached = useCallback(async () => {
     if (!activeAccountEmail) return;
     setError("");
+    void refreshPendingRelock(true);
     try {
       const cached = await bridge.getLockedFolderCache();
+      setPendingRelockCount(cached.pendingRelockCount ?? 0);
       if (cached.items.length > 0) {
         setItems(cached.items);
         setQuotaMetaAvailable(cached.quotaMetadataAvailable);
@@ -191,7 +233,7 @@ export function LockedFolderPage({
       // ignore cache miss and sync fresh
     }
     await syncFull(true);
-  }, [activeAccountEmail, syncFull]);
+  }, [activeAccountEmail, refreshPendingRelock, syncFull]);
 
   useEffect(() => {
     if (!isActive || !activeAccountEmail) return;
@@ -209,10 +251,21 @@ export function LockedFolderPage({
         if (kind === "locked:sync_progress") {
           const ev = payload as LockedSyncProgress;
           if (ev) setSyncProgress(ev);
+        } else if (kind === "locked:probe_progress") {
+          const ev = payload as LockedQuotaProbeProgress;
+          if (ev) {
+            setProbeProgress(ev);
+            if (typeof ev.pendingRelockCount === "number") {
+              setPendingRelockCount(ev.pendingRelockCount);
+            }
+          }
+        } else if (kind === "locked:relock_recovered") {
+          const ev = payload as { remaining?: number };
+          if (typeof ev?.remaining === "number") setPendingRelockCount(ev.remaining);
         } else if (kind === "auth:reverified") {
           onToast?.(t("locked.reauthSuccess"));
           setError("");
-          void syncFull(true);
+          void refreshPendingRelock(true).then(() => syncFull(true));
           onChanged();
         }
       })
@@ -224,7 +277,7 @@ export function LockedFolderPage({
       disposed = true;
       if (cleanup) cleanup();
     };
-  }, [syncFull, onChanged, onToast, t]);
+  }, [refreshPendingRelock, syncFull, onChanged, onToast, t]);
 
   const handleOpenReauth = async () => {
     try {
@@ -272,7 +325,7 @@ export function LockedFolderPage({
   const handleUnlock = async () => {
     const keys = Array.from(selected);
     if (keys.length === 0) return;
-    setBusy(true);
+    setBusyAction("unlock");
     setError("");
     try {
       const n = await bridge.removeFromLockedFolder(keys);
@@ -283,7 +336,7 @@ export function LockedFolderPage({
     } catch (e) {
       setError(e instanceof Error ? e.message : String(e));
     } finally {
-      setBusy(false);
+      setBusyAction(null);
     }
   };
 
@@ -291,7 +344,7 @@ export function LockedFolderPage({
     const keys = Array.from(selected);
     if (keys.length === 0) return;
     const mks = selectedRecords.map((p) => p.mediaKey);
-    setBusy(true);
+    setBusyAction("trash");
     setError("");
     try {
       await bridge.trashPhotos(keys, mks);
@@ -302,12 +355,102 @@ export function LockedFolderPage({
     } catch (e) {
       setError(e instanceof Error ? e.message : String(e));
     } finally {
-      setBusy(false);
+      setBusyAction(null);
+    }
+  };
+
+  const handleRecoverPendingRelock = async () => {
+    setBusyAction("recover_relock");
+    setError("");
+    try {
+      const res = await bridge.recoverPendingRelock();
+      setPendingRelockCount(res.remaining);
+      if (res.relocked > 0) {
+        onToast?.(t("locked.pendingRelockRecoveredToast", { count: res.relocked }));
+        await syncFull(true);
+        onChanged();
+      }
+      if (res.error) {
+        setError(res.error);
+      }
+    } catch (e) {
+      setError(e instanceof Error ? e.message : String(e));
+    } finally {
+      setBusyAction(null);
+    }
+  };
+
+  const handleScanQuota = async (rescanAll = false) => {
+    setBusyAction("scan_quota");
+    setProbeStopping(false);
+    setError("");
+    setProbeProgress({ phase: "unlocking", checked: 0, matched: 0, total: items.length });
+    try {
+      const res = await bridge.probeLockedFolderQuota(rescanAll);
+      setItems(res.snapshot.items);
+      setQuotaMetaAvailable(res.snapshot.quotaMetadataAvailable);
+      setPendingRelockCount(res.pendingRelockCount);
+      if (res.warning) {
+        onToast?.(res.warning);
+      } else if (res.stopped) {
+        onToast?.(
+          t("locked.probeStoppedToast", {
+            checked: res.checked,
+            total: res.totalToCheck,
+          })
+        );
+      } else {
+        onToast?.(
+          t("locked.probeDoneToast", {
+            found: res.snapshot.spaceConsumingCount,
+            size: formatBytes(res.snapshot.spaceConsumingBytes),
+            checked: res.checked,
+          })
+        );
+      }
+      onChanged();
+    } catch (e) {
+      setError(e instanceof Error ? e.message : String(e));
+      void refreshPendingRelock(false);
+    } finally {
+      setBusyAction(null);
+      setProbeProgress(null);
+      setProbeStopping(false);
+    }
+  };
+
+  const handleStopProbe = async () => {
+    setProbeStopping(true);
+    try {
+      await bridge.stopLockedFolderQuotaProbe();
+    } catch {
+      // ignore
+    }
+  };
+
+  const handleSmartReclaimLocked = async () => {
+    setBusyAction("smart_reclaim");
+    setProbeStopping(false);
+    setError("");
+    setProbeProgress({ phase: "unlocking", checked: 0, matched: 0, skipped: 0, total: items.length });
+    try {
+      const job = await bridge.smartReclaimLockedFolder();
+      onToast?.(t("locked.reclaimStartedToast", { count: job.totalItems }));
+      setSelected(new Set());
+      onChanged();
+      onOpenReclaimer?.();
+    } catch (e) {
+      setError(e instanceof Error ? e.message : String(e));
+      void refreshPendingRelock(false);
+    } finally {
+      setBusyAction(null);
+      setProbeProgress(null);
+      setProbeStopping(false);
     }
   };
 
   const handleStartLockedReclaim = async (mediaKeys?: string[], forceAll = false) => {
-    setBusy(true);
+    setBusyAction("reclaim");
     setError("");
     try {
       const job = await bridge.startLockedReclaim(
@@ -321,7 +464,7 @@ export function LockedFolderPage({
     } catch (e) {
       setError(e instanceof Error ? e.message : String(e));
     } finally {
-      setBusy(false);
+      setBusyAction(null);
     }
   };
 
@@ -565,6 +708,20 @@ export function LockedFolderPage({
             <button
               type="button"
               disabled={busy || loading || items.length === 0}
+              onClick={() => setConfirmKind("scan_quota")}
+              title={t("locked.scanQuotaBtn")}
+              className="flex items-center gap-1.5 rounded-lg border border-sky-500/40 bg-sky-500/15 px-2.5 py-1.5 text-xs font-medium text-sky-200 hover:bg-sky-500/25 disabled:opacity-50 cursor-pointer zq-press"
+            >
+              {busyAction === "scan_quota" ? (
+                <Loader2 className="h-3.5 w-3.5 animate-spin" />
+              ) : (
+                <ScanSearch className="h-3.5 w-3.5" />
+              )}
+              <span className="hidden sm:inline">{t("locked.scanQuotaBtn")}</span>
+            </button>
+            <button
+              type="button"
+              disabled={busy || loading || items.length === 0}
               onClick={() => {
                 if (quotaMetaAvailable && spaceStats.count === 0) {
                   onToast?.(t("locked.noQuotaItemsToast"));
@@ -575,9 +732,13 @@ export function LockedFolderPage({
               }}
               className="flex items-center gap-1.5 rounded-lg bg-emerald-500 px-2.5 sm:px-3 py-1.5 text-xs font-semibold text-zinc-950 hover:bg-emerald-400 disabled:opacity-50 cursor-pointer zq-press"
             >
-              <Sparkles className="h-3.5 w-3.5" />
+              {busyAction === "reclaim" || busyAction === "smart_reclaim" ? (
+                <Loader2 className="h-3.5 w-3.5 animate-spin" />
+              ) : (
+                <Sparkles className="h-3.5 w-3.5" />
+              )}
               <span>
-                {t("locked.reclaimAll")}
+                {quotaMetaAvailable ? t("locked.reclaimAll") : t("locked.smartReclaimBtn")}
                 {quotaMetaAvailable && spaceStats.count > 0 ? ` (${spaceStats.count})` : ""}
               </span>
             </button>
@@ -606,6 +767,11 @@ export function LockedFolderPage({
               >
                 <Icon className="h-3 w-3 shrink-0" />
                 {label}
+                {id === "space" && spaceStats.count > 0 && (
+                  <span className="rounded bg-amber-500/20 px-1 text-[10px] font-semibold text-amber-300 tabular-nums">
+                    {spaceStats.count}
+                  </span>
+                )}
               </button>
             ))}
           </div>
@@ -645,6 +811,99 @@ export function LockedFolderPage({
           </div>
         </div>
       </div>
+
+      {pendingRelockCount > 0 && busyAction !== "scan_quota" && busyAction !== "smart_reclaim" && (
+        <div className="shrink-0 mx-3 sm:mx-5 mt-3 flex flex-wrap items-center justify-between gap-3 rounded-xl border border-amber-500/40 bg-amber-500/15 p-3 text-xs text-amber-200 zq-animate-toast">
+          <div className="flex items-start gap-2.5 min-w-0">
+            <AlertTriangle className="h-4 w-4 text-amber-400 shrink-0 mt-0.5" />
+            <div className="min-w-0">
+              <div className="font-semibold text-amber-100">
+                {t("locked.pendingRelockTitle", { count: pendingRelockCount })}
+              </div>
+              <div className="mt-0.5 text-[11px] text-amber-200/80">
+                {t("locked.pendingRelockDesc")}
+              </div>
+            </div>
+          </div>
+          <button
+            type="button"
+            disabled={busy}
+            onClick={() => void handleRecoverPendingRelock()}
+            className="inline-flex items-center gap-1.5 rounded-lg bg-amber-400 px-3 py-1.5 text-xs font-semibold text-zinc-950 hover:bg-amber-300 disabled:opacity-50 cursor-pointer shrink-0 zq-press"
+          >
+            {busyAction === "recover_relock" ? (
+              <Loader2 className="h-3.5 w-3.5 animate-spin" />
+            ) : (
+              <Lock className="h-3.5 w-3.5" />
+            )}
+            {t("locked.pendingRelockBtn", { count: pendingRelockCount })}
+          </button>
+        </div>
+      )}
+
+      {probeProgress && (busyAction === "scan_quota" || busyAction === "smart_reclaim") && (
+        <div className="shrink-0 mx-3 sm:mx-5 mt-3 rounded-xl border border-sky-500/35 bg-sky-500/10 p-3 text-xs space-y-2 zq-animate-toast">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="flex items-center gap-2 min-w-0 text-sky-200 font-medium">
+              <Loader2 className="h-3.5 w-3.5 animate-spin text-sky-400 shrink-0" />
+              <span className="truncate">
+                {probeStopping
+                  ? t("locked.probeStopping")
+                  : probeProgress.phase === "unlocking"
+                  ? t("locked.probePhaseUnlocking", { batch: probeProgress.batchSize ?? 20 })
+                  : probeProgress.phase === "checking"
+                  ? t("locked.probePhaseChecking")
+                  : probeProgress.phase === "relocking"
+                  ? t("locked.probePhaseRelocking")
+                  : probeProgress.phase === "refreshing"
+                  ? t("locked.probePhaseRefreshing")
+                  : t("locked.probePhaseChecking")}
+              </span>
+            </div>
+            <button
+              type="button"
+              disabled={probeStopping}
+              onClick={() => void handleStopProbe()}
+              className="inline-flex items-center gap-1.5 rounded-lg border border-rose-500/40 bg-rose-500/15 px-2.5 py-1 text-[11px] font-medium text-rose-200 hover:bg-rose-500/25 disabled:opacity-50 cursor-pointer shrink-0"
+            >
+              {probeStopping ? (
+                <Loader2 className="h-3 w-3 animate-spin" />
+              ) : (
+                <Square className="h-3 w-3" />
+              )}
+              {t("reclaim.stop")}
+            </button>
+          </div>
+          <div className="h-1.5 w-full overflow-hidden rounded-full bg-zinc-800">
+            <div
+              className="h-full bg-sky-400 transition-all duration-300"
+              style={{
+                width: `${
+                  probeProgress.total > 0
+                    ? Math.min(100, Math.round((probeProgress.checked / probeProgress.total) * 100))
+                    : 0
+                }%`,
+              }}
+            />
+          </div>
+          <div className="text-[11px] text-sky-200/80 tabular-nums">
+            {typeof probeProgress.skipped === "number"
+              ? t("locked.probeProgressSkipped", {
+                  checked: probeProgress.checked,
+                  total: probeProgress.total,
+                  found: probeProgress.spaceConsumingCount ?? 0,
+                  size: formatBytes(probeProgress.spaceConsumingBytes ?? 0),
+                  skipped: probeProgress.skipped,
+                })
+              : t("locked.probeProgressSummary", {
+                  checked: probeProgress.checked,
+                  total: probeProgress.total,
+                  found: probeProgress.spaceConsumingCount ?? 0,
+                  size: formatBytes(probeProgress.spaceConsumingBytes ?? 0),
+                })}
+          </div>
+        </div>
+      )}
 
       {error && (
         <div className="shrink-0 mx-3 sm:mx-5 mt-3 flex flex-wrap items-center justify-between gap-3 rounded-xl border border-rose-500/30 bg-rose-500/10 p-3 text-xs text-rose-300">
@@ -689,7 +948,11 @@ export function LockedFolderPage({
               }}
               className="flex items-center gap-1.5 rounded-lg bg-emerald-500 px-2.5 py-1 font-semibold text-zinc-950 hover:bg-emerald-400 disabled:opacity-50 cursor-pointer"
             >
-              <Sparkles className="h-3.5 w-3.5" />
+              {busyAction === "reclaim" ? (
+                <Loader2 className="h-3.5 w-3.5 animate-spin" />
+              ) : (
+                <Sparkles className="h-3.5 w-3.5" />
+              )}
               {t("locked.reclaimSelected", { count: selected.size })}
             </button>
             <button
@@ -698,7 +961,11 @@ export function LockedFolderPage({
               onClick={() => setConfirmKind("unlock")}
               className="flex items-center gap-1.5 rounded-lg border border-zinc-700 bg-zinc-900 px-2.5 py-1 font-medium text-zinc-200 hover:bg-zinc-800 disabled:opacity-50 cursor-pointer"
             >
-              <Unlock className="h-3.5 w-3.5" />
+              {busyAction === "unlock" ? (
+                <Loader2 className="h-3.5 w-3.5 animate-spin" />
+              ) : (
+                <Unlock className="h-3.5 w-3.5" />
+              )}
               {t("locked.unlockSelected")}
             </button>
             <button
@@ -707,7 +974,11 @@ export function LockedFolderPage({
               onClick={() => setConfirmKind("trash")}
               className="flex items-center gap-1.5 rounded-lg border border-rose-500/40 bg-rose-500/15 px-2.5 py-1 font-medium text-rose-200 hover:bg-rose-500/25 disabled:opacity-50 cursor-pointer"
             >
-              <Trash2 className="h-3.5 w-3.5" />
+              {busyAction === "trash" ? (
+                <Loader2 className="h-3.5 w-3.5 animate-spin" />
+              ) : (
+                <Trash2 className="h-3.5 w-3.5" />
+              )}
               {t("photos.moveToTrash")}
             </button>
             <button
@@ -961,6 +1232,19 @@ export function LockedFolderPage({
       />
 
       <ConfirmDialog
+        open={confirmKind === "scan_quota"}
+        title={t("locked.confirmScanQuotaTitle")}
+        description={t("locked.confirmScanQuotaDesc")}
+        confirmLabel={t("locked.confirmScanQuotaBtn")}
+        cancelLabel={t("common.no")}
+        onCancel={() => setConfirmKind(null)}
+        onConfirm={() => {
+          setConfirmKind(null);
+          void handleScanQuota(false);
+        }}
+      />
+
+      <ConfirmDialog
         open={confirmKind === "reclaim_selected" || confirmKind === "reclaim_all"}
         title={t("locked.confirmReclaimTitle", {
           count:
@@ -975,15 +1259,22 @@ export function LockedFolderPage({
             ? t("locked.confirmReclaimQuotaUnknownDesc", { count: items.length })
             : t("locked.confirmReclaimDesc")
         }
-        confirmLabel={t("photos.confirmReclaimBtn")}
+        confirmLabel={
+          confirmKind === "reclaim_all" && !quotaMetaAvailable
+            ? t("locked.smartReclaimBtn")
+            : t("photos.confirmReclaimBtn")
+        }
         cancelLabel={t("common.no")}
         onCancel={() => setConfirmKind(null)}
         onConfirm={() => {
           const isAll = confirmKind === "reclaim_all";
           const keys = isAll ? undefined : reclaimTargetKeys;
-          const forceAll = isAll && !quotaMetaAvailable;
           setConfirmKind(null);
-          void handleStartLockedReclaim(keys, forceAll);
+          if (isAll && !quotaMetaAvailable) {
+            void handleSmartReclaimLocked();
+          } else {
+            void handleStartLockedReclaim(keys, false);
+          }
         }}
       />
     </div>

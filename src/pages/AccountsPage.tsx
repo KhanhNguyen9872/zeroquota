@@ -8,6 +8,7 @@ import {
   FileJson,
   Globe,
   KeyRound,
+  Loader2,
   Plus,
   RefreshCw,
   ShieldAlert,
@@ -48,6 +49,7 @@ export function AccountsPage({
   const [pendingRemoveEmail, setPendingRemoveEmail] = useState<string | null>(null);
   const [healthMap, setHealthMap] = useState<Record<string, AccountHealthStatus>>({});
   const [checkingEmail, setCheckingEmail] = useState<string | null>(null);
+  const [switchingEmail, setSwitchingEmail] = useState<string | null>(null);
   const [pendingSwitch, setPendingSwitch] = useState<{
     targetEmail: string;
     activeEmail: string;
@@ -57,12 +59,15 @@ export function AccountsPage({
   const [menu, setMenu] = useState<ContextMenuState | null>(null);
 
   const performSwitchAccount = async (targetEmail: string, afterSwitch?: () => void) => {
+    setSwitchingEmail(targetEmail);
     try {
       await bridge.setActiveAccount(targetEmail);
       onChanged();
       afterSwitch?.();
     } catch (e) {
       setError(String(e));
+    } finally {
+      setSwitchingEmail(null);
     }
   };
 
@@ -140,6 +145,7 @@ export function AccountsPage({
   const [exportEmail, setExportEmail] = useState<string | undefined>(undefined);
   const [exportJson, setExportJson] = useState("");
   const [exportLoading, setExportLoading] = useState(false);
+  const [savingExport, setSavingExport] = useState(false);
   const [copied, setCopied] = useState(false);
 
   useEffect(() => {
@@ -379,12 +385,15 @@ export function AccountsPage({
         { name: t("accounts.filterJson"), extensions: ["json"] },
       ]);
       if (!path) return;
+      setSavingExport(true);
       try {
         const count = await bridge.exportAccountsToFile(path, exportEmail);
         setMsg(t("accounts.msgExported", { count, path }));
         setExportOpen(false);
       } catch (e) {
         setError(String(e));
+      } finally {
+        setSavingExport(false);
       }
     } else {
       const blob = new Blob([exportJson], { type: "application/json" });
@@ -580,7 +589,11 @@ export function AccountsPage({
                     disabled={checkingEmail === a.email}
                     className="flex items-center gap-1.5 rounded-lg border border-zinc-700 bg-zinc-900 px-3 py-1.5 font-medium text-zinc-200 hover:bg-zinc-800 disabled:opacity-50 cursor-pointer"
                   >
-                    <ShieldCheck className={`h-3.5 w-3.5 ${checkingEmail === a.email ? "animate-pulse" : ""}`} />
+                    {checkingEmail === a.email ? (
+                      <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                    ) : (
+                      <ShieldCheck className="h-3.5 w-3.5" />
+                    )}
                     {checkingEmail === a.email ? t("accounts.checkingHealth") : t("accounts.checkHealth")}
                   </button>
                   {isTauri() && (
@@ -607,9 +620,11 @@ export function AccountsPage({
                   )}
                   {!a.isActive && (
                     <button
+                      disabled={switchingEmail !== null}
                       onClick={() => void requestSwitchAccount(a.email)}
-                      className="rounded-lg bg-zinc-100 px-3 py-1.5 font-semibold text-zinc-950 hover:opacity-90 cursor-pointer"
+                      className="inline-flex items-center gap-1.5 rounded-lg bg-zinc-100 px-3 py-1.5 font-semibold text-zinc-950 hover:opacity-90 disabled:opacity-50 cursor-pointer"
                     >
+                      {switchingEmail === a.email && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
                       {t("accounts.use")}
                     </button>
                   )}
@@ -702,8 +717,9 @@ export function AccountsPage({
                   <button
                     onClick={addManual}
                     disabled={busy || (!oauthToken.trim() && !webCookies.trim())}
-                    className="rounded-xl bg-zinc-100 px-4 py-2 text-xs font-semibold text-zinc-950 hover:opacity-90 disabled:opacity-50 cursor-pointer"
+                    className="inline-flex items-center gap-1.5 rounded-xl bg-zinc-100 px-4 py-2 text-xs font-semibold text-zinc-950 hover:opacity-90 disabled:opacity-50 cursor-pointer"
                   >
+                    {busy && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
                     {busy ? t("accounts.connecting") : t("accounts.connectManual")}
                   </button>
                 </div>
@@ -728,7 +744,7 @@ export function AccountsPage({
                   disabled={busy}
                   className="inline-flex items-center gap-2 rounded-xl bg-emerald-500 px-5 py-2.5 text-xs font-semibold text-zinc-950 hover:bg-emerald-400 disabled:opacity-50 cursor-pointer"
                 >
-                  <Upload className="h-4 w-4" />
+                  {busy ? <Loader2 className="h-4 w-4 animate-spin" /> : <Upload className="h-4 w-4" />}
                   {busy ? t("accounts.importing") : t("accounts.chooseJson")}
                 </button>
               </div>
@@ -749,7 +765,7 @@ export function AccountsPage({
                     disabled={busy || !pasteJson.trim()}
                     className="inline-flex items-center gap-2 rounded-xl bg-emerald-500 px-4 py-2 text-xs font-semibold text-zinc-950 hover:bg-emerald-400 disabled:opacity-50 cursor-pointer"
                   >
-                    <Upload className="h-3.5 w-3.5" />
+                    {busy ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Upload className="h-3.5 w-3.5" />}
                     {busy ? t("accounts.importing") : t("accounts.importJson")}
                   </button>
                 </div>
@@ -791,7 +807,10 @@ export function AccountsPage({
             </div>
 
             {exportLoading ? (
-              <div className="py-8 text-center text-xs text-zinc-500">{t("accounts.exportLoading")}</div>
+              <div className="flex items-center justify-center gap-2 py-8 text-xs text-zinc-400">
+                <Loader2 className="h-4 w-4 animate-spin text-emerald-400" />
+                {t("accounts.exportLoading")}
+              </div>
             ) : (
               <>
                 <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
@@ -812,10 +831,11 @@ export function AccountsPage({
                     )}
                   </button>
                   <button
+                    disabled={savingExport}
                     onClick={handleSaveExportFile}
-                    className="flex items-center justify-center gap-2 rounded-xl bg-emerald-500 px-4 py-3 text-xs font-semibold text-zinc-950 hover:bg-emerald-400 cursor-pointer"
+                    className="flex items-center justify-center gap-2 rounded-xl bg-emerald-500 px-4 py-3 text-xs font-semibold text-zinc-950 hover:bg-emerald-400 disabled:opacity-50 cursor-pointer"
                   >
-                    <Download className="h-4 w-4" />
+                    {savingExport ? <Loader2 className="h-4 w-4 animate-spin" /> : <Download className="h-4 w-4" />}
                     {t("accounts.exportJsonFile")}
                   </button>
                 </div>

@@ -85,7 +85,8 @@ export function TrashPage({
   const [nextPageId, setNextPageId] = useState<string | null>(null);
   const [loading, setLoading] = useState(false);
   const [loadingMore, setLoadingMore] = useState(false);
-  const [busy, setBusy] = useState(false);
+  const [busyAction, setBusyAction] = useState<null | "empty" | "restore" | "delete">(null);
+  const busy = busyAction !== null;
   const [error, setError] = useState("");
   const [filterMode, setFilterMode] = useState<TrashFilterMode>("all");
   const [search, setSearch] = useState("");
@@ -220,7 +221,7 @@ export function TrashPage({
   const handleRestore = async () => {
     const keys = Array.from(selected);
     if (keys.length === 0) return;
-    setBusy(true);
+    setBusyAction("restore");
     setError("");
     try {
       const n = await bridge.restoreTrashItems(keys);
@@ -231,14 +232,14 @@ export function TrashPage({
     } catch (e) {
       setError(e instanceof Error ? e.message : String(e));
     } finally {
-      setBusy(false);
+      setBusyAction(null);
     }
   };
 
   const handleDeleteSelected = async () => {
     const keys = Array.from(selected);
     if (keys.length === 0) return;
-    setBusy(true);
+    setBusyAction("delete");
     setError("");
     try {
       const n = await bridge.deleteTrashPermanently(keys);
@@ -249,12 +250,12 @@ export function TrashPage({
     } catch (e) {
       setError(e instanceof Error ? e.message : String(e));
     } finally {
-      setBusy(false);
+      setBusyAction(null);
     }
   };
 
   const handleEmptyTrash = async () => {
-    setBusy(true);
+    setBusyAction("empty");
     setError("");
     try {
       const n = await bridge.emptyTrash();
@@ -265,7 +266,7 @@ export function TrashPage({
     } catch (e) {
       setError(e instanceof Error ? e.message : String(e));
     } finally {
-      setBusy(false);
+      setBusyAction(null);
     }
   };
 
@@ -471,7 +472,11 @@ export function TrashPage({
               disabled={busy || loading || items.length === 0}
               className="flex items-center gap-1.5 rounded-lg bg-rose-500 px-2.5 sm:px-3 py-1.5 text-xs font-semibold text-white hover:bg-rose-400 disabled:opacity-50 cursor-pointer zq-press"
             >
-              <Trash2 className="h-3.5 w-3.5" />
+              {busyAction === "empty" ? (
+                <Loader2 className="h-3.5 w-3.5 animate-spin" />
+              ) : (
+                <Trash2 className="h-3.5 w-3.5" />
+              )}
               {t("trash.emptyTrash")}
             </button>
           </div>
@@ -565,7 +570,11 @@ export function TrashPage({
               disabled={busy}
               className="flex items-center gap-1.5 rounded-lg bg-emerald-500 px-2.5 py-1 font-semibold text-zinc-950 hover:bg-emerald-400 disabled:opacity-50 cursor-pointer"
             >
-              <RotateCcw className="h-3.5 w-3.5" />
+              {busyAction === "restore" ? (
+                <Loader2 className="h-3.5 w-3.5 animate-spin" />
+              ) : (
+                <RotateCcw className="h-3.5 w-3.5" />
+              )}
               {t("trash.restoreSelected")}
             </button>
             <button
@@ -574,7 +583,11 @@ export function TrashPage({
               disabled={busy}
               className="flex items-center gap-1.5 rounded-lg border border-rose-500/40 bg-rose-500/15 px-2.5 py-1 font-medium text-rose-200 hover:bg-rose-500/25 disabled:opacity-50 cursor-pointer"
             >
-              <Trash2 className="h-3.5 w-3.5" />
+              {busyAction === "delete" ? (
+                <Loader2 className="h-3.5 w-3.5 animate-spin" />
+              ) : (
+                <Trash2 className="h-3.5 w-3.5" />
+              )}
               {t("trash.deleteSelected")}
             </button>
             <button

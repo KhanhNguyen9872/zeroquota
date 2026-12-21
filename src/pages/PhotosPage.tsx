@@ -1354,7 +1354,11 @@ export function PhotosPage({
               onClick={handleBatchFavorite}
               className="flex items-center gap-1.5 rounded-lg border border-zinc-700 bg-zinc-900 px-2.5 py-1 font-medium text-zinc-200 hover:bg-zinc-800 disabled:opacity-50 cursor-pointer"
             >
-              <Heart className={`h-3.5 w-3.5 ${allSelectedFav ? "fill-rose-400 text-rose-400" : ""}`} />
+              {batchBusy ? (
+                <Loader2 className="h-3.5 w-3.5 animate-spin" />
+              ) : (
+                <Heart className={`h-3.5 w-3.5 ${allSelectedFav ? "fill-rose-400 text-rose-400" : ""}`} />
+              )}
               {allSelectedFav ? t("photos.unfavorite") : t("photos.favorite")}
             </button>
             <button
@@ -1362,7 +1366,7 @@ export function PhotosPage({
               onClick={handleBatchArchive}
               className="flex items-center gap-1.5 rounded-lg border border-zinc-700 bg-zinc-900 px-2.5 py-1 font-medium text-zinc-200 hover:bg-zinc-800 disabled:opacity-50 cursor-pointer"
             >
-              <Archive className="h-3.5 w-3.5" />
+              {batchBusy ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Archive className="h-3.5 w-3.5" />}
               {allSelectedArchived ? t("photos.unarchive") : t("photos.archive")}
             </button>
             <button
@@ -1378,7 +1382,7 @@ export function PhotosPage({
                 onClick={() => setConfirmAction({ kind: "remove_from_album", targets: selectedItems })}
                 className="flex items-center gap-1.5 rounded-lg border border-zinc-700 bg-zinc-900 px-2.5 py-1 font-medium text-zinc-200 hover:bg-zinc-800 disabled:opacity-50 cursor-pointer"
               >
-                <FolderMinus className="h-3.5 w-3.5" /> {t("photos.remove")}
+                {batchBusy ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <FolderMinus className="h-3.5 w-3.5" />} {t("photos.remove")}
               </button>
             )}
             {selectedSpaceConsuming.length > 0 && (
@@ -1387,7 +1391,7 @@ export function PhotosPage({
                 onClick={() => setConfirmAction({ kind: "reclaim", targets: selectedSpaceConsuming })}
                 className="flex items-center gap-1.5 rounded-lg bg-emerald-500 px-2.5 py-1 font-semibold text-zinc-950 hover:bg-emerald-400 disabled:opacity-50 cursor-pointer"
               >
-                <Sparkles className="h-3.5 w-3.5" />{" "}
+                {batchBusy ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Sparkles className="h-3.5 w-3.5" />}{" "}
                 {selectedSpaceConsuming.length < selectedItems.length
                   ? `${t("photos.reclaimStorage")} (${selectedSpaceConsuming.length})`
                   : t("photos.reclaimStorage")}
@@ -1415,14 +1419,14 @@ export function PhotosPage({
               onClick={() => setConfirmAction({ kind: "lock", targets: selectedItems })}
               className="flex items-center gap-1.5 rounded-lg border border-amber-500/40 bg-amber-500/15 px-2.5 py-1 font-medium text-amber-200 hover:bg-amber-500/25 disabled:opacity-50 cursor-pointer"
             >
-              <Lock className="h-3.5 w-3.5" /> {t("photos.moveToLocked")}
+              {batchBusy ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Lock className="h-3.5 w-3.5" />} {t("photos.moveToLocked")}
             </button>
             <button
               disabled={batchBusy}
               onClick={() => setConfirmAction({ kind: "trash", targets: selectedItems })}
               className="flex items-center gap-1.5 rounded-lg border border-rose-500/40 bg-rose-500/15 px-2.5 py-1 font-medium text-rose-200 hover:bg-rose-500/25 disabled:opacity-50 cursor-pointer"
             >
-              <Trash2 className="h-3.5 w-3.5" /> {t("photos.moveToTrash")}
+              {batchBusy ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Trash2 className="h-3.5 w-3.5" />} {t("photos.moveToTrash")}
             </button>
             <button
               onClick={() => {

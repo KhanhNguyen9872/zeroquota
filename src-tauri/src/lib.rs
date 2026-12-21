@@ -251,6 +251,41 @@ async fn sync_locked_folder(
 }
 
 #[tauri::command]
+async fn probe_locked_folder_quota(
+    state: State<'_, Arc<AppState>>,
+    rescan_all: Option<bool>,
+) -> CmdResult<zq_core::state::LockedQuotaProbeResult> {
+    state
+        .probe_locked_folder_quota(rescan_all.unwrap_or(false))
+        .await
+}
+
+#[tauri::command]
+async fn stop_locked_folder_quota_probe(state: State<'_, Arc<AppState>>) -> CmdResult<()> {
+    state.stop_locked_folder_quota_probe();
+    Ok(())
+}
+
+#[tauri::command]
+async fn smart_reclaim_locked_folder(
+    state: State<'_, Arc<AppState>>,
+) -> CmdResult<zq_core::db::ReclaimJobRecord> {
+    state.inner().smart_reclaim_locked_folder().await
+}
+
+#[tauri::command]
+async fn get_pending_relock_count(state: State<'_, Arc<AppState>>) -> CmdResult<usize> {
+    state.get_pending_relock_count()
+}
+
+#[tauri::command]
+async fn recover_pending_relock(
+    state: State<'_, Arc<AppState>>,
+) -> CmdResult<zq_core::state::PendingRelockResult> {
+    state.recover_pending_relock().await
+}
+
+#[tauri::command]
 async fn move_to_locked_folder(
     state: State<'_, Arc<AppState>>,
     dedup_keys: Vec<String>,
@@ -2397,6 +2432,11 @@ pub fn run() {
             list_locked_folder_items,
             get_locked_folder_cache,
             sync_locked_folder,
+            probe_locked_folder_quota,
+            stop_locked_folder_quota_probe,
+            smart_reclaim_locked_folder,
+            get_pending_relock_count,
+            recover_pending_relock,
             move_to_locked_folder,
             remove_from_locked_folder,
             list_accounts,

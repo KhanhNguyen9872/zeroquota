@@ -115,6 +115,10 @@ export function Lightbox({
   const [videoRetryNonce, setVideoRetryNonce] = useState(0);
   const [showInfo, setShowInfo] = useState(() => isDesktopViewport());
   const [confirmKind, setConfirmKind] = useState<null | "trash" | "reclaim" | "restore" | "delete" | "unlock">(null);
+  const [copyingImage, setCopyingImage] = useState(false);
+  const [favBusy, setFavBusy] = useState(false);
+  const [archBusy, setArchBusy] = useState(false);
+  const [actionBusy, setActionBusy] = useState<null | "trash" | "reclaim" | "restore" | "delete" | "unlock">(null);
   const [menu, setMenu] = useState<ContextMenuState | null>(null);
   const [stageReady, setStageReady] = useState(false);
   const [closing, setClosing] = useState(false);
@@ -265,26 +269,30 @@ export function Lightbox({
   }, [currentIndex, photo?.mediaKey, photos]);
 
   const toggleFavorite = useCallback(async () => {
-    if (!photo) return;
+    if (!photo || favBusy) return;
     const dk = details?.dedupKey || photo.dedupKey;
     if (!dk) return;
     const next = !isFav;
     setIsFav(next);
+    setFavBusy(true);
     try {
       await bridge.setPhotoFavorite([dk], [photo.mediaKey], next);
       onChanged();
     } catch (e) {
       setIsFav(!next);
       onToast?.(t("photos.favoriteFailed", { error: String(e) }));
+    } finally {
+      setFavBusy(false);
     }
-  }, [photo, details?.dedupKey, isFav, onChanged, onToast, t]);
+  }, [photo, favBusy, details?.dedupKey, isFav, onChanged, onToast, t]);
 
   const toggleArchive = useCallback(async () => {
-    if (!photo) return;
+    if (!photo || archBusy) return;
     const dk = details?.dedupKey || photo.dedupKey;
     if (!dk) return;
     const next = !isArch;
     setIsArch(next);
+    setArchBusy(true);
     try {
       await bridge.setPhotoArchive([dk], [photo.mediaKey], next);
       onToast?.(t(next ? "photos.archivedToast" : "photos.unarchivedToast", { count: 1 }));
@@ -292,19 +300,24 @@ export function Lightbox({
     } catch (e) {
       setIsArch(!next);
       onToast?.(t("photos.archiveFailed", { error: String(e) }));
+    } finally {
+      setArchBusy(false);
     }
-  }, [photo, details?.dedupKey, isArch, onChanged, onToast, t]);
+  }, [photo, archBusy, details?.dedupKey, isArch, onChanged, onToast, t]);
 
   const handleCopyImage = useCallback(async () => {
-    if (!photo || photo.isVideo) return;
+    if (!photo || photo.isVideo || copyingImage) return;
+    setCopyingImage(true);
     onToast?.(t("photos.copyingImage"));
     try {
       await bridge.copyImageToClipboard(photo.mediaKey);
       onToast?.(t("photos.copiedImage"));
     } catch (e) {
       onToast?.(t("photos.copyImageFailed", { error: String(e) }));
+    } finally {
+      setCopyingImage(false);
     }
-  }, [photo, onToast, t]);
+  }, [photo, copyingImage, onToast, t]);
 
   // Keyboard shortcuts (ignored when typing in inputs)
   useEffect(() => {
@@ -692,11 +705,16 @@ export function Lightbox({
             {((mode === "library" && takesUpSpace) || (mode === "locked" && takesUpSpace !== false)) && onReclaim && (
               <button
                 type="button"
+                disabled={actionBusy !== null}
                 onClick={() => setConfirmKind("reclaim")}
-                className="hidden sm:inline-flex shrink-0 items-center gap-1 rounded-lg bg-emerald-500 px-2 py-1.5 sm:px-2.5 sm:py-2 text-[11px] sm:text-xs font-semibold text-zinc-950 hover:bg-emerald-400 cursor-pointer zq-press"
+                className="hidden sm:inline-flex shrink-0 items-center gap-1 rounded-lg bg-emerald-500 px-2 py-1.5 sm:px-2.5 sm:py-2 text-[11px] sm:text-xs font-semibold text-zinc-950 hover:bg-emerald-400 disabled:opacity-50 cursor-pointer zq-press"
                 title={t("photos.reclaimStorage")}
               >
-                <Sparkles className="h-3.5 w-3.5 sm:h-4 sm:w-4" />
+                {actionBusy === "reclaim" ? (
+                  <Loader2 className="h-3.5 w-3.5 sm:h-4 sm:w-4 animate-spin" />
+                ) : (
+                  <Sparkles className="h-3.5 w-3.5 sm:h-4 sm:w-4" />
+                )}
                 <span className="hidden sm:inline">{t("photos.reclaimStorage")}</span>
               </button>
             )}
@@ -713,26 +731,36 @@ export function Lightbox({
             {mode === "library" && (
               <>
                 <button
+                  disabled={favBusy}
                   onClick={toggleFavorite}
-                  className={`hidden sm:flex rounded-lg border p-2 transition cursor-pointer shrink-0 zq-press ${
+                  className={`hidden sm:flex rounded-lg border p-2 transition cursor-pointer shrink-0 disabled:opacity-60 zq-press ${
                     isFav
                       ? "border-rose-500/40 bg-rose-500/20 text-rose-400"
                       : "border-zinc-700 bg-zinc-900/80 text-zinc-200 hover:bg-zinc-800"
                   }`}
                   title={t("lightbox.favoriteKey")}
                 >
-                  <Heart className={`h-4 w-4 ${isFav ? "fill-current" : ""}`} />
+                  {favBusy ? (
+                    <Loader2 className="h-4 w-4 animate-spin" />
+                  ) : (
+                    <Heart className={`h-4 w-4 ${isFav ? "fill-current" : ""}`} />
+                  )}
                 </button>
                 <button
+                  disabled={archBusy}
                   onClick={toggleArchive}
-                  className={`hidden sm:flex rounded-lg border p-2 transition cursor-pointer shrink-0 zq-press ${
+                  className={`hidden sm:flex rounded-lg border p-2 transition cursor-pointer shrink-0 disabled:opacity-60 zq-press ${
                     isArch
                       ? "border-amber-500/40 bg-amber-500/20 text-amber-300"
                       : "border-zinc-700 bg-zinc-900/80 text-zinc-200 hover:bg-zinc-800"
                   }`}
                   title={isArch ? t("photos.unarchive") : t("photos.archive")}
                 >
-                  <Archive className="h-4 w-4" />
+                  {archBusy ? (
+                    <Loader2 className="h-4 w-4 animate-spin" />
+                  ) : (
+                    <Archive className="h-4 w-4" />
+                  )}
                 </button>
                 <button
                   onClick={() => setAlbumModalOpen(true)}
@@ -745,38 +773,58 @@ export function Lightbox({
             )}
             {mode === "trash" && onRestore && (
               <button
+                disabled={actionBusy !== null}
                 onClick={() => setConfirmKind("restore")}
-                className="rounded-lg border border-emerald-500/40 bg-emerald-500/15 p-2 text-emerald-300 hover:bg-emerald-500/25 cursor-pointer shrink-0 zq-press"
+                className="rounded-lg border border-emerald-500/40 bg-emerald-500/15 p-2 text-emerald-300 hover:bg-emerald-500/25 disabled:opacity-50 cursor-pointer shrink-0 zq-press"
                 title={t("trash.restoreSelected")}
               >
-                <RotateCcw className="h-4 w-4" />
+                {actionBusy === "restore" ? (
+                  <Loader2 className="h-4 w-4 animate-spin" />
+                ) : (
+                  <RotateCcw className="h-4 w-4" />
+                )}
               </button>
             )}
             {mode === "trash" && onDeletePermanent && (
               <button
+                disabled={actionBusy !== null}
                 onClick={() => setConfirmKind("delete")}
-                className="hidden sm:flex rounded-lg border border-rose-500/40 bg-rose-500/15 p-2 text-rose-300 hover:bg-rose-500/25 cursor-pointer shrink-0 zq-press"
+                className="hidden sm:flex rounded-lg border border-rose-500/40 bg-rose-500/15 p-2 text-rose-300 hover:bg-rose-500/25 disabled:opacity-50 cursor-pointer shrink-0 zq-press"
                 title={t("trash.deleteSelected")}
               >
-                <Trash2 className="h-4 w-4" />
+                {actionBusy === "delete" ? (
+                  <Loader2 className="h-4 w-4 animate-spin" />
+                ) : (
+                  <Trash2 className="h-4 w-4" />
+                )}
               </button>
             )}
             {mode === "locked" && onUnlock && (
               <button
+                disabled={actionBusy !== null}
                 onClick={() => setConfirmKind("unlock")}
-                className="rounded-lg border border-emerald-500/40 bg-emerald-500/15 p-2 text-emerald-300 hover:bg-emerald-500/25 cursor-pointer shrink-0 zq-press"
+                className="rounded-lg border border-emerald-500/40 bg-emerald-500/15 p-2 text-emerald-300 hover:bg-emerald-500/25 disabled:opacity-50 cursor-pointer shrink-0 zq-press"
                 title={t("locked.unlockSelected")}
               >
-                <Unlock className="h-4 w-4" />
+                {actionBusy === "unlock" ? (
+                  <Loader2 className="h-4 w-4 animate-spin" />
+                ) : (
+                  <Unlock className="h-4 w-4" />
+                )}
               </button>
             )}
             {!isVideo && (
               <button
+                disabled={copyingImage}
                 onClick={() => void handleCopyImage()}
-                className="hidden sm:flex rounded-lg border border-zinc-700 bg-zinc-900/80 p-2 text-zinc-200 hover:bg-zinc-800 cursor-pointer shrink-0 zq-press"
+                className="hidden sm:flex rounded-lg border border-zinc-700 bg-zinc-900/80 p-2 text-zinc-200 hover:bg-zinc-800 disabled:opacity-50 cursor-pointer shrink-0 zq-press"
                 title={`${t("photos.copyImage")} (Ctrl+C)`}
               >
-                <ImageIcon className="h-4 w-4" />
+                {copyingImage ? (
+                  <Loader2 className="h-4 w-4 animate-spin text-emerald-400" />
+                ) : (
+                  <ImageIcon className="h-4 w-4" />
+                )}
               </button>
             )}
             <button
@@ -904,10 +952,16 @@ export function Lightbox({
                         {t("common.retry")}
                       </button>
                       <button
+                        disabled={downloading}
                         onClick={() => void handleDownload()}
-                        className="flex items-center gap-1.5 rounded-lg border border-zinc-700 bg-zinc-800 px-3 py-1.5 text-xs font-medium text-zinc-200 hover:bg-zinc-700 cursor-pointer"
+                        className="flex items-center gap-1.5 rounded-lg border border-zinc-700 bg-zinc-800 px-3 py-1.5 text-xs font-medium text-zinc-200 hover:bg-zinc-700 disabled:opacity-50 cursor-pointer"
                       >
-                        <Download className="h-3.5 w-3.5" /> {t("photos.downloadOriginal")}
+                        {downloading ? (
+                          <Loader2 className="h-3.5 w-3.5 animate-spin text-emerald-400" />
+                        ) : (
+                          <Download className="h-3.5 w-3.5" />
+                        )}{" "}
+                        {t("photos.downloadOriginal")}
                       </button>
                     </div>
                   </div>
@@ -1462,9 +1516,14 @@ export function Lightbox({
         cancelLabel={t("common.no")}
         danger
         onCancel={() => setConfirmKind(null)}
-        onConfirm={() => {
+        onConfirm={async () => {
           setConfirmKind(null);
-          onTrash?.(photo);
+          setActionBusy("trash");
+          try {
+            await onTrash?.(photo);
+          } finally {
+            setActionBusy(null);
+          }
         }}
       />
 
@@ -1476,9 +1535,14 @@ export function Lightbox({
         cancelLabel={t("common.no")}
         danger={false}
         onCancel={() => setConfirmKind(null)}
-        onConfirm={() => {
+        onConfirm={async () => {
           setConfirmKind(null);
-          onReclaim?.(photo);
+          setActionBusy("reclaim");
+          try {
+            await onReclaim?.(photo);
+          } finally {
+            setActionBusy(null);
+          }
         }}
       />
 
@@ -1490,9 +1554,14 @@ export function Lightbox({
         cancelLabel={t("common.no")}
         danger={false}
         onCancel={() => setConfirmKind(null)}
-        onConfirm={() => {
+        onConfirm={async () => {
           setConfirmKind(null);
-          onRestore?.(photo);
+          setActionBusy("restore");
+          try {
+            await onRestore?.(photo);
+          } finally {
+            setActionBusy(null);
+          }
         }}
       />
 
@@ -1504,9 +1573,14 @@ export function Lightbox({
         cancelLabel={t("common.no")}
         danger
         onCancel={() => setConfirmKind(null)}
-        onConfirm={() => {
+        onConfirm={async () => {
           setConfirmKind(null);
-          onDeletePermanent?.(photo);
+          setActionBusy("delete");
+          try {
+            await onDeletePermanent?.(photo);
+          } finally {
+            setActionBusy(null);
+          }
         }}
       />
 
@@ -1518,9 +1592,14 @@ export function Lightbox({
         cancelLabel={t("common.no")}
         danger={false}
         onCancel={() => setConfirmKind(null)}
-        onConfirm={() => {
+        onConfirm={async () => {
           setConfirmKind(null);
-          onUnlock?.(photo);
+          setActionBusy("unlock");
+          try {
+            await onUnlock?.(photo);
+          } finally {
+            setActionBusy(null);
+          }
         }}
       />
     </div>

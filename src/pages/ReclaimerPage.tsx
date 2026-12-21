@@ -163,6 +163,7 @@ export function ReclaimerPage({
   const lastItemsFetchRef = useRef(0);
   const pendingItemsTimerRef = useRef<number | null>(null);
   const [busy, setBusy] = useState(false);
+  const [controlAction, setControlAction] = useState<null | "pausing" | "stopping">(null);
   const [error, setError] = useState("");
   const [confirmKind, setConfirmKind] = useState<
     null | "start" | "stop" | "force" | "cleanup" | "delete_job" | "clear_jobs" | "trash_detected"
@@ -232,23 +233,6 @@ export function ReclaimerPage({
   useEffect(() => {
     void loadDetected(0, false);
   }, [refreshSignal, spaceConsumingCount, sortBy, debouncedSearch]);
-
-  const handleStartLockedReclaim = async () => {
-    setBusy(true);
-    setError("");
-    try {
-      const job = await bridge.startLockedReclaim();
-      setTab("jobs");
-      setActiveJobId(job.id);
-      onToast?.(t("locked.reclaimStartedToast", { count: job.totalItems }));
-      await loadJobs();
-      onChanged();
-    } catch (e) {
-      setError(e instanceof Error ? e.message : String(e));
-    } finally {
-      setBusy(false);
-    }
-  };
 
   const loadJobs = async () => {
     const list = await bridge.listReclaimJobs();
@@ -459,6 +443,12 @@ export function ReclaimerPage({
   };
 
   // Auto-poll Trash every 5s when waiting for user to empty Trash
+  useEffect(() => {
+    if (!activeJob || (activeJob.status !== "running" && activeJob.status !== "reuploading")) {
+      setControlAction(null);
+    }
+  }, [activeJob?.id, activeJob?.status]);
+
   useEffect(() => {
     if (!activeJob || activeJob.status !== "await_trash_purge") return;
     const timer = setInterval(async () => {
@@ -863,7 +853,11 @@ export function ReclaimerPage({
               disabled={busy || spaceConsumingCount === 0}
               className="flex items-center gap-1.5 rounded-xl bg-emerald-500 px-3 sm:px-4 py-2 sm:py-2.5 text-xs sm:text-sm font-semibold text-zinc-950 hover:bg-emerald-400 disabled:opacity-50 cursor-pointer"
             >
-              <Sparkles className="h-3.5 w-3.5 sm:h-4 sm:w-4" />
+              {busy ? (
+                <Loader2 className="h-3.5 w-3.5 sm:h-4 sm:w-4 animate-spin" />
+              ) : (
+                <Sparkles className="h-3.5 w-3.5 sm:h-4 sm:w-4" />
+              )}
               {selectedStats.count > 0
                 ? t("reclaim.startSelected", { count: selectedStats.count })
                 : t("reclaim.start")}
@@ -886,21 +880,13 @@ export function ReclaimerPage({
             </div>
           </div>
           <div className="flex flex-wrap items-center gap-2 shrink-0">
-            <button
-              type="button"
-              onClick={() => void handleStartLockedReclaim()}
-              disabled={busy}
-              className="flex shrink-0 items-center gap-1.5 rounded-lg border border-amber-500/40 bg-amber-500/15 px-3 py-1.5 text-xs font-semibold text-amber-200 hover:bg-amber-500/25 disabled:opacity-50 cursor-pointer"
-            >
-              <Lock className="h-3.5 w-3.5" />
-              {t("reclaim.reclaimLockedBtn")}
-            </button>
             {onOpenLockedFolder && (
               <button
                 type="button"
                 onClick={onOpenLockedFolder}
-                className="flex shrink-0 items-center gap-1.5 rounded-lg border border-zinc-700 bg-zinc-900 px-3 py-1.5 text-xs font-medium text-zinc-200 hover:bg-zinc-800 cursor-pointer"
+                className="flex shrink-0 items-center gap-1.5 rounded-lg border border-amber-500/40 bg-amber-500/15 px-3 py-1.5 text-xs font-semibold text-amber-200 hover:bg-amber-500/25 cursor-pointer zq-press"
               >
+                <Lock className="h-3.5 w-3.5" />
                 {t("reclaim.openLockedBtn")}
               </button>
             )}
@@ -1363,16 +1349,34 @@ export function ReclaimerPage({
                   {(activeJob.status === "running" || activeJob.status === "reuploading") && (
                     <>
                       <button
-                        onClick={() => bridge.pauseReclaim()}
-                        className="flex items-center gap-1.5 rounded-lg border border-zinc-700 bg-zinc-900 px-3 py-1.5 text-xs text-zinc-200 hover:bg-zinc-800 cursor-pointer"
+                        disabled={controlAction !== null}
+                        onClick={() => {
+                          setControlAction("pausing");
+                          void bridge.pauseReclaim().catch((e) => {
+                            setError(String(e));
+                            setControlAction(null);
+                          });
+                        }}
+                        className="flex items-center gap-1.5 rounded-lg border border-zinc-700 bg-zinc-900 px-3 py-1.5 text-xs text-zinc-200 hover:bg-zinc-800 disabled:opacity-50 cursor-pointer"
                       >
-                        <Pause className="h-3.5 w-3.5" /> {t("reclaim.pause")}
+                        {controlAction === "pausing" ? (
+                          <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                        ) : (
+                          <Pause className="h-3.5 w-3.5" />
+                        )}{" "}
+                        {t("reclaim.pause")}
                       </button>
                       <button
+                        disabled={controlAction !== null}
                         onClick={() => setConfirmKind("stop")}
-                        className="flex items-center gap-1.5 rounded-lg border border-rose-500/40 bg-rose-500/10 px-3 py-1.5 text-xs text-rose-200 hover:bg-rose-500/20 cursor-pointer"
+                        className="flex items-center gap-1.5 rounded-lg border border-rose-500/40 bg-rose-500/10 px-3 py-1.5 text-xs text-rose-200 hover:bg-rose-500/20 disabled:opacity-50 cursor-pointer"
                       >
-                        <Square className="h-3.5 w-3.5" /> {t("reclaim.stop")}
+                        {controlAction === "stopping" ? (
+                          <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                        ) : (
+                          <Square className="h-3.5 w-3.5" />
+                        )}{" "}
+                        {t("reclaim.stop")}
                       </button>
                     </>
                   )}
@@ -1384,7 +1388,8 @@ export function ReclaimerPage({
                       disabled={busy}
                       className="flex items-center gap-1.5 rounded-lg bg-emerald-500 px-3 py-1.5 text-xs font-semibold text-zinc-950 hover:bg-emerald-400 disabled:opacity-50 cursor-pointer"
                     >
-                      <Play className="h-3.5 w-3.5" /> {t("reclaim.resume")}
+                      {busy ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Play className="h-3.5 w-3.5" />}{" "}
+                      {t("reclaim.resume")}
                     </button>
                   )}
                   {activeJob.status === "await_trash_purge" && (
@@ -1398,15 +1403,17 @@ export function ReclaimerPage({
                       <button
                         onClick={() => finalize(activeJob.id, false)}
                         disabled={busy}
-                        className="flex items-center gap-1.5 rounded-lg bg-emerald-500 px-3 py-1.5 text-xs font-semibold text-zinc-950 hover:bg-emerald-400 cursor-pointer"
+                        className="flex items-center gap-1.5 rounded-lg bg-emerald-500 px-3 py-1.5 text-xs font-semibold text-zinc-950 hover:bg-emerald-400 disabled:opacity-50 cursor-pointer"
                       >
-                        <CheckCircle2 className="h-3.5 w-3.5" /> {t("reclaim.continue")}
+                        {busy ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <CheckCircle2 className="h-3.5 w-3.5" />}{" "}
+                        {t("reclaim.continue")}
                       </button>
                       <button
                         onClick={() => setConfirmKind("force")}
                         disabled={busy}
-                        className="flex items-center gap-1.5 rounded-lg border border-zinc-700 bg-zinc-900 px-3 py-1.5 text-xs text-zinc-300 hover:bg-zinc-800 cursor-pointer"
+                        className="flex items-center gap-1.5 rounded-lg border border-zinc-700 bg-zinc-900 px-3 py-1.5 text-xs text-zinc-300 hover:bg-zinc-800 disabled:opacity-50 cursor-pointer"
                       >
+                        {busy && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
                         {t("reclaim.forceReupload")}
                       </button>
                     </>
@@ -1430,7 +1437,11 @@ export function ReclaimerPage({
                         disabled={busy}
                         className="flex items-center gap-1.5 rounded-lg border border-zinc-700 bg-zinc-900 px-3 py-1.5 text-xs text-zinc-200 hover:bg-zinc-800 disabled:opacity-50 cursor-pointer"
                       >
-                        <Trash2 className="h-3.5 w-3.5 text-amber-400" />
+                        {busy ? (
+                          <Loader2 className="h-3.5 w-3.5 animate-spin text-amber-400" />
+                        ) : (
+                          <Trash2 className="h-3.5 w-3.5 text-amber-400" />
+                        )}
                         {t("reclaim.cleanupBtn", { size: formatBytes(stagingStats.bytes) })}
                       </button>
                     )}
@@ -1937,7 +1948,11 @@ export function ReclaimerPage({
         onCancel={() => setConfirmKind(null)}
         onConfirm={() => {
           setConfirmKind(null);
-          bridge.stopReclaim();
+          setControlAction("stopping");
+          void bridge.stopReclaim().catch((e) => {
+            setError(String(e));
+            setControlAction(null);
+          });
         }}
       />
 
