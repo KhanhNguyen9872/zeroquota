@@ -1,6 +1,6 @@
-import { ChevronRight, Gauge, Globe, HelpCircle, KeyRound, Loader2, Menu, Moon, RefreshCw, Sun, Trash2, Upload } from "lucide-react";
+import { ChevronRight, Globe, HelpCircle, KeyRound, Loader2, Menu, Moon, RefreshCw, Sun, Trash2, Upload } from "lucide-react";
 import { isTauri } from "../lib/bridge";
-import { formatBytes, formatSpeedLimit } from "../lib/format";
+import { formatBytes } from "../lib/format";
 import { useI18n, type Language, type ThemeMode } from "../lib/i18n";
 import type {
   AccountRecord,
@@ -79,29 +79,6 @@ export function TopBar({
     else toggleLang();
   };
 
-  const dlLimit = Math.max(0, Math.round(Number(settings?.downloadLimitKbps) || 0));
-  const ulLimit = Math.max(0, Math.round(Number(settings?.uploadLimitKbps) || 0));
-  const hasSpeedLimit = dlLimit > 0 || ulLimit > 0;
-  const speedLimitParts: string[] = [];
-  if (dlLimit > 0) speedLimitParts.push(`↓ ${formatSpeedLimit(dlLimit)}`);
-  if (ulLimit > 0) speedLimitParts.push(`↑ ${formatSpeedLimit(ulLimit)}`);
-  const speedLimitLabel = speedLimitParts.join(" · ");
-  const speedLimitTooltip = hasSpeedLimit
-    ? t("sidebar.speedLimitTooltip", {
-        dl: dlLimit > 0 ? formatSpeedLimit(dlLimit) : t("sidebar.speedNoLimit"),
-        ul: ulLimit > 0 ? formatSpeedLimit(ulLimit) : t("sidebar.speedNoLimit"),
-      })
-    : undefined;
-  const openBandwidthSettings = () => {
-    try {
-      sessionStorage.setItem("zq_settings_focus", "bandwidth");
-    } catch {
-      // ignore
-    }
-    window.dispatchEvent(new CustomEvent("zq:focus-settings-section", { detail: "bandwidth" }));
-    onNavigate?.("settings");
-  };
-
   return (
     <header className="flex min-h-14 sm:min-h-16 max-w-full shrink-0 flex-wrap items-center justify-between gap-x-3 gap-y-2 overflow-x-hidden border-b border-zinc-800/80 bg-zinc-950/90 px-3 sm:px-5 py-2 backdrop-blur">
       <div className="flex items-center gap-2.5 min-w-0 flex-1">
@@ -174,7 +151,7 @@ export function TopBar({
             <button
               type="button"
               onClick={() => onNavigate?.("sync")}
-              className={`hidden sm:flex h-8 items-center gap-1.5 rounded-lg border px-2.5 text-[11px] font-medium cursor-pointer transition ${
+              className={`hidden lg:flex h-8 items-center gap-1.5 rounded-lg border px-2.5 text-[11px] font-medium cursor-pointer transition zq-press ${
                 liveActivity.uploadQueue.status === "running"
                   ? "border-emerald-500/40 bg-emerald-500/10 text-emerald-300 hover:bg-emerald-500/20"
                   : "border-amber-500/40 bg-amber-500/10 text-amber-300 hover:bg-amber-500/20"
@@ -202,7 +179,7 @@ export function TopBar({
             <button
               type="button"
               onClick={() => onNavigate?.("reclaimer")}
-              className={`hidden sm:flex h-8 items-center gap-1.5 rounded-lg border px-2.5 text-[11px] font-medium cursor-pointer transition ${
+              className={`hidden lg:flex h-8 items-center gap-1.5 rounded-lg border px-2.5 text-[11px] font-medium cursor-pointer transition zq-press ${
                 liveActivity.activeReclaim.status === "await_trash_purge"
                   ? "border-amber-500/40 bg-amber-500/10 text-amber-300 hover:bg-amber-500/20"
                   : "border-sky-500/40 bg-sky-500/10 text-sky-300 hover:bg-sky-500/20"
@@ -223,18 +200,6 @@ export function TopBar({
               </span>
             </button>
           )}
-        {hasSpeedLimit && (
-          <button
-            type="button"
-            onClick={openBandwidthSettings}
-            title={speedLimitTooltip}
-            aria-label={speedLimitTooltip}
-            className="flex h-8 items-center gap-1.5 rounded-lg border border-amber-500/40 bg-amber-500/10 px-2 sm:px-2.5 text-[11px] font-medium text-amber-300 hover:bg-amber-500/20 cursor-pointer transition tabular-nums shrink-0 zq-press"
-          >
-            <Gauge className="h-3.5 w-3.5 shrink-0 text-amber-400" />
-            <span className="hidden sm:inline whitespace-nowrap">{speedLimitLabel}</span>
-          </button>
-        )}
         {settings?.webEnabled && (
           <div className="hidden lg:flex items-center gap-1.5 rounded-lg border border-sky-500/30 bg-sky-500/10 px-2.5 py-1.5 text-xs text-sky-300">
             <Globe className="h-3.5 w-3.5" />
@@ -263,7 +228,7 @@ export function TopBar({
           onClick={handleToggleLang}
           title={t("topbar.switchLang")}
           aria-label={t("topbar.switchLang")}
-          className="hidden sm:flex h-8 items-center justify-center gap-1 rounded-lg border border-zinc-700 bg-zinc-900 px-2 text-[11px] font-semibold uppercase tracking-wide text-zinc-200 hover:bg-zinc-800 cursor-pointer zq-press"
+          className="hidden md:flex h-8 items-center justify-center gap-1 rounded-lg border border-zinc-700 bg-zinc-900 px-2 text-[11px] font-semibold uppercase tracking-wide text-zinc-200 hover:bg-zinc-800 cursor-pointer zq-press"
         >
           <Globe className="h-3.5 w-3.5" />
           {lang === "en" ? "EN" : "VI"}
@@ -273,7 +238,7 @@ export function TopBar({
           onClick={handleToggleTheme}
           title={theme === "light" ? t("topbar.toDark") : t("topbar.toLight")}
           aria-label={theme === "light" ? t("topbar.toDark") : t("topbar.toLight")}
-          className="hidden sm:flex h-8 w-8 items-center justify-center rounded-lg border border-zinc-700 bg-zinc-900 text-zinc-200 hover:bg-zinc-800 cursor-pointer zq-press"
+          className="hidden md:flex h-8 w-8 items-center justify-center rounded-lg border border-zinc-700 bg-zinc-900 text-zinc-200 hover:bg-zinc-800 cursor-pointer zq-press"
         >
           {theme === "light" ? <Moon className="h-3.5 w-3.5" /> : <Sun className="h-3.5 w-3.5" />}
         </button>
@@ -284,7 +249,7 @@ export function TopBar({
             onClick={onStartTour}
             title={t("topbar.helpTour")}
             aria-label={t("topbar.helpTour")}
-            className="hidden sm:flex h-8 w-8 items-center justify-center rounded-lg border border-zinc-700 bg-zinc-900 text-zinc-200 hover:bg-zinc-800 hover:text-emerald-400 cursor-pointer"
+            className="hidden md:flex h-8 w-8 items-center justify-center rounded-lg border border-zinc-700 bg-zinc-900 text-zinc-200 hover:bg-zinc-800 hover:text-emerald-400 cursor-pointer zq-press"
           >
             <HelpCircle className="h-3.5 w-3.5" />
           </button>
