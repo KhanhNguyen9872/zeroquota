@@ -562,7 +562,7 @@ export function ReclaimerPage({
         ["await_trash_purge", "reuploading", "restoring", "restoring_albums"].includes(i.state) ||
         (i.state === "failed" && Boolean(i.localSha1) && Boolean(i.localPath))
     );
-    const optimisticStatus = !hasPhase1 && hasPhase2 ? "reuploading" : "running";
+    const optimisticStatus = !hasPhase1 && hasPhase2 ? "await_trash_purge" : "running";
     setJobs((prev) => prev.map((j) => (j.id === jobId ? { ...j, status: optimisticStatus } : j)));
     try {
       await bridge.resumeReclaim(jobId);
@@ -592,7 +592,13 @@ export function ReclaimerPage({
 
   const currentProgress =
     liveProgress && activeJob && liveProgress.jobId === activeJob.id ? liveProgress : null;
-  const activeIdx = activeJob ? stepIndex(activeJob.status, currentProgress?.step, items) : -1;
+  const activeIdx = activeJob
+    ? stepIndex(
+        activeJob.status,
+        currentProgress && currentProgress.itemId == null ? currentProgress.step : undefined,
+        items
+      )
+    : -1;
   const overallPct =
     activeJob && activeJob.totalItems > 0
       ? Math.round((activeJob.completedItems / activeJob.totalItems) * 100)

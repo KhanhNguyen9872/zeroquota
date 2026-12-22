@@ -226,8 +226,16 @@ pub trait ReclaimCloudClient: Send + Sync {
         Ok(())
     }
     async fn move_to_locked_folder(&self, dedup_keys: &[String]) -> Result<(), ReclaimError>;
+    /// Lists all `dedup_key`s currently present in Locked Folder (`nMFwOc`), or `Ok(None)` when
+    /// unsupported (e.g. non-live mocks that don't simulate Locked Folder storage).
+    async fn list_locked_dedup_keys(
+        &self,
+    ) -> Result<Option<std::collections::HashSet<String>>, ReclaimError> {
+        Ok(None)
+    }
 }
 
+#[derive(Clone)]
 pub struct LiveReclaimCloudClient {
     state: Arc<AppState>,
     email: String,
@@ -554,38 +562,176 @@ impl ReclaimCloudClient for LiveReclaimCloudClient {
     }
 
     async fn move_to_trash_locked(&self, dedup_keys: &[String]) -> Result<(), ReclaimError> {
-        // 1. If Smart Reclaim already unlocked these items into normal library, standard XwAOJf works directly.
-        if self.move_to_trash(dedup_keys).await.is_ok() {
-            let _ = self.state.db.remove_pending_relock(&self.email, dedup_keys);
+        if dedup_keys.is_empty() {
             return Ok(());
         }
-        // 2. Otherwise try Locked Folder trash directly.
-        let dks = dedup_keys.to_vec();
-        if self
-            .state
-            .rpc_with_refresh(&self.email, move |rpc| {
-                let dks = dks.clone();
-                async move { rpc.move_items_to_trash_locked(&dks).await }
-            })
-            .await
-            .is_ok()
-        {
-            let _ = self.state.db.remove_pending_relock(&self.email, dedup_keys);
+        // Google Photos returns HTTP 200 without trashing when `XwAOJf` (`source-path=/`) is called
+        // on items that are still inside Locked Folder. Always verify via `swbisb` which keys are
+        // genuinely in the normal library first, unlock any remaining locked keys via `Pp2Xxe`,
+        // confirm they appeared in the normal library, trash via `XwAOJf`, and verify removal.
+        let mut unique: Vec<String> = Vec::with_capacity(dedup_keys.len());
+        let mut seen = std::collections::HashSet::new();
+        for dk in dedup_keys {
+            let t = dk.trim();
+            if !t.is_empty() && seen.insert(t.to_string()) {
+                unique.push(t.to_string());
+            }
+        }
+        if unique.is_empty() {
             return Ok(());
         }
-        // 3. Fallback: local backup is already verified & SHA-1 hashed on disk; unlock item out of
-        // Locked Folder (Pp2Xxe) so standard trash (XwAOJf) succeeds (Phase 2 re-locks via StLnCe).
-        let dks_unlock = dedup_keys.to_vec();
-        self.state
-            .rpc_with_refresh(&self.email, move |rpc| {
-                let dks = dks_unlock.clone();
-                async move { rpc.remove_from_locked_folder(&dks).await }
-            })
-            .await
-            .map_err(|m| rpc_api_err("Pp2Xxe", m))?;
-        self.move_to_trash(dedup_keys).await?;
-        let _ = self.state.db.remove_pending_relock(&self.email, dedup_keys);
+
+        let lookup_normal = |keys: &[String]| {
+            let this = self.clone();
+            let req_hashes: Vec<String> = keys
+                .iter()
+                .map(|dk| crate::state::dedup_key_to_standard_b64(dk))
+                .collect();
+            let hash_to_dk: std::collections::HashMap<String, String> = keys
+                .iter()
+                .map(|dk| (crate::state::dedup_key_to_standard_b64(dk), dk.clone()))
+                .collect();
+            async move {
+                let mut found = std::collections::HashSet::new();
+                for chunk in req_hashes.chunks(100) {
+                    let h = chunk.to_vec();
+                    let matches = this
+                        .state
+                        .rpc_with_refresh(&this.email, move |rpc| {
+                            let h = h.clone();
+                            async move { rpc.get_remote_matches_by_hash(&h).await }
+                        })
+                        .await
+                        .map_err(|m| rpc_api_err("swbisb", m))?;
+                    for m in matches {
+                        if let Some(dk) = m
+                            .dedup_key
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                        {
+                            found.insert(dk.to_string());
+                        } else if let Some(dk) = hash_to_dk
+                            .get(&m.hash)
+                            .or_else(|| {
+                                hash_to_dk.get(&crate::state::dedup_key_to_standard_b64(&m.hash))
+                            })
+                        {
+                            found.insert(dk.clone());
+                        }
+                    }
+                }
+                Ok::<std::collections::HashSet<String>, ReclaimError>(found)
+            }
+        };
+
+        let mut in_normal = lookup_normal(&unique).await?;
+        let need_unlock: Vec<String> = unique
+            .iter()
+            .filter(|dk| !in_normal.contains(*dk))
+            .cloned()
+            .collect();
+
+        if !need_unlock.is_empty() {
+            let _ = self
+                .state
+                .db
+                .add_pending_relock(&self.email, &need_unlock, "reclaim_trash");
+            let dks_unlock = need_unlock.clone();
+            self.state
+                .rpc_with_refresh(&self.email, move |rpc| {
+                    let dks = dks_unlock.clone();
+                    async move { rpc.remove_from_locked_folder(&dks).await }
+                })
+                .await
+                .map_err(|m| rpc_api_err("Pp2Xxe", m))?;
+
+            for delay_ms in [0u64, 350, 900] {
+                if delay_ms > 0 {
+                    tokio::time::sleep(std::time::Duration::from_millis(delay_ms)).await;
+                }
+                let pending_check: Vec<String> = need_unlock
+                    .iter()
+                    .filter(|dk| !in_normal.contains(*dk))
+                    .cloned()
+                    .collect();
+                if pending_check.is_empty() {
+                    break;
+                }
+                let newly_found = lookup_normal(&pending_check).await?;
+                in_normal.extend(newly_found);
+            }
+        }
+
+        let to_trash: Vec<String> = unique
+            .iter()
+            .filter(|dk| in_normal.contains(*dk))
+            .cloned()
+            .collect();
+        if !to_trash.is_empty() {
+            self.move_to_trash(&to_trash).await?;
+            // Confirm trashed keys actually left the normal library (never falsely trust HTTP 200).
+            let still_normal = lookup_normal(&to_trash).await?;
+            if !still_normal.is_empty() {
+                return Err(ReclaimError::SafetyViolation(format!(
+                    "Move to Trash did not remove {} unlocked item(s) from the library; refusing to mark them trashed.",
+                    still_normal.len()
+                )));
+            }
+        }
+
+        // Verify none of the original locked items remained inside Locked Folder if any never showed in swbisb.
+        if to_trash.len() < unique.len() {
+            if let Some(live_locked) = self.list_locked_dedup_keys().await? {
+                let stranded: Vec<&String> = unique
+                    .iter()
+                    .filter(|dk| live_locked.contains(*dk))
+                    .collect();
+                if !stranded.is_empty() {
+                    return Err(ReclaimError::SafetyViolation(format!(
+                        "{} Locked Folder item(s) could not be unlocked and moved to Trash; refusing to re-upload duplicates.",
+                        stranded.len()
+                    )));
+                }
+            }
+        }
+
+        let _ = self.state.db.remove_pending_relock(&self.email, &unique);
         Ok(())
+    }
+
+    async fn list_locked_dedup_keys(
+        &self,
+    ) -> Result<Option<std::collections::HashSet<String>>, ReclaimError> {
+        let mut live_dks = std::collections::HashSet::new();
+        let mut page_id: Option<String> = None;
+        let mut visited = std::collections::HashSet::new();
+        for _ in 0..500 {
+            if let Some(ref pid) = page_id {
+                if !visited.insert(pid.clone()) {
+                    break;
+                }
+            }
+            let pid_req = page_id.clone();
+            let page = self
+                .state
+                .rpc_with_refresh(&self.email, move |rpc| {
+                    let p = pid_req.clone();
+                    async move { rpc.get_locked_folder_items(p.as_deref()).await }
+                })
+                .await
+                .map_err(|m| rpc_api_err("nMFwOc", m))?;
+            for it in page.items {
+                if let Some(dk) = it.dedup_key.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                    live_dks.insert(dk.to_string());
+                }
+            }
+            page_id = page.next_page_id.filter(|s| !s.is_empty());
+            if page_id.is_none() {
+                break;
+            }
+        }
+        Ok(Some(live_dks))
     }
 
     async fn delete_permanently(&self, dedup_keys: &[String]) -> Result<(), ReclaimError> {
@@ -2033,19 +2179,14 @@ pub async fn run_reclaim_stage_to_trash(
                 message: format!("Moving {} verified items to Trash", total_trash),
             },
         );
-        let mut chunks: Vec<(Vec<String>, Vec<i64>, bool)> = Vec::new();
+        let mut normal_chunks: Vec<(Vec<String>, Vec<i64>)> = Vec::new();
         for c in normal_trash_pairs.chunks(TRASH_BATCH_SIZE) {
             let keys = c.iter().map(|(k, _)| k.clone()).collect();
             let ids = c.iter().map(|(_, id)| *id).collect();
-            chunks.push((keys, ids, false));
+            normal_chunks.push((keys, ids));
         }
-        for c in locked_trash_pairs.chunks(100) {
-            let keys = c.iter().map(|(k, _)| k.clone()).collect();
-            let ids = c.iter().map(|(_, id)| *id).collect();
-            chunks.push((keys, ids, true));
-        }
-        let mut trash_stream = futures_util::stream::iter(chunks)
-            .map(|(keys, ids, is_locked_batch)| {
+        let mut trash_stream = futures_util::stream::iter(normal_chunks)
+            .map(|(keys, ids)| {
                 let pause_w = pause_flag.clone();
                 let stop_w = stop_flag.clone();
                 let offline_w = offline_flag.clone();
@@ -2056,12 +2197,7 @@ pub async fn run_reclaim_stage_to_trash(
                     {
                         return Ok::<Option<Vec<i64>>, ReclaimError>(None);
                     }
-                    let res = if is_locked_batch {
-                        cloud.move_to_trash_locked(&keys).await
-                    } else {
-                        cloud.move_to_trash(&keys).await
-                    };
-                    match res {
+                    match cloud.move_to_trash(&keys).await {
                         Ok(()) => Ok(Some(ids)),
                         Err(e) if is_network_error(&e) => {
                             offline_w.store(true, Ordering::Relaxed);
@@ -2077,6 +2213,29 @@ pub async fn run_reclaim_stage_to_trash(
                 for id in ids {
                     db.update_reclaim_item(id, "await_trash_purge", None, None, None, None)?;
                 }
+            }
+        }
+        // Locked Folder trash runs sequentially (100/batch max) to avoid concurrent Pp2Xxe conflicts.
+        for c in locked_trash_pairs.chunks(100) {
+            if stop_flag.load(Ordering::Relaxed)
+                || pause_flag.load(Ordering::Relaxed)
+                || offline_flag.load(Ordering::Relaxed)
+            {
+                break;
+            }
+            let keys: Vec<String> = c.iter().map(|(k, _)| k.clone()).collect();
+            let ids: Vec<i64> = c.iter().map(|(_, id)| *id).collect();
+            match cloud.move_to_trash_locked(&keys).await {
+                Ok(()) => {
+                    for id in ids {
+                        db.update_reclaim_item(id, "await_trash_purge", None, None, None, None)?;
+                    }
+                }
+                Err(e) if is_network_error(&e) => {
+                    offline_flag.store(true, Ordering::Relaxed);
+                    break;
+                }
+                Err(e) => return Err(e),
             }
         }
     }
@@ -2275,6 +2434,33 @@ pub async fn run_reclaim_finalize(
         if !empty {
             db.update_reclaim_job_status(job_id, "await_trash_purge")?;
             return Ok(db.get_reclaim_job(job_id)?.unwrap_or(job));
+        }
+        // Hard safety gate for Locked Folder jobs: verify no `await_trash_purge` originals are
+        // still sitting inside Locked Folder before re-uploading (catches silent Trash no-ops).
+        let all_before = db.list_reclaim_items(job_id)?;
+        let locked_waiting: Vec<&ReclaimItemRecord> = all_before
+            .iter()
+            .filter(|i| i.is_locked && i.state == "await_trash_purge" && !i.dedup_key.is_empty())
+            .collect();
+        if !locked_waiting.is_empty() {
+            if let Some(live_locked) = cloud.list_locked_dedup_keys().await? {
+                let still_locked_ids: Vec<i64> = locked_waiting
+                    .iter()
+                    .filter(|i| live_locked.contains(i.dedup_key.trim()))
+                    .map(|i| i.id)
+                    .collect();
+                if !still_locked_ids.is_empty() {
+                    let count = still_locked_ids.len();
+                    for id in still_locked_ids {
+                        db.update_reclaim_item(id, "exif_fixed", None, None, None, None)?;
+                    }
+                    let _ = db.reconcile_reclaim_job_counts(job_id);
+                    db.update_reclaim_job_status(job_id, "paused")?;
+                    return Err(ReclaimError::SafetyViolation(format!(
+                        "Refusing to re-upload: {count} Locked Folder original(s) are still in Locked Folder and were not moved to Trash. Reverted them to EXIF-fixed (local copies preserved) — click Resume to move them to Trash properly."
+                    )));
+                }
+            }
         }
     }
 
@@ -4416,5 +4602,160 @@ mod tests {
         .unwrap();
         assert_eq!(done.status, "done");
         assert_eq!(cloud.restored_locked.lock().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn test_locked_phase2_refuses_reupload_when_originals_still_locked() {
+        struct LockedGuardMockCloud {
+            live_locked: Mutex<std::collections::HashSet<String>>,
+            trash_empty: AtomicBool,
+            relocked: Mutex<Vec<String>>,
+        }
+
+        #[async_trait]
+        impl ReclaimCloudClient for LockedGuardMockCloud {
+            async fn resolve_download_url(&self, _: &str) -> Result<String, ReclaimError> {
+                Ok("https://example.invalid/x".into())
+            }
+            async fn fetch_item_metadata(&self, _: &str) -> Result<(Vec<String>, Option<String>), ReclaimError> {
+                Ok((Vec::new(), None))
+            }
+            async fn download_to_with_progress(
+                &self,
+                _: &str,
+                _: &Path,
+                _: Box<dyn FnMut(u64, Option<u64>) + Send>,
+            ) -> Result<u64, ReclaimError> {
+                Ok(0)
+            }
+            async fn move_to_trash(&self, _: &[String]) -> Result<(), ReclaimError> {
+                Ok(())
+            }
+            async fn delete_permanently(&self, _: &[String]) -> Result<(), ReclaimError> {
+                Ok(())
+            }
+            async fn is_trash_empty(&self) -> Result<bool, ReclaimError> {
+                Ok(self.trash_empty.load(Ordering::Relaxed))
+            }
+            async fn add_to_album(&self, _: &[String], _: &str) -> Result<(), ReclaimError> {
+                Ok(())
+            }
+            async fn resolve_dedup_key(&self, mk: &str) -> Result<Option<String>, ReclaimError> {
+                Ok(Some(format!("dk_{mk}")))
+            }
+            async fn set_favorite(&self, _: &str, _: bool) -> Result<(), ReclaimError> {
+                Ok(())
+            }
+            async fn set_archive(&self, _: &str, _: bool) -> Result<(), ReclaimError> {
+                Ok(())
+            }
+            async fn set_description(&self, _: &str, _: &str) -> Result<(), ReclaimError> {
+                Ok(())
+            }
+            async fn set_timestamp(&self, _: &str, _: i64, _: i64) -> Result<(), ReclaimError> {
+                Ok(())
+            }
+            async fn move_to_locked_folder(&self, dks: &[String]) -> Result<(), ReclaimError> {
+                self.relocked.lock().unwrap().extend_from_slice(dks);
+                Ok(())
+            }
+            async fn list_locked_dedup_keys(
+                &self,
+            ) -> Result<Option<std::collections::HashSet<String>>, ReclaimError> {
+                Ok(Some(self.live_locked.lock().unwrap().clone()))
+            }
+        }
+
+        let db = Database::open_in_memory().unwrap();
+        db.upsert_account("op@gmail.com", Some(true), Some(true), true)
+            .unwrap();
+        let seed = PhotoRecord {
+            account_email: "op@gmail.com".into(),
+            media_key: "lf_mk_1".into(),
+            dedup_key: "lf_dk_1".into(),
+            filename: "secret1.jpg".into(),
+            thumb_url: String::new(),
+            res_width: 100,
+            res_height: 100,
+            timestamp_ms: 1_700_000_000_000,
+            timezone_offset_ms: 0,
+            creation_timestamp_ms: 1_700_000_000_000,
+            size_bytes: 12,
+            takes_up_space: Some(true),
+            space_taken: 12,
+            is_original_quality: Some(true),
+            is_archived: false,
+            is_favorite: false,
+            is_video: false,
+            duration_ms: 0,
+            is_live_photo: false,
+            is_owned: true,
+            sha1_hex: None,
+            dhash_hex: None,
+            albums: Vec::new(),
+        };
+        let job = db
+            .create_reclaim_job_with_locked("op@gmail.com", &[seed], true)
+            .unwrap();
+        let items = db.list_reclaim_items(&job.id).unwrap();
+        let tmp = tempfile::tempdir().unwrap();
+        let local_file = tmp.path().join("secret1.jpg");
+        std::fs::write(&local_file, [0xFFu8, 0xD8, 0xFF, 0xE0, 0x00, 0x10, b'J', b'F', b'I', b'F', 0, 1]).unwrap();
+        db.update_reclaim_item(
+            items[0].id,
+            "await_trash_purge",
+            Some(&local_file.to_string_lossy()),
+            Some("deadbeef"),
+            None,
+            None,
+        )
+        .unwrap();
+
+        let cloud = LockedGuardMockCloud {
+            live_locked: Mutex::new(["lf_dk_1".to_string()].into_iter().collect()),
+            trash_empty: AtomicBool::new(true),
+            relocked: Mutex::new(Vec::new()),
+        };
+        let err = run_reclaim_finalize(
+            &db,
+            &cloud,
+            &MockUploadEngine,
+            &job.id,
+            false,
+            &UploadOptions::default(),
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(AtomicBool::new(false)),
+            2,
+            None,
+        )
+        .await
+        .expect_err("must refuse re-upload while original is still in Locked Folder");
+        assert!(matches!(err, ReclaimError::SafetyViolation(_)));
+        let after_block = db.list_reclaim_items(&job.id).unwrap();
+        assert_eq!(after_block[0].state, "exif_fixed");
+        assert_eq!(after_block[0].local_sha1.as_deref(), Some("deadbeef"));
+        assert_eq!(db.get_reclaim_job(&job.id).unwrap().unwrap().status, "paused");
+        assert!(cloud.relocked.lock().unwrap().is_empty());
+
+        // Once original is actually removed from Locked Folder & Trash is empty, Phase 2 succeeds.
+        db.update_reclaim_item(items[0].id, "await_trash_purge", None, None, None, None)
+            .unwrap();
+        cloud.live_locked.lock().unwrap().clear();
+        let ok = run_reclaim_finalize(
+            &db,
+            &cloud,
+            &MockUploadEngine,
+            &job.id,
+            false,
+            &UploadOptions::default(),
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(AtomicBool::new(false)),
+            2,
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(ok.status, "done");
+        assert_eq!(cloud.relocked.lock().unwrap().len(), 1);
     }
 }

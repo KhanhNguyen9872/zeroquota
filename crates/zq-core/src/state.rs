@@ -7352,7 +7352,16 @@ impl AppState {
         self.reclaim_stop.store(false, Ordering::Relaxed);
         let items = self.db.list_reclaim_items(&job_id).unwrap_or_default();
         let is_phase2 = force_phase2 || crate::reclaimer::should_resume_phase2(&items);
-        let next_status = if is_phase2 { "reuploading" } else { "running" };
+        // Do not flip job status to "reuploading" before Trash & Locked Folder safety checks pass.
+        let next_status = if is_phase2 {
+            if skip_trash_check {
+                "reuploading"
+            } else {
+                "await_trash_purge"
+            }
+        } else {
+            "running"
+        };
         let _ = self.db.update_reclaim_job_status(&job_id, next_status);
         self.emit(
             "reclaim:updated",
@@ -7484,7 +7493,9 @@ impl AppState {
                 }
                 Err(e) => {
                     let msg = e.to_string();
-                    let next_err_status = if crate::reclaimer::is_network_error_msg(&msg) {
+                    let next_err_status = if matches!(e, crate::reclaimer::ReclaimError::SafetyViolation(_)) {
+                        "paused"
+                    } else if crate::reclaimer::is_network_error_msg(&msg) {
                         "paused_offline"
                     } else {
                         "failed"
