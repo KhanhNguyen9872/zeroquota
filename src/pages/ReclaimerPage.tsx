@@ -86,9 +86,7 @@ interface ReclaimerPageProps {
   spaceConsumingBytes: number;
   usedByGphotos: number;
   syncing: boolean;
-  reclaimThreads: number;
   liveActivity?: LiveActivity;
-  onChangeReclaimThreads: (threads: number) => void;
   onSyncLibrary: () => void;
   onOpenTrash: () => void;
   onOpenLockedFolder?: () => void;
@@ -139,9 +137,7 @@ export function ReclaimerPage({
   spaceConsumingBytes,
   usedByGphotos,
   syncing,
-  reclaimThreads,
   liveActivity,
-  onChangeReclaimThreads,
   onSyncLibrary,
   onOpenTrash,
   onOpenLockedFolder,
@@ -899,21 +895,6 @@ export function ReclaimerPage({
                 {t("reclaim.itemsCount", { count: spaceConsumingCount })}
               </div>
             </div>
-            <label className="flex items-center gap-1.5 rounded-xl border border-zinc-700 bg-zinc-900 px-2.5 py-2 text-xs text-zinc-300">
-              <span className="hidden sm:inline text-zinc-400">{t("reclaim.threads")}</span>
-              <select
-                value={reclaimThreads}
-                aria-label={t("reclaim.threads")}
-                onChange={(e) => onChangeReclaimThreads(Number(e.target.value))}
-                className="bg-transparent font-semibold text-zinc-100 focus:outline-none cursor-pointer"
-              >
-                {[1, 2, 4, 6, 8, 12, 16].map((n) => (
-                  <option key={n} value={n} className="bg-zinc-900 text-zinc-100">
-                    {n}
-                  </option>
-                ))}
-              </select>
-            </label>
             <button
               onClick={() => setConfirmKind("start")}
               disabled={busy || spaceConsumingCount === 0}

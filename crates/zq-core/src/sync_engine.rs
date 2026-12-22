@@ -304,7 +304,7 @@ pub async fn scan_folder_now(
         .collect();
 
     // Hash candidate files in parallel on Rayon blocking pool, then batch-upload new files
-    // in chunks of 20 using the user's configured upload_threads (one gotohp-cli per batch).
+    // in adaptive batches (up to 48 files / 256 MiB) using the optimal safe upload profile.
     let hashed: Vec<(PathBuf, Option<String>)> = tokio::task::spawn_blocking(move || {
         use rayon::prelude::*;
         candidates
@@ -345,12 +345,32 @@ pub async fn scan_folder_now(
     };
     let mut opts = settings.to_upload_options(Some(folder.account_email.clone()), album);
     opts.recursive = false;
-    opts.threads = settings.upload_threads.clamp(1, 16);
+    opts.threads = crate::config::OPTIMAL_UPLOAD_THREADS;
     opts.delete_from_host = folder.delete_after_upload;
 
     let norm_path = |s: &str| -> String { s.trim().replace('\\', "/").to_lowercase() };
 
-    for chunk in pending.chunks(20) {
+    let max_items = crate::config::OPTIMAL_UPLOAD_BATCH_ITEMS;
+    let max_bytes = crate::config::OPTIMAL_UPLOAD_BATCH_BYTES;
+    let mut batches: Vec<Vec<(PathBuf, String)>> = Vec::new();
+    let mut cur_batch: Vec<(PathBuf, String)> = Vec::with_capacity(max_items);
+    let mut cur_bytes: i64 = 0;
+    for entry in pending {
+        let sz = std::fs::metadata(&entry.0).map(|m| m.len() as i64).unwrap_or(0);
+        if !cur_batch.is_empty()
+            && (cur_batch.len() >= max_items || cur_bytes.saturating_add(sz) > max_bytes)
+        {
+            batches.push(std::mem::take(&mut cur_batch));
+            cur_bytes = 0;
+        }
+        cur_bytes = cur_bytes.saturating_add(sz);
+        cur_batch.push(entry);
+    }
+    if !cur_batch.is_empty() {
+        batches.push(cur_batch);
+    }
+
+    for chunk in &batches {
         let paths: Vec<PathBuf> = chunk.iter().map(|(p, _)| p.clone()).collect();
         match uploader.upload_paths(&paths, &opts).await {
             Ok(summary) => {

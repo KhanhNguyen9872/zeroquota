@@ -1452,7 +1452,7 @@ async fn finalize_reclaim(
     state.reclaim_stop.store(false, Ordering::Relaxed);
     let cloud = LiveReclaimCloudClient::new(state.inner().clone(), email.clone());
     let settings = state.settings();
-    let concurrency = settings.reclaim_threads.clamp(1, 16) as usize;
+    let concurrency = zq_core::config::OPTIMAL_UPLOAD_THREADS as usize;
     let email_for_reconcile = email.clone();
     let mut opts = settings.to_upload_options(Some(email), None);
     opts.use_quota = false;

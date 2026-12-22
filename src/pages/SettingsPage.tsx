@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import { ArrowDown, ArrowUp, Bell, Bug, Check, Copy, FolderOpen, Gauge, Globe, HardDrive, HelpCircle, Languages, Loader2, Lock, Minus, Moon, Palette, Plus, RefreshCw, RotateCcw, Save, Settings, Shield, Smartphone, Sparkles, Sun, Trash2, UploadCloud, Wrench } from "lucide-react";
+import { ArrowDown, ArrowUp, Bell, Bug, Check, Copy, FolderOpen, Gauge, Globe, HardDrive, HelpCircle, Languages, Loader2, Lock, Moon, Palette, RefreshCw, RotateCcw, Save, Settings, Shield, Smartphone, Sparkles, Sun, Trash2, UploadCloud, Wrench } from "lucide-react";
 import { bridge, isTauri } from "../lib/bridge";
 import { copyTextToClipboard } from "../lib/clipboard";
 import { buildBlankBugReportUrl } from "../lib/errorReporter";
@@ -523,32 +523,6 @@ export function SettingsPage({
             <UploadCloud className="h-4 w-4 text-emerald-400" />
             {t("settings.uploadOptions")}
           </h2>
-          <div className="flex items-center gap-3">
-            <span className="text-xs text-zinc-400">{t("settings.uploadThreads")}</span>
-            <div className="flex items-center rounded-xl border border-emerald-500/40 bg-zinc-900">
-              <button
-                type="button"
-                onClick={() =>
-                  patchForm({ ...form, uploadThreads: Math.max(1, form.uploadThreads - 1) })
-                }
-                className="px-2.5 py-1.5 text-zinc-300 hover:text-zinc-100 cursor-pointer"
-              >
-                <Minus className="h-3.5 w-3.5" />
-              </button>
-              <span className="w-8 text-center text-xs font-semibold text-zinc-100">
-                {form.uploadThreads}
-              </span>
-              <button
-                type="button"
-                onClick={() =>
-                  patchForm({ ...form, uploadThreads: Math.min(16, form.uploadThreads + 1) })
-                }
-                className="px-2.5 py-1.5 text-zinc-300 hover:text-zinc-100 cursor-pointer"
-              >
-                <Plus className="h-3.5 w-3.5" />
-              </button>
-            </div>
-          </div>
         </div>
 
         <div className="divide-y divide-zinc-800/60">

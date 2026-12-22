@@ -69,6 +69,15 @@ impl AppPaths {
     }
 }
 
+/// Account-safe, high-throughput transfer profile used automatically across all operations:
+/// - Downloads (FIFE CDN): 10 concurrent streams saturate gigabit/100Mbps links without RPC throttling.
+/// - Uploads (`gotohp-cli` Android API): 6 threads stay safely inside `gotohp-cli`'s 10-conn/host pool
+///   while avoiding Android Photos 429 rate-limits, paired with 48-item / 256 MiB adaptive batches.
+pub const OPTIMAL_UPLOAD_THREADS: u32 = 6;
+pub const OPTIMAL_DOWNLOAD_CONCURRENCY: usize = 10;
+pub const OPTIMAL_UPLOAD_BATCH_ITEMS: usize = 48;
+pub const OPTIMAL_UPLOAD_BATCH_BYTES: i64 = 256 * 1024 * 1024;
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct AppSettings {
@@ -118,7 +127,7 @@ impl AppSettings {
             use_quota: self.use_quota,
             saver: self.storage_saver,
             recursive: self.recursive_upload,
-            threads: self.upload_threads.clamp(1, 16),
+            threads: OPTIMAL_UPLOAD_THREADS,
             force: self.force_upload,
             delete_from_host: self.delete_from_host,
             date_from_filename: self.date_from_filename,
@@ -134,8 +143,8 @@ impl AppSettings {
 impl Default for AppSettings {
     fn default() -> Self {
         Self {
-            upload_threads: 6,
-            reclaim_threads: 10,
+            upload_threads: OPTIMAL_UPLOAD_THREADS,
+            reclaim_threads: OPTIMAL_DOWNLOAD_CONCURRENCY as u32,
             reclaim_auto_empty_trash: false,
             download_limit_kbps: 0,
             upload_limit_kbps: 0,
@@ -257,5 +266,16 @@ mod tests {
         let present: AppSettings =
             serde_json::from_str(r#"{"skippedUpdateVersion":"v0.1.6"}"#).unwrap();
         assert_eq!(present.skipped_update_version, "v0.1.6");
+    }
+
+    #[test]
+    fn test_optimal_transfer_profile_overrides_legacy_threads() {
+        let legacy: AppSettings =
+            serde_json::from_str(r#"{"uploadThreads":1,"reclaimThreads":16}"#).unwrap();
+        assert_eq!(legacy.to_upload_options(None, None).threads, OPTIMAL_UPLOAD_THREADS);
+        assert_eq!(OPTIMAL_UPLOAD_THREADS, 6);
+        assert_eq!(OPTIMAL_DOWNLOAD_CONCURRENCY, 10);
+        assert_eq!(OPTIMAL_UPLOAD_BATCH_ITEMS, 48);
+        assert_eq!(OPTIMAL_UPLOAD_BATCH_BYTES, 256 * 1024 * 1024);
     }
 }

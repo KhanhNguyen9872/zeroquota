@@ -6238,7 +6238,8 @@ impl AppState {
             let et = st.exiftool_path();
             let settings = st.settings();
             let tz = settings.default_timezone_offset_hours;
-            let concurrency = settings.reclaim_threads.clamp(1, 16) as usize;
+            let download_concurrency = crate::config::OPTIMAL_DOWNLOAD_CONCURRENCY;
+            let upload_concurrency = crate::config::OPTIMAL_UPLOAD_THREADS as usize;
             let st_cb = st.clone();
             let cb: crate::reclaimer::ReclaimProgressCallback = Arc::new(move |ev| {
                 st_cb.emit(
@@ -6261,7 +6262,7 @@ impl AppState {
                     &opts,
                     st.reclaim_pause.clone(),
                     st.reclaim_stop.clone(),
-                    concurrency,
+                    upload_concurrency,
                     Some(cb),
                 )
                 .await
@@ -6275,7 +6276,7 @@ impl AppState {
                     st.reclaim_pause.clone(),
                     st.reclaim_stop.clone(),
                     tz,
-                    concurrency,
+                    download_concurrency,
                     Some(cb.clone()),
                 )
                 .await;
@@ -6309,7 +6310,7 @@ impl AppState {
                                     &opts,
                                     st.reclaim_pause.clone(),
                                     st.reclaim_stop.clone(),
-                                    concurrency,
+                                    upload_concurrency,
                                     Some(cb),
                                 )
                                 .await
@@ -6782,11 +6783,12 @@ async fn run_queue_worker(state: Arc<AppState>) {
         }
 
         let settings = state.settings();
-        let threads = settings.upload_threads.clamp(1, 16);
-        let max_batch = ((threads as usize) * 3).clamp(4, 24);
+        let threads = crate::config::OPTIMAL_UPLOAD_THREADS;
+        let max_batch = crate::config::OPTIMAL_UPLOAD_BATCH_ITEMS;
+        let max_batch_bytes = crate::config::OPTIMAL_UPLOAD_BATCH_BYTES as u64;
 
-        // Pop a homogeneous micro-batch (same account & album) so one `gotohp-cli -t <threads>`
-        // process reuses one OAuth token + HTTP/2 connection pool across up to 24 files.
+        // Pop a homogeneous adaptive micro-batch (same account & album, up to 48 files / 256 MiB)
+        // so one `gotohp-cli -t 6` process reuses one OAuth token + HTTP/2 connection pool.
         let batch_items: Vec<UploadQueueItem> = {
             let Ok(mut guard) = state.queue_state.lock() else {
                 break;
@@ -6796,6 +6798,7 @@ async fn run_queue_worker(state: Arc<AppState>) {
                 let target_email = guard.items[idx0].account_email.clone();
                 let target_album = guard.items[idx0].album.clone();
                 let mut picked = Vec::with_capacity(max_batch);
+                let mut picked_bytes: u64 = 0;
                 let now = Database::now_ms();
                 guard.status = "running".to_string();
                 guard.current_id = Some(guard.items[idx0].id.clone());
@@ -6807,6 +6810,11 @@ async fn run_queue_worker(state: Arc<AppState>) {
                         && item.account_email == target_email
                         && item.album == target_album
                     {
+                        let sz = item.size_bytes;
+                        if !picked.is_empty() && picked_bytes.saturating_add(sz) > max_batch_bytes {
+                            break;
+                        }
+                        picked_bytes = picked_bytes.saturating_add(sz);
                         item.status = "uploading".to_string();
                         item.progress_pct = 25;
                         item.updated_at = now;

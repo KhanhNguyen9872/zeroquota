@@ -1935,7 +1935,7 @@ async fn api_reclaim_finalize(
     state.reclaim_stop.store(false, Ordering::Relaxed);
     let cloud = LiveReclaimCloudClient::new(state.clone(), email.clone());
     let settings = state.settings();
-    let concurrency = settings.reclaim_threads.clamp(1, 16) as usize;
+    let concurrency = crate::config::OPTIMAL_UPLOAD_THREADS as usize;
     let mut opts = settings.to_upload_options(Some(email), None);
     opts.use_quota = false;
     opts.saver = false;

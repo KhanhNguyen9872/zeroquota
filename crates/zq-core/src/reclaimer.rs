@@ -1411,10 +1411,233 @@ pub async fn run_reclaim_stage_to_trash(
             })
             .buffer_unordered(workers);
 
+        // Pipeline Stage 1A (downloads) + Stage 1B (ExifTool 50-file batches) concurrently:
+        // whenever 50 downloads finish, ExifTool runs in the background while downloads continue!
+        let use_exiftool_bg = exiftool_path
+            .filter(|et| et.is_file() || et.to_string_lossy().to_lowercase().contains("exiftool"))
+            .map(Path::to_path_buf);
+        let mut bg_exif_handle: Option<
+            tokio::task::JoinHandle<Result<Vec<ReclaimItemRecord>, ReclaimError>>,
+        > = None;
+
         while let Some(res) = dl_stream.next().await {
             if let Some(entry) = res? {
                 exif_queue.push(entry);
+                if exif_queue.len() >= EXIF_BATCH_SIZE
+                    && !stop_flag.load(Ordering::Relaxed)
+                    && !pause_flag.load(Ordering::Relaxed)
+                    && !offline_flag.load(Ordering::Relaxed)
+                {
+                    if let Some(et_bg) = use_exiftool_bg.clone() {
+                        if let Some(prev) = bg_exif_handle.take() {
+                            let done_items = prev
+                                .await
+                                .map_err(|e| ReclaimError::Io(std::io::Error::other(e.to_string())))??;
+                            verified_for_trash.extend(done_items);
+                        }
+                        let wave: Vec<(ReclaimItemRecord, PathBuf, String)> =
+                            exif_queue.drain(..EXIF_BATCH_SIZE).collect();
+                        let db_e = db.clone();
+                        let failed_e = failed_cnt.clone();
+                        let cb_e = on_progress.clone();
+                        let jid_e = job_id.to_string();
+                        bg_exif_handle = Some(tokio::spawn(async move {
+                            let mut out_verified: Vec<ReclaimItemRecord> =
+                                Vec::with_capacity(wave.len());
+                            let mut with_exif: Vec<((ReclaimItemRecord, PathBuf, String), ExifWriteItem)> =
+                                Vec::new();
+                            let mut no_exif: Vec<(ReclaimItemRecord, PathBuf, String)> = Vec::new();
+                            for entry in wave {
+                                let (ref item, ref local_path, _) = entry;
+                                if let Some(dt_utc) = DateTime::from_timestamp_millis(item.timestamp_ms) {
+                                    let off_sec = if item.timezone_offset_ms != 0 {
+                                        (item.timezone_offset_ms / 1000) as i32
+                                    } else {
+                                        default_tz_hours * 3600
+                                    };
+                                    let tz = FixedOffset::east_opt(off_sec)
+                                        .unwrap_or_else(|| FixedOffset::east_opt(7 * 3600).unwrap());
+                                    let ext = local_path
+                                        .extension()
+                                        .and_then(|e| e.to_str())
+                                        .unwrap_or("jpg")
+                                        .to_uppercase();
+                                    let detected_type = exif::detect_real_file_type(local_path)
+                                        .map(|s| s.to_string())
+                                        .unwrap_or_else(|| {
+                                            if ext == "JPG" {
+                                                "JPEG".to_string()
+                                            } else {
+                                                ext
+                                            }
+                                        });
+                                    let wi = ExifWriteItem {
+                                        path: local_path.clone(),
+                                        file_type: detected_type,
+                                        dt: dt_utc.with_timezone(&tz),
+                                    };
+                                    with_exif.push((entry, wi));
+                                } else {
+                                    no_exif.push(entry);
+                                }
+                            }
+                            if !with_exif.is_empty() {
+                                let et_b = et_bg.clone();
+                                let batch_items: Vec<ExifWriteItem> =
+                                    with_exif.iter().map(|(_, w)| w.clone()).collect();
+                                let batch_res = tokio::task::spawn_blocking(move || {
+                                    exif::write_dates_batch(&et_b, &batch_items)
+                                })
+                                .await
+                                .map_err(|e| ReclaimError::Io(std::io::Error::other(e.to_string())))?;
+
+                                if matches!(batch_res, Ok(ref rep) if rep.errors.is_empty()) {
+                                    for ((mut item, local_path, _), _) in with_exif {
+                                        db_e.update_reclaim_item(
+                                            item.id,
+                                            "exif_fixed",
+                                            Some(&local_path.to_string_lossy()),
+                                            None,
+                                            None,
+                                            None,
+                                        )?;
+                                        item.local_path = Some(local_path.to_string_lossy().to_string());
+                                        if item.local_sha1.is_none() {
+                                            item.local_sha1 = sha1_file_hex(&local_path).ok();
+                                        }
+                                        out_verified.push(item);
+                                    }
+                                } else {
+                                    for ((mut item, local_path, display_name), wi) in with_exif {
+                                        let fallback_ts = wi.dt.timestamp();
+                                        let et_one = et_bg.clone();
+                                        let one_res = tokio::task::spawn_blocking(move || {
+                                            exif::write_dates_batch(&et_one, &[wi])
+                                        })
+                                        .await
+                                        .map_err(|e| ReclaimError::Io(std::io::Error::other(e.to_string())))?;
+                                        match one_res {
+                                            Ok(rep)
+                                                if rep.errors.is_empty()
+                                                    || rep.errors.iter().all(|e| {
+                                                        exif::is_nonfatal_exif_write_limitation(e)
+                                                    }) =>
+                                            {
+                                                if !rep.errors.is_empty() {
+                                                    let _ = exif::set_file_mtime(&local_path, fallback_ts);
+                                                }
+                                                db_e.update_reclaim_item(
+                                                    item.id,
+                                                    "exif_fixed",
+                                                    Some(&local_path.to_string_lossy()),
+                                                    None,
+                                                    None,
+                                                    None,
+                                                )?;
+                                                item.local_path =
+                                                    Some(local_path.to_string_lossy().to_string());
+                                                if item.local_sha1.is_none() {
+                                                    item.local_sha1 = sha1_file_hex(&local_path).ok();
+                                                }
+                                                out_verified.push(item);
+                                            }
+                                            Ok(rep) => {
+                                                let detail = rep.errors.first().cloned().unwrap_or_else(
+                                                    || format!("{} file(s) failed", rep.errors.len()),
+                                                );
+                                                let f = failed_e.fetch_add(1, Ordering::Relaxed) + 1;
+                                                let msg = format!(
+                                                    "EXIF date write failed (refusing to trash original): {detail}"
+                                                );
+                                                db_e.update_reclaim_item(
+                                                    item.id,
+                                                    "failed",
+                                                    Some(&local_path.to_string_lossy()),
+                                                    None,
+                                                    None,
+                                                    Some(&msg),
+                                                )?;
+                                                emit_progress(
+                                                    &cb_e,
+                                                    ReclaimProgressEvent {
+                                                        job_id: jid_e.clone(),
+                                                        status: "running".to_string(),
+                                                        item_id: Some(item.id),
+                                                        filename: Some(display_name),
+                                                        is_video: item.is_video,
+                                                        step: "failed".to_string(),
+                                                        item_percent: 0,
+                                                        downloaded_bytes: 0,
+                                                        total_bytes: None,
+                                                        completed,
+                                                        failed: f,
+                                                        total,
+                                                        message: msg,
+                                                    },
+                                                );
+                                            }
+                                            Err(e) => {
+                                                let f = failed_e.fetch_add(1, Ordering::Relaxed) + 1;
+                                                let msg = format!(
+                                                    "EXIF date write failed (refusing to trash original): {e}"
+                                                );
+                                                db_e.update_reclaim_item(
+                                                    item.id,
+                                                    "failed",
+                                                    Some(&local_path.to_string_lossy()),
+                                                    None,
+                                                    None,
+                                                    Some(&msg),
+                                                )?;
+                                                emit_progress(
+                                                    &cb_e,
+                                                    ReclaimProgressEvent {
+                                                        job_id: jid_e.clone(),
+                                                        status: "running".to_string(),
+                                                        item_id: Some(item.id),
+                                                        filename: Some(display_name),
+                                                        is_video: item.is_video,
+                                                        step: "failed".to_string(),
+                                                        item_percent: 0,
+                                                        downloaded_bytes: 0,
+                                                        total_bytes: None,
+                                                        completed,
+                                                        failed: f,
+                                                        total,
+                                                        message: msg,
+                                                    },
+                                                );
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            for (mut item, local_path, _) in no_exif {
+                                db_e.update_reclaim_item(
+                                    item.id,
+                                    "exif_fixed",
+                                    Some(&local_path.to_string_lossy()),
+                                    None,
+                                    None,
+                                    None,
+                                )?;
+                                item.local_path = Some(local_path.to_string_lossy().to_string());
+                                if item.local_sha1.is_none() {
+                                    item.local_sha1 = sha1_file_hex(&local_path).ok();
+                                }
+                                out_verified.push(item);
+                            }
+                            Ok(out_verified)
+                        }));
+                    }
+                }
             }
+        }
+        if let Some(prev) = bg_exif_handle.take() {
+            let done_items = prev
+                .await
+                .map_err(|e| ReclaimError::Io(std::io::Error::other(e.to_string())))??;
+            verified_for_trash.extend(done_items);
         }
     }
 
