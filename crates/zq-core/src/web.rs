@@ -170,11 +170,14 @@ pub fn build_router(state: Arc<AppState>, dist_dir: Option<PathBuf>) -> Router {
         .route("/network/status", get(api_network_status))
         .route("/metrics", get(api_get_metrics))
         .route("/vault/status", get(api_vault_status))
+        .route("/vault/migration-status", get(api_vault_migration_status))
         .route("/vault/unlock", post(api_vault_unlock))
         .route("/vault/lock", post(api_vault_lock))
         .route("/vault/password/enable", post(api_vault_enable_password))
         .route("/vault/password/change", post(api_vault_change_password))
         .route("/vault/password/disable", post(api_vault_disable_password))
+        .route("/vault/encryption/enable", post(api_vault_enable_encryption))
+        .route("/vault/encryption/disable", post(api_vault_disable_encryption))
         .route("/vault/reset", post(api_vault_reset))
         .route("/vault/recovery/discard", post(api_vault_discard_recovery))
         .route("/accounts", get(api_list_accounts).post(api_add_account_manual))
@@ -381,6 +384,10 @@ async fn api_vault_status(State(state): State<Arc<AppState>>) -> impl IntoRespon
     Json(state.vault.status())
 }
 
+async fn api_vault_migration_status(State(state): State<Arc<AppState>>) -> impl IntoResponse {
+    Json(state.get_vault_migration_status())
+}
+
 async fn api_vault_unlock(
     State(state): State<Arc<AppState>>,
     Json(req): Json<VaultPasswordReq>,
@@ -435,6 +442,30 @@ async fn api_vault_disable_password(
         Ok(Ok(status)) => Json(status).into_response(),
         Ok(Err(e)) => bad_req(e).into_response(),
         Err(e) => internal_err(e.to_string()).into_response(),
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct VaultOptionalPasswordReq {
+    #[serde(default)]
+    password: Option<String>,
+}
+
+async fn api_vault_enable_encryption(State(state): State<Arc<AppState>>) -> impl IntoResponse {
+    match state.start_enable_encryption() {
+        Ok(status) => Json(status).into_response(),
+        Err(e) => bad_req(e).into_response(),
+    }
+}
+
+async fn api_vault_disable_encryption(
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<VaultOptionalPasswordReq>,
+) -> impl IntoResponse {
+    match state.start_disable_encryption(req.password.as_deref()) {
+        Ok(status) => Json(status).into_response(),
+        Err(e) => bad_req(e).into_response(),
     }
 }
 

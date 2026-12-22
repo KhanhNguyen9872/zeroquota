@@ -2052,6 +2052,13 @@ fn get_vault_status(state: State<'_, Arc<AppState>>) -> CmdResult<zq_core::vault
 }
 
 #[tauri::command]
+fn get_vault_migration_status(
+    state: State<'_, Arc<AppState>>,
+) -> CmdResult<zq_core::state::VaultMigrationStatus> {
+    Ok(state.get_vault_migration_status())
+}
+
+#[tauri::command]
 async fn unlock_vault(
     state: State<'_, Arc<AppState>>,
     password: String,
@@ -2094,6 +2101,27 @@ async fn disable_vault_password(
 ) -> CmdResult<zq_core::vault::VaultStatus> {
     let st = state.inner().clone();
     tokio::task::spawn_blocking(move || st.disable_vault_password(&password))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn enable_vault_encryption(
+    state: State<'_, Arc<AppState>>,
+) -> CmdResult<zq_core::vault::VaultStatus> {
+    let st = state.inner().clone();
+    tokio::task::spawn_blocking(move || st.start_enable_encryption())
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn disable_vault_encryption(
+    state: State<'_, Arc<AppState>>,
+    password: Option<String>,
+) -> CmdResult<zq_core::vault::VaultStatus> {
+    let st = state.inner().clone();
+    tokio::task::spawn_blocking(move || st.start_disable_encryption(password.as_deref()))
         .await
         .map_err(|e| e.to_string())?
 }
@@ -2527,11 +2555,14 @@ pub fn run() {
         .setup(move |app| {
             boot_state.set_runtime_handle(tauri::async_runtime::handle().inner().clone());
             if !boot_state.vault.is_locked() {
+                // Pre-scan synchronously so the frontend renders the encryption/decryption overlay
+                // on frame 1 (zero flash) whenever a transition or upgrade needs to run.
+                let _ = boot_state.prepare_vault_migration_if_needed();
                 let st_enc = boot_state.clone();
                 tauri::async_runtime::spawn(async move {
                     let _ = tokio::task::spawn_blocking(move || {
                         let _ = st_enc.scan_undecryptable_local_data();
-                        let _ = st_enc.migrate_all_local_data_to_encrypted();
+                        let _ = st_enc.run_pending_vault_transition_or_migration();
                     })
                     .await;
                 });
@@ -2831,11 +2862,14 @@ pub fn run() {
             tools_status,
             get_app_metrics,
             get_vault_status,
+            get_vault_migration_status,
             unlock_vault,
             lock_vault,
             enable_vault_password,
             change_vault_password,
             disable_vault_password,
+            enable_vault_encryption,
+            disable_vault_encryption,
             reset_vault,
             discard_undecryptable_data,
             open_data_dir,

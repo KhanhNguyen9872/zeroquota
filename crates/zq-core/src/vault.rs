@@ -55,7 +55,9 @@ pub struct VaultRecoveryState {
 #[serde(rename_all = "camelCase")]
 pub struct VaultStatus {
     pub initialized: bool,
-    pub mode: String,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    pub mode: String, // "basic" | "password" | "disabled"
     pub locked: bool,
     pub has_password: bool,
     pub cipher: String,
@@ -63,6 +65,10 @@ pub struct VaultStatus {
     pub created_at_ms: i64,
     #[serde(default)]
     pub recovery: VaultRecoveryState,
+}
+
+fn default_true() -> bool {
+    true
 }
 
 struct VaultInner {
@@ -96,6 +102,16 @@ impl DataVault {
 
         if let Ok(raw) = std::fs::read_to_string(&vault_path) {
             if let Ok(meta) = serde_json::from_str::<VaultMeta>(&raw) {
+                if meta.mode == "disabled" {
+                    return Self {
+                        vault_path,
+                        fallback_kek_path,
+                        use_fallback_only,
+                        rng,
+                        inner: RwLock::new(VaultInner { meta, dek: None }),
+                        recovery: RwLock::new(VaultRecoveryState::default()),
+                    };
+                }
                 if meta.mode == "password" {
                     return Self {
                         vault_path,
@@ -306,6 +322,9 @@ impl DataVault {
 
     /// Encrypts pre-unlock UI boot preferences with an HKDF subkey of the OS Keyring device secret.
     pub fn encrypt_boot_prefs(&self, plaintext: &[u8]) -> Result<Vec<u8>, String> {
+        if self.is_disabled() {
+            return Ok(plaintext.to_vec());
+        }
         let mut device_secret = Self::load_device_kek(&self.fallback_kek_path, self.use_fallback_only)
             .ok_or_else(|| "Device encryption key unavailable".to_string())?;
         let mut key = Self::derive_boot_prefs_key(&device_secret)?;
@@ -372,10 +391,17 @@ impl DataVault {
         data.starts_with(VAULT_MAGIC)
     }
 
+    pub fn is_disabled(&self) -> bool {
+        self.inner
+            .read()
+            .map(|g| g.meta.mode == "disabled")
+            .unwrap_or(false)
+    }
+
     pub fn is_locked(&self) -> bool {
         self.inner
             .read()
-            .map(|g| g.dek.is_none())
+            .map(|g| g.meta.mode != "disabled" && g.dek.is_none())
             .unwrap_or(true)
     }
 
@@ -415,14 +441,22 @@ impl DataVault {
     }
 
     fn build_status(&self, guard: &VaultInner) -> VaultStatus {
+        let is_disabled = guard.meta.mode == "disabled";
         let is_pw = guard.meta.mode == "password";
         VaultStatus {
             initialized: true,
+            enabled: !is_disabled,
             mode: guard.meta.mode.clone(),
-            locked: guard.dek.is_none(),
+            locked: !is_disabled && guard.dek.is_none(),
             has_password: is_pw,
-            cipher: "Protected".to_string(),
-            kdf: if is_pw {
+            cipher: if is_disabled {
+                "Disabled".to_string()
+            } else {
+                "Protected".to_string()
+            },
+            kdf: if is_disabled {
+                "None".to_string()
+            } else if is_pw {
                 "Password + OS Keyring".to_string()
             } else {
                 "OS Keyring".to_string()
@@ -439,18 +473,86 @@ impl DataVault {
 
     pub fn encrypt_bytes(&self, plaintext: &[u8]) -> Result<Vec<u8>, String> {
         let guard = self.inner.read().unwrap_or_else(|e| e.into_inner());
+        if guard.meta.mode == "disabled" {
+            return Ok(plaintext.to_vec());
+        }
         let dek = guard.dek.ok_or_else(|| "Vault is locked".to_string())?;
         aead_encrypt(&self.rng, &dek, plaintext)
     }
 
     pub fn decrypt_or_plain(&self, data: &[u8]) -> Result<Vec<u8>, String> {
         let guard = self.inner.read().unwrap_or_else(|e| e.into_inner());
+        if guard.meta.mode == "disabled" {
+            if data.starts_with(VAULT_MAGIC) {
+                return Err("Encrypted file found while encryption is disabled".to_string());
+            }
+            return Ok(data.to_vec());
+        }
         let dek = guard.dek.ok_or_else(|| "Vault is locked".to_string())?;
         if data.starts_with(VAULT_MAGIC) {
             aead_decrypt(&dek, data)
         } else {
             Ok(data.to_vec())
         }
+    }
+
+    /// Verifies the user's current password when password mode is enabled.
+    pub fn verify_password(&self, password: &str) -> Result<(), String> {
+        let guard = self.inner.read().unwrap_or_else(|e| e.into_inner());
+        if guard.meta.mode != "password" {
+            return Ok(());
+        }
+        let mut dek = self.unwrap_password_meta(&guard.meta, password).map_err(|e| {
+            if e == "Invalid password" {
+                "Current password is incorrect".to_string()
+            } else {
+                e
+            }
+        })?;
+        dek.fill(0);
+        Ok(())
+    }
+
+    /// Switches a disabled vault back to OS Keyring basic encryption by creating a fresh DEK
+    /// and device secret. Caller should immediately encrypt all local data on disk.
+    pub fn enable_encryption(&self) -> Result<VaultStatus, String> {
+        let mut guard = self.inner.write().unwrap_or_else(|e| e.into_inner());
+        if guard.meta.mode != "disabled" {
+            return Ok(self.build_status(&guard));
+        }
+        let (meta, dek) = Self::create_basic_vault(
+            &self.rng,
+            &self.vault_path,
+            &self.fallback_kek_path,
+            self.use_fallback_only,
+        )?;
+        guard.meta = meta;
+        guard.dek = Some(dek);
+        self.clear_recovery_state();
+        Ok(self.build_status(&guard))
+    }
+
+    /// Finalizes disabling encryption AFTER all local files have been decrypted to plaintext.
+    /// Zeroizes the in-memory DEK, removes the OS Keyring device secret, and records `mode = "disabled"`.
+    pub fn finalize_disable_encryption(&self) -> Result<VaultStatus, String> {
+        let mut guard = self.inner.write().unwrap_or_else(|e| e.into_inner());
+        if let Some(ref mut d) = guard.dek {
+            d.fill(0);
+        }
+        guard.dek = None;
+        Self::delete_device_kek(&self.fallback_kek_path, self.use_fallback_only);
+        let meta = VaultMeta {
+            version: VAULT_VERSION,
+            mode: "disabled".to_string(),
+            salt_b64: String::new(),
+            iterations: 0,
+            wrapped_dek_b64: String::new(),
+            created_at_ms: guard.meta.created_at_ms,
+        };
+        Self::write_meta(&self.vault_path, &meta)?;
+        guard.meta = meta;
+        self.clear_recovery_state();
+        Ok(self.build_status(&guard))
     }
 
     pub fn enable_password(&self, new_password: &str) -> Result<VaultStatus, String> {

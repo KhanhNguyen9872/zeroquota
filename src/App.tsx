@@ -30,6 +30,7 @@ import type {
   UpdateInfo,
   UpdateProgress,
   UploadQueueSnapshot,
+  VaultMigrationStatus,
   VaultStatus,
 } from "./lib/types";
 import { Sidebar, type SidebarBadges } from "./components/Sidebar";
@@ -38,6 +39,7 @@ import { ActivityTray } from "./components/ActivityTray";
 import { PageRouteSkeleton } from "./components/PageSkeletons";
 import { ErrorBanner } from "./components/ErrorBanner";
 import { VaultLockScreen } from "./components/VaultLockScreen";
+import { VaultMigrationScreen } from "./components/VaultMigrationScreen";
 import { VaultRecoveryModal } from "./components/VaultRecoveryModal";
 import { PhotosPage } from "./pages/PhotosPage";
 
@@ -155,6 +157,7 @@ export function App() {
   );
   const [authAlert, setAuthAlert] = useState<AuthRequiredEvent | null>(null);
   const [vaultStatus, setVaultStatus] = useState<VaultStatus | null>(null);
+  const [vaultMigration, setVaultMigration] = useState<VaultMigrationStatus | null>(null);
   const [recoveryDismissed, setRecoveryDismissed] = useState(false);
   const [syncing, setSyncing] = useState(false);
   const [syncLabel, setSyncLabel] = useState("");
@@ -426,6 +429,15 @@ export function App() {
         if (vs.locked) dismissSplash();
       })
       .catch(() => {});
+    bridge
+      .getVaultMigrationStatus()
+      .then((ms) => {
+        if (ms && ms.active) {
+          setVaultMigration(ms);
+          dismissSplash();
+        }
+      })
+      .catch(() => {});
     const splashFailsafe = window.setTimeout(() => dismissSplash(), 3500);
     bridge.toolsStatus().then(setTools).catch(() => {});
     bridge.getNetworkStatus().then(setOnline).catch(() => {});
@@ -522,6 +534,12 @@ export function App() {
           const vs = payload as VaultStatus;
           if (vs && typeof vs.locked === "boolean") {
             setVaultStatus(vs);
+          }
+        } else if (kind === "vault:migration_progress") {
+          const ms = payload as VaultMigrationStatus;
+          if (ms && typeof ms.active === "boolean") {
+            setVaultMigration(ms);
+            if (ms.active) dismissSplash();
           }
         } else if (kind === "auth:required") {
           const ev = payload as AuthRequiredEvent;
@@ -1307,11 +1325,19 @@ export function App() {
             setVaultStatus(next);
             setRecoveryDismissed(false);
             remoteBadgeProbedForRef.current = "";
+            bridge
+              .getVaultMigrationStatus()
+              .then((ms) => {
+                if (ms && ms.active) setVaultMigration(ms);
+              })
+              .catch(() => {});
             setRefreshSignal((n) => n + 1);
             void refreshAll();
           }}
         />
       )}
+
+      {!vaultStatus?.locked && <VaultMigrationScreen status={vaultMigration} />}
 
       {vaultStatus && !vaultStatus.locked && vaultStatus.recovery?.pending && !recoveryDismissed && (
         <VaultRecoveryModal

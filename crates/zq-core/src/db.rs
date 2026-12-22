@@ -285,6 +285,20 @@ fn load_decrypted_connection(
     legacy_path: &Path,
     vault: &DataVault,
 ) -> Result<(Connection, bool, bool), DbError> {
+    if vault.is_disabled() {
+        if legacy_path.is_file() {
+            let src = Connection::open(legacy_path)?;
+            let _ = src.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
+            let mut mem = Connection::open_in_memory()?;
+            {
+                let backup = rusqlite::backup::Backup::new(&src, &mut mem)?;
+                backup.step(-1)?;
+            }
+            drop(src);
+            return Ok((mem, false, false));
+        }
+        return Ok((Connection::open_in_memory()?, true, false));
+    }
     if enc_path.is_file() {
         let raw = std::fs::read(enc_path)
             .map_err(|e| DbError::Invalid(format!("failed reading encrypted DB: {e}")))?;
@@ -436,8 +450,9 @@ impl Database {
         self.encrypted_backing.is_some()
     }
 
-    /// Serializes and atomically persists the in-memory SQLite database as `zeroquota.db.enc`
-    /// encrypted with AES-256-GCM whenever mutations occurred (or when `force = true`).
+    /// Serializes and atomically persists the in-memory SQLite database.
+    /// - When encryption is enabled: writes encrypted `zeroquota.db.enc` (and cleans up plaintext `zeroquota.db`).
+    /// - When encryption is disabled: writes plaintext `zeroquota.db` (and cleans up `zeroquota.db.enc`).
     pub fn flush_encrypted(&self, vault: &DataVault, force: bool) -> Result<bool, String> {
         let Some(ref backing) = self.encrypted_backing else {
             return Ok(false);
@@ -448,12 +463,18 @@ impl Database {
         {
             return Ok(false);
         }
+        let disabled = vault.is_disabled();
+        let target_path = if disabled {
+            &backing.legacy_path
+        } else {
+            &backing.enc_path
+        };
         let (snapshot, cur_changes) = {
             let conn = self.conn.lock().unwrap();
             let cur = conn.total_changes();
             if !force
                 && cur == backing.last_flushed_changes.load(Ordering::SeqCst)
-                && backing.enc_path.is_file()
+                && target_path.is_file()
             {
                 return Ok(false);
             }
@@ -470,23 +491,72 @@ impl Database {
         {
             return Ok(false);
         }
-        let enc = vault.encrypt_bytes(&snapshot)?;
-        if let Some(parent) = backing.enc_path.parent() {
+        if let Some(parent) = target_path.parent() {
             std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
         }
-        let tmp = backing.enc_path.with_extension("enc.tmp");
-        std::fs::write(&tmp, enc).map_err(|e| e.to_string())?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600));
+        if disabled {
+            let tmp = backing.legacy_path.with_extension("db.tmp");
+            std::fs::write(&tmp, &snapshot).map_err(|e| e.to_string())?;
+            std::fs::rename(&tmp, &backing.legacy_path).map_err(|e| {
+                let _ = std::fs::remove_file(&tmp);
+                e.to_string()
+            })?;
+            let _ = std::fs::remove_file(&backing.enc_path);
+        } else {
+            let enc = vault.encrypt_bytes(&snapshot)?;
+            let tmp = backing.enc_path.with_extension("enc.tmp");
+            std::fs::write(&tmp, enc).map_err(|e| e.to_string())?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600));
+            }
+            std::fs::rename(&tmp, &backing.enc_path).map_err(|e| {
+                let _ = std::fs::remove_file(&tmp);
+                e.to_string()
+            })?;
+            remove_legacy_sqlite_files(&backing.legacy_path);
         }
-        std::fs::rename(&tmp, &backing.enc_path).map_err(|e| {
+        backing.last_flushed_changes.store(cur_changes, Ordering::SeqCst);
+        Ok(true)
+    }
+
+    /// Exports the live in-memory SQLite database atomically to plaintext `zeroquota.db`
+    /// and removes `zeroquota.db.enc` once the plaintext file is verified readable.
+    /// Used during crash-safe encryption disablement BEFORE `vault.json` flips to `"disabled"`.
+    pub fn export_to_plaintext_and_remove_enc(&self) -> Result<(), String> {
+        let Some(ref backing) = self.encrypted_backing else {
+            return Ok(());
+        };
+        if backing.sealed.load(Ordering::SeqCst) || backing.recovery_hold.load(Ordering::SeqCst) {
+            return Err("Database is sealed or in recovery hold".to_string());
+        }
+        let (snapshot, cur_changes) = {
+            let conn = self.conn.lock().unwrap();
+            let cur = conn.total_changes();
+            let data = conn
+                .serialize(DatabaseName::Main)
+                .map_err(|e| format!("sqlite serialize failed: {e}"))?;
+            (data.to_vec(), cur)
+        };
+        let _flush_guard = backing.flush_lock.lock().unwrap();
+        if let Some(parent) = backing.legacy_path.parent() {
+            std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+        }
+        let tmp = backing.legacy_path.with_extension("db.tmp");
+        std::fs::write(&tmp, &snapshot).map_err(|e| e.to_string())?;
+        std::fs::rename(&tmp, &backing.legacy_path).map_err(|e| {
             let _ = std::fs::remove_file(&tmp);
             e.to_string()
         })?;
+        // Verify plaintext SQLite header before removing encrypted copy
+        if let Ok(hdr) = std::fs::read(&backing.legacy_path) {
+            if hdr.starts_with(b"SQLite format 3\0") {
+                let _ = std::fs::remove_file(&backing.enc_path);
+            }
+        }
         backing.last_flushed_changes.store(cur_changes, Ordering::SeqCst);
-        Ok(true)
+        Ok(())
     }
 
     /// Flushes encrypted DB to disk, then wipes the live in-memory SQLite connection before locking.

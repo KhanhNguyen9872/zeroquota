@@ -679,6 +679,26 @@ pub fn classify_auth_or_account_error(
     None
 }
 
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct VaultMigrationStatus {
+    pub active: bool,
+    pub direction: String, // "encrypt" | "decrypt"
+    pub phase: String,     // "idle" | "encrypting" | "decrypting" | "done"
+    pub processed_files: usize,
+    pub total_files: usize,
+    pub processed_bytes: u64,
+    pub total_bytes: u64,
+    pub percent: u8,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+struct VaultTransitionJournal {
+    target: String, // "encrypt" | "decrypt"
+    started_at_ms: i64,
+}
+
 pub struct AppState {
     pub paths: AppPaths,
     pub db: Database,
@@ -716,6 +736,7 @@ pub struct AppState {
     locked_live_refresh_ts: Mutex<i64>,
     sync_timestamps: std::sync::Mutex<HashMap<String, AccountSyncTimestamps>>,
     metrics_sampler: std::sync::Mutex<crate::metrics::MetricsSampler>,
+    vault_migration: std::sync::Mutex<VaultMigrationStatus>,
     runtime_handle: std::sync::RwLock<Option<tokio::runtime::Handle>>,
 }
 
@@ -803,6 +824,11 @@ impl AppState {
             locked_live_refresh_ts: Mutex::new(0),
             sync_timestamps: std::sync::Mutex::new(HashMap::new()),
             metrics_sampler: std::sync::Mutex::new(crate::metrics::MetricsSampler::default()),
+            vault_migration: std::sync::Mutex::new(VaultMigrationStatus {
+                direction: "encrypt".to_string(),
+                phase: "idle".to_string(),
+                ..Default::default()
+            }),
             runtime_handle: std::sync::RwLock::new(None),
         });
         Ok(state)
@@ -854,6 +880,11 @@ impl AppState {
             locked_live_refresh_ts: Mutex::new(0),
             sync_timestamps: std::sync::Mutex::new(HashMap::new()),
             metrics_sampler: std::sync::Mutex::new(crate::metrics::MetricsSampler::default()),
+            vault_migration: std::sync::Mutex::new(VaultMigrationStatus {
+                direction: "encrypt".to_string(),
+                phase: "idle".to_string(),
+                ..Default::default()
+            }),
             runtime_handle: std::sync::RwLock::new(None),
         })
     }
@@ -2531,6 +2562,7 @@ impl AppState {
                 crate::config::BootPrefs::from_settings(&cur_settings)
                     .save_encrypted(&st.paths.boot_prefs_path, &st.vault);
             }
+            let _ = st.prepare_vault_migration_if_needed();
             Ok(status)
         })
         .await
@@ -2541,7 +2573,7 @@ impl AppState {
             let st_mig = st_bg.clone();
             let _ = tokio::task::spawn_blocking(move || {
                 let _ = st_mig.scan_undecryptable_local_data();
-                let _ = st_mig.migrate_all_local_data_to_encrypted();
+                let _ = st_mig.run_pending_vault_transition_or_migration();
             })
             .await;
             if st_bg.settings().auto_sync_enabled {
@@ -2851,6 +2883,7 @@ impl AppState {
                 .save_encrypted(&self.paths.boot_prefs_path, &self.vault);
         }
         let _ = self.flush_db_if_dirty(true);
+        let _ = self.prepare_vault_migration_if_needed();
         let st_bg = self.clone();
         self.spawn_bg(async move {
             let _ = tokio::task::spawn_blocking(move || st_bg.migrate_all_local_data_to_encrypted()).await;
@@ -2885,36 +2918,84 @@ impl AppState {
         Ok(status)
     }
 
-    /// Encrypts any remaining legacy plaintext local data (`secrets.fallback.json`,
-    /// `gotohp.config`, and all unified cache files across accounts + legacy root).
-    pub fn migrate_all_local_data_to_encrypted(&self) -> usize {
-        if self.vault.is_locked() {
-            return 0;
-        }
-        let mut migrated = 0usize;
-        if self.secrets.migrate_fallback_to_encrypted() {
-            migrated += 1;
-        }
-        if crate::uploader::migrate_gotohp_config_to_encrypted(
-            &self.paths.gotohp_config_path,
-            &self.vault,
-        )
-        .unwrap_or(false)
-        {
-            migrated += 1;
-        }
-        let _ = self.flush_db_if_dirty(false);
-        migrated += self.migrate_plaintext_cache_to_encrypted();
-        migrated
+    fn vault_transition_path(&self) -> PathBuf {
+        self.paths.data_dir.join("vault_transition.json")
     }
 
-    /// Walks all per-account and legacy/shared cache directories (including older `thumb_cache`)
-    /// and transparently encrypts any plaintext files in place in parallel (atomically via unique
-    /// `.enc.tmp` rename) using the active vault key.
-    pub fn migrate_plaintext_cache_to_encrypted(&self) -> usize {
-        if self.vault.is_locked() {
-            return 0;
+    fn read_vault_transition(&self) -> Option<VaultTransitionJournal> {
+        let raw = std::fs::read_to_string(self.vault_transition_path()).ok()?;
+        serde_json::from_str(&raw).ok()
+    }
+
+    fn write_vault_transition(&self, target: &str) -> Result<(), String> {
+        let path = self.vault_transition_path();
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
         }
+        let j = VaultTransitionJournal {
+            target: target.to_string(),
+            started_at_ms: Database::now_ms(),
+        };
+        let body = serde_json::to_string_pretty(&j).map_err(|e| e.to_string())?;
+        let tmp = path.with_extension("json.tmp");
+        std::fs::write(&tmp, body).map_err(|e| e.to_string())?;
+        std::fs::rename(&tmp, &path).map_err(|e| {
+            let _ = std::fs::remove_file(&tmp);
+            e.to_string()
+        })
+    }
+
+    fn clear_vault_transition(&self) {
+        let _ = std::fs::remove_file(self.vault_transition_path());
+    }
+
+    pub fn get_vault_migration_status(&self) -> VaultMigrationStatus {
+        self.vault_migration
+            .lock()
+            .map(|g| g.clone())
+            .unwrap_or_default()
+    }
+
+    fn update_vault_migration_status(&self, next: VaultMigrationStatus) {
+        if let Ok(mut guard) = self.vault_migration.lock() {
+            *guard = next.clone();
+        }
+        self.emit(
+            "vault:migration_progress",
+            serde_json::to_value(&next).unwrap_or(json!({})),
+        );
+    }
+
+    fn is_plaintext_nonempty_file(path: &Path) -> Option<u64> {
+        let meta = std::fs::metadata(path).ok()?;
+        if !meta.is_file() || meta.len() == 0 {
+            return None;
+        }
+        let mut hdr = [0u8; 6];
+        let mut f = std::fs::File::open(path).ok()?;
+        let n = f.read(&mut hdr).ok()?;
+        if n >= 6 && crate::vault::DataVault::is_encrypted_blob(&hdr[..n]) {
+            return None;
+        }
+        Some(meta.len())
+    }
+
+    fn is_encrypted_nonempty_file(path: &Path) -> Option<u64> {
+        let meta = std::fs::metadata(path).ok()?;
+        if !meta.is_file() || meta.len() < 6 {
+            return None;
+        }
+        let mut hdr = [0u8; 6];
+        let mut f = std::fs::File::open(path).ok()?;
+        let n = f.read(&mut hdr).ok()?;
+        if n >= 6 && crate::vault::DataVault::is_encrypted_blob(&hdr[..n]) {
+            Some(meta.len())
+        } else {
+            None
+        }
+    }
+
+    fn collect_candidate_cache_files(&self) -> Vec<(PathBuf, u64)> {
         const MAX_MIGRATE_BYTES: u64 = 200 * 1024 * 1024;
         let root = self.active_cache_dir();
         let mut candidate_dirs: Vec<PathBuf> = Vec::new();
@@ -2926,7 +3007,7 @@ impl AppState {
             candidate_dirs.push(old_thumb_cache);
         }
 
-        let mut files: Vec<PathBuf> = Vec::new();
+        let mut candidates: Vec<(PathBuf, u64)> = Vec::new();
         for dir in candidate_dirs {
             let Ok(entries) = std::fs::read_dir(&dir) else {
                 continue;
@@ -2945,25 +3026,584 @@ impl AppState {
                 if !meta.is_file() || meta.len() == 0 || meta.len() > MAX_MIGRATE_BYTES {
                     continue;
                 }
-                files.push(path);
+                candidates.push((path, meta.len()));
             }
+        }
+        candidates
+    }
+
+    fn collect_plaintext_cache_files(&self) -> Vec<(PathBuf, u64)> {
+        let candidates = self.collect_candidate_cache_files();
+        use rayon::prelude::*;
+        candidates
+            .into_par_iter()
+            .filter(|(path, _)| Self::is_plaintext_nonempty_file(path).is_some())
+            .collect()
+    }
+
+    fn collect_encrypted_cache_files(&self) -> Vec<(PathBuf, u64)> {
+        let candidates = self.collect_candidate_cache_files();
+        use rayon::prelude::*;
+        candidates
+            .into_par_iter()
+            .filter(|(path, _)| Self::is_encrypted_nonempty_file(path).is_some())
+            .collect()
+    }
+
+    /// Fast synchronous pre-flight check (6-byte header peeks) that marks `vault_migration.active = true`
+    /// BEFORE the frontend renders its first frame whenever a crash-resumed transition (encrypt/decrypt)
+    /// or legacy plaintext encryption upgrade needs to run.
+    pub fn prepare_vault_migration_if_needed(&self) -> bool {
+        if self.vault.is_locked() {
+            return false;
+        }
+        let transition = self.read_vault_transition();
+        if let Some(ref tr) = transition {
+            if tr.target == "decrypt" {
+                if self.vault.is_disabled() {
+                    self.clear_vault_transition();
+                    return false;
+                }
+                let enc_db = self.paths.db_path.with_extension("db.enc");
+                let db_bytes = Self::is_encrypted_nonempty_file(&enc_db);
+                let secrets_bytes = Self::is_encrypted_nonempty_file(&self.paths.fallback_secrets_path);
+                let gotohp_bytes = Self::is_encrypted_nonempty_file(&self.paths.gotohp_config_path);
+                let boot_bytes = Self::is_encrypted_nonempty_file(&self.paths.boot_prefs_path);
+                let cache_files = self.collect_encrypted_cache_files();
+                let extra_files = usize::from(db_bytes.is_some())
+                    + usize::from(secrets_bytes.is_some())
+                    + usize::from(gotohp_bytes.is_some())
+                    + usize::from(boot_bytes.is_some());
+                let total_files = (extra_files + cache_files.len()).max(1);
+                let total_bytes: u64 = db_bytes.unwrap_or(0)
+                    + secrets_bytes.unwrap_or(0)
+                    + gotohp_bytes.unwrap_or(0)
+                    + boot_bytes.unwrap_or(0)
+                    + cache_files.iter().map(|(_, sz)| *sz).sum::<u64>();
+
+                self.update_vault_migration_status(VaultMigrationStatus {
+                    active: true,
+                    direction: "decrypt".to_string(),
+                    phase: "decrypting".to_string(),
+                    processed_files: 0,
+                    total_files,
+                    processed_bytes: 0,
+                    total_bytes,
+                    percent: 0,
+                });
+                return true;
+            }
+        }
+
+        if self.vault.is_disabled() {
+            if transition.is_some() {
+                self.clear_vault_transition();
+            }
+            return false;
+        }
+
+        let db_plain_bytes = if self.paths.db_path.is_file() {
+            std::fs::metadata(&self.paths.db_path).ok().map(|m| m.len()).filter(|&l| l > 0)
+        } else {
+            None
+        };
+        let secrets_bytes = Self::is_plaintext_nonempty_file(&self.paths.fallback_secrets_path);
+        let gotohp_bytes = Self::is_plaintext_nonempty_file(&self.paths.gotohp_config_path);
+        let boot_bytes = Self::is_plaintext_nonempty_file(&self.paths.boot_prefs_path);
+        let cache_files = self.collect_plaintext_cache_files();
+
+        let extra_files = usize::from(db_plain_bytes.is_some())
+            + usize::from(secrets_bytes.is_some())
+            + usize::from(gotohp_bytes.is_some())
+            + usize::from(boot_bytes.is_some());
+        let total_files = extra_files + cache_files.len();
+        if total_files == 0 && !matches!(transition.as_ref().map(|t| t.target.as_str()), Some("encrypt")) {
+            return false;
+        }
+        let total_bytes: u64 = db_plain_bytes.unwrap_or(0)
+            + secrets_bytes.unwrap_or(0)
+            + gotohp_bytes.unwrap_or(0)
+            + boot_bytes.unwrap_or(0)
+            + cache_files.iter().map(|(_, sz)| *sz).sum::<u64>();
+
+        self.update_vault_migration_status(VaultMigrationStatus {
+            active: true,
+            direction: "encrypt".to_string(),
+            phase: "encrypting".to_string(),
+            processed_files: 0,
+            total_files: total_files.max(1),
+            processed_bytes: 0,
+            total_bytes,
+            percent: 0,
+        });
+        true
+    }
+
+    /// Resumes any interrupted encryption/decryption transition persisted in `vault_transition.json`,
+    /// or migrates any remaining legacy plaintext files when encryption is enabled.
+    pub fn run_pending_vault_transition_or_migration(&self) -> usize {
+        if self.vault.is_locked() {
+            return 0;
+        }
+        if let Some(tr) = self.read_vault_transition() {
+            if tr.target == "decrypt" {
+                if self.vault.is_disabled() {
+                    self.clear_vault_transition();
+                    return 0;
+                }
+                return self.decrypt_all_local_data_and_finalize_disable();
+            }
+        }
+        if self.vault.is_disabled() {
+            self.clear_vault_transition();
+            return 0;
+        }
+        self.migrate_all_local_data_to_encrypted()
+    }
+
+    /// Starts crash-safe decryption of all local data and disables encryption once complete.
+    /// If password lock is enabled, `current_password` MUST match before transition begins.
+    /// `vault.json` stays encrypted until 100% of files are decrypted so an interrupted run
+    /// still asks for the password on restart before resuming decryption.
+    pub fn start_disable_encryption(
+        self: &Arc<Self>,
+        current_password: Option<&str>,
+    ) -> Result<crate::vault::VaultStatus, String> {
+        if self.vault.is_locked() {
+            return Err("Vault is locked".to_string());
+        }
+        if self.vault.is_disabled() {
+            return Ok(self.vault.status());
+        }
+        if self.vault.status().has_password {
+            let pw = current_password
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| "Current password is required to disable encryption".to_string())?;
+            self.vault.verify_password(pw)?;
+        }
+        self.write_vault_transition("decrypt")?;
+        let _ = self.prepare_vault_migration_if_needed();
+
+        let st_bg = self.clone();
+        self.spawn_bg(async move {
+            let _ = tokio::task::spawn_blocking(move || {
+                st_bg.decrypt_all_local_data_and_finalize_disable()
+            })
+            .await;
+        });
+        Ok(self.vault.status())
+    }
+
+    /// Re-enables OS Keyring encryption from disabled mode, persisting a crash-safe transition
+    /// journal and encrypting all local database, config, credentials, and cache files with live UI progress.
+    pub fn start_enable_encryption(self: &Arc<Self>) -> Result<crate::vault::VaultStatus, String> {
+        if !self.vault.is_disabled() {
+            return Ok(self.vault.status());
+        }
+        let status = self.vault.enable_encryption()?;
+        self.write_vault_transition("encrypt")?;
+        let _ = self.prepare_vault_migration_if_needed();
+        self.emit(
+            "vault:status_changed",
+            serde_json::to_value(&status).unwrap_or(json!({})),
+        );
+
+        let st_bg = self.clone();
+        self.spawn_bg(async move {
+            let _ = tokio::task::spawn_blocking(move || st_bg.migrate_all_local_data_to_encrypted())
+                .await;
+        });
+        Ok(status)
+    }
+
+    /// Decrypts every encrypted (`ZQENC1`) local file atomically while streaming live progress,
+    /// then switches `vault.json` to `mode = "disabled"` and clears `vault_transition.json`.
+    pub fn decrypt_all_local_data_and_finalize_disable(&self) -> usize {
+        if self.vault.is_locked() {
+            return 0;
+        }
+        if self.vault.is_disabled() {
+            self.clear_vault_transition();
+            return 0;
+        }
+        let _ = self.write_vault_transition("decrypt");
+
+        let enc_db = self.paths.db_path.with_extension("db.enc");
+        let db_bytes = Self::is_encrypted_nonempty_file(&enc_db);
+        let secrets_bytes = Self::is_encrypted_nonempty_file(&self.paths.fallback_secrets_path);
+        let gotohp_bytes = Self::is_encrypted_nonempty_file(&self.paths.gotohp_config_path);
+        let boot_bytes = Self::is_encrypted_nonempty_file(&self.paths.boot_prefs_path);
+        let cache_files = self.collect_encrypted_cache_files();
+
+        let extra_files = usize::from(db_bytes.is_some())
+            + usize::from(secrets_bytes.is_some())
+            + usize::from(gotohp_bytes.is_some())
+            + usize::from(boot_bytes.is_some());
+        let total_files = (extra_files + cache_files.len()).max(1);
+        let total_bytes: u64 = db_bytes.unwrap_or(0)
+            + secrets_bytes.unwrap_or(0)
+            + gotohp_bytes.unwrap_or(0)
+            + boot_bytes.unwrap_or(0)
+            + cache_files.iter().map(|(_, sz)| *sz).sum::<u64>();
+
+        self.update_vault_migration_status(VaultMigrationStatus {
+            active: true,
+            direction: "decrypt".to_string(),
+            phase: "decrypting".to_string(),
+            processed_files: 0,
+            total_files,
+            processed_bytes: 0,
+            total_bytes,
+            percent: 0,
+        });
+
+        let processed_files = AtomicUsize::new(0);
+        let processed_bytes = AtomicU64::new(0);
+        let last_emit_ms = AtomicU64::new(0);
+
+        let emit_now = |force: bool| {
+            let now = Database::now_ms().max(0) as u64;
+            let prev = last_emit_ms.load(Ordering::Relaxed);
+            if !force && now.saturating_sub(prev) < 60 {
+                return;
+            }
+            last_emit_ms.store(now, Ordering::Relaxed);
+            let pf = processed_files.load(Ordering::Relaxed).min(total_files);
+            let pb = processed_bytes.load(Ordering::Relaxed).min(total_bytes);
+            let pct = pb
+                .saturating_mul(100)
+                .checked_div(total_bytes)
+                .or_else(|| (pf.saturating_mul(100) as u64).checked_div(total_files as u64))
+                .map(|v| v.min(99) as u8)
+                .unwrap_or(99);
+            self.update_vault_migration_status(VaultMigrationStatus {
+                active: true,
+                direction: "decrypt".to_string(),
+                phase: "decrypting".to_string(),
+                processed_files: pf,
+                total_files,
+                processed_bytes: pb,
+                total_bytes,
+                percent: pct,
+            });
+        };
+
+        let mut decrypted = 0usize;
+
+        // 1. Decrypt all cache files (thumbnails, full photos/videos, metadata) in parallel
+        use rayon::prelude::*;
+        let vault = &self.vault;
+        let cache_dec: usize = cache_files
+            .par_iter()
+            .filter_map(|(path, sz)| {
+                let res = std::fs::read(path).ok().and_then(|raw| {
+                    if !crate::vault::DataVault::is_encrypted_blob(&raw) {
+                        return None;
+                    }
+                    let plain = vault.decrypt_or_plain(&raw).ok()?;
+                    let fname = path.file_name()?.to_string_lossy();
+                    let tmp = path.with_file_name(format!("{fname}.dec.tmp"));
+                    if std::fs::write(&tmp, plain).is_ok() && std::fs::rename(&tmp, path).is_ok() {
+                        Some(1usize)
+                    } else {
+                        let _ = std::fs::remove_file(&tmp);
+                        None
+                    }
+                });
+                processed_files.fetch_add(1, Ordering::Relaxed);
+                processed_bytes.fetch_add(*sz, Ordering::Relaxed);
+                emit_now(false);
+                res
+            })
+            .sum();
+        decrypted += cache_dec;
+
+        // 2. Decrypt gotohp.config atomically
+        if let Some(sz) = gotohp_bytes {
+            if let Ok(raw) = std::fs::read(&self.paths.gotohp_config_path) {
+                if let Ok(plain) = self.vault.decrypt_or_plain(&raw) {
+                    let tmp = self.paths.gotohp_config_path.with_extension("config.dec.tmp");
+                    if std::fs::write(&tmp, plain).is_ok()
+                        && std::fs::rename(&tmp, &self.paths.gotohp_config_path).is_ok()
+                    {
+                        decrypted += 1;
+                    } else {
+                        let _ = std::fs::remove_file(&tmp);
+                    }
+                }
+            }
+            processed_files.fetch_add(1, Ordering::Relaxed);
+            processed_bytes.fetch_add(sz, Ordering::Relaxed);
+            emit_now(false);
+        }
+
+        // 3. Decrypt secrets.fallback.json atomically
+        if let Some(sz) = secrets_bytes {
+            if let Ok(raw) = std::fs::read(&self.paths.fallback_secrets_path) {
+                if let Ok(plain) = self.vault.decrypt_or_plain(&raw) {
+                    let tmp = self.paths.fallback_secrets_path.with_extension("json.dec.tmp");
+                    if std::fs::write(&tmp, plain).is_ok()
+                        && std::fs::rename(&tmp, &self.paths.fallback_secrets_path).is_ok()
+                    {
+                        decrypted += 1;
+                    } else {
+                        let _ = std::fs::remove_file(&tmp);
+                    }
+                }
+            }
+            processed_files.fetch_add(1, Ordering::Relaxed);
+            processed_bytes.fetch_add(sz, Ordering::Relaxed);
+            emit_now(false);
+        }
+
+        // 4. Decrypt boot_prefs.json atomically
+        if let Some(sz) = boot_bytes {
+            if let Ok(raw) = std::fs::read(&self.paths.boot_prefs_path) {
+                if let Ok(plain) = self.vault.decrypt_boot_prefs_or_plain(&raw) {
+                    let tmp = self.paths.boot_prefs_path.with_extension("json.dec.tmp");
+                    if std::fs::write(&tmp, plain).is_ok()
+                        && std::fs::rename(&tmp, &self.paths.boot_prefs_path).is_ok()
+                    {
+                        decrypted += 1;
+                    } else {
+                        let _ = std::fs::remove_file(&tmp);
+                    }
+                }
+            }
+            processed_files.fetch_add(1, Ordering::Relaxed);
+            processed_bytes.fetch_add(sz, Ordering::Relaxed);
+            emit_now(false);
+        }
+
+        // 5. Export live SQLite database to plaintext `zeroquota.db` & remove `zeroquota.db.enc`
+        if let Some(sz) = db_bytes {
+            if self.db.export_to_plaintext_and_remove_enc().is_ok() {
+                decrypted += 1;
+            }
+            processed_files.fetch_add(1, Ordering::Relaxed);
+            processed_bytes.fetch_add(sz, Ordering::Relaxed);
+            emit_now(true);
+        } else {
+            let _ = self.db.export_to_plaintext_and_remove_enc();
+        }
+
+        // 6. ONLY AFTER 100% of files are decrypted, flip vault.json to "disabled" & clear journal
+        if let Ok(next_status) = self.vault.finalize_disable_encryption() {
+            self.clear_vault_transition();
+            self.emit(
+                "vault:status_changed",
+                serde_json::to_value(&next_status).unwrap_or(json!({})),
+            );
+        }
+
+        self.update_vault_migration_status(VaultMigrationStatus {
+            active: false,
+            direction: "decrypt".to_string(),
+            phase: "done".to_string(),
+            processed_files: total_files,
+            total_files,
+            processed_bytes: total_bytes,
+            total_bytes,
+            percent: 100,
+        });
+        decrypted
+    }
+
+    /// Encrypts any remaining legacy plaintext local data (`zeroquota.db`, `boot_prefs.json`,
+    /// `secrets.fallback.json`, `gotohp.config`, and all unified cache files across accounts + legacy root),
+    /// persisting a crash-safe transition journal and streaming live `vault:migration_progress` events.
+    pub fn migrate_all_local_data_to_encrypted(&self) -> usize {
+        if self.vault.is_locked() || self.vault.is_disabled() {
+            return 0;
+        }
+        let had_encrypt_journal = matches!(
+            self.read_vault_transition().as_ref().map(|t| t.target.as_str()),
+            Some("encrypt")
+        );
+        let db_plain_bytes = if self.paths.db_path.is_file() {
+            std::fs::metadata(&self.paths.db_path).ok().map(|m| m.len()).filter(|&l| l > 0)
+        } else {
+            None
+        };
+        let secrets_bytes = Self::is_plaintext_nonempty_file(&self.paths.fallback_secrets_path);
+        let gotohp_bytes = Self::is_plaintext_nonempty_file(&self.paths.gotohp_config_path);
+        let boot_bytes = Self::is_plaintext_nonempty_file(&self.paths.boot_prefs_path);
+        let cache_files = self.collect_plaintext_cache_files();
+
+        let extra_files = usize::from(db_plain_bytes.is_some())
+            + usize::from(secrets_bytes.is_some())
+            + usize::from(gotohp_bytes.is_some())
+            + usize::from(boot_bytes.is_some());
+        let total_files = extra_files + cache_files.len();
+        if total_files == 0 {
+            if had_encrypt_journal {
+                let _ = self.flush_db_if_dirty(true);
+                self.clear_vault_transition();
+            } else {
+                let _ = self.flush_db_if_dirty(false);
+            }
+            let was_active = self.get_vault_migration_status().active;
+            if was_active || had_encrypt_journal {
+                self.update_vault_migration_status(VaultMigrationStatus {
+                    active: false,
+                    direction: "encrypt".to_string(),
+                    phase: "done".to_string(),
+                    processed_files: 0,
+                    total_files: 0,
+                    processed_bytes: 0,
+                    total_bytes: 0,
+                    percent: 100,
+                });
+            }
+            return 0;
+        }
+
+        let _ = self.write_vault_transition("encrypt");
+        let total_bytes: u64 = db_plain_bytes.unwrap_or(0)
+            + secrets_bytes.unwrap_or(0)
+            + gotohp_bytes.unwrap_or(0)
+            + boot_bytes.unwrap_or(0)
+            + cache_files.iter().map(|(_, sz)| *sz).sum::<u64>();
+
+        self.update_vault_migration_status(VaultMigrationStatus {
+            active: true,
+            direction: "encrypt".to_string(),
+            phase: "encrypting".to_string(),
+            processed_files: 0,
+            total_files,
+            processed_bytes: 0,
+            total_bytes,
+            percent: 0,
+        });
+
+        let processed_files = AtomicUsize::new(0);
+        let processed_bytes = AtomicU64::new(0);
+        let last_emit_ms = AtomicU64::new(0);
+
+        let emit_now = |force: bool| {
+            let now = Database::now_ms().max(0) as u64;
+            let prev = last_emit_ms.load(Ordering::Relaxed);
+            if !force && now.saturating_sub(prev) < 60 {
+                return;
+            }
+            last_emit_ms.store(now, Ordering::Relaxed);
+            let pf = processed_files.load(Ordering::Relaxed).min(total_files);
+            let pb = processed_bytes.load(Ordering::Relaxed).min(total_bytes);
+            let pct = pb
+                .saturating_mul(100)
+                .checked_div(total_bytes)
+                .or_else(|| (pf.saturating_mul(100) as u64).checked_div(total_files as u64))
+                .map(|v| v.min(99) as u8)
+                .unwrap_or(99);
+            self.update_vault_migration_status(VaultMigrationStatus {
+                active: true,
+                direction: "encrypt".to_string(),
+                phase: "encrypting".to_string(),
+                processed_files: pf,
+                total_files,
+                processed_bytes: pb,
+                total_bytes,
+                percent: pct,
+            });
+        };
+
+        let mut migrated = 0usize;
+        if let Some(sz) = db_plain_bytes {
+            if self.flush_db_if_dirty(true).unwrap_or(false) {
+                migrated += 1;
+            }
+            processed_files.fetch_add(1, Ordering::Relaxed);
+            processed_bytes.fetch_add(sz, Ordering::Relaxed);
+            emit_now(false);
+        } else {
+            let _ = self.flush_db_if_dirty(false);
+        }
+        if let Some(sz) = boot_bytes {
+            if let Ok(cur_settings) = self.db.get_settings() {
+                crate::config::BootPrefs::from_settings(&cur_settings)
+                    .save_encrypted(&self.paths.boot_prefs_path, &self.vault);
+                migrated += 1;
+            }
+            processed_files.fetch_add(1, Ordering::Relaxed);
+            processed_bytes.fetch_add(sz, Ordering::Relaxed);
+            emit_now(false);
+        }
+        if let Some(sz) = secrets_bytes {
+            if self.secrets.migrate_fallback_to_encrypted() {
+                migrated += 1;
+            }
+            processed_files.fetch_add(1, Ordering::Relaxed);
+            processed_bytes.fetch_add(sz, Ordering::Relaxed);
+            emit_now(false);
+        }
+        if let Some(sz) = gotohp_bytes {
+            if crate::uploader::migrate_gotohp_config_to_encrypted(
+                &self.paths.gotohp_config_path,
+                &self.vault,
+            )
+            .unwrap_or(false)
+            {
+                migrated += 1;
+            }
+            processed_files.fetch_add(1, Ordering::Relaxed);
+            processed_bytes.fetch_add(sz, Ordering::Relaxed);
+            emit_now(false);
         }
 
         use rayon::prelude::*;
         let vault = &self.vault;
-        files
+        let cache_migrated: usize = cache_files
             .par_iter()
-            .filter_map(|path| {
-                // Fast header peek (6 bytes) avoids reading already-encrypted multi-MB videos
-                let mut hdr = [0u8; 6];
-                {
-                    let mut f = std::fs::File::open(path).ok()?;
-                    if f.read_exact(&mut hdr).is_ok()
-                        && crate::vault::DataVault::is_encrypted_blob(&hdr)
-                    {
+            .filter_map(|(path, sz)| {
+                let raw = std::fs::read(path).ok();
+                let res = raw.and_then(|bytes| {
+                    if crate::vault::DataVault::is_encrypted_blob(&bytes) {
                         return None;
                     }
-                }
+                    let enc = vault.encrypt_bytes(&bytes).ok()?;
+                    let fname = path.file_name()?.to_string_lossy();
+                    let tmp = path.with_file_name(format!("{fname}.enc.tmp"));
+                    if std::fs::write(&tmp, enc).is_ok() && std::fs::rename(&tmp, path).is_ok() {
+                        Some(1usize)
+                    } else {
+                        let _ = std::fs::remove_file(&tmp);
+                        None
+                    }
+                });
+                processed_files.fetch_add(1, Ordering::Relaxed);
+                processed_bytes.fetch_add(*sz, Ordering::Relaxed);
+                emit_now(false);
+                res
+            })
+            .sum();
+        migrated += cache_migrated;
+
+        self.clear_vault_transition();
+        self.update_vault_migration_status(VaultMigrationStatus {
+            active: false,
+            direction: "encrypt".to_string(),
+            phase: "done".to_string(),
+            processed_files: total_files,
+            total_files,
+            processed_bytes: total_bytes,
+            total_bytes,
+            percent: 100,
+        });
+        migrated
+    }
+
+    /// Walks all per-account and legacy/shared cache directories (including older `thumb_cache`)
+    /// and transparently encrypts any plaintext files in place in parallel.
+    pub fn migrate_plaintext_cache_to_encrypted(&self) -> usize {
+        if self.vault.is_locked() {
+            return 0;
+        }
+        let files = self.collect_plaintext_cache_files();
+        use rayon::prelude::*;
+        let vault = &self.vault;
+        files
+            .par_iter()
+            .filter_map(|(path, _)| {
                 let raw = std::fs::read(path).ok()?;
                 if crate::vault::DataVault::is_encrypted_blob(&raw) {
                     return None;
@@ -7632,6 +8272,11 @@ mod tests {
             locked_live_refresh_ts: Mutex::new(0),
             sync_timestamps: std::sync::Mutex::new(HashMap::new()),
             metrics_sampler: std::sync::Mutex::new(crate::metrics::MetricsSampler::default()),
+            vault_migration: std::sync::Mutex::new(VaultMigrationStatus {
+                direction: "encrypt".to_string(),
+                phase: "idle".to_string(),
+                ..Default::default()
+            }),
             runtime_handle: std::sync::RwLock::new(None),
         });
 
@@ -7716,5 +8361,178 @@ mod tests {
         assert_eq!(fresh[0].takes_up_space, Some(true));
         assert_eq!(fresh[0].space_taken, Some(4_200_000));
         assert_eq!(fresh[0].file_name.as_deref(), Some("secret.jpg"));
+    }
+
+    #[test]
+    fn test_vault_migration_progress_tracks_plaintext_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = AppPaths::from_base_dir(dir.path());
+        let db = Database::open_in_memory().unwrap();
+        let uploader: Arc<dyn UploadEngine> = Arc::new(crate::uploader::MockUploadEngine);
+        let state = AppState::for_tests(paths.clone(), db, uploader);
+
+        // No plaintext files -> pre-flight returns false and overlay stays inactive
+        assert!(!state.prepare_vault_migration_if_needed());
+        assert!(!state.get_vault_migration_status().active);
+
+        // Plant legacy plaintext cache + boot_prefs.json
+        let thumb = paths.cache_dir.join("thumbs").join("legacy_thumb.bin");
+        let media = paths.cache_dir.join("media").join("legacy_photo.bin");
+        std::fs::write(&thumb, b"\xff\xd8\xff\xe0legacy-jpeg-bytes").unwrap();
+        std::fs::write(&media, b"legacy-media-payload-1234567890").unwrap();
+        std::fs::write(&paths.boot_prefs_path, br#"{"theme":"dark","language":"vi"}"#).unwrap();
+
+        assert!(state.prepare_vault_migration_if_needed());
+        let pre = state.get_vault_migration_status();
+        assert!(pre.active);
+        assert_eq!(pre.direction, "encrypt");
+        assert_eq!(pre.phase, "encrypting");
+        assert_eq!(pre.total_files, 3);
+        assert!(pre.total_bytes > 0);
+
+        let migrated = state.migrate_all_local_data_to_encrypted();
+        assert_eq!(migrated, 3);
+        let done = state.get_vault_migration_status();
+        assert!(!done.active);
+        assert_eq!(done.phase, "done");
+        assert_eq!(done.percent, 100);
+        assert_eq!(done.processed_files, 3);
+        assert!(!state.vault_transition_path().exists());
+
+        // All 3 files now have ZQENC1 encrypted header
+        assert!(crate::vault::DataVault::is_encrypted_blob(&std::fs::read(&thumb).unwrap()));
+        assert!(crate::vault::DataVault::is_encrypted_blob(&std::fs::read(&media).unwrap()));
+        assert!(crate::vault::DataVault::is_encrypted_blob(
+            &std::fs::read(&paths.boot_prefs_path).unwrap()
+        ));
+
+        // Second pre-flight finds 0 plaintext files
+        assert!(!state.prepare_vault_migration_if_needed());
+    }
+
+    #[test]
+    fn test_vault_disable_and_enable_encryption_with_crash_resume() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = AppPaths::from_base_dir(dir.path());
+        paths.ensure_dirs().unwrap();
+
+        let vault1 = Arc::new(crate::vault::DataVault::open(paths.data_dir.clone(), true));
+        let db1 = Database::open_encrypted(&paths.db_path, &vault1).unwrap();
+        db1.save_settings(&AppSettings {
+            language: "vi".to_string(),
+            ..AppSettings::default()
+        })
+        .unwrap();
+        db1.flush_encrypted(&vault1, true).unwrap();
+        vault1.enable_password("supersecret99").unwrap();
+
+        // Encrypt two cache files + boot_prefs
+        let t1 = paths.cache_dir.join("thumbs").join("t1.bin");
+        let t2 = paths.cache_dir.join("thumbs").join("t2.bin");
+        std::fs::write(&t1, vault1.encrypt_bytes(b"thumb-one").unwrap()).unwrap();
+        std::fs::write(&t2, vault1.encrypt_bytes(b"thumb-two").unwrap()).unwrap();
+        crate::config::BootPrefs::default().save_encrypted(&paths.boot_prefs_path, &vault1);
+
+        // Simulate a CRASH mid-decryption: t1 was decrypted, t2 + DB + vault_transition.json ("decrypt") remain!
+        std::fs::write(&t1, b"thumb-one").unwrap();
+        let transition_path = paths.data_dir.join("vault_transition.json");
+        std::fs::write(
+            &transition_path,
+            r#"{"target":"decrypt","startedAtMs":1700000000000}"#,
+        )
+        .unwrap();
+        drop(db1);
+        drop(vault1);
+
+        // Reopen after crash: vault MUST still be locked and require password FIRST!
+        let vault2 = Arc::new(crate::vault::DataVault::open(paths.data_dir.clone(), true));
+        assert!(vault2.is_locked());
+        assert!(vault2.status().enabled);
+        let db2 = Database::open_encrypted(&paths.db_path, &vault2).unwrap();
+        let secrets2 = SecretStore::file_only_for_tests_with_vault(
+            paths.fallback_secrets_path.clone(),
+            vault2.clone(),
+        );
+        let (sync_tx, _) = broadcast::channel(8);
+        let (events_tx, _) = broadcast::channel(8);
+        let state2 = Arc::new(AppState {
+            paths: paths.clone(),
+            db: db2,
+            secrets: secrets2,
+            vault: vault2.clone(),
+            bandwidth: Arc::new(crate::bandwidth::BandwidthManager::default()),
+            uploader: Arc::new(crate::uploader::MockUploadEngine),
+            sync_manager: SyncManager::new(),
+            sync_tx,
+            events_tx,
+            reclaim_pause: Arc::new(AtomicBool::new(false)),
+            reclaim_stop: Arc::new(AtomicBool::new(false)),
+            reclaim_running_job: std::sync::Mutex::new(None),
+            locked_probe_running: Arc::new(AtomicBool::new(false)),
+            locked_probe_stop: Arc::new(AtomicBool::new(false)),
+            queue_pause: Arc::new(AtomicBool::new(false)),
+            queue_stop: Arc::new(AtomicBool::new(false)),
+            is_offline: Arc::new(AtomicBool::new(false)),
+            queue_running: Arc::new(AtomicBool::new(false)),
+            queue_state: std::sync::Mutex::new(UploadQueueSnapshot::default()),
+            web_shutdown: Mutex::new(None),
+            session_clients: Mutex::new(HashMap::new()),
+            session_refresh_lock: Mutex::new(()),
+            thumb_semaphore: Arc::new(Semaphore::new(4)),
+            full_media_semaphore: Arc::new(Semaphore::new(2)),
+            active_priority_fetches: Arc::new(AtomicUsize::new(0)),
+            thumb_inflight: Arc::new(Mutex::new(HashMap::new())),
+            quota_details_cache: Mutex::new(None),
+            media_stream_cache: Mutex::new(HashMap::new()),
+            photo_details_cache: Mutex::new(HashMap::new()),
+            ephemeral_thumbs: Mutex::new(HashMap::new()),
+            thumb_write_counter: Arc::new(AtomicU64::new(0)),
+            exiftool_ver_cache: std::sync::Mutex::new(None),
+            library_sync_lock: Arc::new(Mutex::new(())),
+            locked_live_refresh_ts: Mutex::new(0),
+            sync_timestamps: std::sync::Mutex::new(HashMap::new()),
+            metrics_sampler: std::sync::Mutex::new(crate::metrics::MetricsSampler::default()),
+            vault_migration: std::sync::Mutex::new(VaultMigrationStatus {
+                direction: "encrypt".to_string(),
+                phase: "idle".to_string(),
+                ..Default::default()
+            }),
+            runtime_handle: std::sync::RwLock::new(None),
+        });
+
+        // While locked, pre-flight does NOT run yet
+        assert!(!state2.prepare_vault_migration_if_needed());
+
+        // Unlock with password -> pre-flight detects pending decrypt transition
+        state2.vault.unlock("supersecret99").unwrap();
+        state2.db.unseal_from_vault(&state2.vault).unwrap();
+        assert!(state2.prepare_vault_migration_if_needed());
+        assert_eq!(state2.get_vault_migration_status().direction, "decrypt");
+
+        // Resume decryption finishes t2, DB, boot_prefs, disables encryption, clears journal!
+        let dec_count = state2.run_pending_vault_transition_or_migration();
+        assert!(dec_count >= 2);
+        assert!(state2.vault.is_disabled());
+        assert!(!state2.vault.status().enabled);
+        assert!(!transition_path.exists());
+        assert_eq!(std::fs::read(&t1).unwrap(), b"thumb-one");
+        assert_eq!(std::fs::read(&t2).unwrap(), b"thumb-two");
+        assert!(paths.db_path.is_file());
+        assert!(!paths.db_path.with_extension("db.enc").exists());
+
+        // Re-enable encryption -> encrypts DB + cache + boot_prefs cleanly
+        state2.vault.enable_encryption().unwrap();
+        state2.write_vault_transition("encrypt").unwrap();
+        assert!(state2.prepare_vault_migration_if_needed());
+        assert_eq!(state2.get_vault_migration_status().direction, "encrypt");
+        let enc_count = state2.run_pending_vault_transition_or_migration();
+        assert!(enc_count >= 3);
+        assert!(!state2.vault.is_disabled());
+        assert!(state2.vault.status().enabled);
+        assert!(!transition_path.exists());
+        assert!(crate::vault::DataVault::is_encrypted_blob(&std::fs::read(&t1).unwrap()));
+        assert!(crate::vault::DataVault::is_encrypted_blob(&std::fs::read(&t2).unwrap()));
+        assert!(paths.db_path.with_extension("db.enc").is_file());
+        assert!(!paths.db_path.exists());
     }
 }

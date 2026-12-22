@@ -34,6 +34,7 @@ import type {
   UpdateInfo,
   UploadQueueSnapshot,
   UploadSummary,
+  VaultMigrationStatus,
   VaultStatus,
 } from "./types";
 
@@ -84,6 +85,8 @@ const BRIDGE_EVENT_NAMES = [
   "locked:relock_recovered",
   "batch:progress",
   "vault:recovery_required",
+  "vault:status_changed",
+  "vault:migration_progress",
   "app:second_instance",
 ] as const;
 
@@ -989,6 +992,11 @@ export const bridge = {
   getVaultStatus: (): Promise<VaultStatus> =>
     isTauri() ? tauriInvoke("get_vault_status") : apiFetch("/api/vault/status"),
 
+  getVaultMigrationStatus: (): Promise<VaultMigrationStatus> =>
+    isTauri()
+      ? tauriInvoke("get_vault_migration_status")
+      : apiFetch("/api/vault/migration-status"),
+
   unlockVault: (password: string): Promise<VaultStatus> =>
     isTauri()
       ? tauriInvoke("unlock_vault", { password })
@@ -1024,6 +1032,19 @@ export const bridge = {
       : apiFetch("/api/vault/password/disable", {
           method: "POST",
           body: JSON.stringify({ password }),
+        }),
+
+  enableVaultEncryption: (): Promise<VaultStatus> =>
+    isTauri()
+      ? tauriInvoke("enable_vault_encryption")
+      : apiFetch("/api/vault/encryption/enable", { method: "POST" }),
+
+  disableVaultEncryption: (password?: string): Promise<VaultStatus> =>
+    isTauri()
+      ? tauriInvoke("disable_vault_encryption", { password: password || null })
+      : apiFetch("/api/vault/encryption/disable", {
+          method: "POST",
+          body: JSON.stringify({ password: password || null }),
         }),
 
   resetVault: (): Promise<VaultStatus> =>

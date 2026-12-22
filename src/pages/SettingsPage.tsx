@@ -223,12 +223,13 @@ export function SettingsPage({
   const [vaultCurPw, setVaultCurPw] = useState("");
   const [showVaultPw, setShowVaultPw] = useState(false);
   const [vaultAction, setVaultAction] = useState<
-    null | "enable" | "change" | "disable" | "lock" | "reset"
+    null | "enable" | "change" | "disable" | "lock" | "reset" | "enc_on" | "enc_off"
   >(null);
   const vaultBusy = vaultAction !== null;
   const [vaultMsg, setVaultMsg] = useState("");
   const [vaultErr, setVaultErr] = useState("");
   const [confirmVaultReset, setConfirmVaultReset] = useState(false);
+  const [confirmDisableEncryption, setConfirmDisableEncryption] = useState(false);
 
   // Support deep-link focus (e.g. clicking Speed Limit pill in Sidebar jumps to Transfers -> Bandwidth)
   useEffect(() => {
@@ -389,6 +390,38 @@ export function SettingsPage({
       setVaultPw1("");
       setVaultPw2("");
       applyVaultUpdate(next, t("vault.resetToast"));
+    } catch (e) {
+      setVaultErr(e instanceof Error ? e.message : String(e));
+    } finally {
+      setVaultAction(null);
+    }
+  };
+
+  const handleEnableEncryption = async () => {
+    setVaultMsg("");
+    setVaultErr("");
+    setVaultAction("enc_on");
+    try {
+      const next = await bridge.enableVaultEncryption();
+      applyVaultUpdate(next, t("vault.encryptionEnabledToast"));
+    } catch (e) {
+      setVaultErr(e instanceof Error ? e.message : String(e));
+    } finally {
+      setVaultAction(null);
+    }
+  };
+
+  const handleDisableEncryption = async (password?: string) => {
+    setConfirmDisableEncryption(false);
+    setVaultMsg("");
+    setVaultErr("");
+    setVaultAction("enc_off");
+    try {
+      const next = await bridge.disableVaultEncryption(password);
+      setVaultCurPw("");
+      setVaultPw1("");
+      setVaultPw2("");
+      applyVaultUpdate(next, t("vault.encryptionDisabledToast"));
     } catch (e) {
       setVaultErr(e instanceof Error ? e.message : String(e));
     } finally {
@@ -557,7 +590,12 @@ export function SettingsPage({
       id: "security",
       label: t("settings.tabSecurity"),
       icon: Shield,
-      dotColor: vaultStatus?.hasPassword ? "bg-amber-400" : "bg-emerald-400",
+      dotColor:
+        vaultStatus?.enabled === false
+          ? "bg-rose-400"
+          : vaultStatus?.hasPassword
+            ? "bg-amber-400"
+            : "bg-emerald-400",
     },
     {
       id: "about",
@@ -1658,208 +1696,257 @@ export function SettingsPage({
                 vaultStatus ? (
                   <span
                     className={`inline-flex items-center gap-1 rounded-full border px-2.5 py-0.5 text-[10px] font-semibold ${
-                      vaultStatus.hasPassword
-                        ? "border-amber-500/35 bg-amber-500/15 text-amber-300"
-                        : "border-emerald-500/35 bg-emerald-500/15 text-emerald-300"
+                      vaultStatus.enabled === false
+                        ? "border-rose-500/35 bg-rose-500/15 text-rose-300"
+                        : vaultStatus.hasPassword
+                          ? "border-amber-500/35 bg-amber-500/15 text-amber-300"
+                          : "border-emerald-500/35 bg-emerald-500/15 text-emerald-300"
                     }`}
                   >
                     <Lock className="h-2.5 w-2.5" />
-                    {vaultStatus.hasPassword ? t("vault.modePassword") : t("vault.modeBasic")}
+                    {vaultStatus.enabled === false
+                      ? t("vault.modeDisabled")
+                      : vaultStatus.hasPassword
+                        ? t("vault.modePassword")
+                        : t("vault.modeBasic")}
                   </span>
                 ) : undefined
               }
             >
               {vaultStatus && (
                 <div className="space-y-4 text-xs">
-                  <div className="rounded-xl border border-zinc-800/80 bg-zinc-900/50 p-3.5 text-xs leading-relaxed text-zinc-300">
-                    {vaultStatus.hasPassword ? t("vault.passwordHint") : t("vault.basicHint")}
+                  {/* Master Encryption Toggle (ON by default via OS Keyring) */}
+                  <div className="rounded-xl border border-zinc-800/90 bg-zinc-900/45 px-3.5 py-1">
+                    <ToggleRow
+                      label={t("vault.encryptionToggleLabel")}
+                      hint={t("vault.encryptionToggleHint")}
+                      checked={vaultStatus.enabled !== false}
+                      disabled={vaultBusy}
+                      onChange={(nextEnabled) => {
+                        if (nextEnabled) {
+                          void handleEnableEncryption();
+                        } else {
+                          setVaultErr("");
+                          setVaultMsg("");
+                          setConfirmDisableEncryption(true);
+                        }
+                      }}
+                    />
                   </div>
 
-                  {!vaultStatus.hasPassword ? (
+                  {vaultStatus.enabled === false ? (
                     <div className="space-y-3">
-                      <div className="grid gap-2.5 sm:grid-cols-2">
-                        <div className="relative">
-                          <input
-                            type={showVaultPw ? "text" : "password"}
-                            value={vaultPw1}
-                            onChange={(e) => {
-                              setVaultPw1(e.target.value);
-                              if (vaultErr) setVaultErr("");
-                            }}
-                            placeholder={t("vault.newPasswordPlaceholder")}
-                            className="w-full rounded-lg border border-zinc-800 bg-zinc-900 px-3 py-2 pr-9 text-xs text-zinc-200 placeholder-zinc-500 outline-none focus:border-emerald-500/50"
-                          />
-                          <button
-                            type="button"
-                            onClick={() => setShowVaultPw((v) => !v)}
-                            tabIndex={-1}
-                            className="absolute right-2 top-1/2 -translate-y-1/2 rounded p-1 text-zinc-500 hover:text-zinc-200 cursor-pointer"
-                          >
-                            {showVaultPw ? (
-                              <EyeOff className="h-3.5 w-3.5" />
-                            ) : (
-                              <Eye className="h-3.5 w-3.5" />
-                            )}
-                          </button>
-                        </div>
-                        <input
-                          type={showVaultPw ? "text" : "password"}
-                          value={vaultPw2}
-                          onChange={(e) => {
-                            setVaultPw2(e.target.value);
-                            if (vaultErr) setVaultErr("");
-                          }}
-                          placeholder={t("vault.confirmPasswordPlaceholder")}
-                          className="w-full rounded-lg border border-zinc-800 bg-zinc-900 px-3 py-2 text-xs text-zinc-200 placeholder-zinc-500 outline-none focus:border-emerald-500/50"
-                        />
+                      <div className="flex items-start gap-2.5 rounded-xl border border-rose-500/30 bg-rose-500/10 p-3.5 text-xs leading-relaxed text-rose-200">
+                        <AlertTriangle className="h-4 w-4 shrink-0 text-rose-400 mt-0.5" />
+                        <span>{t("vault.disabledWarning")}</span>
                       </div>
-                      {(pwTooShort || pwMismatch) && (
-                        <p className="text-[11px] text-amber-400">
-                          {pwTooShort ? t("vault.minLenError") : t("vault.mismatchError")}
-                        </p>
-                      )}
-                      <div className="flex flex-wrap items-center gap-2">
-                        <button
-                          type="button"
-                          disabled={
-                            vaultBusy ||
-                            vaultPw1.length < MIN_VAULT_PASSWORD_LEN ||
-                            vaultPw1 !== vaultPw2
-                          }
-                          onClick={() => void handleEnableVaultPw()}
-                          className="inline-flex items-center gap-1.5 rounded-lg bg-emerald-500 px-3.5 py-2 text-xs font-semibold text-zinc-950 hover:bg-emerald-400 disabled:opacity-50 cursor-pointer zq-press"
-                        >
-                          {vaultAction === "enable" ? (
-                            <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                          ) : (
-                            <Lock className="h-3.5 w-3.5" />
-                          )}
-                          {t("vault.enablePasswordBtn")}
-                        </button>
-                        <button
-                          type="button"
-                          disabled={vaultBusy}
-                          onClick={() => setConfirmVaultReset(true)}
-                          className="inline-flex items-center gap-1.5 rounded-lg border border-rose-500/30 bg-rose-500/10 px-3 py-2 text-xs font-medium text-rose-300 hover:bg-rose-500/20 disabled:opacity-50 cursor-pointer"
-                        >
-                          {vaultAction === "reset" ? (
-                            <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                          ) : (
-                            <Trash2 className="h-3.5 w-3.5" />
-                          )}
-                          {t("vault.resetBtn")}
-                        </button>
-                      </div>
+                      <button
+                        type="button"
+                        disabled={vaultBusy}
+                        onClick={() => void handleEnableEncryption()}
+                        className="inline-flex items-center gap-1.5 rounded-lg bg-emerald-500 px-3.5 py-2 text-xs font-semibold text-zinc-950 hover:bg-emerald-400 disabled:opacity-50 cursor-pointer zq-press"
+                      >
+                        {vaultAction === "enc_on" ? (
+                          <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                        ) : (
+                          <Shield className="h-3.5 w-3.5" />
+                        )}
+                        {t("vault.enableEncryptionBtn")}
+                      </button>
                     </div>
                   ) : (
-                    <div className="space-y-3">
-                      <div className="grid gap-2.5 sm:grid-cols-3">
-                        <div className="relative">
-                          <input
-                            type={showVaultPw ? "text" : "password"}
-                            value={vaultCurPw}
-                            onChange={(e) => {
-                              setVaultCurPw(e.target.value);
-                              if (vaultErr) setVaultErr("");
-                            }}
-                            placeholder={t("vault.currentPasswordPlaceholder")}
-                            className="w-full rounded-lg border border-zinc-800 bg-zinc-900 px-3 py-2 pr-9 text-xs text-zinc-200 placeholder-zinc-500 outline-none focus:border-emerald-500/50"
-                          />
-                          <button
-                            type="button"
-                            onClick={() => setShowVaultPw((v) => !v)}
-                            tabIndex={-1}
-                            className="absolute right-2 top-1/2 -translate-y-1/2 rounded p-1 text-zinc-500 hover:text-zinc-200 cursor-pointer"
-                          >
-                            {showVaultPw ? (
-                              <EyeOff className="h-3.5 w-3.5" />
-                            ) : (
-                              <Eye className="h-3.5 w-3.5" />
-                            )}
-                          </button>
+                    <>
+                      <div className="rounded-xl border border-zinc-800/80 bg-zinc-900/50 p-3.5 text-xs leading-relaxed text-zinc-300">
+                        {vaultStatus.hasPassword ? t("vault.passwordHint") : t("vault.basicHint")}
+                      </div>
+
+                      {!vaultStatus.hasPassword ? (
+                        <div className="space-y-3">
+                          <div className="grid gap-2.5 sm:grid-cols-2">
+                            <div className="relative">
+                              <input
+                                type={showVaultPw ? "text" : "password"}
+                                value={vaultPw1}
+                                onChange={(e) => {
+                                  setVaultPw1(e.target.value);
+                                  if (vaultErr) setVaultErr("");
+                                }}
+                                placeholder={t("vault.newPasswordPlaceholder")}
+                                className="w-full rounded-lg border border-zinc-800 bg-zinc-900 px-3 py-2 pr-9 text-xs text-zinc-200 placeholder-zinc-500 outline-none focus:border-emerald-500/50"
+                              />
+                              <button
+                                type="button"
+                                onClick={() => setShowVaultPw((v) => !v)}
+                                tabIndex={-1}
+                                className="absolute right-2 top-1/2 -translate-y-1/2 rounded p-1 text-zinc-500 hover:text-zinc-200 cursor-pointer"
+                              >
+                                {showVaultPw ? (
+                                  <EyeOff className="h-3.5 w-3.5" />
+                                ) : (
+                                  <Eye className="h-3.5 w-3.5" />
+                                )}
+                              </button>
+                            </div>
+                            <input
+                              type={showVaultPw ? "text" : "password"}
+                              value={vaultPw2}
+                              onChange={(e) => {
+                                setVaultPw2(e.target.value);
+                                if (vaultErr) setVaultErr("");
+                              }}
+                              placeholder={t("vault.confirmPasswordPlaceholder")}
+                              className="w-full rounded-lg border border-zinc-800 bg-zinc-900 px-3 py-2 text-xs text-zinc-200 placeholder-zinc-500 outline-none focus:border-emerald-500/50"
+                            />
+                          </div>
+                          {(pwTooShort || pwMismatch) && (
+                            <p className="text-[11px] text-amber-400">
+                              {pwTooShort ? t("vault.minLenError") : t("vault.mismatchError")}
+                            </p>
+                          )}
+                          <div className="flex flex-wrap items-center gap-2">
+                            <button
+                              type="button"
+                              disabled={
+                                vaultBusy ||
+                                vaultPw1.length < MIN_VAULT_PASSWORD_LEN ||
+                                vaultPw1 !== vaultPw2
+                              }
+                              onClick={() => void handleEnableVaultPw()}
+                              className="inline-flex items-center gap-1.5 rounded-lg bg-emerald-500 px-3.5 py-2 text-xs font-semibold text-zinc-950 hover:bg-emerald-400 disabled:opacity-50 cursor-pointer zq-press"
+                            >
+                              {vaultAction === "enable" ? (
+                                <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                              ) : (
+                                <Lock className="h-3.5 w-3.5" />
+                              )}
+                              {t("vault.enablePasswordBtn")}
+                            </button>
+                            <button
+                              type="button"
+                              disabled={vaultBusy}
+                              onClick={() => setConfirmVaultReset(true)}
+                              className="inline-flex items-center gap-1.5 rounded-lg border border-rose-500/30 bg-rose-500/10 px-3 py-2 text-xs font-medium text-rose-300 hover:bg-rose-500/20 disabled:opacity-50 cursor-pointer"
+                            >
+                              {vaultAction === "reset" ? (
+                                <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                              ) : (
+                                <Trash2 className="h-3.5 w-3.5" />
+                              )}
+                              {t("vault.resetBtn")}
+                            </button>
+                          </div>
                         </div>
-                        <input
-                          type={showVaultPw ? "text" : "password"}
-                          value={vaultPw1}
-                          onChange={(e) => {
-                            setVaultPw1(e.target.value);
-                            if (vaultErr) setVaultErr("");
-                          }}
-                          placeholder={t("vault.newPasswordPlaceholder")}
-                          className="w-full rounded-lg border border-zinc-800 bg-zinc-900 px-3 py-2 text-xs text-zinc-200 placeholder-zinc-500 outline-none focus:border-emerald-500/50"
-                        />
-                        <input
-                          type={showVaultPw ? "text" : "password"}
-                          value={vaultPw2}
-                          onChange={(e) => {
-                            setVaultPw2(e.target.value);
-                            if (vaultErr) setVaultErr("");
-                          }}
-                          placeholder={t("vault.confirmPasswordPlaceholder")}
-                          className="w-full rounded-lg border border-zinc-800 bg-zinc-900 px-3 py-2 text-xs text-zinc-200 placeholder-zinc-500 outline-none focus:border-emerald-500/50"
-                        />
-                      </div>
-                      {(pwTooShort || pwMismatch) && (
-                        <p className="text-[11px] text-amber-400">
-                          {pwTooShort ? t("vault.minLenError") : t("vault.mismatchError")}
-                        </p>
+                      ) : (
+                        <div className="space-y-3">
+                          <div className="grid gap-2.5 sm:grid-cols-3">
+                            <div className="relative">
+                              <input
+                                type={showVaultPw ? "text" : "password"}
+                                value={vaultCurPw}
+                                onChange={(e) => {
+                                  setVaultCurPw(e.target.value);
+                                  if (vaultErr) setVaultErr("");
+                                }}
+                                placeholder={t("vault.currentPasswordPlaceholder")}
+                                className="w-full rounded-lg border border-zinc-800 bg-zinc-900 px-3 py-2 pr-9 text-xs text-zinc-200 placeholder-zinc-500 outline-none focus:border-emerald-500/50"
+                              />
+                              <button
+                                type="button"
+                                onClick={() => setShowVaultPw((v) => !v)}
+                                tabIndex={-1}
+                                className="absolute right-2 top-1/2 -translate-y-1/2 rounded p-1 text-zinc-500 hover:text-zinc-200 cursor-pointer"
+                              >
+                                {showVaultPw ? (
+                                  <EyeOff className="h-3.5 w-3.5" />
+                                ) : (
+                                  <Eye className="h-3.5 w-3.5" />
+                                )}
+                              </button>
+                            </div>
+                            <input
+                              type={showVaultPw ? "text" : "password"}
+                              value={vaultPw1}
+                              onChange={(e) => {
+                                setVaultPw1(e.target.value);
+                                if (vaultErr) setVaultErr("");
+                              }}
+                              placeholder={t("vault.newPasswordPlaceholder")}
+                              className="w-full rounded-lg border border-zinc-800 bg-zinc-900 px-3 py-2 text-xs text-zinc-200 placeholder-zinc-500 outline-none focus:border-emerald-500/50"
+                            />
+                            <input
+                              type={showVaultPw ? "text" : "password"}
+                              value={vaultPw2}
+                              onChange={(e) => {
+                                setVaultPw2(e.target.value);
+                                if (vaultErr) setVaultErr("");
+                              }}
+                              placeholder={t("vault.confirmPasswordPlaceholder")}
+                              className="w-full rounded-lg border border-zinc-800 bg-zinc-900 px-3 py-2 text-xs text-zinc-200 placeholder-zinc-500 outline-none focus:border-emerald-500/50"
+                            />
+                          </div>
+                          {(pwTooShort || pwMismatch) && (
+                            <p className="text-[11px] text-amber-400">
+                              {pwTooShort ? t("vault.minLenError") : t("vault.mismatchError")}
+                            </p>
+                          )}
+                          <div className="flex flex-wrap items-center gap-2">
+                            <button
+                              type="button"
+                              disabled={vaultBusy}
+                              onClick={() => void handleLockVaultNow()}
+                              className="inline-flex items-center gap-1.5 rounded-lg bg-amber-400 px-3.5 py-2 text-xs font-semibold text-zinc-950 hover:bg-amber-300 disabled:opacity-50 cursor-pointer zq-press"
+                            >
+                              {vaultAction === "lock" ? (
+                                <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                              ) : (
+                                <Lock className="h-3.5 w-3.5" />
+                              )}
+                              {t("vault.lockNowBtn")}
+                            </button>
+                            <button
+                              type="button"
+                              disabled={
+                                vaultBusy ||
+                                !vaultCurPw ||
+                                vaultPw1.length < MIN_VAULT_PASSWORD_LEN ||
+                                vaultPw1 !== vaultPw2
+                              }
+                              onClick={() => void handleChangeVaultPw()}
+                              className="inline-flex items-center gap-1.5 rounded-lg border border-zinc-700 bg-zinc-900 px-3 py-2 text-xs font-medium text-zinc-200 hover:bg-zinc-800 disabled:opacity-50 cursor-pointer"
+                            >
+                              {vaultAction === "change" && (
+                                <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                              )}
+                              {t("vault.changePasswordBtn")}
+                            </button>
+                            <button
+                              type="button"
+                              disabled={vaultBusy || !vaultCurPw}
+                              onClick={() => void handleDisableVaultPw()}
+                              className="inline-flex items-center gap-1.5 rounded-lg border border-zinc-700 bg-zinc-900 px-3 py-2 text-xs font-medium text-zinc-300 hover:bg-zinc-800 disabled:opacity-50 cursor-pointer"
+                            >
+                              {vaultAction === "disable" && (
+                                <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                              )}
+                              {t("vault.disablePasswordBtn")}
+                            </button>
+                            <button
+                              type="button"
+                              disabled={vaultBusy}
+                              onClick={() => setConfirmVaultReset(true)}
+                              className="inline-flex items-center gap-1.5 rounded-lg border border-rose-500/30 bg-rose-500/10 px-3 py-2 text-xs font-medium text-rose-300 hover:bg-rose-500/20 disabled:opacity-50 cursor-pointer"
+                            >
+                              {vaultAction === "reset" ? (
+                                <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                              ) : (
+                                <Trash2 className="h-3.5 w-3.5" />
+                              )}
+                              {t("vault.resetBtn")}
+                            </button>
+                          </div>
+                        </div>
                       )}
-                      <div className="flex flex-wrap items-center gap-2">
-                        <button
-                          type="button"
-                          disabled={vaultBusy}
-                          onClick={() => void handleLockVaultNow()}
-                          className="inline-flex items-center gap-1.5 rounded-lg bg-amber-400 px-3.5 py-2 text-xs font-semibold text-zinc-950 hover:bg-amber-300 disabled:opacity-50 cursor-pointer zq-press"
-                        >
-                          {vaultAction === "lock" ? (
-                            <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                          ) : (
-                            <Lock className="h-3.5 w-3.5" />
-                          )}
-                          {t("vault.lockNowBtn")}
-                        </button>
-                        <button
-                          type="button"
-                          disabled={
-                            vaultBusy ||
-                            !vaultCurPw ||
-                            vaultPw1.length < MIN_VAULT_PASSWORD_LEN ||
-                            vaultPw1 !== vaultPw2
-                          }
-                          onClick={() => void handleChangeVaultPw()}
-                          className="inline-flex items-center gap-1.5 rounded-lg border border-zinc-700 bg-zinc-900 px-3 py-2 text-xs font-medium text-zinc-200 hover:bg-zinc-800 disabled:opacity-50 cursor-pointer"
-                        >
-                          {vaultAction === "change" && (
-                            <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                          )}
-                          {t("vault.changePasswordBtn")}
-                        </button>
-                        <button
-                          type="button"
-                          disabled={vaultBusy || !vaultCurPw}
-                          onClick={() => void handleDisableVaultPw()}
-                          className="inline-flex items-center gap-1.5 rounded-lg border border-zinc-700 bg-zinc-900 px-3 py-2 text-xs font-medium text-zinc-300 hover:bg-zinc-800 disabled:opacity-50 cursor-pointer"
-                        >
-                          {vaultAction === "disable" && (
-                            <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                          )}
-                          {t("vault.disablePasswordBtn")}
-                        </button>
-                        <button
-                          type="button"
-                          disabled={vaultBusy}
-                          onClick={() => setConfirmVaultReset(true)}
-                          className="inline-flex items-center gap-1.5 rounded-lg border border-rose-500/30 bg-rose-500/10 px-3 py-2 text-xs font-medium text-rose-300 hover:bg-rose-500/20 disabled:opacity-50 cursor-pointer"
-                        >
-                          {vaultAction === "reset" ? (
-                            <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                          ) : (
-                            <Trash2 className="h-3.5 w-3.5" />
-                          )}
-                          {t("vault.resetBtn")}
-                        </button>
-                      </div>
-                    </div>
+                    </>
                   )}
 
                   {vaultMsg && (
@@ -2194,6 +2281,20 @@ export function SettingsPage({
         confirmPrompt={t("vault.confirmPhrasePrompt", { phrase: t("vault.confirmPhrase") })}
         onCancel={() => setConfirmVaultReset(false)}
         onConfirm={() => void handleResetVault()}
+      />
+
+      <ConfirmDialog
+        open={confirmDisableEncryption}
+        title={t("vault.confirmDisableTitle")}
+        description={t("vault.confirmDisableDesc")}
+        confirmLabel={t("vault.confirmDisableBtn")}
+        cancelLabel={t("common.no")}
+        danger
+        requirePassword={Boolean(vaultStatus?.hasPassword)}
+        requireConfirmText={t("vault.confirmPhrase")}
+        confirmPrompt={t("vault.disableConfirmPrompt", { phrase: t("vault.confirmPhrase") })}
+        onCancel={() => setConfirmDisableEncryption(false)}
+        onConfirm={(pw) => void handleDisableEncryption(pw)}
       />
     </div>
   );

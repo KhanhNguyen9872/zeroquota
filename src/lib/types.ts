@@ -611,13 +611,25 @@ export interface DiscardRecoveryResult {
 
 export interface VaultStatus {
   initialized: boolean;
-  mode: "basic" | "password" | string;
+  enabled?: boolean;
+  mode: "basic" | "password" | "disabled" | string;
   locked: boolean;
   hasPassword: boolean;
   cipher: string;
   kdf: string;
   createdAtMs: number;
   recovery?: VaultRecoveryState;
+}
+
+export interface VaultMigrationStatus {
+  active: boolean;
+  direction?: "encrypt" | "decrypt" | string;
+  phase: "idle" | "encrypting" | "decrypting" | "done" | string;
+  processedFiles: number;
+  totalFiles: number;
+  processedBytes: number;
+  totalBytes: number;
+  percent: number;
 }
 
 export interface AppResourceMetrics {

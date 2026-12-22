@@ -12,7 +12,10 @@ interface ConfirmDialogProps {
   danger?: boolean;
   requireConfirmText?: string;
   confirmPrompt?: string;
-  onConfirm: () => void;
+  requirePassword?: boolean;
+  passwordLabel?: string;
+  passwordPlaceholder?: string;
+  onConfirm: (password?: string) => void;
   onCancel: () => void;
 }
 
@@ -25,16 +28,21 @@ export function ConfirmDialog({
   danger = true,
   requireConfirmText,
   confirmPrompt,
+  requirePassword = false,
+  passwordLabel,
+  passwordPlaceholder,
   onConfirm,
   onCancel,
 }: ConfirmDialogProps) {
   const { t } = useI18n();
   const { mounted, visible } = useAnimatedPresence(open, 190);
   const [typedConfirm, setTypedConfirm] = useState("");
+  const [typedPassword, setTypedPassword] = useState("");
 
   useEffect(() => {
     if (!open) {
       setTypedConfirm("");
+      setTypedPassword("");
       return;
     }
     const onKey = (e: KeyboardEvent) => {
@@ -47,8 +55,10 @@ export function ConfirmDialog({
   if (!mounted) return null;
 
   const expected = requireConfirmText?.trim() ?? "";
-  const canConfirm =
+  const textMatches =
     !expected || typedConfirm.trim().toLocaleLowerCase() === expected.toLocaleLowerCase();
+  const passwordReady = !requirePassword || typedPassword.length > 0;
+  const canConfirm = textMatches && passwordReady;
 
   return (
     <div
@@ -89,25 +99,50 @@ export function ConfirmDialog({
           </button>
         </div>
 
-        {expected && (
-          <div className="space-y-2 rounded-xl border border-rose-500/25 bg-rose-500/5 p-3">
-            <label className="block text-[11px] leading-relaxed text-zinc-300">
-              {confirmPrompt || expected}
-            </label>
-            <input
-              type="text"
-              autoFocus
-              value={typedConfirm}
-              onChange={(e) => setTypedConfirm(e.target.value)}
-              onKeyDown={(e) => {
-                if (e.key === "Enter" && canConfirm) {
-                  e.preventDefault();
-                  onConfirm();
-                }
-              }}
-              placeholder={expected}
-              className="w-full rounded-lg border border-zinc-700 bg-zinc-900 px-3 py-2 text-xs text-zinc-100 placeholder-zinc-500 outline-none focus:border-rose-500/60"
-            />
+        {(requirePassword || expected) && (
+          <div className="space-y-2.5 rounded-xl border border-rose-500/25 bg-rose-500/5 p-3">
+            {requirePassword && (
+              <div className="space-y-1.5">
+                <label className="block text-[11px] font-medium text-zinc-300">
+                  {passwordLabel || t("vault.currentPasswordPlaceholder")}
+                </label>
+                <input
+                  type="password"
+                  autoFocus
+                  value={typedPassword}
+                  onChange={(e) => setTypedPassword(e.target.value)}
+                  onKeyDown={(e) => {
+                    if (e.key === "Enter" && canConfirm) {
+                      e.preventDefault();
+                      onConfirm(typedPassword);
+                    }
+                  }}
+                  placeholder={passwordPlaceholder || t("vault.currentPasswordPlaceholder")}
+                  className="w-full rounded-lg border border-zinc-700 bg-zinc-900 px-3 py-2 text-xs text-zinc-100 placeholder-zinc-500 outline-none focus:border-rose-500/60"
+                />
+              </div>
+            )}
+            {expected && (
+              <div className="space-y-1.5">
+                <label className="block text-[11px] leading-relaxed text-zinc-300">
+                  {confirmPrompt || expected}
+                </label>
+                <input
+                  type="text"
+                  autoFocus={!requirePassword}
+                  value={typedConfirm}
+                  onChange={(e) => setTypedConfirm(e.target.value)}
+                  onKeyDown={(e) => {
+                    if (e.key === "Enter" && canConfirm) {
+                      e.preventDefault();
+                      onConfirm(typedPassword || undefined);
+                    }
+                  }}
+                  placeholder={expected}
+                  className="w-full rounded-lg border border-zinc-700 bg-zinc-900 px-3 py-2 text-xs text-zinc-100 placeholder-zinc-500 outline-none focus:border-rose-500/60"
+                />
+              </div>
+            )}
           </div>
         )}
 
@@ -122,7 +157,7 @@ export function ConfirmDialog({
           <button
             type="button"
             disabled={!canConfirm}
-            onClick={onConfirm}
+            onClick={() => onConfirm(typedPassword || undefined)}
             className={`rounded-xl px-4 py-2 text-xs font-semibold cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed zq-press ${
               danger
                 ? "bg-rose-500 text-white hover:bg-rose-400"
