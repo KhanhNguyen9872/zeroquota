@@ -161,7 +161,7 @@ export function UpdateModal({
 
   return (
     <div
-      className="fixed inset-0 z-50 flex items-center justify-center bg-black/65 p-4 backdrop-blur-sm zq-animate-fade"
+      className="fixed inset-0 z-[160] flex items-center justify-center bg-black/65 p-4 backdrop-blur-sm zq-animate-fade"
       onClick={() => {
         if (!isDownloading) onClose();
       }}

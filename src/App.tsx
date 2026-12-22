@@ -148,6 +148,7 @@ export function App() {
     checkedAtMs: null,
   });
   const startupUpdateCheckedRef = useRef(false);
+  const pendingAutoUpdateRef = useRef(false);
   const [updateModalOpen, setUpdateModalOpen] = useState(false);
   const [updateModalMode, setUpdateModalMode] = useState<"update" | "reinstall">("update");
   const [updateProgress, setUpdateProgress] = useState<UpdateProgress | null>(null);
@@ -161,6 +162,8 @@ export function App() {
   const [recoveryDismissed, setRecoveryDismissed] = useState(false);
   const [syncing, setSyncing] = useState(false);
   const [syncLabel, setSyncLabel] = useState("");
+  const [lockedProbing, setLockedProbing] = useState(false);
+  const [batchBusy, setBatchBusy] = useState(false);
   const [uploadQueue, setUploadQueue] = useState<UploadQueueSnapshot>(EMPTY_QUEUE);
   const [activeReclaim, setActiveReclaim] = useState<ActiveReclaimSummary | null>(null);
   const [cachedTotal, setCachedTotal] = useState<number | null>(null);
@@ -203,6 +206,32 @@ export function App() {
   const [tourOpen, setTourOpen] = useState(false);
   const onboardingCheckedRef = useRef(false);
   const browserUploadInputRef = useRef<HTMLInputElement>(null);
+
+  const vaultLocked = Boolean(vaultStatus?.locked);
+  const vaultMigrating = Boolean(vaultMigration?.active);
+  const vaultRecoveryVisible = Boolean(
+    vaultStatus &&
+      !vaultLocked &&
+      !vaultMigrating &&
+      vaultStatus.recovery?.pending &&
+      !recoveryDismissed
+  );
+  const vaultBlockingUi =
+    vaultStatus === null || vaultLocked || vaultMigrating || vaultRecoveryVisible;
+  const hasActiveAppProcess = Boolean(
+    vaultBlockingUi ||
+      activeReclaim !== null ||
+      uploadQueue.status === "running" ||
+      syncing ||
+      lockedProbing ||
+      batchBusy ||
+      wizardOpen ||
+      webTokenModalOpen
+  );
+  const vaultBlockingUiRef = useRef(vaultBlockingUi);
+  vaultBlockingUiRef.current = vaultBlockingUi;
+  const hasActiveAppProcessRef = useRef(hasActiveAppProcess);
+  hasActiveAppProcessRef.current = hasActiveAppProcess;
 
   const liveActivity = useMemo<LiveActivity>(
     () => ({
@@ -541,6 +570,18 @@ export function App() {
             setVaultMigration(ms);
             if (ms.active) dismissSplash();
           }
+        } else if (kind === "locked:probe_progress") {
+          setLockedProbing(true);
+        } else if (kind === "locked:probe_done") {
+          setLockedProbing(false);
+        } else if (kind === "batch:progress") {
+          const bp = payload as { done?: boolean; status?: string };
+          const finished =
+            bp?.done === true ||
+            bp?.status === "done" ||
+            bp?.status === "error" ||
+            bp?.status === "cancelled";
+          setBatchBusy(!finished);
         } else if (kind === "auth:required") {
           const ev = payload as AuthRequiredEvent;
           if (ev?.email) {
@@ -827,10 +868,18 @@ export function App() {
               // ignore
             }
           }
-          if (!silent || skipped !== info.tagName) {
-            setUpdateModalMode("update");
-            setUpdateProgress(null);
-            setUpdateModalOpen(true);
+          const wantsOpen = !silent || skipped !== info.tagName;
+          if (wantsOpen) {
+            if (silent && hasActiveAppProcessRef.current) {
+              // Defer automatic Update Available modal while locked, encrypting/decrypting,
+              // recovering vault, or running an active reclaim/upload/sync/scan process.
+              pendingAutoUpdateRef.current = true;
+            } else if (!vaultBlockingUiRef.current) {
+              pendingAutoUpdateRef.current = false;
+              setUpdateModalMode("update");
+              setUpdateProgress(null);
+              setUpdateModalOpen(true);
+            }
           }
         } else if (!silent) {
           showToast(tRef.current("update.upToDate", { version: `v${info.currentVersion}` }));
@@ -887,24 +936,43 @@ export function App() {
     return () => window.removeEventListener("keydown", onKeyDown, true);
   }, []);
 
-  // Automatic startup & periodic background update check (default ON; respects toggle)
+  // Close Update modal immediately if a blocking vault gate (lock screen / encrypt / decrypt) activates
   useEffect(() => {
-    if (!settings || settings.autoCheckUpdates === false) return;
+    if (vaultLocked || vaultMigrating) {
+      setUpdateModalOpen(false);
+    }
+  }, [vaultLocked, vaultMigrating]);
+
+  // Surface a deferred auto-update modal once the app is unlocked, migration finishes, and idle
+  useEffect(() => {
+    if (!pendingAutoUpdateRef.current || hasActiveAppProcess || !updateInfo?.hasUpdate) return;
+    pendingAutoUpdateRef.current = false;
+    setUpdateModalMode("update");
+    setUpdateProgress(null);
+    setUpdateModalOpen(true);
+  }, [hasActiveAppProcess, updateInfo]);
+
+  // Automatic startup & periodic background update check (default ON; respects toggle
+  // and waits until vault is unlocked and no encryption/decryption migration is running)
+  useEffect(() => {
+    if (!settings || settings.autoCheckUpdates === false || vaultBlockingUi) return;
     let startupTimer: number | undefined;
     if (!startupUpdateCheckedRef.current) {
       startupTimer = window.setTimeout(() => {
+        if (vaultBlockingUiRef.current) return;
         startupUpdateCheckedRef.current = true;
         void handleCheckForUpdates(true);
       }, 3000);
     }
     const interval = window.setInterval(() => {
+      if (vaultBlockingUiRef.current) return;
       void handleCheckForUpdates(true);
     }, 6 * 60 * 60 * 1000);
     return () => {
       if (startupTimer !== undefined) window.clearTimeout(startupTimer);
       window.clearInterval(interval);
     };
-  }, [settings?.autoCheckUpdates, handleCheckForUpdates]);
+  }, [settings?.autoCheckUpdates, vaultBlockingUi, handleCheckForUpdates]);
 
   const handleToggleAutoSync = useCallback(
     async (enabled: boolean) => {
@@ -1318,7 +1386,7 @@ export function App() {
 
       <ErrorBanner />
 
-      {vaultStatus?.locked && (
+      {vaultLocked && vaultStatus && (
         <VaultLockScreen
           status={vaultStatus}
           onUnlocked={(next) => {
@@ -1337,9 +1405,9 @@ export function App() {
         />
       )}
 
-      {!vaultStatus?.locked && <VaultMigrationScreen status={vaultMigration} />}
+      {!vaultLocked && <VaultMigrationScreen status={vaultMigration} />}
 
-      {vaultStatus && !vaultStatus.locked && vaultStatus.recovery?.pending && !recoveryDismissed && (
+      {vaultRecoveryVisible && vaultStatus && (
         <VaultRecoveryModal
           open
           status={vaultStatus}
@@ -1360,7 +1428,7 @@ export function App() {
       )}
 
       <Suspense fallback={null}>
-        {webTokenModalOpen && (
+        {webTokenModalOpen && !vaultLocked && !vaultMigrating && (
           <WebTokenModal
             open={webTokenModalOpen}
             required={webTokenRequired}
@@ -1377,7 +1445,7 @@ export function App() {
           />
         )}
 
-        {quotaModalOpen && (
+        {quotaModalOpen && !vaultBlockingUi && (
           <QuotaModal
             open={quotaModalOpen}
             initialDetails={quotaDetails}
@@ -1389,7 +1457,7 @@ export function App() {
           />
         )}
 
-        {updateModalOpen && (
+        {updateModalOpen && !vaultBlockingUi && (
           <UpdateModal
             open={updateModalOpen}
             mode={updateModalMode}
@@ -1413,9 +1481,9 @@ export function App() {
           />
         )}
 
-        {wizardOpen && !webTokenModalOpen && (
+        {wizardOpen && !webTokenModalOpen && !vaultBlockingUi && (
           <SetupWizard
-            open={wizardOpen && !webTokenModalOpen}
+            open={wizardOpen && !webTokenModalOpen && !vaultBlockingUi}
             accounts={accounts}
             settings={settings}
             onChangeTheme={handleChangeTheme}
@@ -1452,9 +1520,9 @@ export function App() {
           />
         )}
 
-        {tourOpen && (
+        {tourOpen && !vaultBlockingUi && (
           <ProductTour
-            open={tourOpen}
+            open={tourOpen && !vaultBlockingUi}
             onClose={() => {
               setTourOpen(false);
               setMobileMenuOpen(false);
