@@ -807,7 +807,7 @@ export function ConnectHub({
   };
 
   return (
-    <div className="min-h-[100dvh] w-full overflow-x-clip bg-zinc-950 text-zinc-100 flex flex-col">
+    <div className="min-h-full w-full bg-zinc-950 text-zinc-100 flex flex-col">
       {/* Sticky TopBar */}
       <header className="sticky top-0 z-20 border-b border-zinc-800/80 bg-zinc-950/90 backdrop-blur px-3 sm:px-5 pt-[max(0.65rem,env(safe-area-inset-top))] pb-2.5">
         <div className="mx-auto flex w-full max-w-5xl items-center justify-between gap-2">

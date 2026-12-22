@@ -1155,7 +1155,7 @@ export function App() {
       }}
     >
       {hostedPwa && showConnectHub ? (
-        <div className="w-full flex-1 min-h-[100dvh]">
+        <div className="h-full w-full flex-1 overflow-y-auto overflow-x-hidden overscroll-contain">
           <Suspense fallback={null}>
             <ConnectHub
               activeServerUrl={activeServerUrl}
@@ -1181,7 +1181,7 @@ export function App() {
           </Suspense>
         </div>
       ) : hostedPwa && remoteUnreachable && vaultStatus === null ? (
-        <div className="flex flex-1 min-h-[100dvh] items-center justify-center bg-zinc-950 p-5">
+        <div className="flex h-full w-full flex-1 items-center justify-center overflow-y-auto bg-zinc-950 p-5">
           <div className="w-full max-w-md rounded-2xl border border-zinc-800 bg-zinc-900/70 p-6 text-center space-y-4">
             <div className="mx-auto flex h-12 w-12 items-center justify-center rounded-2xl border border-rose-500/30 bg-rose-500/10 text-rose-400">
               <WifiOff className="h-6 w-6" />
