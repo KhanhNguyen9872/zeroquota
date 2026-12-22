@@ -303,26 +303,36 @@ pub async fn scan_folder_now(
         .filter(|p| is_supported_media(p) && !is_excluded(p, &folder.exclude_globs))
         .collect();
 
-    for path in candidates {
-        match process_single_sync_file(db, uploader, folder, &path, event_tx).await {
-            Ok("uploaded") => uploaded += 1,
-            Ok("skipped") => skipped += 1,
-            _ => failed += 1,
-        }
-    }
-    (uploaded, skipped, failed)
-}
+    // Hash candidate files in parallel on Rayon blocking pool, then batch-upload new files
+    // in chunks of 20 using the user's configured upload_threads (one gotohp-cli per batch).
+    let hashed: Vec<(PathBuf, Option<String>)> = tokio::task::spawn_blocking(move || {
+        use rayon::prelude::*;
+        candidates
+            .into_par_iter()
+            .map(|p| {
+                let h = sha1_file_hex(&p).ok();
+                (p, h)
+            })
+            .collect()
+    })
+    .await
+    .unwrap_or_default();
 
-async fn process_single_sync_file(
-    db: &Database,
-    uploader: &dyn UploadEngine,
-    folder: &SyncFolderRecord,
-    path: &Path,
-    event_tx: &tokio::sync::broadcast::Sender<SyncEvent>,
-) -> Result<&'static str, String> {
-    let sha1 = sha1_file_hex(path).map_err(|e| e.to_string())?;
-    if db.has_sha1_for_account(&folder.account_email, &sha1).unwrap_or(false) {
-        return Ok("skipped");
+    let mut pending: Vec<(PathBuf, String)> = Vec::new();
+    for (p, sha_opt) in hashed {
+        let Some(sha1) = sha_opt else {
+            failed += 1;
+            continue;
+        };
+        if db.has_sha1_for_account(&folder.account_email, &sha1).unwrap_or(false) {
+            skipped += 1;
+            continue;
+        }
+        pending.push((p, sha1));
+    }
+
+    if pending.is_empty() {
+        return (uploaded, skipped, failed);
     }
 
     let settings = db.get_settings().unwrap_or_default();
@@ -335,71 +345,125 @@ async fn process_single_sync_file(
     };
     let mut opts = settings.to_upload_options(Some(folder.account_email.clone()), album);
     opts.recursive = false;
-    opts.threads = 1;
+    opts.threads = settings.upload_threads.clamp(1, 16);
     opts.delete_from_host = folder.delete_after_upload;
 
-    let summary = uploader
-        .upload_paths(&[path.to_path_buf()], &opts)
-        .await
-        .map_err(|e| e.to_string())?;
-    let fname = path
-        .file_name()
-        .unwrap_or_default()
-        .to_string_lossy()
-        .to_string();
+    let norm_path = |s: &str| -> String { s.trim().replace('\\', "/").to_lowercase() };
 
-    if summary.succeeded > 0 {
-        let mk = summary.results.first().and_then(|r| r.media_key.clone());
-        let _ = db.insert_sha1(&sha1, &folder.account_email, mk.as_deref(), &fname, "autosync");
-        let _ = db.record_sync_history(
-            &folder.account_email,
-            &folder.id,
-            &path.to_string_lossy(),
-            &sha1,
-            "uploaded",
-            mk.as_deref(),
-            None,
-        );
-        let _ = event_tx.send(SyncEvent {
-            folder_id: folder.id.clone(),
-            path: path.to_string_lossy().to_string(),
-            status: "uploaded".into(),
-            message: format!("Uploaded {fname}"),
-        });
-        Ok("uploaded")
-    } else if summary.skipped > 0 {
-        let _ = db.insert_sha1(&sha1, &folder.account_email, None, &fname, "autosync_skip");
-        let _ = db.record_sync_history(
-            &folder.account_email,
-            &folder.id,
-            &path.to_string_lossy(),
-            &sha1,
-            "skipped",
-            None,
-            None,
-        );
-        Ok("skipped")
-    } else {
-        let err = summary
-            .results
-            .first()
-            .and_then(|r| r.error.clone())
-            .unwrap_or_else(|| "upload failed".into());
-        let _ = db.record_sync_history(
-            &folder.account_email,
-            &folder.id,
-            &path.to_string_lossy(),
-            &sha1,
-            "failed",
-            None,
-            Some(&err),
-        );
-        let _ = event_tx.send(SyncEvent {
-            folder_id: folder.id.clone(),
-            path: path.to_string_lossy().to_string(),
-            status: "failed".into(),
-            message: err.clone(),
-        });
-        Err(err)
+    for chunk in pending.chunks(20) {
+        let paths: Vec<PathBuf> = chunk.iter().map(|(p, _)| p.clone()).collect();
+        match uploader.upload_paths(&paths, &opts).await {
+            Ok(summary) => {
+                let mut by_path: HashMap<String, usize> = HashMap::new();
+                for (ri, r) in summary.results.iter().enumerate() {
+                    if !r.path.trim().is_empty() {
+                        by_path.insert(norm_path(&r.path), ri);
+                    }
+                }
+                for (pos, (path, sha1)) in chunk.iter().enumerate() {
+                    let path_str = path.to_string_lossy().to_string();
+                    let fname = path
+                        .file_name()
+                        .unwrap_or_default()
+                        .to_string_lossy()
+                        .to_string();
+                    let matched = by_path
+                        .get(&norm_path(&path_str))
+                        .copied()
+                        .or_else(|| (summary.results.len() == chunk.len()).then_some(pos))
+                        .and_then(|ri| summary.results.get(ri));
+                    if let Some(r) = matched {
+                        if r.success {
+                            uploaded += 1;
+                            let _ = db.insert_sha1(
+                                sha1,
+                                &folder.account_email,
+                                r.media_key.as_deref(),
+                                &fname,
+                                "autosync",
+                            );
+                            let _ = db.record_sync_history(
+                                &folder.account_email,
+                                &folder.id,
+                                &path_str,
+                                sha1,
+                                "uploaded",
+                                r.media_key.as_deref(),
+                                None,
+                            );
+                            let _ = event_tx.send(SyncEvent {
+                                folder_id: folder.id.clone(),
+                                path: path_str,
+                                status: "uploaded".into(),
+                                message: format!("Uploaded {fname}"),
+                            });
+                        } else if r.skipped {
+                            skipped += 1;
+                            let _ = db.insert_sha1(
+                                sha1,
+                                &folder.account_email,
+                                None,
+                                &fname,
+                                "autosync_skip",
+                            );
+                            let _ = db.record_sync_history(
+                                &folder.account_email,
+                                &folder.id,
+                                &path_str,
+                                sha1,
+                                "skipped",
+                                None,
+                                None,
+                            );
+                        } else {
+                            failed += 1;
+                            let err = r.error.clone().unwrap_or_else(|| "upload failed".into());
+                            let _ = db.record_sync_history(
+                                &folder.account_email,
+                                &folder.id,
+                                &path_str,
+                                sha1,
+                                "failed",
+                                None,
+                                Some(&err),
+                            );
+                            let _ = event_tx.send(SyncEvent {
+                                folder_id: folder.id.clone(),
+                                path: path_str,
+                                status: "failed".into(),
+                                message: err,
+                            });
+                        }
+                    } else if summary.failed == 0 && summary.succeeded >= chunk.len() {
+                        uploaded += 1;
+                    } else {
+                        failed += 1;
+                    }
+                }
+            }
+            Err(e) => {
+                let err = e.to_string();
+                for (path, sha1) in chunk {
+                    failed += 1;
+                    let path_str = path.to_string_lossy().to_string();
+                    let _ = db.record_sync_history(
+                        &folder.account_email,
+                        &folder.id,
+                        &path_str,
+                        sha1,
+                        "failed",
+                        None,
+                        Some(&err),
+                    );
+                    let _ = event_tx.send(SyncEvent {
+                        folder_id: folder.id.clone(),
+                        path: path_str,
+                        status: "failed".into(),
+                        message: err.clone(),
+                    });
+                }
+            }
+        }
     }
+    (uploaded, skipped, failed)
 }

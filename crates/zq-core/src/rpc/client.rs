@@ -102,7 +102,11 @@ pub(crate) fn build_remove_from_locked_payload(dedup_keys: &[String]) -> Value {
 impl GooglePhotosRpcClient {
     pub fn new(cookie_header: String, wiz: WizSession, proxy_url: Option<&str>) -> Result<Self, RpcError> {
         let mut builder = reqwest::Client::builder()
+            .connect_timeout(Duration::from_secs(15))
             .timeout(Duration::from_secs(60))
+            .tcp_nodelay(true)
+            .pool_max_idle_per_host(32)
+            .http2_adaptive_window(true)
             .user_agent(DEFAULT_UA);
         if let Some(p) = proxy_url {
             if !p.trim().is_empty() {
@@ -137,7 +141,11 @@ impl GooglePhotosRpcClient {
         proxy_url: Option<&str>,
     ) -> Result<Self, RpcError> {
         let mut builder = reqwest::Client::builder()
+            .connect_timeout(Duration::from_secs(15))
             .timeout(Duration::from_secs(30))
+            .tcp_nodelay(true)
+            .pool_max_idle_per_host(32)
+            .http2_adaptive_window(true)
             .redirect(reqwest::redirect::Policy::limited(5))
             .user_agent(DEFAULT_UA);
         if let Some(p) = proxy_url {
@@ -1049,8 +1057,8 @@ pub async fn sync_library_to_db(
 }
 
 const ENRICH_BATCH_SIZE: usize = 1000;
-const ENRICH_CONCURRENCY: usize = 4;
-const ALBUM_CONCURRENCY: usize = 6;
+const ENRICH_CONCURRENCY: usize = 8;
+const ALBUM_CONCURRENCY: usize = 8;
 
 async fn enrich_pending_parallel(
     db: &Database,
@@ -1255,50 +1263,59 @@ pub async fn sync_library_to_db_with_progress(
         let _ = db.prune_missing_media_for_account(account_email, &seen_keys);
     }
 
-    // Parallel batch-enrich quota flags (`takesUpSpace`, `spaceTaken`, `fileName`, `size`)
-    let enriched = enrich_pending_parallel(db, rpc, account_email, 250_000, |e| {
+    // Run parallel quota enrichment (`EWgK9e`) and albums sync concurrently!
+    let enrich_fut = enrich_pending_parallel(db, rpc, account_email, 250_000, |e| {
         emit("enriching", pages_fetched, total_items, e, 0);
-    })
-    .await?;
+    });
 
-    // Sync albums and memberships concurrently (metadata-only; skip re-fetching unchanged albums)
-    let existing_albums: std::collections::HashMap<String, i64> = db
-        .list_albums(Some(account_email))
-        .unwrap_or_default()
-        .into_iter()
-        .map(|a| (a.album_key, a.item_count))
-        .collect();
-    let mut alb_page: Option<String> = None;
-    let mut visited_alb_pages: std::collections::HashSet<String> = std::collections::HashSet::new();
-    let mut total_albums = 0usize;
-    let mut albums_to_fetch: Vec<(String, Option<String>)> = Vec::new();
-    for _ in 0..200 {
-        if let Some(ref pid) = alb_page {
-            if !visited_alb_pages.insert(pid.clone()) {
+    let albums_fut = async {
+        let existing_albums: std::collections::HashMap<String, i64> = db
+            .list_albums(Some(account_email))
+            .unwrap_or_default()
+            .into_iter()
+            .map(|a| (a.album_key, a.item_count))
+            .collect();
+        let mut alb_page: Option<String> = None;
+        let mut visited_alb_pages: std::collections::HashSet<String> =
+            std::collections::HashSet::new();
+        let mut total_albums = 0usize;
+        let mut albums_to_fetch: Vec<(String, Option<String>)> = Vec::new();
+        for _ in 0..200 {
+            if let Some(ref pid) = alb_page {
+                if !visited_alb_pages.insert(pid.clone()) {
+                    break;
+                }
+            }
+            let page = rpc.get_albums(alb_page.as_deref(), 100).await?;
+            if page.items.is_empty() {
+                break;
+            }
+            total_albums += db.upsert_albums(account_email, &page.items)?;
+            emit("albums", pages_fetched, total_items, 0, total_albums);
+            for alb in &page.items {
+                let new_count = alb.item_count.unwrap_or(0);
+                if let Some(&old_count) = existing_albums.get(&alb.media_key) {
+                    if old_count == new_count
+                        && db.has_album_memberships(&alb.media_key).unwrap_or(false)
+                    {
+                        continue;
+                    }
+                }
+                albums_to_fetch.push((alb.media_key.clone(), alb.auth_key.clone()));
+            }
+            alb_page = page.next_page_id;
+            if alb_page.is_none() {
                 break;
             }
         }
-        let page = rpc.get_albums(alb_page.as_deref(), 100).await?;
-        if page.items.is_empty() {
-            break;
-        }
-        total_albums += db.upsert_albums(account_email, &page.items)?;
-        emit("albums", pages_fetched, total_items, enriched, total_albums);
-        for alb in &page.items {
-            let new_count = alb.item_count.unwrap_or(0);
-            if let Some(&old_count) = existing_albums.get(&alb.media_key) {
-                if old_count == new_count && db.has_album_memberships(&alb.media_key).unwrap_or(false) {
-                    continue;
-                }
-            }
-            albums_to_fetch.push((alb.media_key.clone(), alb.auth_key.clone()));
-        }
-        alb_page = page.next_page_id;
-        if alb_page.is_none() {
-            break;
-        }
-    }
-    let _ = fetch_album_memberships_parallel(db, rpc, albums_to_fetch).await;
+        let _ = fetch_album_memberships_parallel(db, rpc, albums_to_fetch).await;
+        Ok::<usize, RpcError>(total_albums)
+    };
+
+    let (enrich_res, albums_res) = tokio::join!(enrich_fut, albums_fut);
+    let enriched = enrich_res?;
+    let total_albums = albums_res?;
+    emit("albums", pages_fetched, total_items, enriched, total_albums);
 
     Ok((total_items, total_albums, quota))
 }

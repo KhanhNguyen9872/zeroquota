@@ -23,6 +23,7 @@ import type {
   ReclaimStagingStats,
   RichMediaDetails,
   SaveEditedPhotoResult,
+  SidebarBadgeCounts,
   StorageQuota,
   SyncFolderRecord,
   SyncHistoryRecord,
@@ -1158,6 +1159,11 @@ export const bridge = {
     isTauri()
       ? tauriInvoke("get_locked_folder_cache")
       : apiFetch("/api/locked/cache"),
+
+  getSidebarBadges: (probeRemote = false): Promise<SidebarBadgeCounts> =>
+    isTauri()
+      ? tauriInvoke("get_sidebar_badges", { probeRemote })
+      : apiFetch(`/api/sidebar/badges${probeRemote ? "?probe=true" : ""}`),
 
   syncLockedFolder: (): Promise<LockedFolderCacheSnapshot> =>
     trackActivity(

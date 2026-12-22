@@ -626,6 +626,17 @@ export interface AppResourceMetrics {
   processCount: number;
 }
 
+export interface SidebarBadgeCounts {
+  lockedCount: number;
+  lockedHasMore: boolean;
+  lockedSpaceCount: number;
+  lockedSpaceBytes: number;
+  lockedSyncedAtMs: number;
+  trashCount: number;
+  trashHasMore: boolean;
+  trashSyncedAtMs: number;
+}
+
 export type PageId =
   | "photos"
   | "albums"

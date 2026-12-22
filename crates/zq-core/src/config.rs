@@ -133,8 +133,8 @@ impl AppSettings {
 impl Default for AppSettings {
     fn default() -> Self {
         Self {
-            upload_threads: 3,
-            reclaim_threads: 6,
+            upload_threads: 6,
+            reclaim_threads: 10,
             reclaim_auto_empty_trash: false,
             download_limit_kbps: 0,
             upload_limit_kbps: 0,

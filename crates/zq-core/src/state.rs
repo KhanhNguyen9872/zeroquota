@@ -155,7 +155,11 @@ fn build_jar_client_from_session(session: &StoredWebSession, proxy: Option<&str>
     let mut builder = reqwest::Client::builder()
         .cookie_provider(jar)
         .redirect(reqwest::redirect::Policy::limited(10))
-        .timeout(Duration::from_secs(30))
+        .connect_timeout(Duration::from_secs(15))
+        .read_timeout(Duration::from_secs(60))
+        .tcp_nodelay(true)
+        .pool_max_idle_per_host(32)
+        .http2_adaptive_window(true)
         .user_agent(THUMB_UA);
     if let Some(p) = proxy {
         if !p.trim().is_empty() {
@@ -299,6 +303,19 @@ pub struct PendingRelockResult {
     pub relocked: usize,
     pub remaining: usize,
     pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct SidebarBadgeCounts {
+    pub locked_count: usize,
+    pub locked_has_more: bool,
+    pub locked_space_count: usize,
+    pub locked_space_bytes: i64,
+    pub locked_synced_at_ms: i64,
+    pub trash_count: usize,
+    pub trash_has_more: bool,
+    pub trash_synced_at_ms: i64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -3046,6 +3063,139 @@ impl AppState {
         self.metadata_cache_dir_for(email).join("locked_folder_all.json")
     }
 
+    fn sidebar_badge_cache_path(&self, email: &str) -> PathBuf {
+        self.metadata_cache_dir_for(email).join("sidebar_badges.json")
+    }
+
+    async fn load_sidebar_badge_cache(&self, email: &str) -> Option<SidebarBadgeCounts> {
+        let path = self.sidebar_badge_cache_path(email);
+        let raw = tokio::fs::read(&path).await.ok()?;
+        let plain = self.vault.decrypt_or_plain(&raw).ok()?;
+        serde_json::from_slice::<SidebarBadgeCounts>(&plain).ok()
+    }
+
+    async fn save_sidebar_badge_cache(&self, email: &str, badges: &SidebarBadgeCounts) {
+        let meta_dir = self.metadata_cache_dir_for(email);
+        let _ = tokio::fs::create_dir_all(&meta_dir).await;
+        self.ensure_account_cache_tag(email);
+        if let Ok(payload) = serde_json::to_vec(badges) {
+            if let Ok(enc) = self.vault.encrypt_bytes(&payload) {
+                let path = self.sidebar_badge_cache_path(email);
+                let tmp = path.with_extension("json.tmp");
+                if tokio::fs::write(&tmp, enc).await.is_ok()
+                    && tokio::fs::rename(&tmp, &path).await.is_ok()
+                {
+                    self.note_cache_write();
+                } else {
+                    let _ = tokio::fs::remove_file(&tmp).await;
+                }
+            }
+        }
+    }
+
+    pub async fn update_sidebar_trash_badge(&self, email: &str, count: usize, has_more: bool) {
+        let mut badges = self
+            .load_sidebar_badge_cache(email)
+            .await
+            .unwrap_or_default();
+        badges.trash_count = count;
+        badges.trash_has_more = has_more;
+        badges.trash_synced_at_ms = Database::now_ms();
+        self.save_sidebar_badge_cache(email, &badges).await;
+    }
+
+    async fn update_sidebar_locked_badge(
+        &self,
+        email: &str,
+        total_count: usize,
+        has_more: bool,
+        space_count: usize,
+        space_bytes: i64,
+        synced_at_ms: i64,
+    ) {
+        let mut badges = self
+            .load_sidebar_badge_cache(email)
+            .await
+            .unwrap_or_default();
+        badges.locked_count = total_count;
+        badges.locked_has_more = has_more;
+        badges.locked_space_count = space_count;
+        badges.locked_space_bytes = space_bytes;
+        badges.locked_synced_at_ms = synced_at_ms;
+        self.save_sidebar_badge_cache(email, &badges).await;
+    }
+
+    /// Returns lightweight sidebar badge counts for Locked Folder & Trash.
+    /// - `probe_remote = false`: instant (<2ms) read from per-account encrypted cache (with one-time
+    ///   backfill from `locked_folder_all.json` if present on disk).
+    /// - `probe_remote = true`: performs fast, non-enriching silent RPC probes (Trash page 1, and
+    ///   Locked Folder page 1 only when no full Locked Folder snapshot exists on disk) without
+    ///   triggering auth-required banners.
+    pub async fn get_sidebar_badges(
+        &self,
+        probe_remote: bool,
+    ) -> Result<SidebarBadgeCounts, String> {
+        if self.vault.is_locked() {
+            return Ok(SidebarBadgeCounts::default());
+        }
+        let email = self.active_email()?;
+        let mut badges = self
+            .load_sidebar_badge_cache(&email)
+            .await
+            .unwrap_or_default();
+        let locked_cache_exists = self.locked_folder_cache_path(&email).exists();
+        let mut dirty = false;
+
+        // One-time instant backfill from existing full locked_folder_all.json snapshot on disk
+        if locked_cache_exists && badges.locked_synced_at_ms == 0 {
+            if let Ok(snap) = self.get_locked_folder_cache().await {
+                if snap.total_count > 0 || snap.synced_at_ms > 0 {
+                    badges.locked_count = snap.total_count;
+                    badges.locked_has_more = false;
+                    badges.locked_space_count = snap.space_consuming_count;
+                    badges.locked_space_bytes = snap.space_consuming_bytes;
+                    badges.locked_synced_at_ms = snap.synced_at_ms.max(1);
+                    dirty = true;
+                }
+            }
+        }
+
+        if probe_remote {
+            if let Ok(rpc) = self.rpc_client_for(&email) {
+                let need_locked_probe = !locked_cache_exists;
+                let (trash_res, locked_res) = tokio::join!(
+                    rpc.get_trash_items(None),
+                    async {
+                        if need_locked_probe {
+                            Some(rpc.get_locked_folder_items(None).await)
+                        } else {
+                            None
+                        }
+                    }
+                );
+                let now = Database::now_ms();
+                if let Ok(tp) = trash_res {
+                    badges.trash_count = tp.items.len();
+                    badges.trash_has_more =
+                        tp.next_page_id.as_deref().is_some_and(|s| !s.is_empty());
+                    badges.trash_synced_at_ms = now;
+                    dirty = true;
+                }
+                if let Some(Ok(lp)) = locked_res {
+                    badges.locked_count = lp.items.len();
+                    badges.locked_has_more =
+                        lp.next_page_id.as_deref().is_some_and(|s| !s.is_empty());
+                    dirty = true;
+                }
+            }
+        }
+
+        if dirty {
+            self.save_sidebar_badge_cache(&email, &badges).await;
+        }
+        Ok(badges)
+    }
+
     /// Persistent per-account encrypted quota check cache (`dedup_key -> LockedQuotaCacheEntry`).
     /// Lives inside `<cache>/accounts/acc_<slug>/metadata/`, so clearing this account's cache
     /// resets it cleanly, while normal refreshes/unlocks preserve previously checked zero-quota items.
@@ -3290,6 +3440,15 @@ impl AppState {
         }
         self.upsert_locked_quota_map_from_items(email, &snap.items)
             .await;
+        self.update_sidebar_locked_badge(
+            email,
+            snap.total_count,
+            false,
+            snap.space_consuming_count,
+            snap.space_consuming_bytes,
+            snap.synced_at_ms.max(Database::now_ms()),
+        )
+        .await;
     }
 
     /// Reads the encrypted per-account Locked Folder snapshot from disk (instant, works offline)
@@ -4142,12 +4301,21 @@ impl AppState {
     ) -> Result<crate::rpc::types::TrashPage, String> {
         let email = self.active_email()?;
         let pid = page_id.filter(|s| !s.trim().is_empty());
+        let is_first_page = pid.is_none();
         let mut page = self
             .rpc_with_refresh(&email, move |rpc| {
                 let p = pid.clone();
                 async move { rpc.get_trash_items(p.as_deref()).await }
             })
             .await?;
+        if is_first_page {
+            let has_more = page
+                .next_page_id
+                .as_deref()
+                .is_some_and(|s| !s.is_empty());
+            self.update_sidebar_trash_badge(&email, page.items.len(), has_more)
+                .await;
+        }
         self.register_ephemeral_thumbs(&email, &page.items).await;
         self.enrich_cloud_media_items(&email, &mut page.items).await;
         Ok(page)
@@ -6488,29 +6656,49 @@ async fn run_queue_worker(state: Arc<AppState>) {
             continue;
         }
 
-        let next_item = {
+        let settings = state.settings();
+        let threads = settings.upload_threads.clamp(1, 16);
+        let max_batch = ((threads as usize) * 3).clamp(4, 24);
+
+        // Pop a homogeneous micro-batch (same account & album) so one `gotohp-cli -t <threads>`
+        // process reuses one OAuth token + HTTP/2 connection pool across up to 24 files.
+        let batch_items: Vec<UploadQueueItem> = {
             let Ok(mut guard) = state.queue_state.lock() else {
                 break;
             };
-            let pos = guard.items.iter().position(|i| i.status == "queued");
-            if let Some(idx) = pos {
+            let first_pos = guard.items.iter().position(|i| i.status == "queued");
+            if let Some(idx0) = first_pos {
+                let target_email = guard.items[idx0].account_email.clone();
+                let target_album = guard.items[idx0].album.clone();
+                let mut picked = Vec::with_capacity(max_batch);
+                let now = Database::now_ms();
                 guard.status = "running".to_string();
-                guard.items[idx].status = "uploading".to_string();
-                guard.items[idx].progress_pct = 25;
-                guard.items[idx].updated_at = Database::now_ms();
-                guard.current_id = Some(guard.items[idx].id.clone());
-                let cloned = guard.items[idx].clone();
-                let _ = state.db.upsert_queue_item(&cloned);
-                Some(cloned)
+                guard.current_id = Some(guard.items[idx0].id.clone());
+                for item in guard.items.iter_mut() {
+                    if picked.len() >= max_batch {
+                        break;
+                    }
+                    if item.status == "queued"
+                        && item.account_email == target_email
+                        && item.album == target_album
+                    {
+                        item.status = "uploading".to_string();
+                        item.progress_pct = 25;
+                        item.updated_at = now;
+                        let _ = state.db.upsert_queue_item(item);
+                        picked.push(item.clone());
+                    }
+                }
+                picked
             } else {
                 guard.status = "idle".to_string();
                 guard.current_id = None;
                 recompute_queue_stats(&mut guard);
-                None
+                Vec::new()
             }
         };
 
-        let Some(item) = next_item else {
+        if batch_items.is_empty() {
             state.emit_queue();
             let snap = state.queue_snapshot();
             let completed = snap.completed;
@@ -6522,125 +6710,240 @@ async fn run_queue_worker(state: Arc<AppState>) {
                 });
             }
             break;
-        };
+        }
         state.emit_queue();
 
-        let path = Path::new(&item.path);
-        let settings = state.settings();
-        let item_email = if !item.account_email.trim().is_empty() {
-            item.account_email.clone()
+        let first_item = &batch_items[0];
+        let item_email = if !first_item.account_email.trim().is_empty() {
+            first_item.account_email.clone()
         } else {
             state.active_email().unwrap_or_default()
         };
         let mut opts = settings.to_upload_options(
             (!item_email.is_empty()).then_some(item_email.clone()),
-            item.album.clone(),
+            first_item.album.clone(),
         );
         opts.recursive = false;
-        opts.threads = 1;
+        opts.threads = threads;
 
-        let sha1_opt = if item.folder_id.is_some() {
-            sha1_file_hex(path).ok()
+        // Hash auto-sync folder items in parallel on blocking pool to skip already-uploaded SHA-1s
+        let hash_targets: Vec<(usize, PathBuf)> = batch_items
+            .iter()
+            .enumerate()
+            .filter(|(_, it)| it.folder_id.is_some())
+            .map(|(i, it)| (i, PathBuf::from(&it.path)))
+            .collect();
+        let sha1_map: std::collections::HashMap<usize, String> = if hash_targets.is_empty() {
+            std::collections::HashMap::new()
         } else {
-            None
+            tokio::task::spawn_blocking(move || {
+                use rayon::prelude::*;
+                hash_targets
+                    .into_par_iter()
+                    .filter_map(|(i, p)| sha1_file_hex(&p).ok().map(|h| (i, h)))
+                    .collect::<std::collections::HashMap<usize, String>>()
+            })
+            .await
+            .unwrap_or_default()
         };
 
-        let (new_status, err_msg) = if let (Some(ref sha1), Some(ref _fid)) = (&sha1_opt, &item.folder_id) {
-            if state.db.has_sha1_for_account(&item_email, sha1).unwrap_or(false) && !settings.force_upload {
-                ("skipped".to_string(), None)
-            } else {
-                match state.uploader.upload_paths(&[path.to_path_buf()], &opts).await {
-                    Ok(summary) if summary.succeeded > 0 => {
-                        let mk = summary.results.first().and_then(|r| r.media_key.clone());
-                        if !item_email.is_empty() {
-                            let _ = state.db.insert_sha1(sha1, &item_email, mk.as_deref(), &item.filename, "queue");
-                        }
-                        if let Some(fid) = item.folder_id.as_deref() {
-                            let _ = state.db.record_sync_history(&item_email, fid, &item.path, sha1, "uploaded", mk.as_deref(), None);
-                            let should_delete = state
-                                .db
-                                .list_sync_folders(None)
-                                .ok()
-                                .and_then(|fs| fs.into_iter().find(|f| f.id == fid))
-                                .is_some_and(|f| f.delete_after_upload);
-                            if should_delete {
-                                let _ = std::fs::remove_file(path);
+        let delete_folders: std::collections::HashSet<String> = state
+            .db
+            .list_sync_folders(None)
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|f| f.delete_after_upload)
+            .map(|f| f.id)
+            .collect();
+
+        // Partition into instant SHA-1 skips vs paths to send to gotohp-cli
+        let mut outcomes: Vec<Option<(String, Option<String>)>> = vec![None; batch_items.len()];
+        let mut to_upload_indices: Vec<usize> = Vec::with_capacity(batch_items.len());
+        let mut to_upload_paths: Vec<PathBuf> = Vec::with_capacity(batch_items.len());
+        for (idx, it) in batch_items.iter().enumerate() {
+            if let (Some(sha1), Some(_)) = (sha1_map.get(&idx), &it.folder_id) {
+                if !settings.force_upload
+                    && state.db.has_sha1_for_account(&item_email, sha1).unwrap_or(false)
+                {
+                    outcomes[idx] = Some(("skipped".to_string(), None));
+                    continue;
+                }
+            }
+            to_upload_indices.push(idx);
+            to_upload_paths.push(PathBuf::from(&it.path));
+        }
+
+        if !to_upload_paths.is_empty() {
+            let norm_path = |s: &str| -> String {
+                s.trim().replace('\\', "/").to_lowercase()
+            };
+            match state.uploader.upload_paths(&to_upload_paths, &opts).await {
+                Ok(summary) => {
+                    let mut by_path: std::collections::HashMap<String, usize> =
+                        std::collections::HashMap::new();
+                    let mut by_name: std::collections::HashMap<String, Vec<usize>> =
+                        std::collections::HashMap::new();
+                    for (ri, r) in summary.results.iter().enumerate() {
+                        if !r.path.trim().is_empty() {
+                            by_path.insert(norm_path(&r.path), ri);
+                            if let Some(fname) = Path::new(&r.path)
+                                .file_name()
+                                .and_then(|n| n.to_str())
+                            {
+                                by_name.entry(fname.to_lowercase()).or_default().push(ri);
                             }
                         }
-                        ("done".to_string(), None)
                     }
-                    Ok(summary) if summary.skipped > 0 => {
-                        if let Some(fid) = item.folder_id.as_deref() {
-                            let _ = state.db.record_sync_history(&item_email, fid, &item.path, sha1, "skipped", None, None);
+                    for (pos, &idx) in to_upload_indices.iter().enumerate() {
+                        let it = &batch_items[idx];
+                        let matched = by_path
+                            .get(&norm_path(&it.path))
+                            .copied()
+                            .or_else(|| {
+                                by_name
+                                    .get(&it.filename.to_lowercase())
+                                    .and_then(|v| (v.len() == 1).then_some(v[0]))
+                            })
+                            .or_else(|| {
+                                (summary.results.len() == to_upload_indices.len()).then_some(pos)
+                            })
+                            .and_then(|ri| summary.results.get(ri));
+                        let (st, err_opt, mk_opt) = if let Some(r) = matched {
+                            if r.success {
+                                ("done".to_string(), None, r.media_key.clone())
+                            } else if r.skipped {
+                                ("skipped".to_string(), None, r.media_key.clone())
+                            } else {
+                                (
+                                    "failed".to_string(),
+                                    Some(r.error.clone().unwrap_or_else(|| "upload failed".into())),
+                                    None,
+                                )
+                            }
+                        } else if summary.failed == 0 && summary.succeeded >= to_upload_indices.len()
+                        {
+                            ("done".to_string(), None, None)
+                        } else if summary.failed == 0 && summary.skipped > 0 {
+                            ("skipped".to_string(), None, None)
+                        } else {
+                            ("failed".to_string(), Some("upload failed".into()), None)
+                        };
+
+                        if let Some(sha1) = sha1_map.get(&idx) {
+                            if st == "done" {
+                                if !item_email.is_empty() {
+                                    let _ = state.db.insert_sha1(
+                                        sha1,
+                                        &item_email,
+                                        mk_opt.as_deref(),
+                                        &it.filename,
+                                        "queue",
+                                    );
+                                }
+                                if let Some(fid) = it.folder_id.as_deref() {
+                                    let _ = state.db.record_sync_history(
+                                        &item_email,
+                                        fid,
+                                        &it.path,
+                                        sha1,
+                                        "uploaded",
+                                        mk_opt.as_deref(),
+                                        None,
+                                    );
+                                    if delete_folders.contains(fid) {
+                                        let _ = std::fs::remove_file(Path::new(&it.path));
+                                    }
+                                }
+                            } else if st == "skipped" {
+                                if let Some(fid) = it.folder_id.as_deref() {
+                                    let _ = state.db.record_sync_history(
+                                        &item_email,
+                                        fid,
+                                        &it.path,
+                                        sha1,
+                                        "skipped",
+                                        None,
+                                        None,
+                                    );
+                                }
+                            } else if let Some(fid) = it.folder_id.as_deref() {
+                                let _ = state.db.record_sync_history(
+                                    &item_email,
+                                    fid,
+                                    &it.path,
+                                    sha1,
+                                    "failed",
+                                    None,
+                                    err_opt.as_deref(),
+                                );
+                            }
                         }
-                        ("skipped".to_string(), None)
+                        outcomes[idx] = Some((st, err_opt));
                     }
-                    Ok(summary) => {
-                        let e = summary
-                            .results
-                            .first()
-                            .and_then(|r| r.error.clone())
-                            .unwrap_or_else(|| "upload failed".into());
-                        if let Some(fid) = item.folder_id.as_deref() {
-                            let _ = state.db.record_sync_history(&item_email, fid, &item.path, sha1, "failed", None, Some(&e));
+                }
+                Err(e) => {
+                    let es = e.to_string();
+                    for &idx in &to_upload_indices {
+                        let it = &batch_items[idx];
+                        if let (Some(sha1), Some(fid)) =
+                            (sha1_map.get(&idx), it.folder_id.as_deref())
+                        {
+                            let _ = state.db.record_sync_history(
+                                &item_email,
+                                fid,
+                                &it.path,
+                                sha1,
+                                "failed",
+                                None,
+                                Some(&es),
+                            );
                         }
-                        ("failed".to_string(), Some(e))
-                    }
-                    Err(e) => {
-                        let es = e.to_string();
-                        if let Some(fid) = item.folder_id.as_deref() {
-                            let _ = state.db.record_sync_history(&item_email, fid, &item.path, sha1, "failed", None, Some(&es));
-                        }
-                        ("failed".to_string(), Some(es))
+                        outcomes[idx] = Some(("failed".to_string(), Some(es.clone())));
                     }
                 }
             }
-        } else {
-            match state.uploader.upload_paths(&[path.to_path_buf()], &opts).await {
-                Ok(summary) if summary.succeeded > 0 => ("done".to_string(), None),
-                Ok(summary) if summary.skipped > 0 => ("skipped".to_string(), None),
-                Ok(summary) => {
-                    let e = summary
-                        .results
-                        .first()
-                        .and_then(|r| r.error.clone())
-                        .unwrap_or_else(|| "upload failed".into());
-                    ("failed".to_string(), Some(e))
-                }
-                Err(e) => ("failed".to_string(), Some(e.to_string())),
-            }
-        };
+        }
 
-        let is_net_fail = err_msg
-            .as_deref()
-            .is_some_and(crate::reclaimer::is_network_error_msg);
+        let any_net_fail = outcomes.iter().any(|o| {
+            matches!(
+                o,
+                Some((st, Some(err)))
+                    if st == "failed" && crate::reclaimer::is_network_error_msg(err)
+            )
+        });
 
-        if is_net_fail && new_status == "failed" {
+        if any_net_fail {
             state.is_offline.store(true, Ordering::Relaxed);
             state.emit("network:status", json!({ "online": false }));
-            if let Ok(mut guard) = state.queue_state.lock() {
-                if let Some(slot) = guard.items.iter_mut().find(|i| i.id == item.id) {
-                    slot.status = "queued".to_string();
-                    slot.progress_pct = 0;
-                    slot.error = Some("waiting for network".to_string());
-                    slot.updated_at = Database::now_ms();
-                    let _ = state.db.upsert_queue_item(slot);
-                }
-                guard.status = "waiting_network".to_string();
-                guard.current_id = None;
-                recompute_queue_stats(&mut guard);
-            }
-            state.emit_queue();
-            continue;
         }
 
         if let Ok(mut guard) = state.queue_state.lock() {
-            if let Some(slot) = guard.items.iter_mut().find(|i| i.id == item.id) {
-                slot.status = new_status;
-                slot.progress_pct = 100;
-                slot.error = err_msg;
-                slot.updated_at = Database::now_ms();
-                let _ = state.db.upsert_queue_item(slot);
+            let now = Database::now_ms();
+            for (idx, it) in batch_items.iter().enumerate() {
+                let Some((new_status, err_msg)) = outcomes[idx].clone() else {
+                    continue;
+                };
+                let requeue_offline = new_status == "failed"
+                    && err_msg
+                        .as_deref()
+                        .is_some_and(crate::reclaimer::is_network_error_msg);
+                if let Some(slot) = guard.items.iter_mut().find(|i| i.id == it.id) {
+                    if requeue_offline {
+                        slot.status = "queued".to_string();
+                        slot.progress_pct = 0;
+                        slot.error = Some("waiting for network".to_string());
+                    } else {
+                        slot.status = new_status;
+                        slot.progress_pct = 100;
+                        slot.error = err_msg;
+                    }
+                    slot.updated_at = now;
+                    let _ = state.db.upsert_queue_item(slot);
+                }
+            }
+            if any_net_fail {
+                guard.status = "waiting_network".to_string();
+                guard.current_id = None;
             }
             recompute_queue_stats(&mut guard);
         }

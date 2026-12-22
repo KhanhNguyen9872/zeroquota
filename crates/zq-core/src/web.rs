@@ -222,6 +222,7 @@ pub fn build_router(state: Arc<AppState>, dist_dir: Option<PathBuf>) -> Router {
         .route("/locked/recover-relock", post(api_recover_pending_relock))
         .route("/locked/move", post(api_move_to_locked_folder))
         .route("/locked/remove", post(api_remove_from_locked_folder))
+        .route("/sidebar/badges", get(api_get_sidebar_badges))
         .route("/diagnostics/error", post(api_report_error))
         .route("/upload", post(api_upload_paths))
         .route(
@@ -1322,7 +1323,10 @@ async fn api_empty_trash(State(state): State<Arc<AppState>>) -> impl IntoRespons
         })
         .await
     {
-        Ok(()) => Json(json!({ "ok": true, "count": total })).into_response(),
+        Ok(()) => {
+            state.update_sidebar_trash_badge(&email, 0, false).await;
+            Json(json!({ "ok": true, "count": total })).into_response()
+        }
         Err(e) => internal_err(e).into_response(),
     }
 }
@@ -1333,6 +1337,22 @@ async fn api_list_locked_folder_items(
 ) -> impl IntoResponse {
     match state.list_locked_folder_page_enriched(q.page_id).await {
         Ok(page) => Json(page).into_response(),
+        Err(e) => internal_err(e).into_response(),
+    }
+}
+
+#[derive(Deserialize, Default)]
+struct SidebarBadgesQuery {
+    #[serde(default)]
+    probe: bool,
+}
+
+async fn api_get_sidebar_badges(
+    State(state): State<Arc<AppState>>,
+    Query(q): Query<SidebarBadgesQuery>,
+) -> impl IntoResponse {
+    match state.get_sidebar_badges(q.probe).await {
+        Ok(b) => Json(b).into_response(),
         Err(e) => internal_err(e).into_response(),
     }
 }

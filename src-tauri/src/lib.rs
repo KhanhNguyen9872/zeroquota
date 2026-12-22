@@ -225,7 +225,16 @@ async fn empty_trash(state: State<'_, Arc<AppState>>) -> CmdResult<usize> {
             async move { rpc.delete_permanently_from_trash(&dks).await }
         })
         .await?;
+    state.update_sidebar_trash_badge(&email, 0, false).await;
     Ok(total)
+}
+
+#[tauri::command]
+async fn get_sidebar_badges(
+    state: State<'_, Arc<AppState>>,
+    probe_remote: Option<bool>,
+) -> CmdResult<zq_core::state::SidebarBadgeCounts> {
+    state.get_sidebar_badges(probe_remote.unwrap_or(false)).await
 }
 
 #[tauri::command]
@@ -2407,6 +2416,7 @@ pub fn run() {
             empty_trash,
             list_locked_folder_items,
             get_locked_folder_cache,
+            get_sidebar_badges,
             sync_locked_folder,
             probe_locked_folder_quota,
             stop_locked_folder_quota_probe,

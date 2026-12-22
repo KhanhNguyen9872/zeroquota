@@ -6,7 +6,7 @@ use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::sync::{Arc, Mutex};
-use tokio::io::AsyncWriteExt;
+use tokio::io::{AsyncWriteExt, BufWriter};
 
 use crate::db::{Database, PhotoRecord, ReclaimItemRecord, ReclaimJobRecord};
 use crate::dedup::sha1_file_hex;
@@ -203,46 +203,57 @@ impl ReclaimCloudClient for LiveReclaimCloudClient {
         if !is_locked {
             return self.resolve_download_url(media_key).await;
         }
-        let mut last_err: Option<String> = None;
-
-        // 1. Smart Reclaim unlocks space-consuming items into normal library before Phase 1.
-        // Try standard normal-library VrseUb first unless force_refresh was triggered by a 404/403.
+        // 0. Zero-RPC fast path: when item is in the local encrypted Locked Folder snapshot with a
+        // live FIFE URL, download directly via `{thumb}=dv` / `{thumb}=d` (0 RPCs vs 3 sequential RPCs).
+        // If that URL ever returns 404/403 (unlocked or rotated), Phase 1 retries with force_refresh=true.
         if !force_refresh {
-            match self.resolve_download_url(media_key).await {
-                Ok(u) => return Ok(u),
-                Err(e) => {
-                    last_err = Some(e.to_string());
+            if let Some((_live_mk, Some(thumb))) = self
+                .state
+                .resolve_live_locked_item_by_dedup_key(&self.email, dedup_key, false)
+                .await
+            {
+                let t = thumb.trim();
+                if !t.is_empty() {
+                    if t.contains('=') {
+                        return Ok(t.to_string());
+                    }
+                    let suf = if is_video { "=dv" } else { "=d" };
+                    return Ok(format!("{t}{suf}"));
                 }
             }
-            // If media_key changed after unlock, resolve live normal-library key via swbisb(dedup_key).
-            let dk_trimmed = dedup_key.trim();
-            if !dk_trimmed.is_empty() {
-                let hash_b64 = crate::state::dedup_key_to_standard_b64(dk_trimmed);
-                if let Ok(matches) = self
-                    .state
-                    .rpc_with_refresh(&self.email, move |rpc| {
-                        let h = hash_b64.clone();
-                        async move { rpc.get_remote_matches_by_hash(&[h]).await }
-                    })
-                    .await
+        }
+
+        // 1. Smart Reclaim unlocks space-consuming items into normal library before Phase 1.
+        // Try standard normal-library VrseUb and swbisb(dedup_key) lookup.
+        let mut last_err: Option<String> = match self.resolve_download_url(media_key).await {
+            Ok(u) => return Ok(u),
+            Err(e) => Some(e.to_string()),
+        };
+        let dk_trimmed = dedup_key.trim();
+        if !dk_trimmed.is_empty() {
+            let hash_b64 = crate::state::dedup_key_to_standard_b64(dk_trimmed);
+            if let Ok(matches) = self
+                .state
+                .rpc_with_refresh(&self.email, move |rpc| {
+                    let h = hash_b64.clone();
+                    async move { rpc.get_remote_matches_by_hash(&[h]).await }
+                })
+                .await
+            {
+                if let Some(fresh_mk) = matches
+                    .into_iter()
+                    .find_map(|m| m.media_key)
+                    .filter(|k| !k.is_empty() && k != media_key)
                 {
-                    if let Some(fresh_mk) = matches
-                        .into_iter()
-                        .find_map(|m| m.media_key)
-                        .filter(|k| !k.is_empty() && k != media_key)
-                    {
-                        if let Ok(u) = self.resolve_download_url(&fresh_mk).await {
-                            return Ok(u);
-                        }
+                    if let Ok(u) = self.resolve_download_url(&fresh_mk).await {
+                        return Ok(u);
                     }
                 }
             }
         }
 
-        // 2. Item is currently inside Locked Folder (either never unlocked or re-locked earlier).
-        // Resolve its live (media_key, thumb) by dedup_key from the encrypted Locked Folder cache
-        // (or refresh nMFwOc once per 30s if missing / force_refresh=true), then sign via pLFTfd(/lockedfolder)
-        // or fall back to its authenticated FIFE =dv/=d URL.
+        // 2. Refresh live Locked Folder snapshot (debounced once per 30s across workers) and sign
+        // via pLFTfd(/lockedfolder), falling back to fresh FIFE =dv/=d URL.
         if let Some((live_mk, live_thumb)) = self
             .state
             .resolve_live_locked_item_by_dedup_key(&self.email, dedup_key, force_refresh)
@@ -434,7 +445,8 @@ impl ReclaimCloudClient for LiveReclaimCloudClient {
 
             let total = resp.content_length();
             on_progress(0, total);
-            let mut file = tokio::fs::File::create(dest).await?;
+            let raw_file = tokio::fs::File::create(dest).await?;
+            let mut file = BufWriter::with_capacity(256 * 1024, raw_file);
             let mut stream = resp.bytes_stream();
             let mut written = 0u64;
             let mut last_emit = 0u64;
@@ -470,11 +482,6 @@ impl ReclaimCloudClient for LiveReclaimCloudClient {
                 return Err(err);
             }
             if let Err(e) = file.flush().await {
-                drop(file);
-                let _ = tokio::fs::remove_file(dest).await;
-                return Err(e.into());
-            }
-            if let Err(e) = file.sync_all().await {
                 drop(file);
                 let _ = tokio::fs::remove_file(dest).await;
                 return Err(e.into());
@@ -1853,103 +1860,148 @@ pub async fn run_reclaim_finalize(
 
     if !work_items.is_empty() {
         let account_email = job.account_email.clone();
-        let mut up_stream = futures_util::stream::iter(work_items)
-            .map(|item| {
-                let db_w = db.clone();
-                let pause_w = pause_flag.clone();
-                let stop_w = stop_flag.clone();
-                let offline_w = offline_flag.clone();
-                let completed_w = completed_cnt.clone();
-                let failed_w = failed_cnt.clone();
-                let old_keys_w = old_keys_to_drop.clone();
-                let staging_w = staging_dirs_seen.clone();
-                let cb_w = on_progress.clone();
-                let jid = job_id.to_string();
-                let mut opts = upload_opts.clone();
-                opts.use_quota = false;
-                opts.saver = false;
-                opts.recursive = false;
-                opts.delete_from_host = false;
-                opts.date_from_filename = true;
-                opts.force = skip_trash_check;
-                opts.threads = 1;
-                opts.account = Some(account_email.clone());
-                let acc_email = account_email.clone();
+        let batch_size = (workers * 3).clamp(6, 24);
+        let mut batch_opts = upload_opts.clone();
+        batch_opts.use_quota = false;
+        batch_opts.saver = false;
+        batch_opts.recursive = false;
+        batch_opts.delete_from_host = false;
+        batch_opts.date_from_filename = true;
+        batch_opts.force = skip_trash_check;
+        batch_opts.threads = workers as u32;
+        batch_opts.account = Some(account_email.clone());
 
-                async move {
-                    if stop_w.load(Ordering::Relaxed)
-                        || pause_w.load(Ordering::Relaxed)
-                        || offline_w.load(Ordering::Relaxed)
-                    {
-                        return Ok::<(), ReclaimError>(());
-                    }
+        let norm_path = |s: &str| -> String { s.trim().replace('\\', "/").to_lowercase() };
 
-                    let display_name = if item.filename.is_empty() {
-                        item.media_key.clone()
-                    } else {
-                        item.filename.clone()
-                    };
-                    let Some(lp) = item.local_path.as_deref() else {
-                        failed_w.fetch_add(1, Ordering::Relaxed);
-                        db_w.update_reclaim_item(
-                            item.id,
-                            "failed",
-                            None,
-                            None,
-                            None,
-                            Some("missing local copy"),
-                        )?;
-                        return Ok(());
-                    };
-                    let path = PathBuf::from(lp);
-                    if !path.is_file() {
-                        failed_w.fetch_add(1, Ordering::Relaxed);
-                        db_w.update_reclaim_item(
-                            item.id,
-                            "failed",
-                            None,
-                            None,
-                            None,
-                            Some("local copy missing on disk"),
-                        )?;
-                        return Ok(());
-                    }
+        for chunk in work_items.chunks(batch_size) {
+            if stop_flag.load(Ordering::Relaxed)
+                || pause_flag.load(Ordering::Relaxed)
+                || offline_flag.load(Ordering::Relaxed)
+            {
+                break;
+            }
 
-                    let (upload_ok, new_key, upload_err) = if let Some(existing_nk) = item.new_media_key.clone() {
-                        // Already uploaded before a crash/pause — skip re-uploading to avoid duplicates.
-                        (true, Some(existing_nk), None)
-                    } else {
-                        db_w.update_reclaim_item(item.id, "reuploading", None, None, None, None)?;
-                        emit_progress(
-                            &cb_w,
-                            ReclaimProgressEvent {
-                                job_id: jid.clone(),
-                                status: "reuploading".to_string(),
-                                item_id: Some(item.id),
-                                filename: Some(display_name.clone()),
-                                is_video: item.is_video,
-                                step: "reuploading".to_string(),
-                                item_percent: 30,
-                                downloaded_bytes: 0,
-                                total_bytes: None,
-                                completed: completed_w.load(Ordering::Relaxed),
-                                failed: failed_w.load(Ordering::Relaxed),
-                                total,
-                                message: format!("Re-uploading {display_name}"),
-                            },
-                        );
+            // Step 2A: Validate local files & separate items needing upload from already-uploaded items
+            let mut ready_to_restore: Vec<(ReclaimItemRecord, PathBuf, Option<String>)> =
+                Vec::with_capacity(chunk.len());
+            let mut need_upload: Vec<(ReclaimItemRecord, PathBuf, String)> = Vec::new();
 
-                        match uploader.upload_paths(std::slice::from_ref(&path), &opts).await {
-                            Ok(s) => {
-                                let nk = s.results.first().and_then(|r| r.media_key.clone());
-                                let ok = s.succeeded > 0 || s.skipped > 0;
-                                let err = s.results.first().and_then(|r| r.error.clone());
-                                (ok, nk, err)
+            for item in chunk {
+                let display_name = if item.filename.is_empty() {
+                    item.media_key.clone()
+                } else {
+                    item.filename.clone()
+                };
+                let Some(lp) = item.local_path.as_deref() else {
+                    failed_cnt.fetch_add(1, Ordering::Relaxed);
+                    db.update_reclaim_item(
+                        item.id,
+                        "failed",
+                        None,
+                        None,
+                        None,
+                        Some("missing local copy"),
+                    )?;
+                    continue;
+                };
+                let path = PathBuf::from(lp);
+                if !path.is_file() {
+                    failed_cnt.fetch_add(1, Ordering::Relaxed);
+                    db.update_reclaim_item(
+                        item.id,
+                        "failed",
+                        None,
+                        None,
+                        None,
+                        Some("local copy missing on disk"),
+                    )?;
+                    continue;
+                }
+                if let Some(existing_nk) = item.new_media_key.clone() {
+                    // Already uploaded before a crash/pause — skip re-uploading to avoid duplicates.
+                    ready_to_restore.push((item.clone(), path, Some(existing_nk)));
+                } else {
+                    db.update_reclaim_item(item.id, "reuploading", None, None, None, None)?;
+                    emit_progress(
+                        &on_progress,
+                        ReclaimProgressEvent {
+                            job_id: job_id.to_string(),
+                            status: "reuploading".to_string(),
+                            item_id: Some(item.id),
+                            filename: Some(display_name.clone()),
+                            is_video: item.is_video,
+                            step: "reuploading".to_string(),
+                            item_percent: 30,
+                            downloaded_bytes: 0,
+                            total_bytes: None,
+                            completed: completed_cnt.load(Ordering::Relaxed),
+                            failed: failed_cnt.load(Ordering::Relaxed),
+                            total,
+                            message: format!("Re-uploading {display_name}"),
+                        },
+                    );
+                    need_upload.push((item.clone(), path, display_name));
+                }
+            }
+
+            // Step 2B: Upload entire chunk in ONE gotohp-cli invocation (-t <workers>),
+            // reusing one OAuth token + HTTP/2 connection pool instead of 1 process per file.
+            if !need_upload.is_empty() {
+                let upload_paths: Vec<PathBuf> =
+                    need_upload.iter().map(|(_, p, _)| p.clone()).collect();
+                match uploader.upload_paths(&upload_paths, &batch_opts).await {
+                    Ok(summary) => {
+                        let mut by_path: std::collections::HashMap<String, usize> =
+                            std::collections::HashMap::new();
+                        let mut by_name: std::collections::HashMap<String, Vec<usize>> =
+                            std::collections::HashMap::new();
+                        for (ri, r) in summary.results.iter().enumerate() {
+                            if !r.path.trim().is_empty() {
+                                by_path.insert(norm_path(&r.path), ri);
+                                if let Some(fname) =
+                                    Path::new(&r.path).file_name().and_then(|n| n.to_str())
+                                {
+                                    by_name.entry(fname.to_lowercase()).or_default().push(ri);
+                                }
                             }
-                            Err(e) => {
-                                if is_network_error_msg(&e.to_string()) {
-                                    offline_w.store(true, Ordering::Relaxed);
-                                    let _ = db_w.update_reclaim_item(
+                        }
+                        for (pos, (item, path, display_name)) in need_upload.into_iter().enumerate() {
+                            let path_str = path.to_string_lossy().to_string();
+                            let file_name_lc = path
+                                .file_name()
+                                .and_then(|n| n.to_str())
+                                .unwrap_or("")
+                                .to_lowercase();
+                            let matched = by_path
+                                .get(&norm_path(&path_str))
+                                .copied()
+                                .or_else(|| {
+                                    by_name
+                                        .get(&file_name_lc)
+                                        .and_then(|v| (v.len() == 1).then_some(v[0]))
+                                })
+                                .or_else(|| {
+                                    (summary.results.len() == upload_paths.len()).then_some(pos)
+                                })
+                                .and_then(|ri| summary.results.get(ri));
+
+                            let (ok, nk, err) = if let Some(r) = matched {
+                                (r.success || r.skipped, r.media_key.clone(), r.error.clone())
+                            } else if summary.failed == 0
+                                && (summary.succeeded + summary.skipped) >= upload_paths.len()
+                            {
+                                (true, None, None)
+                            } else {
+                                (false, None, Some("reupload failed".into()))
+                            };
+
+                            if ok {
+                                ready_to_restore.push((item, path, nk));
+                            } else {
+                                let err_msg = err.unwrap_or_else(|| "reupload failed".into());
+                                if is_network_error_msg(&err_msg) {
+                                    offline_flag.store(true, Ordering::Relaxed);
+                                    let _ = db.update_reclaim_item(
                                         item.id,
                                         "await_trash_purge",
                                         None,
@@ -1957,14 +2009,116 @@ pub async fn run_reclaim_finalize(
                                         None,
                                         Some("paused: network offline"),
                                     );
-                                    return Ok(());
+                                } else {
+                                    let f = failed_cnt.fetch_add(1, Ordering::Relaxed) + 1;
+                                    db.update_reclaim_item(
+                                        item.id,
+                                        "failed",
+                                        None,
+                                        None,
+                                        None,
+                                        Some(&err_msg),
+                                    )?;
+                                    emit_progress(
+                                        &on_progress,
+                                        ReclaimProgressEvent {
+                                            job_id: job_id.to_string(),
+                                            status: "reuploading".to_string(),
+                                            item_id: Some(item.id),
+                                            filename: Some(display_name),
+                                            is_video: item.is_video,
+                                            step: "failed".to_string(),
+                                            item_percent: 0,
+                                            downloaded_bytes: 0,
+                                            total_bytes: None,
+                                            completed: completed_cnt.load(Ordering::Relaxed),
+                                            failed: f,
+                                            total,
+                                            message: err_msg,
+                                        },
+                                    );
                                 }
-                                (false, None, Some(e.to_string()))
                             }
                         }
-                    };
+                    }
+                    Err(e) => {
+                        let es = e.to_string();
+                        let is_net = is_network_error_msg(&es);
+                        if is_net {
+                            offline_flag.store(true, Ordering::Relaxed);
+                        }
+                        for (item, _path, display_name) in need_upload {
+                            if is_net {
+                                let _ = db.update_reclaim_item(
+                                    item.id,
+                                    "await_trash_purge",
+                                    None,
+                                    None,
+                                    None,
+                                    Some("paused: network offline"),
+                                );
+                            } else {
+                                let f = failed_cnt.fetch_add(1, Ordering::Relaxed) + 1;
+                                db.update_reclaim_item(
+                                    item.id,
+                                    "failed",
+                                    None,
+                                    None,
+                                    None,
+                                    Some(&es),
+                                )?;
+                                emit_progress(
+                                    &on_progress,
+                                    ReclaimProgressEvent {
+                                        job_id: job_id.to_string(),
+                                        status: "reuploading".to_string(),
+                                        item_id: Some(item.id),
+                                        filename: Some(display_name),
+                                        is_video: item.is_video,
+                                        step: "failed".to_string(),
+                                        item_percent: 0,
+                                        downloaded_bytes: 0,
+                                        total_bytes: None,
+                                        completed: completed_cnt.load(Ordering::Relaxed),
+                                        failed: f,
+                                        total,
+                                        message: es.clone(),
+                                    },
+                                );
+                            }
+                        }
+                    }
+                }
+            }
 
-                    if upload_ok {
+            if ready_to_restore.is_empty() {
+                continue;
+            }
+
+            // Step 2C: Restore albums/favorite/archive/description/timestamp concurrently,
+            // and collect resolved new dedup_keys for batched Locked Folder re-lock (1 StLnCe per batch!).
+            type PendingRelockEntry = (ReclaimItemRecord, String, Option<String>, String);
+            let pending_relock_items: Arc<Mutex<Vec<PendingRelockEntry>>> =
+                Arc::new(Mutex::new(Vec::new()));
+
+            let mut restore_stream = futures_util::stream::iter(ready_to_restore)
+                .map(|(item, path, new_key)| {
+                    let db_w = db.clone();
+                    let completed_w = completed_cnt.clone();
+                    let failed_w = failed_cnt.clone();
+                    let old_keys_w = old_keys_to_drop.clone();
+                    let staging_w = staging_dirs_seen.clone();
+                    let relock_w = pending_relock_items.clone();
+                    let cb_w = on_progress.clone();
+                    let jid = job_id.to_string();
+                    let acc_email = account_email.clone();
+
+                    async move {
+                        let display_name = if item.filename.is_empty() {
+                            item.media_key.clone()
+                        } else {
+                            item.filename.clone()
+                        };
                         db_w.update_reclaim_item(
                             item.id,
                             "restoring",
@@ -1993,8 +2147,8 @@ pub async fn run_reclaim_finalize(
                         );
 
                         let mut relock_failure: Option<String> = None;
+                        let mut deferred_relock_dk: Option<String> = None;
                         if let Some(ref nk) = new_key {
-                            // Restore album memberships concurrently (up to 4)
                             if !item.album_keys.is_empty() {
                                 let mut alb_stream =
                                     futures_util::stream::iter(item.album_keys.clone())
@@ -2006,7 +2160,6 @@ pub async fn run_reclaim_finalize(
                                         .buffer_unordered(4);
                                 while alb_stream.next().await.is_some() {}
                             }
-                            // Restore Favorite / Archive / Description / Timestamp concurrently via resolved new dedupKey
                             let mut resolved_dk = match cloud.resolve_dedup_key(nk).await {
                                 Ok(Some(dk)) => Some(dk),
                                 _ => None,
@@ -2050,51 +2203,7 @@ pub async fn run_reclaim_finalize(
                                 };
                                 tokio::join!(fav_fut, arch_fut, desc_fut, ts_fut);
                                 if item.is_locked {
-                                    // Record in crash-safe journal BEFORE calling StLnCe so an interruption
-                                    // or expired RAPT session never strands a Locked Folder item in normal library.
-                                    let _ = db_w.add_pending_relock(
-                                        &acc_email,
-                                        std::slice::from_ref(&new_dk),
-                                        "reclaim",
-                                    );
-                                    let mut relocked = false;
-                                    let mut last_relock_err = String::new();
-                                    for attempt in 0..3u64 {
-                                        match cloud
-                                            .move_to_locked_folder(std::slice::from_ref(&new_dk))
-                                            .await
-                                        {
-                                            Ok(()) => {
-                                                relocked = true;
-                                                break;
-                                            }
-                                            Err(e) => {
-                                                last_relock_err = e.to_string();
-                                                if attempt < 2 {
-                                                    tokio::time::sleep(std::time::Duration::from_millis(
-                                                        500 * (attempt + 1),
-                                                    ))
-                                                    .await;
-                                                }
-                                            }
-                                        }
-                                    }
-                                    if relocked {
-                                        let _ = db_w.remove_pending_relock(
-                                            &acc_email,
-                                            std::slice::from_ref(&new_dk),
-                                        );
-                                    } else {
-                                        tracing::warn!(
-                                            "re-lock failed for {} after 3 attempts (recorded in pending recovery journal): {}",
-                                            new_dk,
-                                            last_relock_err
-                                        );
-                                        relock_failure = Some(format!(
-                                            "Uploaded zero-quota, but moving back to Locked Folder failed (recorded in Locked Folder recovery banner — re-authorize and click Re-lock Pending): {}",
-                                            last_relock_err
-                                        ));
-                                    }
+                                    deferred_relock_dk = Some(new_dk);
                                 }
                             } else if item.is_locked {
                                 relock_failure = Some(
@@ -2121,7 +2230,14 @@ pub async fn run_reclaim_finalize(
                                 g.insert(parent.to_path_buf());
                             }
                         }
-                        // Keep verified local staged copies on disk until the user confirms cleanup.
+
+                        if let Some(dk) = deferred_relock_dk {
+                            if let Ok(mut g) = relock_w.lock() {
+                                g.push((item, dk, new_key, display_name));
+                            }
+                            return Ok::<(), ReclaimError>(());
+                        }
+
                         if let Some(ref rf) = relock_failure {
                             let f = failed_w.fetch_add(1, Ordering::Relaxed) + 1;
                             db_w.update_reclaim_item(
@@ -2182,36 +2298,154 @@ pub async fn run_reclaim_finalize(
                                 },
                             );
                         }
-                    } else {
-                        let f = failed_w.fetch_add(1, Ordering::Relaxed) + 1;
-                        let err = upload_err.unwrap_or_else(|| "reupload failed".into());
-                        db_w.update_reclaim_item(item.id, "failed", None, None, None, Some(&err))?;
+                        Ok(())
+                    }
+                })
+                .buffer_unordered(workers);
+
+            while let Some(res) = restore_stream.next().await {
+                res?;
+            }
+
+            // Step 2D: Batch re-lock all locked items from this chunk in ONE StLnCe RPC!
+            let to_relock = pending_relock_items
+                .lock()
+                .map(|mut g| std::mem::take(&mut *g))
+                .unwrap_or_default();
+            if !to_relock.is_empty() {
+                let all_dks: Vec<String> = to_relock.iter().map(|(_, dk, _, _)| dk.clone()).collect();
+                let _ = db.add_pending_relock(&account_email, &all_dks, "reclaim");
+                let batch_ok = cloud.move_to_locked_folder(&all_dks).await.is_ok();
+                if batch_ok {
+                    let _ = db.remove_pending_relock(&account_email, &all_dks);
+                    for (item, _dk, new_key, display_name) in to_relock {
+                        let c = completed_cnt.fetch_add(1, Ordering::Relaxed) + 1;
+                        db.update_reclaim_item(
+                            item.id,
+                            "done",
+                            None,
+                            None,
+                            new_key.as_deref(),
+                            None,
+                        )?;
+                        if let Ok(mut g) = old_keys_to_drop.lock() {
+                            g.push(item.media_key.clone());
+                        }
                         emit_progress(
-                            &cb_w,
+                            &on_progress,
                             ReclaimProgressEvent {
-                                job_id: jid,
+                                job_id: job_id.to_string(),
                                 status: "reuploading".to_string(),
                                 item_id: Some(item.id),
-                                filename: Some(display_name),
+                                filename: Some(display_name.clone()),
                                 is_video: item.is_video,
-                                step: "failed".to_string(),
-                                item_percent: 0,
+                                step: "done".to_string(),
+                                item_percent: 100,
                                 downloaded_bytes: 0,
                                 total_bytes: None,
-                                completed: completed_w.load(Ordering::Relaxed),
-                                failed: f,
+                                completed: c,
+                                failed: failed_cnt.load(Ordering::Relaxed),
                                 total,
-                                message: err,
+                                message: format!("Completed {display_name}"),
                             },
                         );
                     }
-                    Ok(())
+                } else {
+                    // Fallback to per-item retries if the batch StLnCe failed
+                    for (item, new_dk, new_key, display_name) in to_relock {
+                        let mut relocked = false;
+                        let mut last_relock_err = String::new();
+                        for attempt in 0..3u64 {
+                            match cloud
+                                .move_to_locked_folder(std::slice::from_ref(&new_dk))
+                                .await
+                            {
+                                Ok(()) => {
+                                    relocked = true;
+                                    break;
+                                }
+                                Err(e) => {
+                                    last_relock_err = e.to_string();
+                                    if attempt < 2 {
+                                        tokio::time::sleep(std::time::Duration::from_millis(
+                                            500 * (attempt + 1),
+                                        ))
+                                        .await;
+                                    }
+                                }
+                            }
+                        }
+                        if relocked {
+                            let _ = db.remove_pending_relock(
+                                &account_email,
+                                std::slice::from_ref(&new_dk),
+                            );
+                            let c = completed_cnt.fetch_add(1, Ordering::Relaxed) + 1;
+                            db.update_reclaim_item(
+                                item.id,
+                                "done",
+                                None,
+                                None,
+                                new_key.as_deref(),
+                                None,
+                            )?;
+                            if let Ok(mut g) = old_keys_to_drop.lock() {
+                                g.push(item.media_key.clone());
+                            }
+                            emit_progress(
+                                &on_progress,
+                                ReclaimProgressEvent {
+                                    job_id: job_id.to_string(),
+                                    status: "reuploading".to_string(),
+                                    item_id: Some(item.id),
+                                    filename: Some(display_name.clone()),
+                                    is_video: item.is_video,
+                                    step: "done".to_string(),
+                                    item_percent: 100,
+                                    downloaded_bytes: 0,
+                                    total_bytes: None,
+                                    completed: c,
+                                    failed: failed_cnt.load(Ordering::Relaxed),
+                                    total,
+                                    message: format!("Completed {display_name}"),
+                                },
+                            );
+                        } else {
+                            let rf = format!(
+                                "Uploaded zero-quota, but moving back to Locked Folder failed (recorded in Locked Folder recovery banner — re-authorize and click Re-lock Pending): {}",
+                                last_relock_err
+                            );
+                            let f = failed_cnt.fetch_add(1, Ordering::Relaxed) + 1;
+                            db.update_reclaim_item(
+                                item.id,
+                                "failed",
+                                None,
+                                None,
+                                new_key.as_deref(),
+                                Some(&rf),
+                            )?;
+                            emit_progress(
+                                &on_progress,
+                                ReclaimProgressEvent {
+                                    job_id: job_id.to_string(),
+                                    status: "reuploading".to_string(),
+                                    item_id: Some(item.id),
+                                    filename: Some(display_name.clone()),
+                                    is_video: item.is_video,
+                                    step: "failed".to_string(),
+                                    item_percent: 100,
+                                    downloaded_bytes: 0,
+                                    total_bytes: None,
+                                    completed: completed_cnt.load(Ordering::Relaxed),
+                                    failed: f,
+                                    total,
+                                    message: format!("Re-lock failed for {display_name}"),
+                                },
+                            );
+                        }
+                    }
                 }
-            })
-            .buffer_unordered(workers);
-
-        while let Some(res) = up_stream.next().await {
-            res?;
+            }
         }
     }
 

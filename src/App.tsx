@@ -165,6 +165,11 @@ export function App() {
     hasMore: false,
   });
   const [lockedCount, setLockedCount] = useState(0);
+  const [lockedHasMore, setLockedHasMore] = useState(false);
+  const [lockedSpace, setLockedSpace] = useState<{ count: number; bytes: number }>({
+    count: 0,
+    bytes: 0,
+  });
   const [dupSummary, setDupSummary] = useState<{ count: number; wastedBytes: number }>({
     count: 0,
     wastedBytes: 0,
@@ -173,7 +178,8 @@ export function App() {
     total: 0,
     enabled: 0,
   });
-  const trashFetchedForRef = useRef("");
+  const remoteBadgeProbedForRef = useRef("");
+  const remoteBadgeInFlightRef = useRef("");
   const syncingRef = useRef(false);
   const autoSyncedEmailsRef = useRef<Set<string>>(new Set());
   const splashDismissedRef = useRef(false);
@@ -227,7 +233,7 @@ export function App() {
 
   const refreshAll = useCallback(async () => {
     try {
-      const [accs, q, s, pq, allQ, uq, rjobs] = await Promise.all([
+      const [accs, q, s, pq, allQ, uq, rjobs, cachedBadges] = await Promise.all([
         bridge.listAccounts(),
         bridge.getQuota(),
         bridge.getSettings(),
@@ -235,6 +241,7 @@ export function App() {
         bridge.queryPhotos({ mode: "all", limit: 1 }),
         bridge.getUploadQueue().catch(() => EMPTY_QUEUE),
         bridge.listReclaimJobs().catch(() => [] as ReclaimJobRecord[]),
+        bridge.getSidebarBadges(false).catch(() => null),
       ]);
       setAccounts(accs);
       setQuota(q);
@@ -276,10 +283,24 @@ export function App() {
         }
       }
       if (accs.some((a) => a.isActive)) {
-        const activeEm = accs.find((a) => a.isActive)?.email || "";
+        const activeAcc = accs.find((a) => a.isActive);
+        const activeEm = activeAcc?.email || "";
+        const activeKey = activeEm.toLowerCase();
         setSpaceCount(pq.totalSpaceConsuming);
         setSpaceBytes(pq.bytesSpaceConsuming);
         setCachedTotal(allQ.total);
+        if (cachedBadges) {
+          setLockedCount(cachedBadges.lockedCount);
+          setLockedHasMore(cachedBadges.lockedHasMore);
+          setLockedSpace({
+            count: cachedBadges.lockedSpaceCount,
+            bytes: cachedBadges.lockedSpaceBytes,
+          });
+          setTrashBadge({
+            count: cachedBadges.trashCount,
+            hasMore: cachedBadges.trashHasMore,
+          });
+        }
         bridge.getQuotaDetails(false).then(setQuotaDetails).catch(() => {});
         bridge.listAlbums().then(setAlbumsList).catch(() => {});
         bridge
@@ -301,20 +322,33 @@ export function App() {
           )
           .catch(() => {});
         if (
-          activeEm &&
-          accs.find((a) => a.isActive)?.hasWebSession &&
-          trashFetchedForRef.current !== activeEm.toLowerCase()
+          activeKey &&
+          activeAcc?.hasWebSession &&
+          remoteBadgeProbedForRef.current !== activeKey &&
+          remoteBadgeInFlightRef.current !== activeKey
         ) {
-          trashFetchedForRef.current = activeEm.toLowerCase();
+          remoteBadgeInFlightRef.current = activeKey;
           bridge
-            .listTrashItems(null)
-            .then((tr) =>
+            .getSidebarBadges(true)
+            .then((fresh) => {
+              remoteBadgeProbedForRef.current = activeKey;
+              setLockedCount(fresh.lockedCount);
+              setLockedHasMore(fresh.lockedHasMore);
+              setLockedSpace({
+                count: fresh.lockedSpaceCount,
+                bytes: fresh.lockedSpaceBytes,
+              });
               setTrashBadge({
-                count: tr.items.length,
-                hasMore: Boolean(tr.nextPageId),
-              })
-            )
-            .catch(() => {});
+                count: fresh.trashCount,
+                hasMore: fresh.trashHasMore,
+              });
+            })
+            .catch(() => {})
+            .finally(() => {
+              if (remoteBadgeInFlightRef.current === activeKey) {
+                remoteBadgeInFlightRef.current = "";
+              }
+            });
         }
       } else {
         setSpaceCount(0);
@@ -323,9 +357,12 @@ export function App() {
         setAlbumsList([]);
         setTrashBadge({ count: 0, hasMore: false });
         setLockedCount(0);
+        setLockedHasMore(false);
+        setLockedSpace({ count: 0, bytes: 0 });
         setDupSummary({ count: 0, wastedBytes: 0 });
         setSyncFoldersMeta({ total: 0, enabled: 0 });
-        trashFetchedForRef.current = "";
+        remoteBadgeProbedForRef.current = "";
+        remoteBadgeInFlightRef.current = "";
         setQuotaDetails(null);
         setActiveReclaim(null);
         setAuthAlert(null);
@@ -341,6 +378,7 @@ export function App() {
   }, [dismissSplash]);
 
   const handleRefreshAndBump = useCallback(() => {
+    remoteBadgeProbedForRef.current = "";
     setRefreshSignal((n) => n + 1);
     void refreshAll();
   }, [refreshAll]);
@@ -353,6 +391,7 @@ export function App() {
 
   const handleLockedCountChange = useCallback((count: number) => {
     setLockedCount((prev) => (prev === count ? prev : count));
+    setLockedHasMore(false);
   }, []);
 
   const handleDuplicatesSummary = useCallback((count: number, wastedBytes: number) => {
@@ -659,6 +698,9 @@ export function App() {
       trashCount: trashBadge.count,
       trashHasMore: trashBadge.hasMore,
       lockedCount,
+      lockedHasMore,
+      lockedSpaceCount: lockedSpace.count,
+      lockedSpaceBytes: lockedSpace.bytes,
       duplicateCount: dupSummary.count,
       duplicateWastedBytes: dupSummary.wastedBytes,
       spaceConsumingBytes: spaceBytes,
@@ -672,6 +714,8 @@ export function App() {
       albumsList.length,
       trashBadge,
       lockedCount,
+      lockedHasMore,
+      lockedSpace,
       dupSummary,
       spaceBytes,
       syncFoldersMeta,
@@ -1233,6 +1277,7 @@ export function App() {
           onUnlocked={(next) => {
             setVaultStatus(next);
             setRecoveryDismissed(false);
+            remoteBadgeProbedForRef.current = "";
             setRefreshSignal((n) => n + 1);
             void refreshAll();
           }}

@@ -11,6 +11,7 @@ import {
   PackageOpen,
   PanelLeftClose,
   PanelLeftOpen,
+  Pause,
   Settings,
   Sparkles,
   Trash2,
@@ -29,6 +30,9 @@ export interface SidebarBadges {
   trashCount?: number;
   trashHasMore?: boolean;
   lockedCount?: number;
+  lockedHasMore?: boolean;
+  lockedSpaceCount?: number;
+  lockedSpaceBytes?: number;
   duplicateCount?: number;
   duplicateWastedBytes?: number;
   spaceConsumingBytes?: number;
@@ -211,9 +215,14 @@ export function Sidebar({
   const trashCount = badges?.trashCount ?? 0;
   const trashHasMore = Boolean(badges?.trashHasMore);
   const lockedCount = badges?.lockedCount ?? 0;
+  const lockedHasMore = Boolean(badges?.lockedHasMore);
+  const lockedSpaceCount = badges?.lockedSpaceCount ?? 0;
+  const lockedSpaceBytes = badges?.lockedSpaceBytes ?? 0;
   const duplicateCount = badges?.duplicateCount ?? 0;
   const duplicateWastedBytes = badges?.duplicateWastedBytes ?? 0;
   const spaceConsumingBytes = badges?.spaceConsumingBytes ?? 0;
+  const totalReclaimCount = spaceConsumingCount + lockedSpaceCount;
+  const totalReclaimBytes = spaceConsumingBytes + lockedSpaceBytes;
   const syncFolderCount = badges?.syncFolderCount ?? 0;
   const syncEnabledFolderCount = badges?.syncEnabledFolderCount ?? 0;
   const accountsCount = badges?.accountsCount ?? 0;
@@ -231,8 +240,8 @@ export function Sidebar({
         count: `${trashCount}${trashHasMore ? "+" : ""}`,
       });
     }
-    if (id === "reclaimer" && spaceConsumingCount > 0 && spaceConsumingBytes > 0) {
-      return `${t(labelKey)}: ${spaceConsumingCount.toLocaleString()} (${formatBytes(spaceConsumingBytes)})`;
+    if (id === "reclaimer" && totalReclaimCount > 0 && totalReclaimBytes > 0) {
+      return `${t(labelKey)}: ${totalReclaimCount.toLocaleString()} (${formatBytes(totalReclaimBytes)})`;
     }
     if (id === "sync" && syncFolderCount > 0) {
       return t("sidebar.syncFoldersTooltip", {
@@ -350,7 +359,7 @@ export function Sidebar({
                         <span className="hidden md:block absolute right-1.5 top-1.5 h-2 w-2 rounded-full bg-emerald-400" />
                       ) : null)}
                     {id === "reclaimer" &&
-                      (spaceConsumingCount > 0 || liveActivity?.activeReclaim) && (
+                      (totalReclaimCount > 0 || liveActivity?.activeReclaim) && (
                         <span className="hidden md:block absolute right-1.5 top-1.5 h-2 w-2 rounded-full bg-amber-400" />
                       )}
                   </>
@@ -383,6 +392,7 @@ export function Sidebar({
                   {id === "locked" && lockedCount > 0 && (
                     <span className="rounded-full bg-sky-500/20 px-1.5 py-0.5 text-[10px] font-semibold text-sky-300 tabular-nums">
                       {compactCount(lockedCount)}
+                      {lockedHasMore ? "+" : ""}
                     </span>
                   )}
 
@@ -428,7 +438,10 @@ export function Sidebar({
                   {id === "reclaimer" &&
                     (liveActivity?.activeReclaim ? (
                       liveActivity.activeReclaim.status === "await_trash_purge" ? (
-                        <span className="h-2.5 w-2.5 rounded-full bg-amber-400 animate-pulse shrink-0" />
+                        <span className="flex items-center gap-1 rounded-full bg-amber-500/20 px-1.5 py-0.5 text-[10px] font-semibold text-amber-300 tabular-nums shrink-0">
+                          <span className="h-1.5 w-1.5 rounded-full bg-amber-400 animate-pulse" />
+                          {compactCount(liveActivity.activeReclaim.total)}
+                        </span>
                       ) : ["running", "reuploading"].includes(
                           liveActivity.activeReclaim.status
                         ) ? (
@@ -437,14 +450,22 @@ export function Sidebar({
                           {liveActivity.activeReclaim.completed}/
                           {liveActivity.activeReclaim.total}
                         </span>
-                      ) : spaceConsumingCount > 0 ? (
+                      ) : ["paused", "paused_offline"].includes(
+                          liveActivity.activeReclaim.status
+                        ) ? (
+                        <span className="flex items-center gap-1 rounded-full bg-amber-500/20 px-1.5 py-0.5 text-[10px] font-semibold text-amber-300 tabular-nums shrink-0">
+                          <Pause className="h-2.5 w-2.5" />
+                          {liveActivity.activeReclaim.completed}/
+                          {liveActivity.activeReclaim.total}
+                        </span>
+                      ) : totalReclaimCount > 0 ? (
                         <span className="rounded-full bg-amber-500/20 px-2 py-0.5 text-[10px] font-semibold text-amber-300 tabular-nums shrink-0">
-                          {compactCount(spaceConsumingCount)}
+                          {compactCount(totalReclaimCount)}
                         </span>
                       ) : null
-                    ) : spaceConsumingCount > 0 ? (
+                    ) : totalReclaimCount > 0 ? (
                       <span className="rounded-full bg-amber-500/20 px-2 py-0.5 text-[10px] font-semibold text-amber-300 tabular-nums shrink-0">
-                        {compactCount(spaceConsumingCount)}
+                        {compactCount(totalReclaimCount)}
                       </span>
                     ) : null)}
 
