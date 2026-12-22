@@ -3356,6 +3356,27 @@ impl AppState {
             .await;
     }
 
+    pub async fn mark_locked_items_zero_quota_batch(&self, email: &str, dedup_keys: &[String]) {
+        let synthetics: Vec<crate::rpc::types::MediaItem> = dedup_keys
+            .iter()
+            .map(|k| k.trim())
+            .filter(|k| !k.is_empty())
+            .map(|dk| crate::rpc::types::MediaItem {
+                media_key: String::new(),
+                dedup_key: Some(dk.to_string()),
+                file_name: None,
+                size: None,
+                takes_up_space: Some(false),
+                space_taken: Some(0),
+                ..Default::default()
+            })
+            .collect();
+        if !synthetics.is_empty() {
+            self.upsert_locked_quota_map_from_items(email, &synthetics)
+                .await;
+        }
+    }
+
     pub async fn move_to_locked_folder_with_progress(
         &self,
         dedup_keys: Vec<String>,
