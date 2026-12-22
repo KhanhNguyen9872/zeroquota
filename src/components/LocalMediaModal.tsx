@@ -265,7 +265,7 @@ export function LocalMediaModal({
 
   return createPortal(
     <div
-      className={`fixed inset-0 z-50 flex h-dvh w-screen flex-col lg:flex-row overflow-hidden bg-zinc-950/95 backdrop-blur-sm transition-opacity duration-200 ${
+      className={`fixed inset-0 z-50 flex h-dvh w-full flex-col lg:flex-row overflow-hidden bg-zinc-950/95 backdrop-blur-sm transition-opacity duration-200 ${
         stageReady && !closing ? "opacity-100" : "opacity-0"
       }`}
       onClick={(e) => {

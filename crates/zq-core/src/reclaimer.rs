@@ -1168,13 +1168,17 @@ pub async fn run_reclaim_stage_to_trash(
 
                     let Some(sha1) = verify_res else {
                         let f = failed_w.fetch_add(1, Ordering::Relaxed) + 1;
+                        let diag = exif::describe_media_header(&local_path);
+                        let err_msg = format!(
+                            "downloaded file failed integrity/magic header check ({diag})"
+                        );
                         let _ = db_w.update_reclaim_item(
                             item.id,
                             "failed",
                             Some(&local_path.to_string_lossy()),
                             None,
                             None,
-                            Some("downloaded file failed integrity/magic header check"),
+                            Some(&err_msg),
                         );
                         emit_progress(
                             &cb_w,
@@ -1191,7 +1195,7 @@ pub async fn run_reclaim_stage_to_trash(
                                 completed,
                                 failed: f,
                                 total,
-                                message: "downloaded file failed integrity/magic header check".to_string(),
+                                message: err_msg,
                             },
                         );
                         return Ok(None);

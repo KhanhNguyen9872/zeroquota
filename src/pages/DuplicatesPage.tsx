@@ -18,6 +18,7 @@ import { useCloudDrag } from "../lib/useCloudDrag";
 import type { DuplicateGroup, DuplicateScanResult, PhotoRecord } from "../lib/types";
 import { CloudActionDock } from "../components/CloudActionDock";
 import { ConfirmDialog } from "../components/ConfirmDialog";
+import { InlineErrorAlert } from "../components/ErrorBanner";
 import { DuplicateGroupsSkeleton } from "../components/PageSkeletons";
 import { Lightbox, type LightboxOriginRect } from "../components/Lightbox";
 import { MediaThumb } from "../components/MediaThumb";
@@ -248,9 +249,11 @@ export function DuplicatesPage({
         )}
 
         {error && (
-          <div className="rounded-xl border border-rose-500/30 bg-rose-500/10 px-3.5 py-2.5 text-xs text-rose-300">
-            {error}
-          </div>
+          <InlineErrorAlert
+            message={error}
+            source="page:duplicates"
+            onDismiss={() => setError("")}
+          />
         )}
       </div>
 

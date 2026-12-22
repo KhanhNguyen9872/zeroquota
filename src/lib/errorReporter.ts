@@ -160,6 +160,62 @@ export async function openGitHubIssue(report: CapturedError): Promise<void> {
   await bridge.openExternalUrl(report.issueUrl);
 }
 
+/**
+ * Logs an error to the backend error log silently (without popping the floating ErrorBanner
+ * when the current page already renders an InlineErrorAlert).
+ */
+export async function logClientErrorSilent(
+  err: unknown,
+  context?: string,
+  source = "ui:inline"
+): Promise<CapturedError> {
+  if (
+    err instanceof WebUnauthorizedError ||
+    (err instanceof Error && err.name === "WebUnauthorizedError")
+  ) {
+    return buildEmptyCapturedError(err.message || "unauthorized", source);
+  }
+  const { message, stack } = normalizeError(err);
+  const now = Date.now();
+  const clientMeta = getClientMeta();
+  try {
+    const res = await bridge.reportClientError(source, message, stack, context, clientMeta);
+    return {
+      id: `${now}-${Math.random().toString(36).slice(2, 7)}`,
+      source,
+      message,
+      stack,
+      context,
+      timestamp: res.deviceInfo.timestampUtc,
+      issueUrl: res.issueUrl,
+      logPath: res.logPath,
+      markdownReport: res.markdownReport,
+    };
+  } catch {
+    const fallback = buildFallbackReport(source, message, stack, context);
+    return {
+      id: `${now}-${Math.random().toString(36).slice(2, 7)}`,
+      source,
+      message,
+      stack,
+      context,
+      timestamp: fallback.timestamp,
+      issueUrl: fallback.issueUrl,
+      markdownReport: fallback.markdownReport,
+    };
+  }
+}
+
+export async function reportAndOpenGitHubIssue(
+  err: unknown,
+  context?: string,
+  source = "ui:inline"
+): Promise<CapturedError> {
+  const report = await logClientErrorSilent(err, context, source);
+  await openGitHubIssue(report);
+  return report;
+}
+
 export function buildBlankBugReportUrl(): string {
   const meta = getClientMeta();
   const ts = new Date().toISOString();

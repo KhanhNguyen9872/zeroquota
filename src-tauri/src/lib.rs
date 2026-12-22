@@ -31,6 +31,29 @@ static ALLOW_EXIT: AtomicBool = AtomicBool::new(false);
 static BOOT_MINIMIZED_SUPPRESS_SHOW: AtomicBool = AtomicBool::new(false);
 static PENDING_SECOND_INSTANCE_NOTICE: AtomicBool = AtomicBool::new(false);
 
+fn harden_main_webview(win: &tauri::WebviewWindow) {
+    #[cfg(windows)]
+    {
+        use webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2Settings3;
+        use windows_core::Interface;
+        let _ = win.with_webview(|platform_wv| unsafe {
+            if let Ok(core) = platform_wv.controller().CoreWebView2() {
+                if let Ok(settings) = core.Settings() {
+                    let _ = settings.SetAreDevToolsEnabled(false);
+                    let _ = settings.SetAreDefaultContextMenusEnabled(false);
+                    if let Ok(s3) = settings.cast::<ICoreWebView2Settings3>() {
+                        let _ = s3.SetAreBrowserAcceleratorKeysEnabled(false);
+                    }
+                }
+            }
+        });
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = win;
+    }
+}
+
 fn ensure_main_window_on_main_thread(app: &AppHandle) -> bool {
     if let Some(w) = app.get_webview_window("main") {
         let _ = w.unminimize();
@@ -55,6 +78,7 @@ fn ensure_main_window_on_main_thread(app: &AppHandle) -> bool {
     };
     if let Ok(builder) = tauri::WebviewWindowBuilder::from_config(app, &cfg) {
         if let Ok(win) = builder.background_color(bg).build() {
+            harden_main_webview(&win);
             let _ = win.set_focus();
             let app_reveal = app.clone();
             tauri::async_runtime::spawn(async move {
@@ -2512,6 +2536,7 @@ pub fn run() {
                     tauri::window::Color(248, 250, 252, 255)
                 };
                 let _ = main_win.set_background_color(Some(bg));
+                harden_main_webview(&main_win);
             }
             let boot_minimized = std::env::args().any(|a| a == "--minimized");
             if !boot_minimized {

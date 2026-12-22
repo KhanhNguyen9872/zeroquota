@@ -491,41 +491,200 @@ pub fn has_valid_media_magic(path: &Path) -> std::io::Result<bool> {
     if meta.len() < 12 {
         return Ok(false);
     }
-    let mut buf = [0u8; 16];
+    let mut buf = [0u8; 1024];
     let n = f.read(&mut buf)?;
     if n < 8 {
         return Ok(false);
     }
+    Ok(is_valid_media_header_bytes(&buf[..n]))
+}
+
+pub fn describe_media_header(path: &Path) -> String {
+    use std::io::Read;
+    let size = std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
+    let mut head = [0u8; 12];
+    let n = std::fs::File::open(path)
+        .and_then(|mut f| f.read(&mut head))
+        .unwrap_or(0);
+    let hex: String = head[..n].iter().map(|b| format!("{b:02x}")).collect();
+    format!("size={size}, head={hex}")
+}
+
+fn is_valid_media_header_bytes(buf: &[u8]) -> bool {
+    let n = buf.len();
+    if n < 8 {
+        return false;
+    }
+
+    // Reject obvious HTML / XML / JSON error payloads returned by upstream endpoints
+    let trimmed = {
+        let mut s = buf;
+        if s.starts_with(&[0xEF, 0xBB, 0xBF]) {
+            s = &s[3..];
+        }
+        while let Some((&b, rest)) = s.split_first() {
+            if b.is_ascii_whitespace() {
+                s = rest;
+            } else {
+                break;
+            }
+        }
+        s
+    };
+    let prefix_lower: Vec<u8> = trimmed
+        .iter()
+        .take(16)
+        .map(|b| b.to_ascii_lowercase())
+        .collect();
+    if prefix_lower.starts_with(b"<!doctype")
+        || prefix_lower.starts_with(b"<html")
+        || prefix_lower.starts_with(b"<head")
+        || prefix_lower.starts_with(b"<body")
+        || prefix_lower.starts_with(b"<?xml")
+        || prefix_lower.starts_with(b"{\"error\"")
+    {
+        return false;
+    }
+
     // JPEG
     if buf[0] == 0xFF && buf[1] == 0xD8 && buf[2] == 0xFF {
-        return Ok(true);
+        return true;
     }
     // PNG
     if buf.starts_with(&[0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A]) {
-        return Ok(true);
+        return true;
     }
     // GIF
     if buf.starts_with(b"GIF87a") || buf.starts_with(b"GIF89a") {
-        return Ok(true);
+        return true;
     }
-    // WebP / RIFF
-    if &buf[0..4] == b"RIFF" && n >= 12 && &buf[8..12] == b"WEBP" {
-        return Ok(true);
+    // WebP / AVI (RIFF container)
+    if &buf[0..4] == b"RIFF" && n >= 12 && (&buf[8..12] == b"WEBP" || &buf[8..12] == b"AVI ") {
+        return true;
     }
-    // MP4 / MOV / HEIC / AVIF (ftyp box)
-    if n >= 12 && &buf[4..8] == b"ftyp" {
-        return Ok(true);
+    // MP4 / MOV / M4V / 3GP / HEIC / AVIF / CR3 (ISO BMFF + legacy QuickTime top-level atoms)
+    if n >= 12
+        && matches!(
+            &buf[4..8],
+            b"ftyp" | b"moov" | b"mdat" | b"wide" | b"free" | b"skip" | b"pnot"
+        )
+    {
+        return true;
     }
-    // MKV / WebM
+    // MKV / WebM (EBML)
     if buf.starts_with(&[0x1A, 0x45, 0xDF, 0xA3]) {
-        return Ok(true);
+        return true;
     }
-    Ok(false)
+    // MPEG-TS (.ts) 188-byte packets & BDAV/M2TS (.m2ts/.mts) 192-byte packets
+    // Scan first 512 bytes for repeating 0x47 sync byte stride to tolerate optional ID3/leading offset
+    let scan_end = n.min(512);
+    for i in 0..scan_end {
+        if buf[i] != 0x47 {
+            continue;
+        }
+        // 188-byte standard TS packet stride
+        if i + 376 < n && buf[i + 188] == 0x47 && buf[i + 376] == 0x47 {
+            return true;
+        }
+        if n <= 376 && i + 188 < n && buf[i + 188] == 0x47 {
+            return true;
+        }
+        // 192-byte BDAV / M2TS packet stride (4-byte timestamp prefix + 188-byte TS packet)
+        if i + 384 < n && buf[i + 192] == 0x47 && buf[i + 384] == 0x47 {
+            return true;
+        }
+        if n <= 384 && i + 192 < n && buf[i + 192] == 0x47 {
+            return true;
+        }
+    }
+    // MPEG-PS / MPG / VOB / MOD / raw MPEG video
+    if buf.starts_with(&[0x00, 0x00, 0x01, 0xBA])
+        || buf.starts_with(&[0x00, 0x00, 0x01, 0xB3])
+        || buf.starts_with(&[0x00, 0x00, 0x01, 0xB0])
+    {
+        return true;
+    }
+    // Raw Annex-B H.264 / H.265 elementary stream
+    if buf.starts_with(&[0x00, 0x00, 0x00, 0x01]) && buf[4] != 0x00 {
+        return true;
+    }
+    // ASF / WMV
+    if buf.starts_with(&[0x30, 0x26, 0xB2, 0x75, 0x8E, 0x66, 0xCF, 0x11]) {
+        return true;
+    }
+    // FLV
+    if buf.starts_with(&[b'F', b'L', b'V', 0x01]) {
+        return true;
+    }
+    // Ogg / OGV
+    if buf.starts_with(b"OggS") {
+        return true;
+    }
+    // TIFF / DNG / CR2 / NEF / ARW / ORF / RW2 (RAW photos)
+    if buf.starts_with(&[0x49, 0x49, 0x2A, 0x00])
+        || buf.starts_with(&[0x4D, 0x4D, 0x00, 0x2A])
+        || buf.starts_with(&[0x49, 0x49, 0x52, 0x4F])
+        || buf.starts_with(&[0x49, 0x49, 0x55, 0x00])
+    {
+        return true;
+    }
+    // Fujifilm RAF
+    if n >= 16 && &buf[0..16] == b"FUJIFILMCCD-RAW " {
+        return true;
+    }
+    // BMP
+    if buf[0] == b'B' && buf[1] == b'M' && n >= 14 {
+        return true;
+    }
+    // JPEG XL (codestream or ISOBMFF box)
+    if buf.starts_with(&[0xFF, 0x0A])
+        || (n >= 12 && buf.starts_with(&[0x00, 0x00, 0x00, 0x0C, 0x4A, 0x58, 0x4C, 0x20]))
+    {
+        return true;
+    }
+    // JPEG 2000
+    if n >= 12 && buf.starts_with(&[0x00, 0x00, 0x00, 0x0C, 0x6A, 0x50, 0x20, 0x20]) {
+        return true;
+    }
+    // ICO / PSD
+    if buf.starts_with(&[0x00, 0x00, 0x01, 0x00]) || buf.starts_with(b"8BPS") {
+        return true;
+    }
+
+    false
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_media_magic_headers() {
+        // MPEG-TS (188-byte packets)
+        let mut ts = vec![0u8; 600];
+        ts[0] = 0x47;
+        ts[188] = 0x47;
+        ts[376] = 0x47;
+        assert!(is_valid_media_header_bytes(&ts));
+
+        // M2TS / BDAV (192-byte packets with 4-byte timestamp prefix)
+        let mut m2ts = vec![0u8; 600];
+        m2ts[4] = 0x47;
+        m2ts[196] = 0x47;
+        m2ts[388] = 0x47;
+        assert!(is_valid_media_header_bytes(&m2ts));
+
+        // AVI, legacy MOV, MPEG-PS, TIFF/DNG
+        assert!(is_valid_media_header_bytes(b"RIFF\x00\x00\x00\x00AVI LIST"));
+        assert!(is_valid_media_header_bytes(b"\x00\x00\x00\x08wide\x00\x00\x00\x00"));
+        assert!(is_valid_media_header_bytes(b"\x00\x00\x01\xBA\x44\x00\x04\x00\x04\x01\x01\x89"));
+        assert!(is_valid_media_header_bytes(b"II*\x00\x08\x00\x00\x00\x00\x00\x00\x00"));
+
+        // Reject HTML/JSON error pages
+        assert!(!is_valid_media_header_bytes(b"<!DOCTYPE html><html><body>404</body></html>"));
+        assert!(!is_valid_media_header_bytes(b"  <html><head></head></html>"));
+        assert!(!is_valid_media_header_bytes(b"{\"error\":\"not found\"}"));
+    }
 
     #[test]
     fn test_parse_filename_dates() {

@@ -62,8 +62,8 @@ export class ErrorBoundary extends React.Component<
       translateKey(lang, k, vars);
 
     return (
-      <div className="flex h-screen w-screen items-center justify-center bg-zinc-950 p-6 text-zinc-100">
-        <div className="w-full max-w-xl rounded-2xl border border-rose-500/35 bg-zinc-900/95 p-6 shadow-2xl space-y-4">
+      <div className="flex min-h-dvh w-full items-center justify-center overflow-y-auto bg-zinc-950 p-4 sm:p-6 text-zinc-100">
+        <div className="w-full max-w-xl rounded-2xl border border-rose-500/35 bg-zinc-900/95 p-4 sm:p-6 shadow-2xl space-y-4">
           <div className="flex items-center gap-2.5 pb-2 border-b border-zinc-800/80">
             <img src={logoImg} alt="ZeroQuota" className="h-7 w-7 rounded-lg object-cover" />
             <span className="text-sm font-semibold text-zinc-100">ZeroQuota</span>

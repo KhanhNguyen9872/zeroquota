@@ -28,6 +28,7 @@ import { useCloudDrag } from "../lib/useCloudDrag";
 import { CloudActionDock } from "../components/CloudActionDock";
 import { ConfirmDialog } from "../components/ConfirmDialog";
 import { ContextMenu, type ContextMenuItem, type ContextMenuState } from "../components/ContextMenu";
+import { InlineErrorAlert } from "../components/ErrorBanner";
 import { JustifiedMediaTile } from "../components/JustifiedMediaTile";
 import { Lightbox, type LightboxOriginRect } from "../components/Lightbox";
 
@@ -546,9 +547,12 @@ export function TrashPage({
       </div>
 
       {error && (
-        <div className="shrink-0 mx-3 sm:mx-5 mt-3 rounded-xl border border-rose-500/30 bg-rose-500/10 p-3 text-xs text-rose-300">
-          {error}
-        </div>
+        <InlineErrorAlert
+          message={error}
+          source="page:trash"
+          className="shrink-0 mx-3 sm:mx-5 mt-3"
+          onDismiss={() => setError("")}
+        />
       )}
 
       {selected.size > 0 && (

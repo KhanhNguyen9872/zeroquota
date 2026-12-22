@@ -2,6 +2,7 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import { useVirtualizer } from "@tanstack/react-virtual";
 import {
   AlertTriangle,
+  Bug,
   CheckCircle2,
   CheckSquare,
   ChevronDown,
@@ -24,6 +25,7 @@ import {
 } from "lucide-react";
 import { bridge } from "../lib/bridge";
 import { copyTextToClipboard } from "../lib/clipboard";
+import { reportAndOpenGitHubIssue } from "../lib/errorReporter";
 import { formatBytes, formatDate } from "../lib/format";
 import { useI18n, type TranslationKey } from "../lib/i18n";
 import { useCloudDrag } from "../lib/useCloudDrag";
@@ -40,6 +42,7 @@ import type {
 import { CloudActionDock } from "../components/CloudActionDock";
 import { Collapsible } from "../components/Collapsible";
 import { ConfirmDialog } from "../components/ConfirmDialog";
+import { InlineErrorAlert } from "../components/ErrorBanner";
 import { ReclaimerJobsListSkeleton, ReclaimerRowsSkeleton } from "../components/PageSkeletons";
 import { ContextMenu, type ContextMenuState } from "../components/ContextMenu";
 import { Lightbox, type LightboxOriginRect } from "../components/Lightbox";
@@ -774,8 +777,8 @@ export function ReclaimerPage({
     overscan: 10,
   });
 
-  const copyErrorReport = async () => {
-    if (!activeJob || errorSummary.failedItems.length === 0) return;
+  const buildJobErrorReport = () => {
+    if (!activeJob || errorSummary.failedItems.length === 0) return "";
     const lines = [
       `ZeroQuota Reclaim Error Report`,
       `Job: ${activeJob.id} (${activeJob.status})`,
@@ -786,8 +789,24 @@ export function ReclaimerPage({
         (it) => `${it.filename || it.mediaKey} | ${it.state} | ${it.error || "Unknown error"}`
       ),
     ];
-    await copyTextToClipboard(lines.join("\n"));
+    return lines.join("\n");
+  };
+
+  const copyErrorReport = async () => {
+    const reportText = buildJobErrorReport();
+    if (!reportText) return;
+    await copyTextToClipboard(reportText);
     onToast?.(t("reclaim.errorReportCopied", { count: errorSummary.failedItems.length }));
+  };
+
+  const reportJobErrorsToGitHub = async () => {
+    const reportText = buildJobErrorReport();
+    if (!reportText || !activeJob) return;
+    const firstErr =
+      errorSummary.topErrors[0]?.[0] ||
+      errorSummary.failedItems[0]?.error ||
+      "Reclaim job failed items";
+    await reportAndOpenGitHubIssue(firstErr, reportText, "reclaim:job");
   };
 
   const openJobItemDetail = (it: ReclaimItemRecord, el: HTMLElement) => {
@@ -919,12 +938,14 @@ export function ReclaimerPage({
       )}
 
       {error && (
-        <div className="rounded-xl border border-rose-500/30 bg-rose-500/10 p-3 text-xs text-rose-300">
-          {error}
-        </div>
+        <InlineErrorAlert
+          message={error}
+          source="page:reclaimer"
+          onDismiss={() => setError("")}
+        />
       )}
 
-      <div className="flex items-center gap-2 border-b border-zinc-800">
+      <div className="flex items-center gap-2 overflow-x-auto whitespace-nowrap border-b border-zinc-800">
         <button
           onClick={() => setTab("detected")}
           className={`flex items-center gap-2 border-b-2 px-3.5 py-2 text-xs font-semibold transition cursor-pointer ${
@@ -1052,7 +1073,7 @@ export function ReclaimerPage({
                     void loadDetected(detectedItems.length, true);
                   }
                 }}
-                className="h-[520px] overflow-auto rounded-xl border border-zinc-800"
+                className="h-[52vh] min-h-[320px] max-h-[600px] overflow-auto rounded-xl border border-zinc-800"
               >
                 <div className="sticky top-0 z-10 flex items-center justify-between gap-2 border-b border-zinc-800 bg-zinc-900 px-3 py-2 text-[11px] font-medium uppercase text-zinc-500">
                   <div className="flex items-center gap-3 min-w-0">
@@ -1618,13 +1639,22 @@ export function ReclaimerPage({
                         </button>
                       )}
                       {errorSummary.failedItems.length > 0 && (
-                        <button
-                          type="button"
-                          onClick={() => void copyErrorReport()}
-                          className="flex items-center gap-1 rounded-lg border border-rose-500/40 bg-rose-500/15 px-2.5 py-1 text-[11px] font-medium hover:bg-rose-500/25 cursor-pointer"
-                        >
-                          <Copy className="h-3 w-3" /> {t("reclaim.copyErrorReport")}
-                        </button>
+                        <>
+                          <button
+                            type="button"
+                            onClick={() => void copyErrorReport()}
+                            className="flex items-center gap-1 rounded-lg border border-rose-500/40 bg-rose-500/15 px-2.5 py-1 text-[11px] font-medium hover:bg-rose-500/25 cursor-pointer zq-press"
+                          >
+                            <Copy className="h-3 w-3" /> {t("reclaim.copyErrorReport")}
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => void reportJobErrorsToGitHub()}
+                            className="flex items-center gap-1 rounded-lg bg-rose-500/85 px-2.5 py-1 text-[11px] font-semibold text-white hover:bg-rose-500 cursor-pointer zq-press"
+                          >
+                            <Bug className="h-3 w-3" /> {t("error.reportShort")}
+                          </button>
+                        </>
                       )}
                       {!isRunning && (
                         <button

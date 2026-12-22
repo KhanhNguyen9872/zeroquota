@@ -245,7 +245,7 @@ export function SetupWizard({
   };
 
   return createPortal(
-    <div className="fixed inset-0 z-[75] flex h-dvh w-screen items-center justify-center bg-black/65 p-3 sm:p-4 backdrop-blur-sm zq-animate-fade">
+    <div className="fixed inset-0 z-[75] flex h-dvh w-full items-center justify-center bg-black/65 p-3 sm:p-4 backdrop-blur-sm zq-animate-fade">
       <div
         role="dialog"
         aria-modal="true"

@@ -694,7 +694,7 @@ export function Lightbox({
         opacity: stageReady && !closing ? 1 : 0,
         transition: closing ? "opacity 170ms ease-in" : "opacity 190ms ease-out",
       }}
-      className="fixed inset-0 z-50 flex h-dvh w-screen flex-col lg:flex-row overflow-hidden bg-zinc-950/95 backdrop-blur-sm"
+      className="fixed inset-0 z-50 flex h-dvh w-full flex-col lg:flex-row overflow-hidden bg-zinc-950/95 backdrop-blur-sm"
       onClick={(e) => {
         if (e.target === e.currentTarget && !editorOpen) requestClose();
       }}

@@ -30,6 +30,7 @@ import type {
   UploadQueueSnapshot,
 } from "../lib/types";
 import { ConfirmDialog } from "../components/ConfirmDialog";
+import { InlineErrorAlert } from "../components/ErrorBanner";
 import { ListRowsSkeleton } from "../components/PageSkeletons";
 import { ContextMenu, type ContextMenuState } from "../components/ContextMenu";
 import { Lightbox, type LightboxOriginRect } from "../components/Lightbox";
@@ -287,9 +288,11 @@ export function SyncPage({
       )}
 
       {error && (
-        <div className="rounded-xl border border-rose-500/30 bg-rose-500/10 px-4 py-2.5 text-xs text-rose-300">
-          {error}
-        </div>
+        <InlineErrorAlert
+          message={error}
+          source="page:sync"
+          onDismiss={() => setError("")}
+        />
       )}
 
       {/* Sync Controls Bar (mirrored in Taskbar Tray menu) */}

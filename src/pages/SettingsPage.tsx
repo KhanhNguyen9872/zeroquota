@@ -7,6 +7,7 @@ import { formatBytes } from "../lib/format";
 import { useI18n, type Language, type ThemeMode } from "../lib/i18n";
 import type { AppSettings, CacheStats, ToolsStatus, UpdateCheckState, UpdateInfo, VaultStatus } from "../lib/types";
 import { ConfirmDialog } from "../components/ConfirmDialog";
+import { InlineErrorAlert } from "../components/ErrorBanner";
 import { SettingsPageSkeleton } from "../components/PageSkeletons";
 import { QrCodeSvg } from "../components/QrCodeSvg";
 
@@ -1374,8 +1375,14 @@ export function SettingsPage({
             </button>
           )}
           {cacheMsg && <span className="text-xs text-emerald-400">{cacheMsg}</span>}
-          {cacheError && <span className="text-xs text-rose-400">{cacheError}</span>}
         </div>
+        {cacheError && (
+          <InlineErrorAlert
+            message={cacheError}
+            source="page:settings:cache"
+            onDismiss={() => setCacheError("")}
+          />
+        )}
       </div>
 
       <div className="rounded-2xl border border-zinc-800 bg-zinc-950 p-5 space-y-4">

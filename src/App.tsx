@@ -832,6 +832,28 @@ export function App() {
     [showToast]
   );
 
+  // Block browser reload (F5 / Ctrl+R) and DevTools / View Source (F12 / Ctrl+Shift+I/J/C / Ctrl+U)
+  // inside the Desktop Tauri app while preserving normal browser WebUI shortcuts.
+  useEffect(() => {
+    if (!isTauri()) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      const key = e.key.toLowerCase();
+      const mod = e.ctrlKey || e.metaKey;
+      const isReload = key === "f5" || (mod && key === "r");
+      const isDevTools =
+        key === "f12" ||
+        (mod && e.shiftKey && (key === "i" || key === "j" || key === "c")) ||
+        (e.metaKey && e.altKey && (key === "i" || key === "j" || key === "c")) ||
+        (mod && !e.shiftKey && key === "u");
+      if (isReload || isDevTools) {
+        e.preventDefault();
+        e.stopPropagation();
+      }
+    };
+    window.addEventListener("keydown", onKeyDown, true);
+    return () => window.removeEventListener("keydown", onKeyDown, true);
+  }, []);
+
   // Automatic startup & periodic background update check (default ON; respects toggle)
   useEffect(() => {
     if (!settings || settings.autoCheckUpdates === false) return;

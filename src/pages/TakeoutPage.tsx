@@ -6,6 +6,7 @@ import { formatDate } from "../lib/format";
 import { useI18n } from "../lib/i18n";
 import type { TakeoutReport, TakeoutRunRecord } from "../lib/types";
 import { ConfirmDialog } from "../components/ConfirmDialog";
+import { InlineErrorAlert } from "../components/ErrorBanner";
 import { ListRowsSkeleton } from "../components/PageSkeletons";
 import { ContextMenu, type ContextMenuState } from "../components/ContextMenu";
 
@@ -120,9 +121,11 @@ export function TakeoutPage({ initialPath, refreshSignal = 0 }: TakeoutPageProps
         </div>
 
         {error && (
-          <div className="rounded-xl border border-rose-500/30 bg-rose-500/10 p-3 text-xs text-rose-300">
-            {error}
-          </div>
+          <InlineErrorAlert
+            message={error}
+            source="page:takeout"
+            onDismiss={() => setError("")}
+          />
         )}
       </div>
 

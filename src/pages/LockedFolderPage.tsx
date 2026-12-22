@@ -40,6 +40,7 @@ import { useCloudDrag } from "../lib/useCloudDrag";
 import { CloudActionDock } from "../components/CloudActionDock";
 import { ConfirmDialog } from "../components/ConfirmDialog";
 import { ContextMenu, type ContextMenuItem, type ContextMenuState } from "../components/ContextMenu";
+import { InlineErrorAlert } from "../components/ErrorBanner";
 import { JustifiedMediaTile } from "../components/JustifiedMediaTile";
 import { Lightbox, type LightboxOriginRect } from "../components/Lightbox";
 
@@ -955,22 +956,26 @@ export function LockedFolderPage({
       )}
 
       {error && (
-        <div className="shrink-0 mx-3 sm:mx-5 mt-3 flex flex-wrap items-center justify-between gap-3 rounded-xl border border-rose-500/30 bg-rose-500/10 p-3 text-xs text-rose-300">
-          <div>
-            <div>{error}</div>
-            {isAuthHint && <div className="mt-1 text-rose-200/80">{t("locked.reauthHint")}</div>}
-          </div>
-          {isTauri() && (
-            <button
-              onClick={() => void handleOpenReauth()}
-              title={t("locked.verifyDesc")}
-              className="flex items-center gap-1.5 rounded-lg bg-amber-400 px-3 py-1.5 text-xs font-semibold text-zinc-950 hover:bg-amber-300 cursor-pointer shrink-0 zq-press"
-            >
-              <KeyRound className="h-3.5 w-3.5" />
-              {t("locked.verifyAccount")}
-            </button>
-          )}
-        </div>
+        <InlineErrorAlert
+          message={error}
+          source="page:locked"
+          hint={isAuthHint ? t("locked.reauthHint") : undefined}
+          className="shrink-0 mx-3 sm:mx-5 mt-3"
+          onDismiss={() => setError("")}
+          actions={
+            isTauri() ? (
+              <button
+                type="button"
+                onClick={() => void handleOpenReauth()}
+                title={t("locked.verifyDesc")}
+                className="flex items-center gap-1.5 rounded-lg bg-amber-400 px-2.5 py-1 text-[11px] font-semibold text-zinc-950 hover:bg-amber-300 cursor-pointer shrink-0 zq-press"
+              >
+                <KeyRound className="h-3 w-3" />
+                {t("locked.verifyAccount")}
+              </button>
+            ) : undefined
+          }
+        />
       )}
 
       {selected.size > 0 && (

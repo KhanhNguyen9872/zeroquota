@@ -25,6 +25,7 @@ import { useI18n } from "../lib/i18n";
 import type { AccountHealthStatus, AccountRecord, LiveActivity } from "../lib/types";
 import { ConfirmDialog } from "../components/ConfirmDialog";
 import { ContextMenu, type ContextMenuState } from "../components/ContextMenu";
+import { InlineErrorAlert } from "../components/ErrorBanner";
 
 interface AccountsPageProps {
   accounts: AccountRecord[];
@@ -468,9 +469,11 @@ export function AccountsPage({
         </div>
       )}
       {error && (
-        <div className="rounded-xl border border-rose-500/30 bg-rose-500/10 p-3 text-xs text-rose-300">
-          {error}
-        </div>
+        <InlineErrorAlert
+          message={error}
+          source="page:accounts"
+          onDismiss={() => setError("")}
+        />
       )}
 
       <div className="rounded-2xl border border-zinc-800 bg-zinc-950 p-5 space-y-3">
