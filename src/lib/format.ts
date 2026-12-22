@@ -1,3 +1,101 @@
+import type { QuotaDetails, StorageQuota } from "./types";
+
+export interface ReconciledQuotaBar {
+  totalBytes: number;
+  usedBytes: number;
+  stale: boolean;
+  segments: Array<{
+    code: number;
+    name: string;
+    bytes: number;
+    label: string;
+    colorHex: string;
+  }>;
+}
+
+/**
+ * Reconciles cached Google One `quotaDetails` service segments against live `quota` RPC totals
+ * so the colored storage bar never lags behind the `X / Y GB` label after scans or reclaims.
+ */
+export function resolveQuotaBar(
+  quota: StorageQuota,
+  quotaDetails: QuotaDetails | null
+): ReconciledQuotaBar {
+  const totalBytes = quota.totalAvailable || quotaDetails?.totalBytes || 0;
+  const liveUsed = quota.totalUsed;
+  if (!quotaDetails || quotaDetails.totalBytes <= 0 || quotaDetails.services.length === 0) {
+    return {
+      totalBytes,
+      usedBytes: liveUsed > 0 ? liveUsed : quotaDetails?.usedBytes || 0,
+      stale: false,
+      segments: [],
+    };
+  }
+  const threshold = Math.max(10 * 1024 * 1024, liveUsed * 0.01);
+  const stale = liveUsed > 0 && Math.abs(liveUsed - quotaDetails.usedBytes) > threshold;
+  if (!stale) {
+    return {
+      totalBytes,
+      usedBytes: quotaDetails.usedBytes > 0 ? quotaDetails.usedBytes : liveUsed,
+      stale: false,
+      segments: quotaDetails.services.map((s) => ({
+        code: s.code,
+        name: s.name,
+        bytes: s.bytes,
+        label: s.label,
+        colorHex: s.colorHex,
+      })),
+    };
+  }
+
+  const hasPhotos = quotaDetails.services.some((s) => s.code === 3);
+  const nonPhotosSum = quotaDetails.services
+    .filter((s) => s.code !== 3)
+    .reduce((acc, s) => acc + Math.max(0, s.bytes), 0);
+
+  let raw = quotaDetails.services.map((s) => {
+    if (s.code === 3) {
+      const targetPhotos =
+        quota.usedByGphotos > 0
+          ? quota.usedByGphotos
+          : Math.max(0, liveUsed - nonPhotosSum);
+      return { ...s, bytes: Math.max(0, targetPhotos) };
+    }
+    return { ...s, bytes: Math.max(0, s.bytes) };
+  });
+
+  if (!hasPhotos && quota.usedByGphotos > 0) {
+    raw.push({
+      code: 3,
+      name: "Google Photos",
+      bytes: quota.usedByGphotos,
+      label: formatBytes(quota.usedByGphotos),
+      percent: totalBytes > 0 ? (quota.usedByGphotos / totalBytes) * 100 : 0,
+      colorHex: "#FBBC04",
+      manageUrl: null,
+    });
+  }
+
+  const sum = raw.reduce((acc, s) => acc + s.bytes, 0);
+  if (sum > 0 && Math.abs(sum - liveUsed) > threshold) {
+    const scale = liveUsed / sum;
+    raw = raw.map((s) => ({ ...s, bytes: Math.max(0, Math.round(s.bytes * scale)) }));
+  }
+
+  return {
+    totalBytes,
+    usedBytes: liveUsed,
+    stale: true,
+    segments: raw.map((s) => ({
+      code: s.code,
+      name: s.name,
+      bytes: s.bytes,
+      label: formatBytes(s.bytes),
+      colorHex: s.colorHex,
+    })),
+  };
+}
+
 export function formatBytes(bytes: number): string {
   if (!bytes || bytes <= 0) return "0 B";
   const units = ["B", "KB", "MB", "GB", "TB"];

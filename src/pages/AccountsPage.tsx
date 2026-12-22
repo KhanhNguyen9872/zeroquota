@@ -23,7 +23,7 @@ import {
 } from "lucide-react";
 import { bridge, isTauri } from "../lib/bridge";
 import { copyTextToClipboard } from "../lib/clipboard";
-import { formatBytes } from "../lib/format";
+import { formatBytes, resolveQuotaBar } from "../lib/format";
 import { useI18n } from "../lib/i18n";
 import type {
   AccountHealthStatus,
@@ -712,16 +712,21 @@ export function AccountsPage({
           {accounts.map((a) => {
             const emailKey = a.email.toLowerCase();
             const qDetails = quotaDetailsByAccount[emailKey] || localQuotaDetails[emailKey] || null;
-            const totalBytes = qDetails?.totalBytes || a.totalAvailable || 0;
-            const usedBytes = qDetails ? qDetails.usedBytes : a.totalUsed;
+            const quotaBar = resolveQuotaBar(
+              {
+                totalUsed: a.totalUsed,
+                totalAvailable: a.totalAvailable,
+                usedByGphotos: a.usedByGphotos || 0,
+              },
+              qDetails
+            );
+            const totalBytes = quotaBar.totalBytes;
+            const usedBytes = quotaBar.usedBytes;
             const pct = totalBytes > 0 ? Math.min(100, (usedBytes / totalBytes) * 100) : 0;
-            const hasBreakdown =
-              qDetails !== null &&
-              qDetails.totalBytes > 0 &&
-              qDetails.services.length > 0;
+            const hasBreakdown = quotaBar.totalBytes > 0 && quotaBar.segments.length > 0;
             const fallbackOtherBytes = Math.max(0, a.totalUsed - (a.usedByGphotos || 0));
             const breakdownTooltip = hasBreakdown
-              ? qDetails.services.map((s) => `${s.name}: ${s.label}`).join(" · ")
+              ? quotaBar.segments.map((s) => `${s.name}: ${s.label}`).join(" · ")
               : t("topbar.quotaTooltip");
             const health = healthMap[a.email];
             const isOauthForThis =
@@ -912,8 +917,8 @@ export function AccountsPage({
 
                     {hasBreakdown ? (
                       <div className="flex h-2 w-full overflow-hidden rounded-full bg-zinc-800/90">
-                        {qDetails.services.map((s) => {
-                          const w = (s.bytes / qDetails.totalBytes) * 100;
+                        {quotaBar.segments.map((s) => {
+                          const w = (s.bytes / quotaBar.totalBytes) * 100;
                           if (w <= 0) return null;
                           return (
                             <div
@@ -958,7 +963,7 @@ export function AccountsPage({
                     {/* Service Color Legend */}
                     {hasBreakdown ? (
                       <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-[10px] text-zinc-400">
-                        {qDetails.services
+                        {quotaBar.segments
                           .filter((s) => s.bytes > 0)
                           .map((s) => (
                             <span key={s.code} className="inline-flex items-center gap-1">

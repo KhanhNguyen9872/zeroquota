@@ -1,7 +1,7 @@
 import { useEffect, useState } from "react";
 import { ChevronRight, Globe, HelpCircle, KeyRound, Loader2, Maximize2, Menu, Minimize2, Monitor, Moon, RefreshCw, Router, Sun, Trash2, Upload } from "lucide-react";
 import { getPwaHubUrl, isTauri } from "../lib/bridge";
-import { formatBytes } from "../lib/format";
+import { formatBytes, resolveQuotaBar } from "../lib/format";
 import { useI18n, type Language, type ThemeMode } from "../lib/i18n";
 import type {
   AccountRecord,
@@ -83,16 +83,14 @@ export function TopBar({
       // Browser may reject fullscreen outside user gesture or on iOS Safari
     }
   };
-  const hasBreakdown =
-    quotaDetails &&
-    quotaDetails.totalBytes > 0 &&
-    quotaDetails.services.length > 0;
+  const quotaBar = resolveQuotaBar(quota, quotaDetails);
+  const hasBreakdown = quotaBar.totalBytes > 0 && quotaBar.segments.length > 0;
   const pct =
     quota.totalAvailable > 0
       ? Math.min(100, (quota.totalUsed / quota.totalAvailable) * 100)
       : 0;
   const breakdownTooltip = hasBreakdown
-    ? quotaDetails.services.map((s) => `${s.name}: ${s.label}`).join(" · ")
+    ? quotaBar.segments.map((s) => `${s.name}: ${s.label}`).join(" · ")
     : t("topbar.quotaTooltip");
 
   const handleToggleTheme = () => {
@@ -144,8 +142,8 @@ export function TopBar({
           <div className="mt-1 flex items-center gap-2">
             {hasBreakdown ? (
               <div className="flex h-2 w-20 sm:w-28 lg:w-44 overflow-hidden rounded-full bg-zinc-800/90">
-                {quotaDetails.services.map((s) => {
-                  const w = (s.bytes / quotaDetails.totalBytes) * 100;
+                {quotaBar.segments.map((s) => {
+                  const w = (s.bytes / quotaBar.totalBytes) * 100;
                   if (w <= 0) return null;
                   return (
                     <div

@@ -418,6 +418,18 @@ export function App() {
               setQuotaDetails(qd);
             }
             setQuotaDetailsByAccount((prev) => ({ ...prev, [activeKey]: qd }));
+            const driftThreshold = Math.max(10 * 1024 * 1024, q.totalUsed * 0.01);
+            if (q.totalUsed > 0 && Math.abs(q.totalUsed - qd.usedBytes) > driftThreshold) {
+              bridge
+                .getQuotaDetails(true, activeEm)
+                .then((freshQd) => {
+                  if (lastActiveAccountEmailRef.current === activeKey) {
+                    setQuotaDetails(freshQd);
+                  }
+                  setQuotaDetailsByAccount((prev) => ({ ...prev, [activeKey]: freshQd }));
+                })
+                .catch(() => {});
+            }
           })
           .catch(() => {});
         bridge.listAlbums().then(setAlbumsList).catch(() => {});

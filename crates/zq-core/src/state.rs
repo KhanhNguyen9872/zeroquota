@@ -4947,16 +4947,17 @@ impl AppState {
         active_normal_mk
     }
 
-    /// Crash-safe micro-batch quota scanner for Locked Folder:
-    /// Processes 50 items at a time (with 20/8-item retry sweeps for any lagged items):
+    /// Crash-safe batch quota scanner for Locked Folder:
+    /// Processes 100 items at a time (Google Photos' exact server limit for `Pp2Xxe`; 101 returns
+    /// `code=3 INVALID_ARGUMENT`), with 25/8-item retry sweeps for any lagged items:
     ///   1. Atomically writes a tiny encrypted WAL sidecar (`pending_relock_wal.enc`) and records
     ///      `dedup_key`s in `locked_probe_pending` BEFORE unlock.
     ///   2. Temporarily unlocks the batch (`Pp2Xxe`, single RPC).
     ///   3. Reads real storage quota (`takes_up_space`, `space_taken`, `file_name`, `size`) via
-    ///      `swbisb` + `EWgK9e` with adaptive backoff retries.
+    ///      `swbisb` + `EWgK9e` with adaptive backoff retries (0ms on pass 0).
     ///   4. Unconditionally re-locks the batch (`StLnCe`, up to 3 retries with backoff) and clears
     ///      the WAL + pending journal ONLY after `StLnCe` succeeds.
-    ///   5. Periodically checkpoints encrypted `locked_folder_all.json` (every 4 batches or 8s,
+    ///   5. Periodically checkpoints encrypted `locked_folder_all.json` (every 2 batches or 8s,
     ///      plus always on stop/error/completion) so stop/RAPT expiry resumes cleanly.
     pub async fn probe_locked_folder_quota(
         &self,
@@ -5054,14 +5055,14 @@ impl AppState {
             });
         }
 
-        // Main sweep (50/batch: single Pp2Xxe + swbisb + EWgK9e + StLnCe RPC per batch) + up to 2
-        // automatic retry sweeps with smaller batches and longer settle delays for lagged items.
+        // Main sweep (100/batch: exact verified Google Photos Pp2Xxe limit; 101 returns code=3)
+        // + up to 2 automatic retry sweeps with smaller batches and longer settle delays for lagged items.
         const ROUND_CONFIGS: &[(usize, &[u64])] = &[
-            (50, &[120, 400, 900, 1600]),
-            (20, &[350, 900, 1800, 2800]),
+            (100, &[0, 350, 900, 1600]),
+            (25, &[350, 900, 1800, 2800]),
             (8, &[600, 1300, 2400]),
         ];
-        const SNAPSHOT_CHECKPOINT_BATCHES: usize = 4;
+        const SNAPSHOT_CHECKPOINT_BATCHES: usize = 2;
         const SNAPSHOT_CHECKPOINT_SECS: u64 = 8;
         if rescan_all {
             for &idx in &target_indices {
@@ -5686,8 +5687,8 @@ impl AppState {
             return Err("All Locked Folder items are already zero-quota (0 items use storage).".to_string());
         }
 
-        const BATCH_SIZE: usize = 50;
-        const SNAPSHOT_CHECKPOINT_BATCHES: usize = 4;
+        const BATCH_SIZE: usize = 100;
+        const SNAPSHOT_CHECKPOINT_BATCHES: usize = 2;
         const SNAPSHOT_CHECKPOINT_SECS: u64 = 8;
         let mut checked = 0usize;
         let mut skipped_zero_quota = 0usize;
@@ -5784,7 +5785,7 @@ impl AppState {
                     &email,
                     &mut snap.items,
                     batch_idxs,
-                    &[120, 400, 900, 1600],
+                    &[0, 350, 900, 1600],
                 )
                 .await;
 
