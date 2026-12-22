@@ -117,8 +117,9 @@ export function SyncPage({
   const [scanningAll, setScanningAll] = useState(false);
   const [loadingSyncData, setLoadingSyncData] = useState(true);
   const [queueAction, setQueueAction] = useState<
-    null | "pausing" | "resuming" | "stopping" | "clearing"
+    null | "pausing" | "resuming" | "stopping" | "clearing" | "retrying"
   >(null);
+  const [retryingQueueItemId, setRetryingQueueItemId] = useState<string | null>(null);
   const [error, setError] = useState("");
   const [confirmStopQueue, setConfirmStopQueue] = useState(false);
   const [pendingRemoveFolder, setPendingRemoveFolder] = useState<SyncFolderRecord | null>(null);
@@ -442,7 +443,47 @@ export function SyncPage({
             )}
           </div>
 
-          <div className="flex items-center gap-2">
+          <div className="flex flex-wrap items-center gap-2">
+            {queue.items.some((it) => it.status === "failed" || it.status === "cancelled") && (
+              <button
+                type="button"
+                disabled={queueAction !== null}
+                onClick={async () => {
+                  const failed = queue.items.filter(
+                    (it) => it.status === "failed" || it.status === "cancelled"
+                  );
+                  if (failed.length === 0) return;
+                  setQueueAction("retrying");
+                  try {
+                    const byAlbum = new Map<string, string[]>();
+                    for (const it of failed) {
+                      const key = it.album || "";
+                      const arr = byAlbum.get(key) || [];
+                      arr.push(it.path);
+                      byAlbum.set(key, arr);
+                    }
+                    let latest = queue;
+                    for (const [alb, paths] of byAlbum.entries()) {
+                      latest = await bridge.enqueueUploads(paths, alb || undefined);
+                    }
+                    applyQueue(latest);
+                  } catch (e) {
+                    setError(String(e));
+                  } finally {
+                    setQueueAction(null);
+                  }
+                }}
+                className="flex items-center gap-1 rounded-lg border border-emerald-500/40 bg-emerald-500/15 px-2.5 py-1.5 text-xs font-medium text-emerald-300 hover:bg-emerald-500/25 disabled:opacity-50 cursor-pointer zq-press"
+              >
+                {queueAction === "retrying" ? (
+                  <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                ) : (
+                  <RotateCw className="h-3.5 w-3.5" />
+                )}
+                {t("reclaim.retryFailed")} (
+                {queue.items.filter((it) => it.status === "failed" || it.status === "cancelled").length})
+              </button>
+            )}
             {queue.status === "running" && (
               <button
                 disabled={queueAction !== null}
@@ -647,8 +688,33 @@ export function SyncPage({
                     {it.error && <div className="text-[10px] text-rose-400 truncate">{it.error}</div>}
                   </div>
                 </div>
-                <div className="flex items-center gap-3 shrink-0">
-                  <span className="text-[11px] text-zinc-500">{formatBytes(it.sizeBytes)}</span>
+                <div className="flex items-center gap-2 sm:gap-3 shrink-0">
+                  <span className="hidden sm:inline text-[11px] text-zinc-500">
+                    {formatBytes(it.sizeBytes)}
+                  </span>
+                  {(it.status === "failed" || it.status === "cancelled") && (
+                    <button
+                      type="button"
+                      disabled={retryingQueueItemId === it.id || queueAction !== null}
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        setRetryingQueueItemId(it.id);
+                        void bridge
+                          .enqueueUploads([it.path], it.album || undefined)
+                          .then(applyQueue)
+                          .catch((err) => setError(String(err)))
+                          .finally(() => setRetryingQueueItemId(null));
+                      }}
+                      className="inline-flex items-center gap-1 rounded-md border border-emerald-500/40 bg-emerald-500/15 px-2 py-0.5 text-[10px] font-semibold text-emerald-300 hover:bg-emerald-500/25 disabled:opacity-50 cursor-pointer zq-press"
+                    >
+                      {retryingQueueItemId === it.id ? (
+                        <Loader2 className="h-2.5 w-2.5 animate-spin" />
+                      ) : (
+                        <RotateCw className="h-2.5 w-2.5" />
+                      )}
+                      {t("common.retry")}
+                    </button>
+                  )}
                   <span
                     className={`rounded-md px-2 py-0.5 text-[10px] font-medium ${
                       it.status === "done"

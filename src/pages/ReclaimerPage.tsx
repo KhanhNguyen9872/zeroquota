@@ -16,6 +16,7 @@ import {
   Pause,
   Play,
   RefreshCw,
+  RotateCw,
   Search,
   SlidersHorizontal,
   Sparkles,
@@ -1431,6 +1432,21 @@ export function ReclaimerPage({
                   )}
                   {activeJob.status === "await_trash_purge" && (
                     <>
+                      {errorSummary.failedItems.length > 0 && (
+                        <button
+                          type="button"
+                          onClick={() => void resume(activeJob.id)}
+                          disabled={busy}
+                          className="flex items-center gap-1.5 rounded-lg border border-rose-500/40 bg-rose-500/15 px-3 py-1.5 text-xs font-medium text-rose-200 hover:bg-rose-500/25 disabled:opacity-50 cursor-pointer zq-press"
+                        >
+                          {busy ? (
+                            <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                          ) : (
+                            <RotateCw className="h-3.5 w-3.5" />
+                          )}
+                          {t("reclaim.retryFailed")} ({errorSummary.failedItems.length})
+                        </button>
+                      )}
                       <button
                         onClick={onOpenTrash}
                         className="flex items-center gap-1.5 rounded-lg border border-amber-500/40 bg-amber-500/15 px-3 py-1.5 text-xs font-medium text-amber-200 hover:bg-amber-500/25 cursor-pointer"
@@ -1789,6 +1805,14 @@ export function ReclaimerPage({
                                 onSelect: () => openJobItemDetail(it, rowEl),
                               },
                             ];
+                            if (it.state === "failed" && !isRunning && activeJob) {
+                              menuItems.push({
+                                id: "item-retry-failed",
+                                label: t("reclaim.retryFailed"),
+                                icon: <RotateCw className="h-3.5 w-3.5 text-emerald-400" />,
+                                onSelect: () => void resume(activeJob.id),
+                              });
+                            }
                             if (it.error) {
                               menuItems.push({
                                 id: "item-copy-error",
@@ -1858,9 +1882,29 @@ export function ReclaimerPage({
                                 </div>
                               )}
                             </div>
-                            <span className={`shrink-0 rounded-md px-2 py-0.5 text-[10px] font-medium ${badgeCls}`}>
-                              {tStatus(it.state)}
-                            </span>
+                            <div className="flex shrink-0 flex-col items-end gap-1.5">
+                              <span className={`rounded-md px-2 py-0.5 text-[10px] font-medium ${badgeCls}`}>
+                                {tStatus(it.state)}
+                              </span>
+                              {it.state === "failed" && !isRunning && activeJob && (
+                                <button
+                                  type="button"
+                                  disabled={busy}
+                                  onClick={(e) => {
+                                    e.stopPropagation();
+                                    void resume(activeJob.id);
+                                  }}
+                                  className="inline-flex items-center gap-1 rounded-md border border-emerald-500/40 bg-emerald-500/15 px-2 py-0.5 text-[10px] font-semibold text-emerald-300 hover:bg-emerald-500/25 disabled:opacity-50 cursor-pointer zq-press"
+                                >
+                                  {busy ? (
+                                    <Loader2 className="h-2.5 w-2.5 animate-spin" />
+                                  ) : (
+                                    <RotateCw className="h-2.5 w-2.5" />
+                                  )}
+                                  {t("common.retry")}
+                                </button>
+                              )}
+                            </div>
                           </div>
                           {/* Desktop row layout */}
                           <div className="hidden sm:grid grid-cols-[minmax(180px,2.2fr)_90px_170px_minmax(140px,1.5fr)] items-center gap-2">
@@ -1893,9 +1937,29 @@ export function ReclaimerPage({
                               )}
                             </div>
                             <div className="min-w-0">
-                              <span className={`inline-block rounded-md px-2 py-0.5 text-[10px] font-medium ${badgeCls}`}>
-                                {tStatus(it.state)}
-                              </span>
+                              <div className="flex flex-wrap items-center gap-1.5">
+                                <span className={`inline-block rounded-md px-2 py-0.5 text-[10px] font-medium ${badgeCls}`}>
+                                  {tStatus(it.state)}
+                                </span>
+                                {it.state === "failed" && !isRunning && activeJob && (
+                                  <button
+                                    type="button"
+                                    disabled={busy}
+                                    onClick={(e) => {
+                                      e.stopPropagation();
+                                      void resume(activeJob.id);
+                                    }}
+                                    className="inline-flex items-center gap-1 rounded-md border border-emerald-500/40 bg-emerald-500/15 px-2 py-0.5 text-[10px] font-semibold text-emerald-300 hover:bg-emerald-500/25 disabled:opacity-50 cursor-pointer zq-press"
+                                  >
+                                    {busy ? (
+                                      <Loader2 className="h-2.5 w-2.5 animate-spin" />
+                                    ) : (
+                                      <RotateCw className="h-2.5 w-2.5" />
+                                    )}
+                                    {t("common.retry")}
+                                  </button>
+                                )}
+                              </div>
                               {it.error && (
                                 <div className="mt-1 whitespace-normal break-words text-[10px] text-rose-400">
                                   {it.error}

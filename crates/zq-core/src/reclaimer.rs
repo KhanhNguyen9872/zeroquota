@@ -716,7 +716,12 @@ pub fn should_resume_phase2(items: &[ReclaimItemRecord]) -> bool {
         matches!(
             i.state.as_str(),
             "pending" | "downloading" | "verified" | "exif_fixed"
-        )
+        ) || (i.state == "failed"
+            && (i.local_sha1.is_none()
+                || !i
+                    .local_path
+                    .as_deref()
+                    .is_some_and(|p| Path::new(p).is_file())))
     });
     let has_phase2 = items.iter().any(|i| {
         matches!(
