@@ -976,6 +976,19 @@ impl GooglePhotosRpcClient {
         Ok(parser::parse_remote_matches(&val))
     }
 
+    /// Queries `swbisb` with `flag = 1`, which includes items inside Locked Folder (whereas
+    /// `flag = 0` and `VrseUb` hide them). Used as Phase-2 fallback when Google Photos deduplicates
+    /// an upload into an already-locked item or an earlier run already moved it there.
+    pub async fn get_remote_matches_by_hash_including_locked(
+        &self,
+        hashes_b64: &[String],
+    ) -> Result<Vec<RemoteMatch>, RpcError> {
+        let val = self
+            .call_rpc("swbisb", json!([hashes_b64, null, 3, 1]))
+            .await?;
+        Ok(parser::parse_remote_matches(&val))
+    }
+
     pub async fn download_original(&self, url: &str, dest_path: &Path) -> Result<u64, RpcError> {
         self.download_original_with_progress(url, dest_path, |_, _| {}).await
     }
