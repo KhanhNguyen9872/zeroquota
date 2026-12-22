@@ -10,6 +10,15 @@ export function formatBytes(bytes: number): string {
   return `${val >= 10 || idx === 0 ? val.toFixed(1) : val.toFixed(2)} ${units[idx]}`;
 }
 
+export function formatSpeedLimit(kbps: number): string {
+  if (!kbps || kbps <= 0) return "";
+  if (kbps >= 1024) {
+    const mb = kbps / 1024;
+    return `${Number.isInteger(mb) ? mb : mb.toFixed(1).replace(/\.0$/, "")} MB/s`;
+  }
+  return `${Math.round(kbps)} KB/s`;
+}
+
 export function formatDuration(ms: number): string {
   const sec = Math.max(0, Math.floor(ms / 1000));
   const m = Math.floor(sec / 60);

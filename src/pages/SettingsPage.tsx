@@ -98,6 +98,50 @@ export function SettingsPage({
   const [changingCacheDir, setChangingCacheDir] = useState(false);
   const [clearingTarget, setClearingTarget] = useState<string | null>(null);
   const clearingCache = clearingTarget !== null;
+  const [bandwidthHighlighted, setBandwidthHighlighted] = useState(false);
+
+  useEffect(() => {
+    let timer: number | undefined;
+    const focusBandwidth = () => {
+      const el = document.getElementById("settings-bandwidth");
+      if (!el) return;
+      el.scrollIntoView({ behavior: "smooth", block: "center" });
+      setBandwidthHighlighted(true);
+      if (timer !== undefined) window.clearTimeout(timer);
+      timer = window.setTimeout(() => setBandwidthHighlighted(false), 1800);
+    };
+
+    const consumePending = () => {
+      if (!isActive) return;
+      try {
+        if (sessionStorage.getItem("zq_settings_focus") === "bandwidth") {
+          sessionStorage.removeItem("zq_settings_focus");
+          window.requestAnimationFrame(() => window.setTimeout(focusBandwidth, 60));
+        }
+      } catch {
+        // ignore
+      }
+    };
+
+    consumePending();
+    const onFocusEvent = (e: Event) => {
+      if (!isActive) return;
+      const detail = (e as CustomEvent<string>).detail;
+      if (detail === "bandwidth") {
+        try {
+          sessionStorage.removeItem("zq_settings_focus");
+        } catch {
+          // ignore
+        }
+        window.requestAnimationFrame(() => window.setTimeout(focusBandwidth, 60));
+      }
+    };
+    window.addEventListener("zq:focus-settings-section", onFocusEvent);
+    return () => {
+      window.removeEventListener("zq:focus-settings-section", onFocusEvent);
+      if (timer !== undefined) window.clearTimeout(timer);
+    };
+  }, [isActive]);
   const [savingSettings, setSavingSettings] = useState(false);
   const [clearScopeConfirm, setClearScopeConfirm] = useState<{
     scope: "all" | "thumbs" | "media" | "metadata";
@@ -629,7 +673,12 @@ export function SettingsPage({
         </div>
 
         {/* Download / Upload Bandwidth Limits */}
-        <div className="pt-4 border-t border-zinc-800/80 space-y-3">
+        <div
+          id="settings-bandwidth"
+          className={`pt-4 border-t border-zinc-800/80 space-y-3 rounded-xl transition-all duration-300 ${
+            bandwidthHighlighted ? "ring-2 ring-amber-400/70 bg-amber-500/5 p-3 -mx-3" : ""
+          }`}
+        >
           <div className="flex items-start gap-2">
             <Gauge className="h-4 w-4 text-emerald-400 shrink-0 mt-0.5" />
             <div className="min-w-0">

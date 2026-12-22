@@ -917,6 +917,8 @@ export function App() {
         liveActivity={liveActivity}
         webEnabled={Boolean(settings?.webEnabled)}
         autoSyncEnabled={Boolean(settings?.autoSyncEnabled)}
+        downloadLimitKbps={settings?.downloadLimitKbps ?? 0}
+        uploadLimitKbps={settings?.uploadLimitKbps ?? 0}
         syncRunning={Boolean(tools?.syncRunning)}
         onToggleAutoSync={handleToggleAutoSync}
         updateInfo={updateInfo}

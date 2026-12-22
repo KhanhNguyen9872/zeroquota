@@ -6,6 +6,7 @@ import {
   Cpu,
   Folder,
   FolderSync,
+  Gauge,
   Images,
   Loader2,
   Lock,
@@ -22,7 +23,7 @@ import {
 } from "lucide-react";
 import logoImg from "../assets/logo.png";
 import { bridge } from "../lib/bridge";
-import { formatBytes } from "../lib/format";
+import { formatBytes, formatSpeedLimit } from "../lib/format";
 import { useI18n, type TranslationKey } from "../lib/i18n";
 import type { AppResourceMetrics, LiveActivity, PageId, UpdateInfo } from "../lib/types";
 
@@ -52,6 +53,8 @@ interface SidebarProps {
   liveActivity?: LiveActivity;
   webEnabled: boolean;
   autoSyncEnabled: boolean;
+  downloadLimitKbps?: number;
+  uploadLimitKbps?: number;
   syncRunning: boolean;
   onToggleAutoSync: (enabled: boolean) => void;
   updateInfo?: UpdateInfo | null;
@@ -90,6 +93,8 @@ export function Sidebar({
   liveActivity,
   webEnabled,
   autoSyncEnabled,
+  downloadLimitKbps = 0,
+  uploadLimitKbps = 0,
   syncRunning,
   onToggleAutoSync,
   updateInfo,
@@ -215,6 +220,25 @@ export function Sidebar({
   const handleSelect = (p: PageId) => {
     onSelect(p);
     onCloseMobile();
+  };
+
+  const dlLimit = Math.max(0, Math.round(Number(downloadLimitKbps) || 0));
+  const ulLimit = Math.max(0, Math.round(Number(uploadLimitKbps) || 0));
+  const hasSpeedLimit = dlLimit > 0 || ulLimit > 0;
+  const speedLimitTooltip = hasSpeedLimit
+    ? t("sidebar.speedLimitTooltip", {
+        dl: dlLimit > 0 ? formatSpeedLimit(dlLimit) : t("sidebar.speedNoLimit"),
+        ul: ulLimit > 0 ? formatSpeedLimit(ulLimit) : t("sidebar.speedNoLimit"),
+      })
+    : undefined;
+  const openBandwidthSettings = () => {
+    try {
+      sessionStorage.setItem("zq_settings_focus", "bandwidth");
+    } catch {
+      // ignore
+    }
+    window.dispatchEvent(new CustomEvent("zq:focus-settings-section", { detail: "bandwidth" }));
+    handleSelect("settings");
   };
 
   const photosCount = badges?.photosCount ?? 0;
@@ -524,6 +548,17 @@ export function Sidebar({
                 <Cpu className="h-4 w-4" />
               </div>
             )}
+            {hasSpeedLimit && (
+              <button
+                type="button"
+                onClick={openBandwidthSettings}
+                title={speedLimitTooltip}
+                aria-label={speedLimitTooltip}
+                className="flex h-9 w-9 items-center justify-center rounded-xl border border-amber-500/40 bg-amber-500/15 text-amber-400 hover:bg-amber-500/25 cursor-pointer zq-press"
+              >
+                <Gauge className="h-4 w-4" />
+              </button>
+            )}
             {canLockVault && onLockVault && (
               <button
                 type="button"
@@ -613,6 +648,37 @@ export function Sidebar({
                 </span>
               </div>
             </div>
+          )}
+          {hasSpeedLimit && (
+            <button
+              type="button"
+              onClick={openBandwidthSettings}
+              title={speedLimitTooltip}
+              className="mt-1 flex w-full flex-col gap-1 rounded-lg border border-amber-500/35 bg-amber-500/10 px-2.5 py-1.5 text-left transition hover:bg-amber-500/20 cursor-pointer zq-press"
+            >
+              <span className="flex items-center gap-1.5 text-[10.5px] font-semibold text-amber-300">
+                <Gauge className="h-3 w-3 shrink-0 text-amber-400" />
+                <span className="truncate">{t("sidebar.speedLimit")}</span>
+              </span>
+              <div className="flex items-center justify-between gap-2 text-[10.5px] tabular-nums">
+                <span
+                  className={`inline-flex items-center gap-0.5 min-w-0 truncate ${
+                    dlLimit > 0 ? "text-amber-200 font-medium" : "text-zinc-500"
+                  }`}
+                >
+                  <ArrowDown className="h-2.5 w-2.5 shrink-0" />
+                  <span>{dlLimit > 0 ? formatSpeedLimit(dlLimit) : "∞"}</span>
+                </span>
+                <span
+                  className={`inline-flex items-center gap-0.5 min-w-0 truncate ${
+                    ulLimit > 0 ? "text-amber-200 font-medium" : "text-zinc-500"
+                  }`}
+                >
+                  <ArrowUp className="h-2.5 w-2.5 shrink-0" />
+                  <span>{ulLimit > 0 ? formatSpeedLimit(ulLimit) : "∞"}</span>
+                </span>
+              </div>
+            </button>
           )}
           {canLockVault && onLockVault && (
             <button

@@ -83,6 +83,9 @@ const EN = {
   "sidebar.cpu": "CPU",
   "sidebar.memory": "RAM",
   "sidebar.metricsTooltip": "CPU: {cpu}% · RAM: {total} (Backend: {backend} · UI: {ui} · {procs} proc) · ↓ {rx}/s · ↑ {tx}/s",
+  "sidebar.speedLimit": "Speed Limit",
+  "sidebar.speedLimitTooltip": "Speed limit active — Download: {dl} · Upload: {ul}. Click to adjust in Settings.",
+  "sidebar.speedNoLimit": "No limit",
   "sidebar.lockApp": "Lock App",
 
   // Vault / Encryption & App Lock
@@ -1208,6 +1211,9 @@ const VI: Record<TranslationKey, string> = {
   "sidebar.cpu": "CPU",
   "sidebar.memory": "RAM",
   "sidebar.metricsTooltip": "CPU: {cpu}% · RAM: {total} (Backend: {backend} · UI: {ui} · {procs} tiến trình) · ↓ {rx}/s · ↑ {tx}/s",
+  "sidebar.speedLimit": "Giới hạn tốc độ",
+  "sidebar.speedLimitTooltip": "Đang bật giới hạn tốc độ — Tải xuống: {dl} · Tải lên: {ul}. Bấm để chỉnh trong Cài đặt.",
+  "sidebar.speedNoLimit": "Không giới hạn",
   "sidebar.lockApp": "Khóa ứng dụng",
 
   // Vault / Encryption & App Lock

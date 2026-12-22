@@ -1,6 +1,6 @@
-import { ChevronRight, Globe, HelpCircle, KeyRound, Loader2, Menu, Moon, RefreshCw, Sun, Trash2, Upload } from "lucide-react";
+import { ChevronRight, Gauge, Globe, HelpCircle, KeyRound, Loader2, Menu, Moon, RefreshCw, Sun, Trash2, Upload } from "lucide-react";
 import { isTauri } from "../lib/bridge";
-import { formatBytes } from "../lib/format";
+import { formatBytes, formatSpeedLimit } from "../lib/format";
 import { useI18n, type Language, type ThemeMode } from "../lib/i18n";
 import type {
   AccountRecord,
@@ -77,6 +77,29 @@ export function TopBar({
     const next: Language = lang === "en" ? "vi" : "en";
     if (onChangeLang) onChangeLang(next);
     else toggleLang();
+  };
+
+  const dlLimit = Math.max(0, Math.round(Number(settings?.downloadLimitKbps) || 0));
+  const ulLimit = Math.max(0, Math.round(Number(settings?.uploadLimitKbps) || 0));
+  const hasSpeedLimit = dlLimit > 0 || ulLimit > 0;
+  const speedLimitParts: string[] = [];
+  if (dlLimit > 0) speedLimitParts.push(`↓ ${formatSpeedLimit(dlLimit)}`);
+  if (ulLimit > 0) speedLimitParts.push(`↑ ${formatSpeedLimit(ulLimit)}`);
+  const speedLimitLabel = speedLimitParts.join(" · ");
+  const speedLimitTooltip = hasSpeedLimit
+    ? t("sidebar.speedLimitTooltip", {
+        dl: dlLimit > 0 ? formatSpeedLimit(dlLimit) : t("sidebar.speedNoLimit"),
+        ul: ulLimit > 0 ? formatSpeedLimit(ulLimit) : t("sidebar.speedNoLimit"),
+      })
+    : undefined;
+  const openBandwidthSettings = () => {
+    try {
+      sessionStorage.setItem("zq_settings_focus", "bandwidth");
+    } catch {
+      // ignore
+    }
+    window.dispatchEvent(new CustomEvent("zq:focus-settings-section", { detail: "bandwidth" }));
+    onNavigate?.("settings");
   };
 
   return (
@@ -200,6 +223,18 @@ export function TopBar({
               </span>
             </button>
           )}
+        {hasSpeedLimit && (
+          <button
+            type="button"
+            onClick={openBandwidthSettings}
+            title={speedLimitTooltip}
+            aria-label={speedLimitTooltip}
+            className="flex h-8 items-center gap-1.5 rounded-lg border border-amber-500/40 bg-amber-500/10 px-2 sm:px-2.5 text-[11px] font-medium text-amber-300 hover:bg-amber-500/20 cursor-pointer transition tabular-nums shrink-0"
+          >
+            <Gauge className="h-3.5 w-3.5 shrink-0 text-amber-400" />
+            <span className="hidden sm:inline whitespace-nowrap">{speedLimitLabel}</span>
+          </button>
+        )}
         {settings?.webEnabled && (
           <div className="hidden lg:flex items-center gap-1.5 rounded-lg border border-sky-500/30 bg-sky-500/10 px-2.5 py-1.5 text-xs text-sky-300">
             <Globe className="h-3.5 w-3.5" />
