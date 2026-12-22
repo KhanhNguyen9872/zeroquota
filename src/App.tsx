@@ -1,6 +1,6 @@
 import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { createPortal } from "react-dom";
-import { AlertTriangle, KeyRound, Loader2, ShieldAlert, UploadCloud, WifiOff, X } from "lucide-react";
+import { AlertTriangle, KeyRound, ShieldAlert, UploadCloud, WifiOff, X } from "lucide-react";
 import {
   bridge,
   getWebToken,
@@ -35,6 +35,7 @@ import type {
 import { Sidebar, type SidebarBadges } from "./components/Sidebar";
 import { TopBar } from "./components/TopBar";
 import { ActivityTray } from "./components/ActivityTray";
+import { PageRouteSkeleton } from "./components/PageSkeletons";
 import { ErrorBanner } from "./components/ErrorBanner";
 import { VaultLockScreen } from "./components/VaultLockScreen";
 import { VaultRecoveryModal } from "./components/VaultRecoveryModal";
@@ -445,7 +446,9 @@ export function App() {
     let cleanupEvents: (() => void) | undefined;
     bridge
       .subscribeEvents((kind, payload) => {
-        if (kind === "network:status") {
+        if (kind === "app:second_instance") {
+          showToast(tRef.current("app.alreadyRunning"));
+        } else if (kind === "network:status") {
           const data = payload as { online?: boolean };
           if (typeof data?.online === "boolean") setOnline(data.online);
         } else if (kind === "update:progress") {
@@ -1069,13 +1072,7 @@ export function App() {
               onToast={showToast}
             />
           </KeepAlivePane>
-          <Suspense
-            fallback={
-              <div className="flex h-full items-center justify-center">
-                <Loader2 className="h-5 w-5 animate-spin text-emerald-400" />
-              </div>
-            }
-          >
+          <Suspense fallback={<PageRouteSkeleton />}>
             {mountedPages.has("albums") && (
               <KeepAlivePane active={page === "albums"}>
                 <AlbumsPage

@@ -16,6 +16,7 @@ struct TokenBucket {
 /// `bytes_per_sec == 0` means no limit (zero-lock fast path).
 pub struct BandwidthLimiter {
     bytes_per_sec: AtomicU64,
+    total_bytes: AtomicU64,
     bucket: Mutex<TokenBucket>,
 }
 
@@ -30,11 +31,25 @@ impl BandwidthLimiter {
         let bps = limit_kbps.saturating_mul(1024);
         Self {
             bytes_per_sec: AtomicU64::new(bps),
+            total_bytes: AtomicU64::new(0),
             bucket: Mutex::new(TokenBucket {
                 tokens: 0.0,
                 last_refill: Instant::now(),
             }),
         }
+    }
+
+    /// Records transferred bytes for live network speed telemetry without throttling.
+    #[inline]
+    pub fn record(&self, bytes: usize) {
+        if bytes > 0 {
+            self.total_bytes.fetch_add(bytes as u64, Ordering::Relaxed);
+        }
+    }
+
+    #[inline]
+    pub fn total_bytes(&self) -> u64 {
+        self.total_bytes.load(Ordering::Relaxed)
     }
 
     pub fn set_limit_kbps(&self, limit_kbps: u64) {
@@ -55,6 +70,8 @@ impl BandwidthLimiter {
         if remaining == 0 {
             return;
         }
+        self.total_bytes
+            .fetch_add(remaining as u64, Ordering::Relaxed);
         while remaining > 0 {
             let rate = self.bytes_per_sec.load(Ordering::Relaxed);
             if rate == 0 {

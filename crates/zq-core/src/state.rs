@@ -5,7 +5,7 @@ use serde_json::json;
 use std::collections::HashMap;
 use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::{broadcast, Mutex, Semaphore};
@@ -703,6 +703,8 @@ pub struct AppState {
     session_clients: Mutex<HashMap<String, reqwest::Client>>,
     session_refresh_lock: Mutex<()>,
     thumb_semaphore: Arc<Semaphore>,
+    full_media_semaphore: Arc<Semaphore>,
+    active_priority_fetches: Arc<AtomicUsize>,
     thumb_inflight: Arc<Mutex<HashMap<String, Arc<tokio::sync::Notify>>>>,
     quota_details_cache: Mutex<Option<(String, i64, QuotaDetails)>>,
     media_stream_cache: Mutex<HashMap<String, (i64, Vec<String>)>>,
@@ -786,7 +788,9 @@ impl AppState {
             web_shutdown: Mutex::new(None),
             session_clients: Mutex::new(HashMap::new()),
             session_refresh_lock: Mutex::new(()),
-            thumb_semaphore: Arc::new(Semaphore::new(8)),
+            thumb_semaphore: Arc::new(Semaphore::new(12)),
+            full_media_semaphore: Arc::new(Semaphore::new(4)),
+            active_priority_fetches: Arc::new(AtomicUsize::new(0)),
             thumb_inflight: Arc::new(Mutex::new(HashMap::new())),
             quota_details_cache: Mutex::new(None),
             media_stream_cache: Mutex::new(HashMap::new()),
@@ -835,7 +839,9 @@ impl AppState {
             web_shutdown: Mutex::new(None),
             session_clients: Mutex::new(HashMap::new()),
             session_refresh_lock: Mutex::new(()),
-            thumb_semaphore: Arc::new(Semaphore::new(8)),
+            thumb_semaphore: Arc::new(Semaphore::new(12)),
+            full_media_semaphore: Arc::new(Semaphore::new(4)),
+            active_priority_fetches: Arc::new(AtomicUsize::new(0)),
             thumb_inflight: Arc::new(Mutex::new(HashMap::new())),
             quota_details_cache: Mutex::new(None),
             media_stream_cache: Mutex::new(HashMap::new()),
@@ -858,11 +864,13 @@ impl AppState {
     }
 
     pub fn sample_app_metrics(&self) -> crate::metrics::AppResourceMetrics {
+        let rx = self.bandwidth.download.total_bytes();
+        let tx = self.bandwidth.upload.total_bytes();
         let mut sampler = self
             .metrics_sampler
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        sampler.sample()
+        sampler.sample_with_net(rx, tx)
     }
 
     /// Re-verifies live storage quota and all locally flagged `takes_up_space=1` items against
@@ -2845,49 +2853,77 @@ impl AppState {
         migrated
     }
 
-    /// Walks all per-account and legacy cache directories and transparently encrypts any
-    /// legacy plaintext files in place (atomically via `.enc.tmp` rename) using the active vault key.
+    /// Walks all per-account and legacy/shared cache directories (including older `thumb_cache`)
+    /// and transparently encrypts any plaintext files in place in parallel (atomically via unique
+    /// `.enc.tmp` rename) using the active vault key.
     pub fn migrate_plaintext_cache_to_encrypted(&self) -> usize {
         if self.vault.is_locked() {
             return 0;
         }
-        const MAX_MIGRATE_BYTES: u64 = 64 * 1024 * 1024;
+        const MAX_MIGRATE_BYTES: u64 = 200 * 1024 * 1024;
         let root = self.active_cache_dir();
-        let mut migrated = 0usize;
+        let mut candidate_dirs: Vec<PathBuf> = Vec::new();
         for sub in ["thumbs", "media", "metadata"] {
-            for dir in collect_cache_bucket_dirs(&root, sub) {
-                let Ok(entries) = std::fs::read_dir(&dir) else {
+            candidate_dirs.extend(collect_cache_bucket_dirs(&root, sub));
+        }
+        let old_thumb_cache = self.paths.data_dir.join("thumb_cache");
+        if old_thumb_cache.is_dir() {
+            candidate_dirs.push(old_thumb_cache);
+        }
+
+        let mut files: Vec<PathBuf> = Vec::new();
+        for dir in candidate_dirs {
+            let Ok(entries) = std::fs::read_dir(&dir) else {
+                continue;
+            };
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if path.extension().and_then(|s| s.to_str()) == Some("tmp") {
+                    continue;
+                }
+                if path.file_name().and_then(|s| s.to_str()) == Some("account.json") {
+                    continue;
+                }
+                let Ok(meta) = entry.metadata() else {
                     continue;
                 };
-                for entry in entries.flatten() {
-                    let path = entry.path();
-                    if path.extension().and_then(|s| s.to_str()) == Some("tmp") {
-                        continue;
-                    }
-                    let Ok(meta) = entry.metadata() else {
-                        continue;
-                    };
-                    if !meta.is_file() || meta.len() == 0 || meta.len() > MAX_MIGRATE_BYTES {
-                        continue;
-                    }
-                    let Ok(raw) = std::fs::read(&path) else {
-                        continue;
-                    };
-                    if crate::vault::DataVault::is_encrypted_blob(&raw) {
-                        continue;
-                    }
-                    if let Ok(enc) = self.vault.encrypt_bytes(&raw) {
-                        let tmp = path.with_extension("enc.tmp");
-                        if std::fs::write(&tmp, enc).is_ok() && std::fs::rename(&tmp, &path).is_ok() {
-                            migrated += 1;
-                        } else {
-                            let _ = std::fs::remove_file(&tmp);
-                        }
-                    }
+                if !meta.is_file() || meta.len() == 0 || meta.len() > MAX_MIGRATE_BYTES {
+                    continue;
                 }
+                files.push(path);
             }
         }
-        migrated
+
+        use rayon::prelude::*;
+        let vault = &self.vault;
+        files
+            .par_iter()
+            .filter_map(|path| {
+                // Fast header peek (6 bytes) avoids reading already-encrypted multi-MB videos
+                let mut hdr = [0u8; 6];
+                {
+                    let mut f = std::fs::File::open(path).ok()?;
+                    if f.read_exact(&mut hdr).is_ok()
+                        && crate::vault::DataVault::is_encrypted_blob(&hdr)
+                    {
+                        return None;
+                    }
+                }
+                let raw = std::fs::read(path).ok()?;
+                if crate::vault::DataVault::is_encrypted_blob(&raw) {
+                    return None;
+                }
+                let enc = vault.encrypt_bytes(&raw).ok()?;
+                let fname = path.file_name()?.to_string_lossy();
+                let tmp = path.with_file_name(format!("{fname}.enc.tmp"));
+                if std::fs::write(&tmp, enc).is_ok() && std::fs::rename(&tmp, path).is_ok() {
+                    Some(1usize)
+                } else {
+                    let _ = std::fs::remove_file(&tmp);
+                    None
+                }
+            })
+            .sum()
     }
 
     pub async fn ephemeral_thumb_url(&self, media_key: &str) -> Option<String> {
@@ -3929,6 +3965,7 @@ impl AppState {
     pub async fn probe_locked_folder_quota(
         &self,
         rescan_all: bool,
+        media_keys: Option<Vec<String>>,
     ) -> Result<LockedQuotaProbeResult, String> {
         struct ProbeGuard(Arc<AtomicBool>);
         impl Drop for ProbeGuard {
@@ -3976,20 +4013,31 @@ impl AppState {
             });
         }
 
+        let filter_keys: Option<std::collections::HashSet<String>> = media_keys
+            .filter(|v| !v.is_empty())
+            .map(|v| v.into_iter().map(|s| s.trim().to_string()).collect());
+        let is_targeted = filter_keys.is_some();
+
         let target_indices: Vec<usize> = snap
             .items
             .iter()
             .enumerate()
             .filter_map(|(idx, it)| {
-                let has_dk = it
-                    .dedup_key
-                    .as_deref()
-                    .map(str::trim)
-                    .is_some_and(|s| !s.is_empty());
-                if !has_dk {
+                let dk_trimmed = it.dedup_key.as_deref().map(str::trim).unwrap_or("");
+                if dk_trimmed.is_empty() {
                     return None;
                 }
-                if rescan_all || it.takes_up_space.is_none() {
+                if let Some(ref allow) = filter_keys {
+                    if !allow.contains(it.media_key.as_str()) && !allow.contains(dk_trimmed) {
+                        return None;
+                    }
+                    // Targeted scan: always scan requested items if unscanned or rescan_all is true
+                    if rescan_all || it.takes_up_space.is_none() {
+                        Some(idx)
+                    } else {
+                        None
+                    }
+                } else if rescan_all || it.takes_up_space.is_none() {
                     Some(idx)
                 } else {
                     None
@@ -4202,8 +4250,11 @@ impl AppState {
             }
         }
 
-        // 6. Refresh fresh `nMFwOc` keys & thumb URLs after unlock/re-lock roundtrip and merge our probed quota!
-        if checked > 0 {
+        // 6. Refresh fresh `nMFwOc` keys & thumb URLs after bulk unlock/re-lock roundtrip and merge
+        // our probed quota. Skip the full multi-page refresh for small targeted scans (<= 50 items)
+        // so single/few-item quota checks finish in ~1-2 seconds instead of ~40s; any rotated key
+        // self-heals lazily on access.
+        if checked > 0 && (!is_targeted || checked > 50) {
             self.emit(
                 "locked:probe_progress",
                 json!({
@@ -4248,6 +4299,18 @@ impl AppState {
                 "pendingRelockCount": snap.pending_relock_count,
             }),
         );
+
+        if checked > 0 && !stopped && !is_targeted {
+            self.emit(
+                "locked:probe_done",
+                json!({
+                    "checked": checked,
+                    "matched": matched,
+                    "spaceConsumingCount": snap.space_consuming_count,
+                    "spaceConsumingBytes": snap.space_consuming_bytes,
+                }),
+            );
+        }
 
         Ok(LockedQuotaProbeResult {
             snapshot: snap,
@@ -4980,19 +5043,49 @@ impl AppState {
         } else if want_original {
             format!("{base_url}=s0")
         } else if full {
-            format!("{base_url}=w{cw}-h{ch}-no")
+            // Request WebP (-rw) for Lightbox screen previews: 35-55% smaller than JPEG on 10 MB/s pipes
+            format!("{base_url}=w{cw}-h{ch}-no-rw")
         } else if crop {
-            format!("{base_url}=w{cw}-h{ch}-c-no")
+            format!("{base_url}=w{cw}-h{ch}-c-no-rw")
         } else {
-            format!("{base_url}=w{cw}-h{ch}-no")
+            format!("{base_url}=w{cw}-h{ch}-no-rw")
         };
 
-        // Limit concurrent upstream thumbnail downloads to keep scrolling smooth
-        let _permit = self
-            .thumb_semaphore
-            .acquire()
-            .await
-            .map_err(|e| e.to_string())?;
+        struct PriorityFetchGuard(Arc<AtomicUsize>);
+        impl Drop for PriorityFetchGuard {
+            fn drop(&mut self) {
+                self.0.fetch_sub(1, Ordering::Relaxed);
+            }
+        }
+
+        // Dedicated high-priority lane for Lightbox full-res photos (`full = true`):
+        // NEVER waits behind queued grid thumbnails, and briefly pauses low-priority thumbnails so
+        // 100% of bandwidth goes to the photo the user just clicked!
+        let _priority_guard = if full {
+            self.active_priority_fetches.fetch_add(1, Ordering::Relaxed);
+            Some(PriorityFetchGuard(self.active_priority_fetches.clone()))
+        } else {
+            // Yield while a Lightbox photo/video is actively downloading (capped at 2.5s)
+            for _ in 0..62 {
+                if self.active_priority_fetches.load(Ordering::Relaxed) == 0 {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(40)).await;
+            }
+            None
+        };
+
+        let _permit = if full {
+            self.full_media_semaphore
+                .acquire()
+                .await
+                .map_err(|e| e.to_string())?
+        } else {
+            self.thumb_semaphore
+                .acquire()
+                .await
+                .map_err(|e| e.to_string())?
+        };
 
         for attempt in 0..2 {
             let client = self.ensure_media_client(&email, attempt == 1).await?;
@@ -5009,6 +5102,7 @@ impl AppState {
                 return Err(format!("Upstream thumbnail HTTP {}", resp.status()));
             }
             let bytes = resp.bytes().await.map_err(|e| e.to_string())?.to_vec();
+            self.bandwidth.download.record(bytes.len());
             let mime = sniff_image_mime(&bytes);
             if !bytes.is_empty() && mime != "application/octet-stream" {
                 if !full || bytes.len() <= MAX_CACHE_SINGLE_PHOTO_BYTES {
@@ -5299,6 +5393,15 @@ impl AppState {
         }
         let mut last_err = String::new();
 
+        struct VideoPriorityGuard(Arc<AtomicUsize>);
+        impl Drop for VideoPriorityGuard {
+            fn drop(&mut self) {
+                self.0.fetch_sub(1, Ordering::Relaxed);
+            }
+        }
+        self.active_priority_fetches.fetch_add(1, Ordering::Relaxed);
+        let _video_priority_guard = VideoPriorityGuard(self.active_priority_fetches.clone());
+
         for round in 0..2 {
             let candidates = self
                 .resolve_video_stream_candidates(&email, &decoded, round == 1)
@@ -5352,6 +5455,7 @@ impl AppState {
                     last_err = "empty video chunk".to_string();
                     continue;
                 }
+                self.bandwidth.download.record(bytes.len());
 
                 // Promote working URL to index 0 so subsequent Range requests hit it directly
                 if idx > 0 {
@@ -7431,6 +7535,8 @@ mod tests {
             session_clients: Mutex::new(HashMap::new()),
             session_refresh_lock: Mutex::new(()),
             thumb_semaphore: Arc::new(Semaphore::new(4)),
+            full_media_semaphore: Arc::new(Semaphore::new(2)),
+            active_priority_fetches: Arc::new(AtomicUsize::new(0)),
             thumb_inflight: Arc::new(Mutex::new(HashMap::new())),
             quota_details_cache: Mutex::new(None),
             media_stream_cache: Mutex::new(HashMap::new()),

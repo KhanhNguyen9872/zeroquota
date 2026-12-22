@@ -47,6 +47,7 @@ export const JustifiedMediaTile = memo(function JustifiedMediaTile({
   const imgRef = useRef<HTMLImageElement>(null);
   const [loaded, setLoaded] = useState(false);
   const [errored, setErrored] = useState(false);
+  const [activeSrc, setActiveSrc] = useState("");
   const actionKey = dragKey ?? photo.mediaKey;
 
   const dragProps = getCardDragProps({
@@ -65,12 +66,26 @@ export const JustifiedMediaTile = memo(function JustifiedMediaTile({
 
   useLayoutEffect(() => {
     setErrored(false);
-    if (imgRef.current?.complete && imgRef.current.naturalWidth > 0) {
+    if (activeSrc === thumbSrc && imgRef.current?.complete && imgRef.current.naturalWidth > 0) {
       setLoaded(true);
     } else {
       setLoaded(false);
     }
-  }, [photo.mediaKey, thumbSrc]);
+  }, [photo.mediaKey, thumbSrc, activeSrc]);
+
+  // Brief 65ms settle delay skips firing network requests for rows flung past during fast scroll
+  useEffect(() => {
+    if (!thumbSrc) {
+      setActiveSrc("");
+      return;
+    }
+    const timer = window.setTimeout(() => {
+      setActiveSrc(thumbSrc);
+    }, 65);
+    return () => {
+      window.clearTimeout(timer);
+    };
+  }, [thumbSrc]);
 
   useEffect(() => {
     const img = imgRef.current;
@@ -80,7 +95,7 @@ export const JustifiedMediaTile = memo(function JustifiedMediaTile({
         img.removeAttribute("src");
       }
     };
-  }, [thumbSrc, errored]);
+  }, [activeSrc, errored]);
 
   const FallbackIcon =
     fallbackKind === "locked" ? Lock : fallbackKind === "trash" ? Trash2 : ImageIcon;
@@ -110,18 +125,21 @@ export const JustifiedMediaTile = memo(function JustifiedMediaTile({
       {thumbSrc && !errored ? (
         <>
           {!loaded && <div className="absolute inset-0 zq-skeleton" />}
-          <img
-            ref={imgRef}
-            src={thumbSrc}
-            alt={photo.filename}
-            loading="lazy"
-            decoding="async"
-            onLoad={() => setLoaded(true)}
-            onError={() => setErrored(true)}
-            className={`h-full w-full object-cover transition-opacity duration-200 ${
-              loaded ? "opacity-100" : "opacity-0"
-            }`}
-          />
+          {activeSrc && (
+            <img
+              ref={imgRef}
+              src={activeSrc}
+              alt={photo.filename}
+              loading="lazy"
+              decoding="async"
+              fetchPriority="low"
+              onLoad={() => setLoaded(true)}
+              onError={() => setErrored(true)}
+              className={`h-full w-full object-cover transition-opacity duration-200 ${
+                loaded ? "opacity-100" : "opacity-0"
+              }`}
+            />
+          )}
         </>
       ) : (
         <div className="flex h-full flex-col items-center justify-center gap-1.5 text-zinc-500 p-2 text-center">

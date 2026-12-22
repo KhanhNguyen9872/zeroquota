@@ -30,6 +30,7 @@ import type {
   UploadQueueSnapshot,
 } from "../lib/types";
 import { ConfirmDialog } from "../components/ConfirmDialog";
+import { ListRowsSkeleton } from "../components/PageSkeletons";
 import { ContextMenu, type ContextMenuState } from "../components/ContextMenu";
 import { Lightbox, type LightboxOriginRect } from "../components/Lightbox";
 import { LocalMediaModal, type LocalMediaPreviewItem } from "../components/LocalMediaModal";
@@ -112,6 +113,7 @@ export function SyncPage({
   const [albumName, setAlbumName] = useState("");
   const webUploadInputRef = useRef<HTMLInputElement>(null);
   const [busy, setBusy] = useState(false);
+  const [loadingSyncData, setLoadingSyncData] = useState(true);
   const [queueAction, setQueueAction] = useState<
     null | "pausing" | "resuming" | "stopping" | "clearing"
   >(null);
@@ -153,6 +155,8 @@ export function SyncPage({
       applyQueue(q);
     } catch (e) {
       setError(e instanceof Error ? e.message : String(e));
+    } finally {
+      setLoadingSyncData(false);
     }
   };
 
@@ -681,7 +685,9 @@ export function SyncPage({
           </div>
         </div>
 
-        {folders.length === 0 ? (
+        {loadingSyncData && folders.length === 0 ? (
+          <ListRowsSkeleton rows={3} />
+        ) : folders.length === 0 ? (
           <p className="text-xs text-zinc-500">{t("sync.noFolders")}</p>
         ) : (
           <div className="space-y-2">
@@ -793,7 +799,9 @@ export function SyncPage({
             </button>
           )}
         </div>
-        {history.length === 0 ? (
+        {loadingSyncData && history.length === 0 ? (
+          <ListRowsSkeleton rows={4} />
+        ) : history.length === 0 ? (
           <p className="text-xs text-zinc-500">{t("sync.noActivity")}</p>
         ) : (
           <>

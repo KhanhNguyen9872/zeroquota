@@ -9,6 +9,7 @@ use tauri::{
     tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent},
     AppHandle, Emitter, Manager, State, WindowEvent,
 };
+use tauri_plugin_notification::NotificationExt;
 use zq_core::config::AppSettings;
 use zq_core::db::{
     AccountRecord, AlbumRecord, PhotoFilter, PhotoQueryResult, ReclaimItemRecord, ReclaimJobRecord,
@@ -28,16 +29,20 @@ type CmdResult<T> = Result<T, String>;
 
 static ALLOW_EXIT: AtomicBool = AtomicBool::new(false);
 static BOOT_MINIMIZED_SUPPRESS_SHOW: AtomicBool = AtomicBool::new(false);
+static PENDING_SECOND_INSTANCE_NOTICE: AtomicBool = AtomicBool::new(false);
 
-fn ensure_main_window_on_main_thread(app: &AppHandle) {
+fn ensure_main_window_on_main_thread(app: &AppHandle) -> bool {
     if let Some(w) = app.get_webview_window("main") {
         let _ = w.unminimize();
         let _ = w.show();
+        // Briefly toggle always-on-top so Windows reliably brings the window in front of other apps
+        let _ = w.set_always_on_top(true);
+        let _ = w.set_always_on_top(false);
         let _ = w.set_focus();
-        return;
+        return true;
     }
     let Some(cfg) = app.config().app.windows.first().cloned() else {
-        return;
+        return false;
     };
     let is_dark = app
         .try_state::<Arc<AppState>>()
@@ -63,19 +68,257 @@ fn ensure_main_window_on_main_thread(app: &AppHandle) {
             });
         }
     }
+    false
 }
 
-fn restore_main_window(app: &AppHandle) {
+fn restore_main_window_with_notice(app: &AppHandle, notify_second_instance: bool) {
     BOOT_MINIMIZED_SUPPRESS_SHOW.store(false, Ordering::SeqCst);
     let app_handle = app.clone();
     let _ = app.run_on_main_thread(move || {
-        ensure_main_window_on_main_thread(&app_handle);
+        let existed = ensure_main_window_on_main_thread(&app_handle);
+        if notify_second_instance {
+            if existed {
+                let _ = app_handle.emit("app:second_instance", json!({ "restoredFromTray": false }));
+            } else {
+                PENDING_SECOND_INSTANCE_NOTICE.store(true, Ordering::SeqCst);
+            }
+        }
     });
     if let Some(st) = app.try_state::<Arc<AppState>>() {
         let st = st.inner().clone();
         tauri::async_runtime::spawn(async move {
             let _ = st.smart_resync_library(90_000, true).await;
         });
+    }
+}
+
+fn restore_main_window(app: &AppHandle) {
+    restore_main_window_with_notice(app, false);
+}
+
+fn format_bytes_short(bytes: i64) -> String {
+    let b = bytes.max(0) as f64;
+    if b >= 1024.0 * 1024.0 * 1024.0 {
+        format!("{:.2} GB", b / (1024.0 * 1024.0 * 1024.0))
+    } else if b >= 1024.0 * 1024.0 {
+        format!("{:.1} MB", b / (1024.0 * 1024.0))
+    } else if b >= 1024.0 {
+        format!("{:.1} KB", b / 1024.0)
+    } else {
+        format!("{} B", bytes.max(0))
+    }
+}
+
+fn send_os_notification(app: &AppHandle, title: &str, body: &str) {
+    let _ = app.notification().builder().title(title).body(body).show();
+}
+
+fn maybe_dispatch_os_notification(
+    app: &AppHandle,
+    state: &Arc<AppState>,
+    kind: &str,
+    payload: &serde_json::Value,
+    dedup_map: &mut std::collections::HashMap<String, std::time::Instant>,
+) {
+    let settings = state.settings();
+    if !settings.os_notifications_enabled {
+        return;
+    }
+    let is_vi = settings.language.eq_ignore_ascii_case("vi");
+    let now = std::time::Instant::now();
+    // Prune old dedup entries
+    dedup_map.retain(|_, ts| now.duration_since(*ts).as_secs() < 600);
+
+    let mut emit_once = |dedup_key: String, min_cooldown_secs: u64, title: String, body: String| {
+        if let Some(prev) = dedup_map.get(&dedup_key) {
+            if now.duration_since(*prev).as_secs() < min_cooldown_secs {
+                return;
+            }
+        }
+        dedup_map.insert(dedup_key, now);
+        send_os_notification(app, &title, &body);
+    };
+
+    match kind {
+        "reclaim:progress" => {
+            // Only notify on job-level transitions (itemId == null)
+            if payload.get("itemId").is_some_and(|v| !v.is_null()) {
+                return;
+            }
+            let job_id = payload.get("jobId").and_then(|v| v.as_str()).unwrap_or("");
+            let status = payload.get("status").and_then(|v| v.as_str()).unwrap_or("");
+            let completed = payload.get("completed").and_then(|v| v.as_i64()).unwrap_or(0);
+            let failed = payload.get("failed").and_then(|v| v.as_i64()).unwrap_or(0);
+            let total = payload.get("total").and_then(|v| v.as_i64()).unwrap_or(0);
+            let msg = payload.get("message").and_then(|v| v.as_str()).unwrap_or("");
+
+            match status {
+                "done" => {
+                    let (title, body) = if is_vi {
+                        (
+                            "ZeroQuota — Thu hồi dung lượng hoàn tất".to_string(),
+                            format!("Đã hoàn tất {completed}/{total} tệp thành công."),
+                        )
+                    } else {
+                        (
+                            "ZeroQuota — Quota Reclaimer Finished".to_string(),
+                            format!("Successfully reclaimed {completed}/{total} item(s)."),
+                        )
+                    };
+                    emit_once(format!("reclaim:{job_id}:done"), 30, title, body);
+                }
+                "completed_with_errors" => {
+                    let (title, body) = if is_vi {
+                        (
+                            "ZeroQuota — Thu hồi xong (có lỗi)".to_string(),
+                            format!("Hoàn tất {completed} tệp, lỗi {failed} tệp (tổng {total})."),
+                        )
+                    } else {
+                        (
+                            "ZeroQuota — Reclaim Finished With Errors".to_string(),
+                            format!("Completed {completed}, failed {failed} (total {total})."),
+                        )
+                    };
+                    emit_once(format!("reclaim:{job_id}:cwe"), 30, title, body);
+                }
+                "failed" => {
+                    let (title, body) = if is_vi {
+                        (
+                            "ZeroQuota — Thu hồi dung lượng gặp lỗi".to_string(),
+                            if failed > 0 {
+                                format!("Có {failed}/{total} tệp lỗi. Mở ứng dụng để xem chi tiết.")
+                            } else {
+                                "Tiến trình thu hồi gặp lỗi. Mở ứng dụng để xem chi tiết.".to_string()
+                            },
+                        )
+                    } else {
+                        (
+                            "ZeroQuota — Quota Reclaimer Failed".to_string(),
+                            if !msg.is_empty() {
+                                msg.to_string()
+                            } else {
+                                format!("{failed} item(s) failed. Open ZeroQuota for details.")
+                            },
+                        )
+                    };
+                    emit_once(format!("reclaim:{job_id}:failed"), 30, title, body);
+                }
+                "await_trash_purge" => {
+                    let (title, body) = if is_vi {
+                        (
+                            "ZeroQuota — Cần dọn Thùng rác".to_string(),
+                            format!("Đã sao lưu & chuyển {total} tệp vào Thùng rác. Hãy dọn Thùng rác để tiếp tục tải lên lại."),
+                        )
+                    } else {
+                        (
+                            "ZeroQuota — Action Needed".to_string(),
+                            format!("{total} item(s) moved to Trash. Empty Trash to continue re-uploading."),
+                        )
+                    };
+                    emit_once(format!("reclaim:{job_id}:trash"), 60, title, body);
+                }
+                "paused_offline" => {
+                    let (title, body) = if is_vi {
+                        (
+                            "ZeroQuota — Tạm dừng (mất kết nối)".to_string(),
+                            "Tiến trình thu hồi đã tạm dừng an toàn và sẽ tự chạy tiếp khi có mạng.".to_string(),
+                        )
+                    } else {
+                        (
+                            "ZeroQuota — Paused (Offline)".to_string(),
+                            "Reclaim job safely paused due to network loss and will resume when online.".to_string(),
+                        )
+                    };
+                    emit_once(format!("reclaim:{job_id}:offline"), 60, title, body);
+                }
+                _ => {}
+            }
+        }
+        "upload:done" => {
+            let q = payload.get("queue").unwrap_or(payload);
+            let completed = q.get("completed").and_then(|v| v.as_u64()).unwrap_or(0);
+            let failed = q.get("failed").and_then(|v| v.as_u64()).unwrap_or(0);
+            if completed == 0 && failed == 0 {
+                return;
+            }
+            let (title, body) = if failed > 0 {
+                if is_vi {
+                    (
+                        "ZeroQuota — Tải lên xong (có lỗi)".to_string(),
+                        format!("Tải lên thành công {completed} tệp, thất bại {failed} tệp."),
+                    )
+                } else {
+                    (
+                        "ZeroQuota — Uploads Finished With Errors".to_string(),
+                        format!("Uploaded {completed} file(s), {failed} failed."),
+                    )
+                }
+            } else if is_vi {
+                (
+                    "ZeroQuota — Tải lên hoàn tất".to_string(),
+                    format!("Đã tải lên thành công {completed} tệp."),
+                )
+            } else {
+                (
+                    "ZeroQuota — Uploads Completed".to_string(),
+                    format!("Successfully uploaded {completed} file(s)."),
+                )
+            };
+            emit_once(format!("upload:done:{completed}:{failed}"), 10, title, body);
+        }
+        "locked:probe_done" => {
+            let found = payload
+                .get("spaceConsumingCount")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(0);
+            let bytes = payload
+                .get("spaceConsumingBytes")
+                .and_then(|v| v.as_i64())
+                .unwrap_or(0);
+            let checked = payload.get("checked").and_then(|v| v.as_u64()).unwrap_or(0);
+            let (title, body) = if is_vi {
+                (
+                    "ZeroQuota — Quét quota Thư mục khóa xong".to_string(),
+                    if found > 0 {
+                        format!(
+                            "Đã quét {checked} tệp: phát hiện {found} tệp tốn dung lượng ({}).",
+                            format_bytes_short(bytes)
+                        )
+                    } else {
+                        format!("Đã quét {checked} tệp: tất cả đều không tốn dung lượng.")
+                    },
+                )
+            } else {
+                (
+                    "ZeroQuota — Locked Folder Quota Scan Done".to_string(),
+                    if found > 0 {
+                        format!(
+                            "Scanned {checked} item(s): found {found} using storage ({}).",
+                            format_bytes_short(bytes)
+                        )
+                    } else {
+                        format!("Scanned {checked} item(s): all items are zero-quota.")
+                    },
+                )
+            };
+            emit_once(format!("locked:probe_done:{checked}:{found}"), 15, title, body);
+        }
+        "auth:required" => {
+            let email = payload.get("email").and_then(|v| v.as_str()).unwrap_or("");
+            let (title, body) = if is_vi {
+                (
+                    "ZeroQuota — Cần xác minh tài khoản".to_string(),
+                    format!("Phiên đăng nhập cho {email} đã hết hạn hoặc cần xác minh lại."),
+                )
+            } else {
+                (
+                    "ZeroQuota — Account Attention Needed".to_string(),
+                    format!("Session for {email} expired or needs re-verification."),
+                )
+            };
+            emit_once(format!("auth:required:{email}"), 300, title, body);
+        }
+        _ => {}
     }
 }
 
@@ -117,6 +360,32 @@ fn show_main_window(app: AppHandle) {
         let _ = w.show();
         let _ = w.set_focus();
     }
+    if PENDING_SECOND_INSTANCE_NOTICE.swap(false, Ordering::SeqCst) {
+        let _ = app.emit("app:second_instance", json!({ "restoredFromTray": true }));
+    }
+}
+
+#[tauri::command]
+fn send_test_notification(app: AppHandle, state: State<'_, Arc<AppState>>) -> CmdResult<()> {
+    let settings = state.settings();
+    let is_vi = settings.language.eq_ignore_ascii_case("vi");
+    let (title, body) = if is_vi {
+        (
+            "ZeroQuota — Thông báo hệ thống đang bật",
+            "Bạn sẽ nhận thông báo khi tiến trình thu hồi dung lượng, tải lên hoặc quét hoàn tất hay gặp lỗi.",
+        )
+    } else {
+        (
+            "ZeroQuota — System Notifications Enabled",
+            "You will be notified when reclaim jobs, uploads, or scans finish or encounter an error.",
+        )
+    };
+    app.notification()
+        .builder()
+        .title(title)
+        .body(body)
+        .show()
+        .map_err(|e| e.to_string())
 }
 
 #[tauri::command]
@@ -263,9 +532,10 @@ async fn sync_locked_folder(
 async fn probe_locked_folder_quota(
     state: State<'_, Arc<AppState>>,
     rescan_all: Option<bool>,
+    media_keys: Option<Vec<String>>,
 ) -> CmdResult<zq_core::state::LockedQuotaProbeResult> {
     state
-        .probe_locked_folder_quota(rescan_all.unwrap_or(false))
+        .probe_locked_folder_quota(rescan_all.unwrap_or(false), media_keys)
         .await
 }
 
@@ -2019,8 +2289,9 @@ pub fn run() {
 
     let app = tauri::Builder::default()
         .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
-            restore_main_window(app);
+            restore_main_window_with_notice(app, true);
         }))
+        .plugin(tauri_plugin_notification::init())
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_shell::init())
         .register_asynchronous_uri_scheme_protocol("zqthumb", move |_ctx, request, responder| {
@@ -2329,11 +2600,12 @@ pub fn run() {
                 })
                 .build(app)?;
 
-            // Forward AppState events to Tauri frontend
+            // Forward AppState events to Tauri frontend + dispatch native OS notifications
             let app_handle = app.handle().clone();
             let st_ev_tray = boot_state.clone();
             let mut ev_rx = boot_state.events_tx.subscribe();
             tauri::async_runtime::spawn(async move {
+                let mut notif_dedup = std::collections::HashMap::new();
                 loop {
                     match ev_rx.recv().await {
                         Ok(ev) => {
@@ -2342,6 +2614,13 @@ pub fn run() {
                                 let paused = st_ev_tray.queue_pause.load(Ordering::Relaxed);
                                 refresh_tray(&app_handle, &s.language, s.auto_sync_enabled, paused);
                             }
+                            maybe_dispatch_os_notification(
+                                &app_handle,
+                                &st_ev_tray,
+                                &ev.kind,
+                                &ev.payload,
+                                &mut notif_dedup,
+                            );
                             if !app_handle.webview_windows().is_empty() {
                                 let _ = app_handle.emit(&ev.kind, &ev.payload);
                             }
@@ -2406,6 +2685,7 @@ pub fn run() {
         })
         .invoke_handler(tauri::generate_handler![
             show_main_window,
+            send_test_notification,
             open_mobile_login,
             open_trash_window,
             open_locked_folder_window,

@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import { ArrowDown, ArrowUp, Bug, Check, Copy, FolderOpen, Gauge, Globe, HardDrive, HelpCircle, Languages, Loader2, Lock, Minus, Moon, Palette, Plus, RefreshCw, RotateCcw, Save, Shield, Smartphone, Sparkles, Sun, Trash2, UploadCloud, Wrench } from "lucide-react";
+import { ArrowDown, ArrowUp, Bell, Bug, Check, Copy, FolderOpen, Gauge, Globe, HardDrive, HelpCircle, Languages, Loader2, Lock, Minus, Moon, Palette, Plus, RefreshCw, RotateCcw, Save, Shield, Smartphone, Sparkles, Sun, Trash2, UploadCloud, Wrench } from "lucide-react";
 import { bridge, isTauri } from "../lib/bridge";
 import { copyTextToClipboard } from "../lib/clipboard";
 import { buildBlankBugReportUrl } from "../lib/errorReporter";
@@ -7,6 +7,7 @@ import { formatBytes } from "../lib/format";
 import { useI18n, type Language, type ThemeMode } from "../lib/i18n";
 import type { AppSettings, CacheStats, ToolsStatus, UpdateCheckState, UpdateInfo, VaultStatus } from "../lib/types";
 import { ConfirmDialog } from "../components/ConfirmDialog";
+import { SettingsPageSkeleton } from "../components/PageSkeletons";
 import { QrCodeSvg } from "../components/QrCodeSvg";
 
 interface SettingsPageProps {
@@ -277,7 +278,7 @@ export function SettingsPage({
       .catch(() => {});
   }, [isActive]);
 
-  if (!form) return null;
+  if (!form) return <SettingsPageSkeleton />;
 
   const save = async (override?: AppSettings) => {
     const next = override ?? form;
@@ -549,6 +550,50 @@ export function SettingsPage({
             checked={form.autoStartEnabled}
             onChange={(v) => patchForm({ ...form, autoStartEnabled: v })}
           />
+          <div className="flex items-center justify-between gap-4 py-2">
+            <div className="min-w-0">
+              <div className="flex items-center gap-1.5 text-sm font-medium text-zinc-100">
+                <Bell className="h-3.5 w-3.5 text-emerald-400 shrink-0" />
+                <span>{t("settings.osNotifications")}</span>
+              </div>
+              <div className="text-[11px] text-zinc-500">{t("settings.osNotificationsHint")}</div>
+            </div>
+            <div className="flex items-center gap-2 shrink-0">
+              {isTauri() && (
+                <button
+                  type="button"
+                  disabled={form.osNotificationsEnabled === false}
+                  onClick={() => {
+                    void bridge
+                      .sendTestNotification()
+                      .then(() => setSavedMsg(t("settings.testNotificationSent")))
+                      .catch(() => {});
+                  }}
+                  className="rounded-lg border border-zinc-700 bg-zinc-900 px-2.5 py-1 text-[11px] font-medium text-zinc-200 hover:bg-zinc-800 disabled:opacity-40 cursor-pointer zq-press"
+                >
+                  {t("settings.testNotification")}
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={() =>
+                  patchForm({
+                    ...form,
+                    osNotificationsEnabled: form.osNotificationsEnabled === false,
+                  })
+                }
+                className={`relative h-6 w-11 shrink-0 rounded-full transition-colors cursor-pointer ${
+                  form.osNotificationsEnabled !== false ? "bg-emerald-500" : "bg-zinc-700"
+                }`}
+              >
+                <span
+                  className={`absolute top-0.5 left-0.5 h-5 w-5 rounded-full bg-white transition-transform ${
+                    form.osNotificationsEnabled !== false ? "translate-x-5" : ""
+                  }`}
+                />
+              </button>
+            </div>
+          </div>
           <ToggleRow
             label={t("settings.reclaimAutoEmptyTrash")}
             hint={t("settings.reclaimAutoEmptyTrashHint")}

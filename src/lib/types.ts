@@ -338,6 +338,7 @@ export interface AppSettings {
   webToken: string;
   autoSyncEnabled: boolean;
   autoStartEnabled: boolean;
+  osNotificationsEnabled?: boolean;
   autoCheckUpdates: boolean;
   skippedUpdateVersion?: string;
   theme: "light" | "dark";
@@ -624,6 +625,8 @@ export interface AppResourceMetrics {
   backendMemoryBytes: number;
   webviewMemoryBytes: number;
   processCount: number;
+  netRxBytesPerSec?: number;
+  netTxBytesPerSec?: number;
 }
 
 export interface SidebarBadgeCounts {

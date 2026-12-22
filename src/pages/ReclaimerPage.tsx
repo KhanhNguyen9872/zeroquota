@@ -40,6 +40,7 @@ import type {
 import { CloudActionDock } from "../components/CloudActionDock";
 import { Collapsible } from "../components/Collapsible";
 import { ConfirmDialog } from "../components/ConfirmDialog";
+import { ReclaimerJobsListSkeleton, ReclaimerRowsSkeleton } from "../components/PageSkeletons";
 import { ContextMenu, type ContextMenuState } from "../components/ContextMenu";
 import { Lightbox, type LightboxOriginRect } from "../components/Lightbox";
 import { LocalMediaModal, type LocalMediaPreviewItem } from "../components/LocalMediaModal";
@@ -188,7 +189,9 @@ export function ReclaimerPage({
   const hasAutoSelectedTab = useRef(false);
   const [detectedItems, setDetectedItems] = useState<PhotoRecord[]>([]);
   const [detectedTotal, setDetectedTotal] = useState(0);
-  const [loadingDetected, setLoadingDetected] = useState(false);
+  const [loadingDetected, setLoadingDetected] = useState(true);
+  const [loadingJobs, setLoadingJobs] = useState(true);
+  const [loadingJobItems, setLoadingJobItems] = useState(false);
   const [searchInput, setSearchInput] = useState("");
   const [debouncedSearch, setDebouncedSearch] = useState("");
   const [sortBy, setSortBy] = useState<NonNullable<PhotoFilter["sortBy"]>>("largest");
@@ -235,19 +238,23 @@ export function ReclaimerPage({
   }, [refreshSignal, spaceConsumingCount, sortBy, debouncedSearch]);
 
   const loadJobs = async () => {
-    const list = await bridge.listReclaimJobs();
-    setJobs(list);
-    if (!hasAutoSelectedTab.current) {
-      hasAutoSelectedTab.current = true;
-      if (list.some((j) => ["running", "reuploading", "await_trash_purge"].includes(j.status))) {
-        setTab("jobs");
+    try {
+      const list = await bridge.listReclaimJobs();
+      setJobs(list);
+      if (!hasAutoSelectedTab.current) {
+        hasAutoSelectedTab.current = true;
+        if (list.some((j) => ["running", "reuploading", "await_trash_purge"].includes(j.status))) {
+          setTab("jobs");
+        }
       }
-    }
-    if (list.length === 0) {
-      setActiveJobId(null);
-      setItems([]);
-    } else if (!activeJobId || !list.some((j) => j.id === activeJobId)) {
-      setActiveJobId(list[0].id);
+      if (list.length === 0) {
+        setActiveJobId(null);
+        setItems([]);
+      } else if (!activeJobId || !list.some((j) => j.id === activeJobId)) {
+        setActiveJobId(list[0].id);
+      }
+    } finally {
+      setLoadingJobs(false);
     }
   };
 
@@ -257,7 +264,12 @@ export function ReclaimerPage({
 
   useEffect(() => {
     if (!activeJobId || !isActive || tab !== "jobs") return;
-    bridge.listReclaimItems(activeJobId).then(setItems).catch(() => {});
+    setLoadingJobItems(true);
+    bridge
+      .listReclaimItems(activeJobId)
+      .then(setItems)
+      .catch(() => {})
+      .finally(() => setLoadingJobItems(false));
   }, [activeJobId, refreshSignal, isActive, tab]);
 
   useEffect(() => {
@@ -1019,9 +1031,7 @@ export function ReclaimerPage({
           </div>
 
           {loadingDetected && detectedItems.length === 0 ? (
-            <div className="flex items-center justify-center py-12 text-zinc-400">
-              <Loader2 className="h-5 w-5 animate-spin text-emerald-400" />
-            </div>
+            <ReclaimerRowsSkeleton rows={8} />
           ) : detectedItems.length === 0 ? (
             <div className="py-12 text-center text-xs text-zinc-500">
               {t("reclaim.noDetected")}
@@ -1243,7 +1253,9 @@ export function ReclaimerPage({
               </button>
             )}
           </div>
-          {jobs.length === 0 ? (
+          {loadingJobs && jobs.length === 0 ? (
+            <ReclaimerJobsListSkeleton count={3} />
+          ) : jobs.length === 0 ? (
             <p className="text-xs text-zinc-500">{t("reclaim.noJobs")}</p>
           ) : (
             jobs.map((j) => {
@@ -1694,7 +1706,9 @@ export function ReclaimerPage({
                   <div>{t("reclaim.colSteps")}</div>
                   <div>{t("reclaim.colStatus")}</div>
                 </div>
-                {filteredJobItems.length === 0 ? (
+                {loadingJobItems && items.length === 0 ? (
+                  <ReclaimerRowsSkeleton rows={7} />
+                ) : filteredJobItems.length === 0 ? (
                   <div className="py-10 text-center text-xs text-zinc-500">
                     {t("reclaim.noMatchingItems")}
                   </div>

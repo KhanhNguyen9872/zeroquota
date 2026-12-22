@@ -1,5 +1,7 @@
 import { useEffect, useState } from "react";
 import {
+  ArrowDown,
+  ArrowUp,
   CopyCheck,
   Cpu,
   Folder,
@@ -164,6 +166,9 @@ export function Sidebar({
     };
   }, []);
 
+  const netRx = metrics?.netRxBytesPerSec ?? 0;
+  const netTx = metrics?.netTxBytesPerSec ?? 0;
+
   const metricsTooltip = metrics
     ? t("sidebar.metricsTooltip", {
         cpu: metrics.cpuPercent.toFixed(1),
@@ -171,6 +176,8 @@ export function Sidebar({
         backend: formatBytes(metrics.backendMemoryBytes),
         ui: formatBytes(metrics.webviewMemoryBytes),
         procs: metrics.processCount,
+        rx: formatBytes(netRx),
+        tx: formatBytes(netTx),
       })
     : undefined;
 
@@ -575,16 +582,36 @@ export function Sidebar({
           {metrics && (
             <div
               title={metricsTooltip}
-              className="flex items-center justify-between gap-2 border-t border-zinc-800/70 px-0.5 pt-2 text-[11px]"
+              className="space-y-1.5 border-t border-zinc-800/70 px-0.5 pt-2 text-[11px]"
             >
-              <span className="inline-flex items-center gap-1 tabular-nums text-zinc-400">
-                <Cpu className="h-3 w-3 shrink-0 text-zinc-500" />
-                <span className={cpuColor}>{metrics.cpuPercent.toFixed(1)}%</span>
-              </span>
-              <span className="inline-flex items-center gap-1 tabular-nums text-zinc-400">
-                <MemoryStick className="h-3 w-3 shrink-0 text-zinc-500" />
-                <span className={ramColor}>{formatBytes(metrics.memoryBytes)}</span>
-              </span>
+              <div className="flex items-center justify-between gap-2">
+                <span className="inline-flex items-center gap-1 tabular-nums text-zinc-400">
+                  <Cpu className="h-3 w-3 shrink-0 text-zinc-500" />
+                  <span className={cpuColor}>{metrics.cpuPercent.toFixed(1)}%</span>
+                </span>
+                <span className="inline-flex items-center gap-1 tabular-nums text-zinc-400">
+                  <MemoryStick className="h-3 w-3 shrink-0 text-zinc-500" />
+                  <span className={ramColor}>{formatBytes(metrics.memoryBytes)}</span>
+                </span>
+              </div>
+              <div className="flex items-center justify-between gap-2 text-[10.5px]">
+                <span className="inline-flex items-center gap-0.5 tabular-nums min-w-0 truncate">
+                  <ArrowDown
+                    className={`h-3 w-3 shrink-0 ${netRx > 0 ? "text-sky-400" : "text-zinc-600"}`}
+                  />
+                  <span className={netRx > 0 ? "text-sky-300 font-medium" : "text-zinc-500"}>
+                    {formatBytes(netRx)}/s
+                  </span>
+                </span>
+                <span className="inline-flex items-center gap-0.5 tabular-nums min-w-0 truncate">
+                  <ArrowUp
+                    className={`h-3 w-3 shrink-0 ${netTx > 0 ? "text-emerald-400" : "text-zinc-600"}`}
+                  />
+                  <span className={netTx > 0 ? "text-emerald-300 font-medium" : "text-zinc-500"}>
+                    {formatBytes(netTx)}/s
+                  </span>
+                </span>
+              </div>
             </div>
           )}
           {canLockVault && onLockVault && (

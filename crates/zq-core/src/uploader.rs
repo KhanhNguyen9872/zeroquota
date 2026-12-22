@@ -497,6 +497,30 @@ impl UploadEngine for GotohpSidecarEngine {
         // gotohp-cli prints a JSON summary object even when exit code is 1 (partial failures).
         if let Some(start) = stdout.find('{') {
             if let Ok(summary) = serde_json::from_str::<UploadSummary>(&stdout[start..]) {
+                // When upload bandwidth limiting is off (direct upload bypassing local proxy),
+                // record uploaded file bytes so the live Network ↑ meter stays accurate.
+                if let Some(ref bw) = self.bandwidth {
+                    if !bw.upload.is_limited() && summary.succeeded > 0 {
+                        let mut uploaded_bytes: usize = 0;
+                        for r in &summary.results {
+                            if r.success && !r.path.trim().is_empty() {
+                                if let Ok(meta) = std::fs::metadata(&r.path) {
+                                    uploaded_bytes =
+                                        uploaded_bytes.saturating_add(meta.len() as usize);
+                                }
+                            }
+                        }
+                        if uploaded_bytes == 0 {
+                            for p in paths {
+                                if let Ok(meta) = std::fs::metadata(p) {
+                                    uploaded_bytes =
+                                        uploaded_bytes.saturating_add(meta.len() as usize);
+                                }
+                            }
+                        }
+                        bw.upload.record(uploaded_bytes);
+                    }
+                }
                 return Ok(summary);
             }
         }

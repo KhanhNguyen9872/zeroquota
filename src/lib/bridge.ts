@@ -80,9 +80,11 @@ const BRIDGE_EVENT_NAMES = [
   "locked:sync_progress",
   "locked:synced",
   "locked:probe_progress",
+  "locked:probe_done",
   "locked:relock_recovered",
   "batch:progress",
   "vault:recovery_required",
+  "app:second_instance",
 ] as const;
 
 type EventSubscriber = (kind: string, payload: unknown) => void;
@@ -601,7 +603,7 @@ export const bridge = {
         isTauri()
           ? tauriInvoke("sync_library")
           : apiFetch("/api/photos/sync", { method: "POST" }),
-      (res) => `${res.items.toLocaleString()} items`
+      (res) => res.items.toLocaleString()
     ),
 
   trashPhotos: (dedupKeys: string[], mediaKeys: string[]): Promise<unknown> =>
@@ -1172,10 +1174,13 @@ export const bridge = {
         isTauri()
           ? tauriInvoke("sync_locked_folder")
           : apiFetch("/api/locked/sync", { method: "POST" }),
-      (snap) => `${snap.totalCount.toLocaleString()} items`
+      (snap) => snap.totalCount.toLocaleString()
     ),
 
-  probeLockedFolderQuota: (rescanAll = false): Promise<LockedQuotaProbeResult> =>
+  probeLockedFolderQuota: (
+    rescanAll = false,
+    mediaKeys?: string[]
+  ): Promise<LockedQuotaProbeResult> =>
     trackActivity(
       {
         id: "live:probe_locked",
@@ -1185,14 +1190,23 @@ export const bridge = {
       },
       () =>
         isTauri()
-          ? tauriInvoke("probe_locked_folder_quota", { rescanAll })
+          ? tauriInvoke("probe_locked_folder_quota", {
+              rescanAll,
+              mediaKeys: mediaKeys && mediaKeys.length > 0 ? mediaKeys : null,
+            })
           : apiFetch("/api/locked/probe-quota", {
               method: "POST",
-              body: JSON.stringify({ rescanAll }),
+              body: JSON.stringify({
+                rescanAll,
+                mediaKeys: mediaKeys && mediaKeys.length > 0 ? mediaKeys : undefined,
+              }),
             }),
       (res) =>
         `${res.snapshot.spaceConsumingCount} (${formatBytes(res.snapshot.spaceConsumingBytes)})`
     ),
+
+  sendTestNotification: (): Promise<void> =>
+    isTauri() ? tauriInvoke("send_test_notification") : Promise.resolve(),
 
   stopLockedFolderQuotaProbe: (): Promise<void> =>
     isTauri()
@@ -1211,7 +1225,7 @@ export const bridge = {
         isTauri()
           ? tauriInvoke("smart_reclaim_locked_folder")
           : apiFetch("/api/locked/smart-reclaim", { method: "POST" }),
-      (job) => `${job.totalItems} items`
+      (job) => job.totalItems.toLocaleString()
     ),
 
   getPendingRelockCount: (): Promise<number> =>

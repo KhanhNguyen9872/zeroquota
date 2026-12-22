@@ -6,6 +6,7 @@ import { formatDate } from "../lib/format";
 import { useI18n } from "../lib/i18n";
 import type { TakeoutReport, TakeoutRunRecord } from "../lib/types";
 import { ConfirmDialog } from "../components/ConfirmDialog";
+import { ListRowsSkeleton } from "../components/PageSkeletons";
 import { ContextMenu, type ContextMenuState } from "../components/ContextMenu";
 
 interface TakeoutPageProps {
@@ -18,6 +19,7 @@ export function TakeoutPage({ initialPath, refreshSignal = 0 }: TakeoutPageProps
   const [sourcePath, setSourcePath] = useState(initialPath || "");
   const [report, setReport] = useState<TakeoutReport | null>(null);
   const [runs, setRuns] = useState<TakeoutRunRecord[]>([]);
+  const [loadingRuns, setLoadingRuns] = useState(true);
   const [busyMode, setBusyMode] = useState<null | "preview" | "import">(null);
   const busy = busyMode !== null;
   const [error, setError] = useState("");
@@ -29,7 +31,12 @@ export function TakeoutPage({ initialPath, refreshSignal = 0 }: TakeoutPageProps
     if (initialPath) setSourcePath(initialPath);
   }, [initialPath]);
 
-  const loadRuns = () => bridge.listTakeoutRuns().then(setRuns).catch(() => {});
+  const loadRuns = () =>
+    bridge
+      .listTakeoutRuns()
+      .then(setRuns)
+      .catch(() => {})
+      .finally(() => setLoadingRuns(false));
 
   useEffect(() => {
     loadRuns();
@@ -150,7 +157,9 @@ export function TakeoutPage({ initialPath, refreshSignal = 0 }: TakeoutPageProps
             </button>
           )}
         </div>
-        {runs.length === 0 ? (
+        {loadingRuns && runs.length === 0 ? (
+          <ListRowsSkeleton rows={3} />
+        ) : runs.length === 0 ? (
           <p className="text-xs text-zinc-500">{t("takeout.noImports")}</p>
         ) : (
           <>

@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { useVirtualizer } from "@tanstack/react-virtual";
 import {
   AlertTriangle,
@@ -102,7 +102,8 @@ export function LockedFolderPage({
   const [probeProgress, setProbeProgress] = useState<LockedQuotaProbeProgress | null>(null);
   const [probeStopping, setProbeStopping] = useState(false);
   const [pendingRelockCount, setPendingRelockCount] = useState(0);
-  const [loading, setLoading] = useState(false);
+  const [loading, setLoading] = useState(true);
+  const [hasLoaded, setHasLoaded] = useState(false);
   const [busyAction, setBusyAction] = useState<
     null | "reclaim" | "smart_reclaim" | "scan_quota" | "recover_relock" | "unlock" | "trash"
   >(null);
@@ -113,9 +114,16 @@ export function LockedFolderPage({
   const [selectMode, setSelectMode] = useState(false);
   const [selected, setSelected] = useState<Set<string>>(new Set());
   const [confirmKind, setConfirmKind] = useState<
-    null | "unlock" | "trash" | "reclaim_selected" | "reclaim_all" | "scan_quota"
+    | null
+    | "unlock"
+    | "trash"
+    | "reclaim_selected"
+    | "reclaim_all"
+    | "scan_quota"
+    | "scan_quota_selected"
   >(null);
   const [reclaimTargetKeys, setReclaimTargetKeys] = useState<string[]>([]);
+  const [scanTargetKeys, setScanTargetKeys] = useState<string[]>([]);
   const [lightboxIdx, setLightboxIdx] = useState<number | null>(null);
   const [lightboxOrigin, setLightboxOrigin] = useState<LightboxOriginRect | null>(null);
   const [menu, setMenu] = useState<ContextMenuState | null>(null);
@@ -142,13 +150,19 @@ export function LockedFolderPage({
   const spaceStats = useMemo(() => {
     let count = 0;
     let bytes = 0;
+    let unscannedCount = 0;
+    let zeroCount = 0;
     for (const p of allPhotoRecords) {
-      if (p.takesUpSpace) {
+      if (p.takesUpSpace === true) {
         count += 1;
         bytes += p.spaceTaken || p.sizeBytes || 0;
+      } else if (p.takesUpSpace === false) {
+        zeroCount += 1;
+      } else {
+        unscannedCount += 1;
       }
     }
-    return { count, bytes };
+    return { count, bytes, unscannedCount, zeroCount };
   }, [allPhotoRecords]);
 
   const handleDownloadSingle = useCallback(
@@ -218,8 +232,13 @@ export function LockedFolderPage({
   );
 
   const loadInitialOrCached = useCallback(async () => {
-    if (!activeAccountEmail) return;
+    if (!activeAccountEmail) {
+      setLoading(false);
+      setHasLoaded(true);
+      return;
+    }
     setError("");
+    setLoading(true);
     void refreshPendingRelock(true);
     try {
       const cached = await bridge.getLockedFolderCache();
@@ -227,12 +246,15 @@ export function LockedFolderPage({
       if (cached.items.length > 0) {
         setItems(cached.items);
         setQuotaMetaAvailable(cached.quotaMetadataAvailable);
+        setLoading(false);
+        setHasLoaded(true);
         return;
       }
     } catch {
       // ignore cache miss and sync fresh
     }
     await syncFull(true);
+    setHasLoaded(true);
   }, [activeAccountEmail, refreshPendingRelock, syncFull]);
 
   useEffect(() => {
@@ -380,13 +402,19 @@ export function LockedFolderPage({
     }
   };
 
-  const handleScanQuota = async (rescanAll = false) => {
+  const handleScanQuota = async (rescanAll = false, mediaKeys?: string[]) => {
+    const targeted = mediaKeys && mediaKeys.length > 0 ? mediaKeys : undefined;
     setBusyAction("scan_quota");
     setProbeStopping(false);
     setError("");
-    setProbeProgress({ phase: "unlocking", checked: 0, matched: 0, total: items.length });
+    setProbeProgress({
+      phase: "unlocking",
+      checked: 0,
+      matched: 0,
+      total: targeted ? targeted.length : spaceStats.unscannedCount || items.length,
+    });
     try {
-      const res = await bridge.probeLockedFolderQuota(rescanAll);
+      const res = await bridge.probeLockedFolderQuota(rescanAll, targeted);
       setItems(res.snapshot.items);
       setQuotaMetaAvailable(res.snapshot.quotaMetadataAvailable);
       setPendingRelockCount(res.pendingRelockCount);
@@ -504,12 +532,22 @@ export function LockedFolderPage({
       setSelected(new Set(keys));
       if (actionId === "unlock") setConfirmKind("unlock");
       else if (actionId === "trash") setConfirmKind("trash");
-      else if (actionId === "reclaim") {
+      else if (actionId === "scan_quota") {
         const mks = allPhotoRecords
-          .filter((p) => p.dedupKey && keys.includes(p.dedupKey))
+          .filter((p) => p.dedupKey && keys.includes(p.dedupKey) && p.takesUpSpace == null)
           .map((p) => p.mediaKey);
-        setReclaimTargetKeys(mks);
-        setConfirmKind("reclaim_selected");
+        if (mks.length > 0) {
+          setScanTargetKeys(mks);
+          setConfirmKind("scan_quota_selected");
+        }
+      } else if (actionId === "reclaim") {
+        const mks = allPhotoRecords
+          .filter((p) => p.dedupKey && keys.includes(p.dedupKey) && p.takesUpSpace === true)
+          .map((p) => p.mediaKey);
+        if (mks.length > 0) {
+          setReclaimTargetKeys(mks);
+          setConfirmKind("reclaim_selected");
+        }
       }
     },
   });
@@ -610,7 +648,7 @@ export function LockedFolderPage({
         icon: <Download className="h-3.5 w-3.5" />,
         onSelect: () => void handleDownloadSingle(p),
       });
-      if (p.takesUpSpace !== false) {
+      if (p.takesUpSpace === true) {
         ctxItems.push({
           id: "reclaim",
           label: t("photos.reclaimStorage"),
@@ -618,6 +656,15 @@ export function LockedFolderPage({
           onSelect: () => {
             setReclaimTargetKeys([p.mediaKey]);
             setConfirmKind("reclaim_selected");
+          },
+        });
+      } else if (p.takesUpSpace == null) {
+        ctxItems.push({
+          id: "scan-quota",
+          label: t("locked.scanQuotaItem"),
+          icon: <ScanSearch className="h-3.5 w-3.5 text-sky-400" />,
+          onSelect: () => {
+            void handleScanQuota(false, [p.mediaKey]);
           },
         });
       }
@@ -705,43 +752,45 @@ export function LockedFolderPage({
               <RefreshCw className={`h-3.5 w-3.5 ${loading ? "animate-spin" : ""}`} />
               <span className="hidden sm:inline">{t("common.refresh")}</span>
             </button>
-            <button
-              type="button"
-              disabled={busy || loading || items.length === 0}
-              onClick={() => setConfirmKind("scan_quota")}
-              title={t("locked.scanQuotaBtn")}
-              className="flex items-center gap-1.5 rounded-lg border border-sky-500/40 bg-sky-500/15 px-2.5 py-1.5 text-xs font-medium text-sky-200 hover:bg-sky-500/25 disabled:opacity-50 cursor-pointer zq-press"
-            >
-              {busyAction === "scan_quota" ? (
-                <Loader2 className="h-3.5 w-3.5 animate-spin" />
-              ) : (
-                <ScanSearch className="h-3.5 w-3.5" />
-              )}
-              <span className="hidden sm:inline">{t("locked.scanQuotaBtn")}</span>
-            </button>
-            <button
-              type="button"
-              disabled={busy || loading || items.length === 0}
-              onClick={() => {
-                if (quotaMetaAvailable && spaceStats.count === 0) {
-                  onToast?.(t("locked.noQuotaItemsToast"));
-                  return;
-                }
-                setReclaimTargetKeys([]);
-                setConfirmKind("reclaim_all");
-              }}
-              className="flex items-center gap-1.5 rounded-lg bg-emerald-500 px-2.5 sm:px-3 py-1.5 text-xs font-semibold text-zinc-950 hover:bg-emerald-400 disabled:opacity-50 cursor-pointer zq-press"
-            >
-              {busyAction === "reclaim" || busyAction === "smart_reclaim" ? (
-                <Loader2 className="h-3.5 w-3.5 animate-spin" />
-              ) : (
-                <Sparkles className="h-3.5 w-3.5" />
-              )}
-              <span>
-                {quotaMetaAvailable ? t("locked.reclaimAll") : t("locked.smartReclaimBtn")}
-                {quotaMetaAvailable && spaceStats.count > 0 ? ` (${spaceStats.count})` : ""}
-              </span>
-            </button>
+            {items.length > 0 && spaceStats.unscannedCount > 0 && (
+              <button
+                type="button"
+                disabled={busy || loading}
+                onClick={() => setConfirmKind("scan_quota")}
+                title={t("locked.scanQuotaBtn")}
+                className="flex items-center gap-1.5 rounded-lg border border-sky-500/40 bg-sky-500/15 px-2.5 py-1.5 text-xs font-medium text-sky-200 hover:bg-sky-500/25 disabled:opacity-50 cursor-pointer zq-press"
+              >
+                {busyAction === "scan_quota" ? (
+                  <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                ) : (
+                  <ScanSearch className="h-3.5 w-3.5" />
+                )}
+                <span>
+                  {t("locked.scanQuotaBtn")}
+                  {` (${spaceStats.unscannedCount.toLocaleString()})`}
+                </span>
+              </button>
+            )}
+            {spaceStats.count > 0 && (
+              <button
+                type="button"
+                disabled={busy || loading}
+                onClick={() => {
+                  setReclaimTargetKeys([]);
+                  setConfirmKind("reclaim_all");
+                }}
+                className="flex items-center gap-1.5 rounded-lg bg-emerald-500 px-2.5 sm:px-3 py-1.5 text-xs font-semibold text-zinc-950 hover:bg-emerald-400 disabled:opacity-50 cursor-pointer zq-press"
+              >
+                {busyAction === "reclaim" || busyAction === "smart_reclaim" ? (
+                  <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                ) : (
+                  <Sparkles className="h-3.5 w-3.5" />
+                )}
+                <span>
+                  {t("locked.reclaimAll")} ({spaceStats.count.toLocaleString()})
+                </span>
+              </button>
+            )}
           </div>
         </div>
 
@@ -939,22 +988,50 @@ export function LockedFolderPage({
             </span>
           </div>
           <div className="flex flex-wrap items-center gap-1.5 sm:gap-2">
-            <button
-              type="button"
-              disabled={busy}
-              onClick={() => {
-                setReclaimTargetKeys(selectedRecords.map((p) => p.mediaKey));
-                setConfirmKind("reclaim_selected");
-              }}
-              className="flex items-center gap-1.5 rounded-lg bg-emerald-500 px-2.5 py-1 font-semibold text-zinc-950 hover:bg-emerald-400 disabled:opacity-50 cursor-pointer"
-            >
-              {busyAction === "reclaim" ? (
-                <Loader2 className="h-3.5 w-3.5 animate-spin" />
-              ) : (
-                <Sparkles className="h-3.5 w-3.5" />
-              )}
-              {t("locked.reclaimSelected", { count: selected.size })}
-            </button>
+            {(() => {
+              const selUnscanned = selectedRecords.filter((p) => p.takesUpSpace == null);
+              const selSpace = selectedRecords.filter((p) => p.takesUpSpace === true);
+              return (
+                <>
+                  {selUnscanned.length > 0 && (
+                    <button
+                      type="button"
+                      disabled={busy}
+                      onClick={() => {
+                        setScanTargetKeys(selUnscanned.map((p) => p.mediaKey));
+                        setConfirmKind("scan_quota_selected");
+                      }}
+                      className="flex items-center gap-1.5 rounded-lg border border-sky-500/40 bg-sky-500/15 px-2.5 py-1 font-semibold text-sky-200 hover:bg-sky-500/25 disabled:opacity-50 cursor-pointer"
+                    >
+                      {busyAction === "scan_quota" ? (
+                        <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                      ) : (
+                        <ScanSearch className="h-3.5 w-3.5" />
+                      )}
+                      {t("locked.scanQuotaSelected", { count: selUnscanned.length })}
+                    </button>
+                  )}
+                  {selSpace.length > 0 && (
+                    <button
+                      type="button"
+                      disabled={busy}
+                      onClick={() => {
+                        setReclaimTargetKeys(selSpace.map((p) => p.mediaKey));
+                        setConfirmKind("reclaim_selected");
+                      }}
+                      className="flex items-center gap-1.5 rounded-lg bg-emerald-500 px-2.5 py-1 font-semibold text-zinc-950 hover:bg-emerald-400 disabled:opacity-50 cursor-pointer"
+                    >
+                      {busyAction === "reclaim" ? (
+                        <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                      ) : (
+                        <Sparkles className="h-3.5 w-3.5" />
+                      )}
+                      {t("locked.reclaimSelected", { count: selSpace.length })}
+                    </button>
+                  )}
+                </>
+              );
+            })()}
             <button
               type="button"
               disabled={busy}
@@ -999,12 +1076,13 @@ export function LockedFolderPage({
         ref={gridScrollRef}
         className="flex-1 min-h-0 overflow-y-auto overflow-x-hidden overscroll-y-contain px-3 sm:px-5 pt-3 pb-[calc(1.25rem+env(safe-area-inset-bottom))] sm:pb-6"
       >
-        {loading && items.length === 0 ? (
+        {(loading || !hasLoaded) && items.length === 0 ? (
           <div className="space-y-3">
             <div className="h-4 w-28 rounded zq-skeleton" />
             {[
               [1.5, 0.75, 1.33, 1.2],
               [0.8, 1.77, 1.0, 1.4],
+              [1.25, 1.0, 0.75, 1.5],
             ].map((ratios, rIdx) => {
               const sum = ratios.reduce((a, b) => a + b, 0);
               return (
@@ -1152,6 +1230,9 @@ export function LockedFolderPage({
             setLightboxIdx(null);
             await handleStartLockedReclaim([p.mediaKey], true);
           }}
+          onScanQuota={async (p) => {
+            await handleScanQuota(false, [p.mediaKey]);
+          }}
           onUnlock={async (p) => {
             if (!p.dedupKey) return;
             try {
@@ -1182,26 +1263,51 @@ export function LockedFolderPage({
       <ContextMenu menu={menu} onClose={() => setMenu(null)} />
       <CloudActionDock
         drag={activeDrag}
-        actions={[
-          {
-            id: "reclaim",
-            label: t("drag.reclaim"),
-            icon: <Sparkles className="h-4 w-4" />,
-            tone: "emerald",
-          },
-          {
-            id: "unlock",
-            label: t("drag.unlock"),
-            icon: <Unlock className="h-4 w-4" />,
-            tone: "sky",
-          },
-          {
-            id: "trash",
-            label: t("drag.trash"),
-            icon: <Trash2 className="h-4 w-4" />,
-            tone: "rose",
-          },
-        ]}
+        actions={(() => {
+          const dragKeys = activeDrag?.keys ?? [];
+          const dragged = dragKeys.length > 0
+            ? allPhotoRecords.filter((p) => p.dedupKey && dragKeys.includes(p.dedupKey))
+            : [];
+          const hasUnscanned = dragged.some((p) => p.takesUpSpace == null);
+          const hasSpace = dragged.some((p) => p.takesUpSpace === true);
+          const list: Array<{
+            id: string;
+            label: string;
+            icon: ReactNode;
+            tone: "emerald" | "sky" | "rose";
+          }> = [];
+          if (hasUnscanned) {
+            list.push({
+              id: "scan_quota",
+              label: t("locked.dragScanQuota"),
+              icon: <ScanSearch className="h-4 w-4" />,
+              tone: "sky",
+            });
+          }
+          if (hasSpace) {
+            list.push({
+              id: "reclaim",
+              label: t("drag.reclaim"),
+              icon: <Sparkles className="h-4 w-4" />,
+              tone: "emerald",
+            });
+          }
+          list.push(
+            {
+              id: "unlock",
+              label: t("drag.unlock"),
+              icon: <Unlock className="h-4 w-4" />,
+              tone: "sky",
+            },
+            {
+              id: "trash",
+              label: t("drag.trash"),
+              icon: <Trash2 className="h-4 w-4" />,
+              tone: "rose",
+            }
+          );
+          return list;
+        })()}
       />
 
       <ConfirmDialog
@@ -1232,15 +1338,20 @@ export function LockedFolderPage({
       />
 
       <ConfirmDialog
-        open={confirmKind === "scan_quota"}
-        title={t("locked.confirmScanQuotaTitle")}
+        open={confirmKind === "scan_quota" || confirmKind === "scan_quota_selected"}
+        title={
+          confirmKind === "scan_quota_selected"
+            ? t("locked.confirmScanQuotaSelectedTitle", { count: scanTargetKeys.length })
+            : t("locked.confirmScanQuotaTitle")
+        }
         description={t("locked.confirmScanQuotaDesc")}
         confirmLabel={t("locked.confirmScanQuotaBtn")}
         cancelLabel={t("common.no")}
         onCancel={() => setConfirmKind(null)}
         onConfirm={() => {
+          const keys = confirmKind === "scan_quota_selected" ? scanTargetKeys : undefined;
           setConfirmKind(null);
-          void handleScanQuota(false);
+          void handleScanQuota(false, keys);
         }}
       />
 

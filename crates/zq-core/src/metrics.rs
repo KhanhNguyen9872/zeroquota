@@ -10,12 +10,17 @@ pub struct AppResourceMetrics {
     pub backend_memory_bytes: u64,
     pub webview_memory_bytes: u64,
     pub process_count: usize,
+    pub net_rx_bytes_per_sec: u64,
+    pub net_tx_bytes_per_sec: u64,
 }
 
 #[derive(Default)]
 pub struct MetricsSampler {
     prev_at: Option<Instant>,
     prev_cpu_ticks_100ns: HashMap<u32, u64>,
+    prev_net_at: Option<Instant>,
+    prev_net_rx: u64,
+    prev_net_tx: u64,
     last_sample: Option<(Instant, AppResourceMetrics)>,
 }
 
@@ -83,6 +88,10 @@ fn compute_delta_cpu_percent(
 
 impl MetricsSampler {
     pub fn sample(&mut self) -> AppResourceMetrics {
+        self.sample_with_net(0, 0)
+    }
+
+    pub fn sample_with_net(&mut self, rx_total: u64, tx_total: u64) -> AppResourceMetrics {
         let now = Instant::now();
         if let Some((last_at, ref cached)) = self.last_sample {
             if now.saturating_duration_since(last_at) < MIN_POLL_INTERVAL {
@@ -90,8 +99,27 @@ impl MetricsSampler {
             }
         }
 
+        let (net_rx_bytes_per_sec, net_tx_bytes_per_sec) = if let Some(prev) = self.prev_net_at {
+            let elapsed = now.saturating_duration_since(prev);
+            if elapsed >= MIN_DELTA_WINDOW && elapsed <= MAX_DELTA_WINDOW {
+                let secs = elapsed.as_secs_f64();
+                let drx = rx_total.saturating_sub(self.prev_net_rx) as f64;
+                let dtx = tx_total.saturating_sub(self.prev_net_tx) as f64;
+                ((drx / secs).round() as u64, (dtx / secs).round() as u64)
+            } else {
+                (0, 0)
+            }
+        } else {
+            (0, 0)
+        };
+        self.prev_net_at = Some(now);
+        self.prev_net_rx = rx_total;
+        self.prev_net_tx = tx_total;
+
         let root_pid = std::process::id();
-        let metrics = self.sample_platform(root_pid, now);
+        let mut metrics = self.sample_platform(root_pid, now);
+        metrics.net_rx_bytes_per_sec = net_rx_bytes_per_sec;
+        metrics.net_tx_bytes_per_sec = net_tx_bytes_per_sec;
         self.last_sample = Some((now, metrics.clone()));
         metrics
     }
@@ -105,6 +133,7 @@ impl MetricsSampler {
         };
         use windows_sys::Win32::System::ProcessStatus::{
             K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS, PROCESS_MEMORY_COUNTERS_EX,
+            PROCESS_MEMORY_COUNTERS_EX2,
         };
         use windows_sys::Win32::System::Threading::{
             GetCurrentProcess, GetProcessTimes, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
@@ -149,19 +178,37 @@ impl MetricsSampler {
                     continue;
                 };
 
-                let mut mem: PROCESS_MEMORY_COUNTERS_EX = std::mem::zeroed();
-                mem.cb = std::mem::size_of::<PROCESS_MEMORY_COUNTERS_EX>() as u32;
-                if K32GetProcessMemoryInfo(
+                // Match Windows Task Manager's "Memory" column exactly: PrivateWorkingSetSize
+                // (actual physical private RAM), falling back to WorkingSetSize (NOT PrivateUsage
+                // virtual commit size, which over-reports WebView2/Chromium memory by 2x-3x).
+                let mut mem2: PROCESS_MEMORY_COUNTERS_EX2 = std::mem::zeroed();
+                mem2.cb = std::mem::size_of::<PROCESS_MEMORY_COUNTERS_EX2>() as u32;
+                let bytes = if K32GetProcessMemoryInfo(
                     handle,
-                    &mut mem as *mut PROCESS_MEMORY_COUNTERS_EX as *mut PROCESS_MEMORY_COUNTERS,
-                    mem.cb,
+                    &mut mem2 as *mut PROCESS_MEMORY_COUNTERS_EX2 as *mut PROCESS_MEMORY_COUNTERS,
+                    mem2.cb,
                 ) != 0
                 {
-                    let bytes = if mem.PrivateUsage > 0 {
-                        mem.PrivateUsage as u64
+                    if mem2.PrivateWorkingSetSize > 0 {
+                        mem2.PrivateWorkingSetSize as u64
                     } else {
+                        mem2.WorkingSetSize as u64
+                    }
+                } else {
+                    let mut mem: PROCESS_MEMORY_COUNTERS_EX = std::mem::zeroed();
+                    mem.cb = std::mem::size_of::<PROCESS_MEMORY_COUNTERS_EX>() as u32;
+                    if K32GetProcessMemoryInfo(
+                        handle,
+                        &mut mem as *mut PROCESS_MEMORY_COUNTERS_EX as *mut PROCESS_MEMORY_COUNTERS,
+                        mem.cb,
+                    ) != 0
+                    {
                         mem.WorkingSetSize as u64
-                    };
+                    } else {
+                        0
+                    }
+                };
+                if bytes > 0 {
                     total_bytes = total_bytes.saturating_add(bytes);
                     if pid == root_pid {
                         backend_bytes = bytes;
@@ -194,6 +241,8 @@ impl MetricsSampler {
             backend_memory_bytes: backend_bytes,
             webview_memory_bytes: total_bytes.saturating_sub(backend_bytes),
             process_count: tree_pids.len().max(1),
+            net_rx_bytes_per_sec: 0,
+            net_tx_bytes_per_sec: 0,
         }
     }
 
@@ -241,21 +290,41 @@ impl MetricsSampler {
             if let Some(&ticks) = raw_ticks.get(&pid) {
                 curr_ticks.insert(pid, ticks);
             }
-            let status_path = format!("/proc/{pid}/status");
-            if let Ok(status) = std::fs::read_to_string(status_path) {
-                for line in status.lines() {
-                    if let Some(val) = line.strip_prefix("VmRSS:") {
+            // Prefer Private_Clean + Private_Dirty from smaps_rollup (avoids double-counting
+            // shared libraries across WebKit child processes), falling back to VmRSS.
+            let mut proc_bytes = 0u64;
+            if let Ok(smaps) = std::fs::read_to_string(format!("/proc/{pid}/smaps_rollup")) {
+                let mut priv_kb = 0u64;
+                for line in smaps.lines() {
+                    if let Some(val) = line
+                        .strip_prefix("Private_Clean:")
+                        .or_else(|| line.strip_prefix("Private_Dirty:"))
+                    {
                         if let Some(kb_str) = val.split_whitespace().next() {
-                            if let Ok(kb) = kb_str.parse::<u64>() {
-                                let bytes = kb.saturating_mul(1024);
-                                total_bytes = total_bytes.saturating_add(bytes);
-                                if pid == root_pid {
-                                    backend_bytes = bytes;
+                            priv_kb = priv_kb.saturating_add(kb_str.parse::<u64>().unwrap_or(0));
+                        }
+                    }
+                }
+                proc_bytes = priv_kb.saturating_mul(1024);
+            }
+            if proc_bytes == 0 {
+                if let Ok(status) = std::fs::read_to_string(format!("/proc/{pid}/status")) {
+                    for line in status.lines() {
+                        if let Some(val) = line.strip_prefix("VmRSS:") {
+                            if let Some(kb_str) = val.split_whitespace().next() {
+                                if let Ok(kb) = kb_str.parse::<u64>() {
+                                    proc_bytes = kb.saturating_mul(1024);
                                 }
                             }
+                            break;
                         }
-                        break;
                     }
+                }
+            }
+            if proc_bytes > 0 {
+                total_bytes = total_bytes.saturating_add(proc_bytes);
+                if pid == root_pid {
+                    backend_bytes = proc_bytes;
                 }
             }
         }
@@ -271,6 +340,8 @@ impl MetricsSampler {
             backend_memory_bytes: backend_bytes,
             webview_memory_bytes: total_bytes.saturating_sub(backend_bytes),
             process_count: tree_pids.len().max(1),
+            net_rx_bytes_per_sec: 0,
+            net_tx_bytes_per_sec: 0,
         }
     }
 
@@ -329,6 +400,8 @@ impl MetricsSampler {
             backend_memory_bytes: backend_bytes,
             webview_memory_bytes: total_bytes.saturating_sub(backend_bytes),
             process_count: tree_pids.len().max(1),
+            net_rx_bytes_per_sec: 0,
+            net_tx_bytes_per_sec: 0,
         }
     }
 }

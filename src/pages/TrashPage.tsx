@@ -83,7 +83,8 @@ export function TrashPage({
   const { lang, t } = useI18n();
   const [items, setItems] = useState<CloudMediaItem[]>([]);
   const [nextPageId, setNextPageId] = useState<string | null>(null);
-  const [loading, setLoading] = useState(false);
+  const [loading, setLoading] = useState(true);
+  const [hasLoaded, setHasLoaded] = useState(false);
   const [loadingMore, setLoadingMore] = useState(false);
   const [busyAction, setBusyAction] = useState<null | "empty" | "restore" | "delete">(null);
   const busy = busyAction !== null;
@@ -164,6 +165,7 @@ export function TrashPage({
         setError(e instanceof Error ? e.message : String(e));
       } finally {
         setLoading(false);
+        setHasLoaded(true);
         setLoadingMore(false);
         loadingMoreRef.current = false;
       }
@@ -609,12 +611,13 @@ export function TrashPage({
         onScroll={handleScroll}
         className="flex-1 min-h-0 overflow-y-auto overflow-x-hidden overscroll-y-contain px-3 sm:px-5 pt-3 pb-[calc(1.25rem+env(safe-area-inset-bottom))] sm:pb-6"
       >
-        {loading && items.length === 0 ? (
+        {(loading || !hasLoaded) && items.length === 0 ? (
           <div className="space-y-3">
             <div className="h-4 w-28 rounded zq-skeleton" />
             {[
               [1.5, 0.75, 1.33, 1.2],
               [0.8, 1.77, 1.0, 1.4],
+              [1.25, 1.0, 0.75, 1.5],
             ].map((ratios, rIdx) => {
               const sum = ratios.reduce((a, b) => a + b, 0);
               return (

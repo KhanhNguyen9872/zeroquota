@@ -27,6 +27,7 @@ import {
   Pencil,
   Play,
   RotateCcw,
+  ScanSearch,
   ShieldCheck,
   SlidersHorizontal,
   Smartphone,
@@ -70,6 +71,7 @@ interface LightboxProps {
   onClose: () => void;
   onTrash?: (p: PhotoRecord) => void;
   onReclaim?: (p: PhotoRecord) => void;
+  onScanQuota?: (p: PhotoRecord) => Promise<void> | void;
   onRestore?: (p: PhotoRecord) => void;
   onDeletePermanent?: (p: PhotoRecord) => void;
   onUnlock?: (p: PhotoRecord) => void;
@@ -94,6 +96,7 @@ export function Lightbox({
   onClose,
   onTrash,
   onReclaim,
+  onScanQuota,
   onRestore,
   onDeletePermanent,
   onUnlock,
@@ -116,6 +119,7 @@ export function Lightbox({
   const [showInfo, setShowInfo] = useState(() => isDesktopViewport());
   const [confirmKind, setConfirmKind] = useState<null | "trash" | "reclaim" | "restore" | "delete" | "unlock">(null);
   const [copyingImage, setCopyingImage] = useState(false);
+  const [scanningQuota, setScanningQuota] = useState(false);
   const [favBusy, setFavBusy] = useState(false);
   const [archBusy, setArchBusy] = useState(false);
   const [actionBusy, setActionBusy] = useState<null | "trash" | "reclaim" | "restore" | "delete" | "unlock">(null);
@@ -445,7 +449,19 @@ export function Lightbox({
   const height = details?.resHeight || photo.resHeight;
   const sizeBytes = details?.sizeBytes || photo.sizeBytes;
   const takesUpSpace = details?.takesUpSpace ?? photo.takesUpSpace;
+  const quotaState: "uses_space" | "zero_quota" | "unknown" =
+    takesUpSpace === true ? "uses_space" : takesUpSpace === false ? "zero_quota" : "unknown";
   const spaceTaken = details?.spaceTaken || photo.spaceTaken || sizeBytes;
+
+  const handleScanSingleQuota = async () => {
+    if (!onScanQuota || scanningQuota) return;
+    setScanningQuota(true);
+    try {
+      await onScanQuota(photo);
+    } finally {
+      setScanningQuota(false);
+    }
+  };
   const isOriginal = details?.isOriginalQuality ?? photo.isOriginalQuality;
   const capturedMs = details?.timestampMs || photo.timestampMs;
   const uploadMs = details?.uploadTimestampMs || photo.creationTimestampMs;
@@ -608,12 +624,19 @@ export function Lightbox({
       },
       { id: "sep-trash", separator: true }
     );
-    if (((mode === "library" && takesUpSpace) || (mode === "locked" && takesUpSpace !== false)) && onReclaim) {
+    if (quotaState === "uses_space" && onReclaim) {
       itemsList.push({
         id: "reclaim",
         label: t("photos.reclaimStorage"),
         icon: <Sparkles className="h-3.5 w-3.5 text-emerald-400" />,
         onSelect: () => setConfirmKind("reclaim"),
+      });
+    } else if (mode === "locked" && quotaState === "unknown" && onScanQuota) {
+      itemsList.push({
+        id: "scan-quota",
+        label: t("locked.scanQuotaItem"),
+        icon: <ScanSearch className="h-3.5 w-3.5 text-sky-400" />,
+        onSelect: () => void handleScanSingleQuota(),
       });
     }
     if (mode === "trash") {
@@ -702,10 +725,10 @@ export function Lightbox({
           </div>
 
           <div className="flex items-center gap-1 sm:gap-1.5 shrink-0">
-            {((mode === "library" && takesUpSpace) || (mode === "locked" && takesUpSpace !== false)) && onReclaim && (
+            {quotaState === "uses_space" && onReclaim && (
               <button
                 type="button"
-                disabled={actionBusy !== null}
+                disabled={actionBusy !== null || scanningQuota}
                 onClick={() => setConfirmKind("reclaim")}
                 className="hidden sm:inline-flex shrink-0 items-center gap-1 rounded-lg bg-emerald-500 px-2 py-1.5 sm:px-2.5 sm:py-2 text-[11px] sm:text-xs font-semibold text-zinc-950 hover:bg-emerald-400 disabled:opacity-50 cursor-pointer zq-press"
                 title={t("photos.reclaimStorage")}
@@ -716,6 +739,22 @@ export function Lightbox({
                   <Sparkles className="h-3.5 w-3.5 sm:h-4 sm:w-4" />
                 )}
                 <span className="hidden sm:inline">{t("photos.reclaimStorage")}</span>
+              </button>
+            )}
+            {mode === "locked" && quotaState === "unknown" && onScanQuota && (
+              <button
+                type="button"
+                disabled={actionBusy !== null || scanningQuota}
+                onClick={() => void handleScanSingleQuota()}
+                className="hidden sm:inline-flex shrink-0 items-center gap-1 rounded-lg border border-sky-500/40 bg-sky-500/15 px-2 py-1.5 sm:px-2.5 sm:py-2 text-[11px] sm:text-xs font-semibold text-sky-200 hover:bg-sky-500/25 disabled:opacity-50 cursor-pointer zq-press"
+                title={t("locked.scanQuotaItem")}
+              >
+                {scanningQuota ? (
+                  <Loader2 className="h-3.5 w-3.5 sm:h-4 sm:w-4 animate-spin" />
+                ) : (
+                  <ScanSearch className="h-3.5 w-3.5 sm:h-4 sm:w-4" />
+                )}
+                <span className="hidden sm:inline">{t("locked.scanQuotaItem")}</span>
               </button>
             )}
             {mode === "library" && !isVideo && (
@@ -1050,6 +1089,7 @@ export function Lightbox({
                     src={fullUrl}
                     alt={filename}
                     draggable={false}
+                    fetchPriority="high"
                     onLoad={() => setFullLoaded(true)}
                     style={{
                       transform: `translate3d(${pan.x}px, ${pan.y}px, 0) scale(${zoom})`,
@@ -1192,24 +1232,48 @@ export function Lightbox({
               </div>
             )}
             <div
-              className={`flex items-center gap-2 rounded-xl border p-3 ${
-                takesUpSpace
+              className={`flex items-center justify-between gap-2 rounded-xl border p-3 ${
+                quotaState === "uses_space"
                   ? "border-amber-500/30 bg-amber-500/10 text-amber-300"
-                  : "border-emerald-500/30 bg-emerald-500/10 text-emerald-300"
+                  : quotaState === "zero_quota"
+                  ? "border-emerald-500/30 bg-emerald-500/10 text-emerald-300"
+                  : "border-sky-500/30 bg-sky-500/10 text-sky-300"
               }`}
             >
-              {takesUpSpace ? (
-                <>
-                  <HardDrive className="h-4 w-4 shrink-0" />
-                  <span>
-                    {t("lightbox.usesStorage")} <strong>{formatBytes(spaceTaken)}</strong>
-                  </span>
-                </>
-              ) : (
-                <>
-                  <CheckCircle2 className="h-4 w-4 shrink-0" />
-                  <span>{t("lightbox.zeroQuota")}</span>
-                </>
+              <div className="flex items-center gap-2 min-w-0">
+                {quotaState === "uses_space" ? (
+                  <>
+                    <HardDrive className="h-4 w-4 shrink-0" />
+                    <span>
+                      {t("lightbox.usesStorage")} <strong>{formatBytes(spaceTaken)}</strong>
+                    </span>
+                  </>
+                ) : quotaState === "zero_quota" ? (
+                  <>
+                    <CheckCircle2 className="h-4 w-4 shrink-0" />
+                    <span>{t("lightbox.zeroQuota")}</span>
+                  </>
+                ) : (
+                  <>
+                    <ScanSearch className="h-4 w-4 shrink-0" />
+                    <span>{t("lightbox.quotaUnknown")}</span>
+                  </>
+                )}
+              </div>
+              {mode === "locked" && quotaState === "unknown" && onScanQuota && (
+                <button
+                  type="button"
+                  disabled={scanningQuota}
+                  onClick={() => void handleScanSingleQuota()}
+                  className="inline-flex shrink-0 items-center gap-1 rounded-lg border border-sky-400/40 bg-sky-500/20 px-2 py-1 text-[11px] font-semibold text-sky-100 hover:bg-sky-500/30 disabled:opacity-50 cursor-pointer"
+                >
+                  {scanningQuota ? (
+                    <Loader2 className="h-3 w-3 animate-spin" />
+                  ) : (
+                    <ScanSearch className="h-3 w-3" />
+                  )}
+                  {t("locked.scanQuotaItem")}
+                </button>
               )}
             </div>
 
@@ -1451,10 +1515,40 @@ export function Lightbox({
               </>
             ) : mode === "locked" ? (
               <>
+                {quotaState === "uses_space" && onReclaim && (
+                  <button
+                    type="button"
+                    disabled={actionBusy !== null || scanningQuota}
+                    onClick={() => setConfirmKind("reclaim")}
+                    className="flex w-full items-center justify-center gap-2 rounded-xl bg-emerald-500 px-3 py-2 text-xs font-semibold text-zinc-950 hover:bg-emerald-400 disabled:opacity-50 cursor-pointer"
+                  >
+                    {actionBusy === "reclaim" ? (
+                      <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                    ) : (
+                      <Sparkles className="h-3.5 w-3.5" />
+                    )}
+                    {t("photos.reclaimStorage")}
+                  </button>
+                )}
+                {quotaState === "unknown" && onScanQuota && (
+                  <button
+                    type="button"
+                    disabled={actionBusy !== null || scanningQuota}
+                    onClick={() => void handleScanSingleQuota()}
+                    className="flex w-full items-center justify-center gap-2 rounded-xl border border-sky-500/40 bg-sky-500/15 px-3 py-2 text-xs font-semibold text-sky-200 hover:bg-sky-500/25 disabled:opacity-50 cursor-pointer"
+                  >
+                    {scanningQuota ? (
+                      <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                    ) : (
+                      <ScanSearch className="h-3.5 w-3.5" />
+                    )}
+                    {t("locked.scanQuotaItem")}
+                  </button>
+                )}
                 {onUnlock && (
                   <button
                     onClick={() => setConfirmKind("unlock")}
-                    className="flex w-full items-center justify-center gap-2 rounded-xl bg-emerald-500 px-3 py-2 text-xs font-semibold text-zinc-950 hover:bg-emerald-400 cursor-pointer"
+                    className="flex w-full items-center justify-center gap-2 rounded-xl border border-emerald-500/30 bg-emerald-500/10 px-3 py-2 text-xs font-medium text-emerald-300 hover:bg-emerald-500/20 cursor-pointer"
                   >
                     <Unlock className="h-3.5 w-3.5" />
                     {t("locked.unlockSelected")}

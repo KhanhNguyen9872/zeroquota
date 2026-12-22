@@ -1376,14 +1376,19 @@ async fn api_sync_locked_folder(State(state): State<Arc<AppState>>) -> impl Into
 struct ProbeLockedQuotaReq {
     #[serde(default)]
     rescan_all: bool,
+    #[serde(default)]
+    media_keys: Option<Vec<String>>,
 }
 
 async fn api_probe_locked_folder_quota(
     State(state): State<Arc<AppState>>,
     body: Option<Json<ProbeLockedQuotaReq>>,
 ) -> impl IntoResponse {
-    let rescan_all = body.map(|b| b.0.rescan_all).unwrap_or(false);
-    match state.probe_locked_folder_quota(rescan_all).await {
+    let req = body.map(|b| b.0).unwrap_or_default();
+    match state
+        .probe_locked_folder_quota(req.rescan_all, req.media_keys)
+        .await
+    {
         Ok(res) => Json(res).into_response(),
         Err(e) => internal_err(e).into_response(),
     }

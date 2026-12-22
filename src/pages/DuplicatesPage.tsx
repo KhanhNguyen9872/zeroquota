@@ -18,6 +18,7 @@ import { useCloudDrag } from "../lib/useCloudDrag";
 import type { DuplicateGroup, DuplicateScanResult, PhotoRecord } from "../lib/types";
 import { CloudActionDock } from "../components/CloudActionDock";
 import { ConfirmDialog } from "../components/ConfirmDialog";
+import { DuplicateGroupsSkeleton } from "../components/PageSkeletons";
 import { Lightbox, type LightboxOriginRect } from "../components/Lightbox";
 import { MediaThumb } from "../components/MediaThumb";
 
@@ -258,10 +259,7 @@ export function DuplicatesPage({
         className="flex-1 min-h-0 overflow-y-auto overflow-x-hidden overscroll-y-contain px-4 pb-[calc(1.25rem+env(safe-area-inset-bottom))] sm:px-6 sm:pb-8"
       >
         {scanning && !result ? (
-          <div className="flex h-48 flex-col items-center justify-center gap-2 text-zinc-400">
-            <Loader2 className="h-6 w-6 animate-spin text-emerald-400" />
-            <span className="text-xs">{t("duplicates.scanning")}</span>
-          </div>
+          <DuplicateGroupsSkeleton groups={4} />
         ) : groups.length === 0 ? (
           <div className="flex h-56 flex-col items-center justify-center gap-2 rounded-2xl border border-dashed border-zinc-800 text-center px-6">
             <CheckCircle2 className="h-8 w-8 text-emerald-400/80" />
