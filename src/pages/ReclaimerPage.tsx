@@ -17,6 +17,7 @@ import {
   Pause,
   Pencil,
   Play,
+  Power,
   RefreshCw,
   RotateCw,
   Search,
@@ -39,6 +40,9 @@ import type {
   PhotoRecord,
   ReclaimItemRecord,
   ReclaimJobRecord,
+  ReclaimPowerAction,
+  ReclaimPowerConfig,
+  ReclaimPowerScope,
   ReclaimProgressEvent,
   ReclaimStagingStats,
 } from "../lib/types";
@@ -104,20 +108,43 @@ const STEPS: Array<{ id: string; labelKey: TranslationKey }> = [
   { id: "reuploading", labelKey: "reclaim.step.reuploading" },
 ];
 
+function deriveStageFromItems(items?: ReclaimItemRecord[]): number {
+  if (!items || items.length === 0) return 0;
+  const hasDownloadPending = items.some(
+    (i) =>
+      i.state === "pending" ||
+      i.state === "downloading" ||
+      (i.state === "failed" && (!i.localSha1 || !i.localPath))
+  );
+  if (hasDownloadPending) return 0;
+  if (items.some((i) => i.state === "verified")) return 1;
+  if (items.some((i) => i.state === "exif_fixed" || i.state === "trashing")) return 2;
+  if (items.some((i) => i.state === "await_trash_purge")) return 3;
+  if (
+    items.some((i) =>
+      ["reuploading", "restoring", "restoring_albums", "failed"].includes(i.state)
+    )
+  ) {
+    return 4;
+  }
+  return 5;
+}
+
 function stepIndex(status: string, progressStep?: string, items?: ReclaimItemRecord[]): number {
+  if (status === "done") return 5;
+  if (
+    ["paused", "paused_offline", "stopped", "failed", "completed_with_errors"].includes(status)
+  ) {
+    return items && items.length > 0 ? deriveStageFromItems(items) : 0;
+  }
+  if (status === "await_trash_purge") return 3;
   const s = progressStep || status;
   if (s === "downloading" || s === "running") return 0;
   if (s === "exif" || s === "verified" || s === "exif_fixed") return 1;
   if (s === "trashing") return 2;
   if (s === "await_trash_purge" || s === "emptying_trash") return 3;
   if (s === "reuploading" || s === "restoring" || s === "restoring_albums") return 4;
-  if (status === "completed_with_errors") return 4;
-  if (status === "failed") {
-    const hasLocal = items?.some((i) => i.localSha1 && i.localPath);
-    return hasLocal ? 4 : 0;
-  }
-  if (s === "done") return 5;
-  return -1;
+  return items && items.length > 0 ? deriveStageFromItems(items) : -1;
 }
 
 function itemStepFlags(state: string) {
@@ -187,7 +214,46 @@ export function ReclaimerPage({
   const prevJobStatusRef = useRef<Record<string, string>>({});
 
   const [tab, setTab] = useState<"detected" | "jobs">("detected");
+  const [powerCfg, setPowerCfg] = useState<ReclaimPowerConfig>({
+    action: "none",
+    scope: "this_job",
+    countdownSecs: null,
+    triggerJobId: null,
+  });
   const isActiveRef = useRef(isActive);
+
+  useEffect(() => {
+    bridge
+      .getReclaimPowerAction()
+      .then(setPowerCfg)
+      .catch(() => {});
+    let cleanup: (() => void) | null = null;
+    let disposed = false;
+    bridge
+      .subscribeEvents((kind, payload) => {
+        if (kind === "reclaim:power_updated") {
+          setPowerCfg(payload as ReclaimPowerConfig);
+        }
+      })
+      .then((fn) => {
+        if (disposed) fn();
+        else cleanup = fn;
+      })
+      .catch(() => {});
+    return () => {
+      disposed = true;
+      if (cleanup) cleanup();
+    };
+  }, []);
+
+  const updatePowerCfg = async (action: ReclaimPowerAction, scope: ReclaimPowerScope) => {
+    try {
+      const next = await bridge.setReclaimPowerAction(action, scope);
+      setPowerCfg(next);
+    } catch (e) {
+      setError(String(e));
+    }
+  };
   isActiveRef.current = isActive;
   const tabRef = useRef(tab);
   tabRef.current = tab;
@@ -554,8 +620,10 @@ export function ReclaimerPage({
   const resume = async (jobId: string) => {
     setBusy(true);
     setError("");
-    const hasPhase1 = items.some((i) =>
-      ["pending", "downloading", "verified", "exif_fixed"].includes(i.state)
+    const hasPhase1 = items.some(
+      (i) =>
+        ["pending", "downloading", "verified", "exif_fixed", "trashing"].includes(i.state) ||
+        (i.state === "failed" && (!i.localSha1 || !i.localPath))
     );
     const hasPhase2 = items.some(
       (i) =>
@@ -591,7 +659,14 @@ export function ReclaimerPage({
   };
 
   const currentProgress =
-    liveProgress && activeJob && liveProgress.jobId === activeJob.id ? liveProgress : null;
+    liveProgress &&
+    activeJob &&
+    liveProgress.jobId === activeJob.id &&
+    !["paused", "paused_offline", "stopped", "failed", "await_trash_purge", "done"].includes(
+      activeJob.status
+    )
+      ? liveProgress
+      : null;
   const activeIdx = activeJob
     ? stepIndex(
         activeJob.status,
@@ -895,6 +970,54 @@ export function ReclaimerPage({
           </div>
 
           <div className="flex w-full sm:w-auto min-w-0 flex-wrap items-center gap-2 sm:gap-3 sm:ml-auto">
+            <div className="flex items-center gap-1.5 rounded-xl border border-zinc-800 bg-zinc-900/80 px-2.5 py-1.5 text-[11px] min-w-0">
+              <Power
+                className={`h-3.5 w-3.5 shrink-0 ${
+                  powerCfg.action !== "none" ? "text-amber-400" : "text-zinc-500"
+                }`}
+              />
+              <span className="hidden xl:inline text-zinc-400 whitespace-nowrap">
+                {t("reclaim.power.label")}
+              </span>
+              <select
+                aria-label={t("reclaim.power.label")}
+                value={powerCfg.action}
+                onChange={(e) =>
+                  void updatePowerCfg(e.target.value as ReclaimPowerAction, powerCfg.scope)
+                }
+                className="bg-transparent text-zinc-200 font-medium outline-none cursor-pointer"
+              >
+                <option value="none" className="bg-zinc-900">
+                  {t("reclaim.power.none")}
+                </option>
+                <option value="sleep" className="bg-zinc-900">
+                  {t("reclaim.power.sleep")}
+                </option>
+                <option value="shutdown" className="bg-zinc-900">
+                  {t("reclaim.power.shutdown")}
+                </option>
+                <option value="restart" className="bg-zinc-900">
+                  {t("reclaim.power.restart")}
+                </option>
+              </select>
+              {powerCfg.action !== "none" && (
+                <select
+                  aria-label={t("reclaim.power.label")}
+                  value={powerCfg.scope}
+                  onChange={(e) =>
+                    void updatePowerCfg(powerCfg.action, e.target.value as ReclaimPowerScope)
+                  }
+                  className="border-l border-zinc-700 bg-transparent pl-1.5 text-amber-300 font-medium outline-none cursor-pointer"
+                >
+                  <option value="this_job" className="bg-zinc-900">
+                    {t("reclaim.power.thisJob")}
+                  </option>
+                  <option value="all_jobs" className="bg-zinc-900">
+                    {t("reclaim.power.allJobs")}
+                  </option>
+                </select>
+              )}
+            </div>
             <div className="text-right">
               <div className="text-base sm:text-xl font-bold text-amber-300 leading-tight tabular-nums">{formatBytes(spaceConsumingBytes)}</div>
               <div className="text-[10px] sm:text-[11px] text-zinc-400">

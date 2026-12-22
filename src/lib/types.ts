@@ -193,6 +193,26 @@ export interface ReclaimJobRecord {
   updatedAt: number;
 }
 
+export type ReclaimPowerAction = "none" | "sleep" | "shutdown" | "restart";
+export type ReclaimPowerScope = "this_job" | "all_jobs";
+
+export interface ReclaimPowerConfig {
+  action: ReclaimPowerAction;
+  scope: ReclaimPowerScope;
+  countdownSecs: number | null;
+  triggerJobId: string | null;
+}
+
+export interface ReclaimPowerCountdownEvent {
+  action: ReclaimPowerAction;
+  scope: ReclaimPowerScope;
+  jobId?: string;
+  remainingSecs: number;
+  cancelled: boolean;
+  executing: boolean;
+  error?: string;
+}
+
 export interface ReclaimItemRecord {
   id: number;
   jobId: string;
@@ -353,6 +373,7 @@ export interface AppSettings {
   autoSyncEnabled: boolean;
   autoStartEnabled: boolean;
   osNotificationsEnabled?: boolean;
+  lockedFolderAutoLockSecs?: number;
   autoCheckUpdates: boolean;
   skippedUpdateVersion?: string;
   theme: "light" | "dark" | "auto";
@@ -495,6 +516,14 @@ export interface TrashPageResult {
 export interface LockedFolderPageResult {
   items: CloudMediaItem[];
   nextPageId: string | null;
+}
+
+export interface LockedFolderAccessStatus {
+  requiresPassword: boolean;
+  unlocked: boolean;
+  autoLockSecs: number;
+  away: boolean;
+  remainingAwaySecs: number | null;
 }
 
 export interface LockedFolderCacheSnapshot {

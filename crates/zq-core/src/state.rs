@@ -297,6 +297,131 @@ pub struct LockedQuotaProbeResult {
     pub warning: Option<String>,
 }
 
+pub const LOCKED_FOLDER_PASSWORD_REQUIRED: &str = "LOCKED_FOLDER_PASSWORD_REQUIRED";
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LockedFolderAccessStatus {
+    pub requires_password: bool,
+    pub unlocked: bool,
+    pub auto_lock_secs: u32,
+    pub away: bool,
+    pub remaining_away_secs: Option<u64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ReclaimPowerConfig {
+    /// "none" | "sleep" | "shutdown" | "restart"
+    pub action: String,
+    /// "this_job" | "all_jobs"
+    pub scope: String,
+    pub countdown_secs: Option<u32>,
+    pub trigger_job_id: Option<String>,
+}
+
+impl Default for ReclaimPowerConfig {
+    fn default() -> Self {
+        Self {
+            action: "none".to_string(),
+            scope: "this_job".to_string(),
+            countdown_secs: None,
+            trigger_job_id: None,
+        }
+    }
+}
+
+pub fn normalize_power_action(action: &str) -> Result<&'static str, String> {
+    match action.trim().to_ascii_lowercase().as_str() {
+        "none" | "" | "off" => Ok("none"),
+        "sleep" => Ok("sleep"),
+        "shutdown" => Ok("shutdown"),
+        "restart" | "reboot" => Ok("restart"),
+        other => Err(format!("Unsupported power action: {other}")),
+    }
+}
+
+pub fn normalize_power_scope(scope: &str) -> Result<&'static str, String> {
+    match scope.trim().to_ascii_lowercase().as_str() {
+        "this_job" | "this" | "" => Ok("this_job"),
+        "all_jobs" | "all" => Ok("all_jobs"),
+        other => Err(format!("Unsupported power scope: {other}")),
+    }
+}
+
+pub fn execute_os_power_action(action: &str) -> Result<(), String> {
+    let norm = normalize_power_action(action)?;
+    if norm == "none" {
+        return Ok(());
+    }
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        let status = match norm {
+            "sleep" => std::process::Command::new("powershell")
+                .args([
+                    "-NoProfile",
+                    "-WindowStyle",
+                    "Hidden",
+                    "-Command",
+                    "Add-Type -AssemblyName System.Windows.Forms; [System.Windows.Forms.Application]::SetSuspendState('Suspend', $false, $false) | Out-Null",
+                ])
+                .creation_flags(CREATE_NO_WINDOW)
+                .status(),
+            "shutdown" => std::process::Command::new("shutdown")
+                .args(["/s", "/t", "0"])
+                .creation_flags(CREATE_NO_WINDOW)
+                .status(),
+            "restart" => std::process::Command::new("shutdown")
+                .args(["/r", "/t", "0"])
+                .creation_flags(CREATE_NO_WINDOW)
+                .status(),
+            _ => unreachable!(),
+        }
+        .map_err(|e| format!("Failed to invoke OS power action ({norm}): {e}"))?;
+        if !status.success() {
+            return Err(format!("OS power action ({norm}) exited with status {status}"));
+        }
+        Ok(())
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let status = match norm {
+            "sleep" => std::process::Command::new("pmset").args(["sleepnow"]).status(),
+            "shutdown" => std::process::Command::new("osascript")
+                .args(["-e", "tell app \"System Events\" to shut down"])
+                .status(),
+            "restart" => std::process::Command::new("osascript")
+                .args(["-e", "tell app \"System Events\" to restart"])
+                .status(),
+            _ => unreachable!(),
+        }
+        .map_err(|e| format!("Failed to invoke OS power action ({norm}): {e}"))?;
+        if !status.success() {
+            return Err(format!("OS power action ({norm}) exited with status {status}"));
+        }
+        Ok(())
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        let arg = match norm {
+            "sleep" => "suspend",
+            "shutdown" => "poweroff",
+            "restart" => "reboot",
+            _ => unreachable!(),
+        };
+        let status = std::process::Command::new("systemctl")
+            .args([arg])
+            .status()
+            .map_err(|e| format!("Failed to invoke OS power action ({norm}): {e}"))?;
+        if !status.success() {
+            return Err(format!("OS power action ({norm}) exited with status {status}"));
+        }
+        Ok(())
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
 pub struct PendingRelockResult {
@@ -723,8 +848,12 @@ pub struct AppState {
     pub reclaim_pause: Arc<AtomicBool>,
     pub reclaim_stop: Arc<AtomicBool>,
     pub reclaim_running_job: std::sync::Mutex<Option<String>>,
+    pub reclaim_power: std::sync::Mutex<ReclaimPowerConfig>,
+    pub reclaim_power_cancel: Arc<AtomicBool>,
     pub locked_probe_running: Arc<AtomicBool>,
     pub locked_probe_stop: Arc<AtomicBool>,
+    pub locked_folder_unlocked: AtomicBool,
+    pub locked_folder_away_since_ms: std::sync::Mutex<Option<i64>>,
     pub queue_pause: Arc<AtomicBool>,
     pub queue_stop: Arc<AtomicBool>,
     pub is_offline: Arc<AtomicBool>,
@@ -813,8 +942,12 @@ impl AppState {
             reclaim_pause: Arc::new(AtomicBool::new(false)),
             reclaim_stop: Arc::new(AtomicBool::new(false)),
             reclaim_running_job: std::sync::Mutex::new(None),
+            reclaim_power: std::sync::Mutex::new(ReclaimPowerConfig::default()),
+            reclaim_power_cancel: Arc::new(AtomicBool::new(false)),
             locked_probe_running: Arc::new(AtomicBool::new(false)),
             locked_probe_stop: Arc::new(AtomicBool::new(false)),
+            locked_folder_unlocked: AtomicBool::new(false),
+            locked_folder_away_since_ms: std::sync::Mutex::new(None),
             queue_pause: Arc::new(AtomicBool::new(false)),
             queue_stop: Arc::new(AtomicBool::new(false)),
             is_offline: Arc::new(AtomicBool::new(false)),
@@ -871,8 +1004,12 @@ impl AppState {
             reclaim_pause: Arc::new(AtomicBool::new(false)),
             reclaim_stop: Arc::new(AtomicBool::new(false)),
             reclaim_running_job: std::sync::Mutex::new(None),
+            reclaim_power: std::sync::Mutex::new(ReclaimPowerConfig::default()),
+            reclaim_power_cancel: Arc::new(AtomicBool::new(false)),
             locked_probe_running: Arc::new(AtomicBool::new(false)),
             locked_probe_stop: Arc::new(AtomicBool::new(false)),
+            locked_folder_unlocked: AtomicBool::new(false),
+            locked_folder_away_since_ms: std::sync::Mutex::new(None),
             queue_pause: Arc::new(AtomicBool::new(false)),
             queue_stop: Arc::new(AtomicBool::new(false)),
             is_offline: Arc::new(AtomicBool::new(false)),
@@ -2926,6 +3063,7 @@ impl AppState {
 
     /// Flushes `zeroquota.db.enc`, wipes in-memory SQLite + RAM caches, and locks the vault.
     pub async fn lock_vault(&self) -> Result<crate::vault::VaultStatus, String> {
+        self.lock_locked_folder();
         self.reclaim_stop.store(true, Ordering::Relaxed);
         self.sync_manager.stop().await;
         if let Ok(cur_settings) = self.db.get_settings() {
@@ -4047,7 +4185,7 @@ impl AppState {
 
         // One-time instant backfill from existing full locked_folder_all.json snapshot on disk
         if locked_cache_exists && badges.locked_synced_at_ms == 0 {
-            if let Ok(snap) = self.get_locked_folder_cache().await {
+            if let Ok(snap) = self.get_locked_folder_cache_unchecked().await {
                 if snap.total_count > 0 || snap.synced_at_ms > 0 {
                     badges.locked_count = snap.total_count;
                     badges.locked_has_more = false;
@@ -4276,10 +4414,141 @@ impl AppState {
         Ok(total)
     }
 
+    pub fn locked_folder_auto_lock_secs(&self) -> u32 {
+        self.settings().locked_folder_auto_lock_secs.min(3600)
+    }
+
+    fn check_locked_folder_auto_lock_expiry(&self) -> Option<u64> {
+        if !self.vault.status().has_password {
+            return None;
+        }
+        let timeout_secs = self.locked_folder_auto_lock_secs();
+        let away_since = *self
+            .locked_folder_away_since_ms
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let since = away_since?;
+        let elapsed_ms = (Database::now_ms() - since).max(0) as u64;
+        let limit_ms = u64::from(timeout_secs) * 1000;
+        if elapsed_ms >= limit_ms {
+            let was_unlocked = self.locked_folder_unlocked.swap(false, Ordering::SeqCst);
+            if let Ok(mut g) = self.locked_folder_away_since_ms.lock() {
+                *g = None;
+            }
+            if was_unlocked {
+                self.emit("locked:access_locked", json!({ "reason": "timeout" }));
+            }
+            None
+        } else {
+            Some((limit_ms - elapsed_ms).div_ceil(1000))
+        }
+    }
+
+    pub fn locked_folder_access_status(&self) -> LockedFolderAccessStatus {
+        let requires_password = self.vault.status().has_password;
+        let auto_lock_secs = self.locked_folder_auto_lock_secs();
+        if !requires_password {
+            return LockedFolderAccessStatus {
+                requires_password: false,
+                unlocked: true,
+                auto_lock_secs,
+                away: false,
+                remaining_away_secs: None,
+            };
+        }
+        let remaining_away_secs = self.check_locked_folder_auto_lock_expiry();
+        let away = self
+            .locked_folder_away_since_ms
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_some();
+        LockedFolderAccessStatus {
+            requires_password: true,
+            unlocked: self.locked_folder_unlocked.load(Ordering::SeqCst),
+            auto_lock_secs,
+            away,
+            remaining_away_secs,
+        }
+    }
+
+    pub fn ensure_locked_folder_unlocked(&self) -> Result<(), String> {
+        if !self.vault.status().has_password {
+            return Ok(());
+        }
+        let _ = self.check_locked_folder_auto_lock_expiry();
+        if self.locked_folder_unlocked.load(Ordering::SeqCst) {
+            Ok(())
+        } else {
+            Err(LOCKED_FOLDER_PASSWORD_REQUIRED.to_string())
+        }
+    }
+
+    pub fn lock_locked_folder(&self) {
+        let was = self.locked_folder_unlocked.swap(false, Ordering::SeqCst);
+        if let Ok(mut g) = self.locked_folder_away_since_ms.lock() {
+            *g = None;
+        }
+        if was {
+            self.emit("locked:access_locked", json!({ "reason": "manual" }));
+        }
+    }
+
+    pub fn set_locked_folder_presence(&self, away: bool) -> LockedFolderAccessStatus {
+        if !self.vault.status().has_password {
+            return self.locked_folder_access_status();
+        }
+        if away {
+            if self.locked_folder_auto_lock_secs() == 0 {
+                let was = self.locked_folder_unlocked.swap(false, Ordering::SeqCst);
+                if let Ok(mut g) = self.locked_folder_away_since_ms.lock() {
+                    *g = None;
+                }
+                if was {
+                    self.emit("locked:access_locked", json!({ "reason": "away_instant" }));
+                }
+            } else if let Ok(mut g) = self.locked_folder_away_since_ms.lock() {
+                if g.is_none() && self.locked_folder_unlocked.load(Ordering::SeqCst) {
+                    *g = Some(Database::now_ms());
+                }
+            }
+        } else {
+            let _ = self.check_locked_folder_auto_lock_expiry();
+            if let Ok(mut g) = self.locked_folder_away_since_ms.lock() {
+                *g = None;
+            }
+        }
+        self.locked_folder_access_status()
+    }
+
+    pub async fn unlock_locked_folder(
+        &self,
+        password: &str,
+        from_web: bool,
+    ) -> Result<LockedFolderAccessStatus, String> {
+        if !self.vault.status().has_password {
+            return Ok(self.locked_folder_access_status());
+        }
+        match self.vault.unlock_checked_for(password, from_web)? {
+            crate::vault::UnlockOutcome::Unlocked(_) => {
+                self.locked_folder_unlocked.store(true, Ordering::SeqCst);
+                if let Ok(mut g) = self.locked_folder_away_since_ms.lock() {
+                    *g = None;
+                }
+                Ok(self.locked_folder_access_status())
+            }
+            crate::vault::UnlockOutcome::MaxAttemptsReached => {
+                // Lock the main app vault cleanly instead of wiping local data from this screen.
+                let _ = self.lock_vault().await;
+                Err("Maximum failed password attempts reached".to_string())
+            }
+        }
+    }
+
     pub async fn remove_from_locked_folder_with_progress(
         &self,
         dedup_keys: Vec<String>,
     ) -> Result<usize, String> {
+        self.ensure_locked_folder_unlocked()?;
         if dedup_keys.is_empty() {
             return Ok(0);
         }
@@ -4371,9 +4640,15 @@ impl AppState {
         .await;
     }
 
+    /// Public gated reader for the Locked Folder snapshot.
+    pub async fn get_locked_folder_cache(&self) -> Result<LockedFolderCacheSnapshot, String> {
+        self.ensure_locked_folder_unlocked()?;
+        self.get_locked_folder_cache_unchecked().await
+    }
+
     /// Reads the encrypted per-account Locked Folder snapshot from disk (instant, works offline)
     /// and hydrates `ephemeral_thumbs` so thumbnails & downloads resolve immediately.
-    pub async fn get_locked_folder_cache(&self) -> Result<LockedFolderCacheSnapshot, String> {
+    async fn get_locked_folder_cache_unchecked(&self) -> Result<LockedFolderCacheSnapshot, String> {
         let email = self.active_email()?;
         self.absorb_pending_relock_wal_into_db();
         let pending_relock_count = self.db.count_pending_relock(&email).unwrap_or(0);
@@ -4517,9 +4792,10 @@ impl AppState {
     /// emitting live `locked:sync_progress` events and persisting the encrypted snapshot per account.
     /// Previously probed quota flags are preserved by `dedup_key` when Google omits them on `nMFwOc`.
     pub async fn sync_locked_folder_full(&self) -> Result<LockedFolderCacheSnapshot, String> {
+        self.ensure_locked_folder_unlocked()?;
         let email = self.active_email()?;
         let prev_items = self
-            .get_locked_folder_cache()
+            .get_locked_folder_cache_unchecked()
             .await
             .map(|s| s.items)
             .unwrap_or_default();
@@ -4658,7 +4934,7 @@ impl AppState {
             return None;
         }
         if !force_refresh {
-            if let Ok(cached) = self.get_locked_folder_cache().await {
+            if let Ok(cached) = self.get_locked_folder_cache_unchecked().await {
                 if let Some(it) = cached
                     .items
                     .iter()
@@ -4690,7 +4966,7 @@ impl AppState {
         }
         drop(last_ts);
 
-        if let Ok(cached) = self.get_locked_folder_cache().await {
+        if let Ok(cached) = self.get_locked_folder_cache_unchecked().await {
             if let Some(it) = cached
                 .items
                 .iter()
@@ -4707,6 +4983,7 @@ impl AppState {
     /// Individual keys that return Google API error 5 (`NOT_FOUND` in normal library) are already
     /// back in Locked Folder or deleted, so they are cleanly cleared from the pending journal.
     pub async fn recover_pending_relock(&self) -> Result<PendingRelockResult, String> {
+        self.ensure_locked_folder_unlocked()?;
         let email = self.active_email()?;
         self.absorb_pending_relock_wal_into_db();
         let all_pending = self
@@ -4982,6 +5259,7 @@ impl AppState {
         self.locked_probe_stop.store(false, Ordering::SeqCst);
 
         let email = self.active_email()?;
+        self.ensure_locked_folder_unlocked()?;
 
         // Step 0: Always clear any previously stranded pending-relock keys before unlocking anything new.
         let pre_recover = self.recover_pending_relock().await?;
@@ -4994,7 +5272,7 @@ impl AppState {
         }
 
         // Load cached items or sync once if empty.
-        let mut snap = self.get_locked_folder_cache().await.unwrap_or_default();
+        let mut snap = self.get_locked_folder_cache_unchecked().await.unwrap_or_default();
         if snap.items.is_empty() {
             snap = self.sync_locked_folder_full().await?;
         }
@@ -5483,6 +5761,7 @@ impl AppState {
         &self,
         page_id: Option<String>,
     ) -> Result<crate::rpc::types::LockedFolderPage, String> {
+        self.ensure_locked_folder_unlocked()?;
         let email = self.active_email()?;
         let pid = page_id.filter(|s| !s.trim().is_empty());
         let mut page = self
@@ -5502,6 +5781,7 @@ impl AppState {
         media_keys: Option<Vec<String>>,
         force_all: bool,
     ) -> Result<crate::db::ReclaimJobRecord, String> {
+        self.ensure_locked_folder_unlocked()?;
         let email = self.active_email()?;
         if self
             .secrets
@@ -5513,7 +5793,7 @@ impl AppState {
         }
 
         // Reuse fresh locked folder cache (< 60s) or sync full metadata once
-        let cached = self.get_locked_folder_cache().await.unwrap_or_default();
+        let cached = self.get_locked_folder_cache_unchecked().await.unwrap_or_default();
         let now = Database::now_ms();
         let snap = if !cached.items.is_empty() && now - cached.synced_at_ms < 60_000 {
             cached
@@ -5635,6 +5915,7 @@ impl AppState {
         self.locked_probe_stop.store(false, Ordering::SeqCst);
 
         let email = self.active_email()?;
+        self.ensure_locked_folder_unlocked()?;
         if self
             .secrets
             .load_web_session(&email)
@@ -5653,7 +5934,7 @@ impl AppState {
             ));
         }
 
-        let mut snap = self.get_locked_folder_cache().await.unwrap_or_default();
+        let mut snap = self.get_locked_folder_cache_unchecked().await.unwrap_or_default();
         if snap.items.is_empty() {
             snap = self.sync_locked_folder_full().await?;
         }
@@ -7314,6 +7595,165 @@ impl AppState {
     /// Spawns (or resumes) a reclaim job with a duplicate-run guard, offline guard,
     /// full error logging, auto-empty-trash chaining, and automatic count reconciliation.
     /// Returns the next status string (`"running"` or `"reuploading"`).
+    pub fn get_reclaim_power_action(&self) -> ReclaimPowerConfig {
+        self.reclaim_power
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    pub fn set_reclaim_power_action(
+        &self,
+        action: &str,
+        scope: &str,
+    ) -> Result<ReclaimPowerConfig, String> {
+        let norm_action = normalize_power_action(action)?;
+        let norm_scope = normalize_power_scope(scope)?;
+        if norm_action == "none" {
+            self.reclaim_power_cancel.store(true, Ordering::SeqCst);
+        }
+        let next = ReclaimPowerConfig {
+            action: norm_action.to_string(),
+            scope: norm_scope.to_string(),
+            countdown_secs: None,
+            trigger_job_id: None,
+        };
+        if let Ok(mut g) = self.reclaim_power.lock() {
+            *g = next.clone();
+        }
+        self.emit(
+            "reclaim:power_updated",
+            serde_json::to_value(&next).unwrap_or(json!({})),
+        );
+        Ok(next)
+    }
+
+    pub fn cancel_reclaim_power_action(&self) -> ReclaimPowerConfig {
+        self.reclaim_power_cancel.store(true, Ordering::SeqCst);
+        let next = ReclaimPowerConfig::default();
+        if let Ok(mut g) = self.reclaim_power.lock() {
+            *g = next.clone();
+        }
+        self.emit(
+            "reclaim:power_countdown",
+            json!({
+                "action": "none",
+                "scope": "this_job",
+                "remainingSecs": 0,
+                "cancelled": true,
+                "executing": false,
+            }),
+        );
+        self.emit(
+            "reclaim:power_updated",
+            serde_json::to_value(&next).unwrap_or(json!({})),
+        );
+        next
+    }
+
+    fn should_fire_power_action(&self, completed_job_id: &str) -> Option<(String, String)> {
+        let cfg = self.get_reclaim_power_action();
+        if cfg.action == "none" || cfg.countdown_secs.is_some() {
+            return None;
+        }
+        if cfg.scope == "all_jobs" {
+            if self.queue_running.load(Ordering::Relaxed) {
+                return None;
+            }
+            let jobs = self.db.list_reclaim_jobs(None).unwrap_or_default();
+            let others_pending = jobs.iter().any(|j| {
+                j.id != completed_job_id
+                    && matches!(
+                        j.status.as_str(),
+                        "running" | "reuploading" | "await_trash_purge" | "paused_offline" | "paused"
+                    )
+            });
+            if others_pending {
+                return None;
+            }
+        }
+        Some((cfg.action, cfg.scope))
+    }
+
+    pub fn maybe_trigger_reclaim_power_action(self: &Arc<Self>, completed_job_id: &str) {
+        let Some((action, scope)) = self.should_fire_power_action(completed_job_id) else {
+            return;
+        };
+        self.reclaim_power_cancel.store(false, Ordering::SeqCst);
+        if let Ok(mut g) = self.reclaim_power.lock() {
+            g.countdown_secs = Some(60);
+            g.trigger_job_id = Some(completed_job_id.to_string());
+        }
+        let st = self.clone();
+        let jid = completed_job_id.to_string();
+        self.spawn_bg(async move {
+            for rem in (1..=60u32).rev() {
+                if st.reclaim_power_cancel.load(Ordering::SeqCst) {
+                    return;
+                }
+                if let Ok(mut g) = st.reclaim_power.lock() {
+                    g.countdown_secs = Some(rem);
+                }
+                st.emit(
+                    "reclaim:power_countdown",
+                    json!({
+                        "action": action,
+                        "scope": scope,
+                        "jobId": jid,
+                        "remainingSecs": rem,
+                        "cancelled": false,
+                        "executing": false,
+                    }),
+                );
+                tokio::time::sleep(Duration::from_secs(1)).await;
+            }
+            if st.reclaim_power_cancel.load(Ordering::SeqCst) {
+                return;
+            }
+            let _ = st.flush_db_if_dirty(true);
+            let reset = ReclaimPowerConfig::default();
+            if let Ok(mut g) = st.reclaim_power.lock() {
+                *g = reset.clone();
+            }
+            st.emit(
+                "reclaim:power_updated",
+                serde_json::to_value(&reset).unwrap_or(json!({})),
+            );
+            st.emit(
+                "reclaim:power_countdown",
+                json!({
+                    "action": action,
+                    "scope": scope,
+                    "jobId": jid,
+                    "remainingSecs": 0,
+                    "cancelled": false,
+                    "executing": true,
+                }),
+            );
+            if let Err(err) = execute_os_power_action(&action) {
+                let _ = crate::diagnostics::append_error_log(
+                    &st.paths.logs_dir,
+                    "reclaimer:power_action",
+                    &err,
+                    None,
+                    Some(&format!("action={action}")),
+                );
+                st.emit(
+                    "reclaim:power_countdown",
+                    json!({
+                        "action": "none",
+                        "scope": scope,
+                        "jobId": jid,
+                        "remainingSecs": 0,
+                        "cancelled": false,
+                        "executing": false,
+                        "error": err,
+                    }),
+                );
+            }
+        });
+    }
+
     pub fn spawn_reclaim_job(
         self: &Arc<Self>,
         job_id: String,
@@ -7390,7 +7830,24 @@ impl AppState {
             let download_concurrency = crate::config::OPTIMAL_DOWNLOAD_CONCURRENCY;
             let upload_concurrency = crate::config::OPTIMAL_UPLOAD_THREADS as usize;
             let st_cb = st.clone();
+            let last_flush = Arc::new(std::sync::Mutex::new(std::time::Instant::now()));
             let cb: crate::reclaimer::ReclaimProgressCallback = Arc::new(move |ev| {
+                let should_flush = ev.item_id.is_none()
+                    || matches!(ev.step.as_str(), "verified" | "exif_fixed" | "done" | "failed" | "skipped")
+                        && last_flush
+                            .lock()
+                            .map(|mut t| {
+                                if t.elapsed() >= std::time::Duration::from_millis(1000) {
+                                    *t = std::time::Instant::now();
+                                    true
+                                } else {
+                                    false
+                                }
+                            })
+                            .unwrap_or(false);
+                if should_flush {
+                    let _ = st_cb.flush_db_if_dirty(false);
+                }
                 st_cb.emit(
                     "reclaim:progress",
                     serde_json::to_value(&ev).unwrap_or(json!({})),
@@ -7482,6 +7939,7 @@ impl AppState {
             match res {
                 Ok(fin_job) => {
                     let _ = st.db.reconcile_reclaim_job_counts(&jid);
+                    let _ = st.flush_db_if_dirty(true);
                     if fin_job.status == "done"
                         || (fin_job.status == "completed_with_errors" && fin_job.completed_items > 0)
                     {
@@ -7489,7 +7947,11 @@ impl AppState {
                             .reconcile_space_consuming_after_reclaim(&email_for_reconcile)
                             .await;
                     }
+                    let _ = st.flush_db_if_dirty(true);
                     st.emit("reclaim:updated", json!({ "jobId": jid, "ok": true }));
+                    if fin_job.status == "done" {
+                        st.maybe_trigger_reclaim_power_action(&jid);
+                    }
                 }
                 Err(e) => {
                     let msg = e.to_string();
@@ -7502,6 +7964,7 @@ impl AppState {
                     };
                     let _ = st.db.reconcile_reclaim_job_counts(&jid);
                     let _ = st.db.update_reclaim_job_status(&jid, next_err_status);
+                    let _ = st.flush_db_if_dirty(true);
                     let _ = crate::diagnostics::append_error_log(
                         &st.paths.logs_dir,
                         "reclaimer",
@@ -8704,8 +9167,12 @@ mod tests {
             reclaim_pause: Arc::new(AtomicBool::new(false)),
             reclaim_stop: Arc::new(AtomicBool::new(false)),
             reclaim_running_job: std::sync::Mutex::new(None),
+            reclaim_power: std::sync::Mutex::new(ReclaimPowerConfig::default()),
+            reclaim_power_cancel: Arc::new(AtomicBool::new(false)),
             locked_probe_running: Arc::new(AtomicBool::new(false)),
             locked_probe_stop: Arc::new(AtomicBool::new(false)),
+            locked_folder_unlocked: AtomicBool::new(false),
+            locked_folder_away_since_ms: std::sync::Mutex::new(None),
             queue_pause: Arc::new(AtomicBool::new(false)),
             queue_stop: Arc::new(AtomicBool::new(false)),
             is_offline: Arc::new(AtomicBool::new(false)),
@@ -8925,8 +9392,12 @@ mod tests {
             reclaim_pause: Arc::new(AtomicBool::new(false)),
             reclaim_stop: Arc::new(AtomicBool::new(false)),
             reclaim_running_job: std::sync::Mutex::new(None),
+            reclaim_power: std::sync::Mutex::new(ReclaimPowerConfig::default()),
+            reclaim_power_cancel: Arc::new(AtomicBool::new(false)),
             locked_probe_running: Arc::new(AtomicBool::new(false)),
             locked_probe_stop: Arc::new(AtomicBool::new(false)),
+            locked_folder_unlocked: AtomicBool::new(false),
+            locked_folder_away_since_ms: std::sync::Mutex::new(None),
             queue_pause: Arc::new(AtomicBool::new(false)),
             queue_stop: Arc::new(AtomicBool::new(false)),
             is_offline: Arc::new(AtomicBool::new(false)),
@@ -9041,8 +9512,12 @@ mod tests {
             reclaim_pause: Arc::new(AtomicBool::new(false)),
             reclaim_stop: Arc::new(AtomicBool::new(false)),
             reclaim_running_job: std::sync::Mutex::new(None),
+            reclaim_power: std::sync::Mutex::new(ReclaimPowerConfig::default()),
+            reclaim_power_cancel: Arc::new(AtomicBool::new(false)),
             locked_probe_running: Arc::new(AtomicBool::new(false)),
             locked_probe_stop: Arc::new(AtomicBool::new(false)),
+            locked_folder_unlocked: AtomicBool::new(false),
+            locked_folder_away_since_ms: std::sync::Mutex::new(None),
             queue_pause: Arc::new(AtomicBool::new(false)),
             queue_stop: Arc::new(AtomicBool::new(false)),
             is_offline: Arc::new(AtomicBool::new(false)),
@@ -9180,5 +9655,118 @@ mod tests {
             wal_bytes.len(),
         );
         assert!(new_ms < old_ms);
+    }
+
+    #[test]
+    fn test_reclaim_power_action_validation_and_normalization() {
+        assert_eq!(normalize_power_action("off").unwrap(), "none");
+        assert_eq!(normalize_power_action("Sleep").unwrap(), "sleep");
+        assert_eq!(normalize_power_action("shutdown").unwrap(), "shutdown");
+        assert_eq!(normalize_power_action("reboot").unwrap(), "restart");
+        assert!(normalize_power_action("explode").is_err());
+        assert_eq!(normalize_power_scope("this").unwrap(), "this_job");
+        assert_eq!(normalize_power_scope("all_jobs").unwrap(), "all_jobs");
+        assert!(normalize_power_scope("invalid").is_err());
+    }
+
+    #[tokio::test]
+    async fn test_locked_folder_password_gate_and_auto_lock_expiry() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = AppPaths::from_base_dir(dir.path());
+        paths.ensure_dirs().unwrap();
+        let vault = Arc::new(crate::vault::DataVault::open(paths.data_dir.clone(), true));
+        let db = Database::open_encrypted(&paths.db_path, &vault).unwrap();
+        let secrets = SecretStore::file_only_for_tests_with_vault(
+            paths.fallback_secrets_path.clone(),
+            vault.clone(),
+        );
+        let (sync_tx, _) = broadcast::channel(8);
+        let (events_tx, _) = broadcast::channel(8);
+        let st = AppState {
+            paths: paths.clone(),
+            db,
+            secrets,
+            vault: vault.clone(),
+            bandwidth: Arc::new(crate::bandwidth::BandwidthManager::default()),
+            uploader: Arc::new(crate::uploader::MockUploadEngine),
+            sync_manager: SyncManager::new(),
+            sync_tx,
+            events_tx,
+            reclaim_pause: Arc::new(AtomicBool::new(false)),
+            reclaim_stop: Arc::new(AtomicBool::new(false)),
+            reclaim_running_job: std::sync::Mutex::new(None),
+            reclaim_power: std::sync::Mutex::new(ReclaimPowerConfig::default()),
+            reclaim_power_cancel: Arc::new(AtomicBool::new(false)),
+            locked_probe_running: Arc::new(AtomicBool::new(false)),
+            locked_probe_stop: Arc::new(AtomicBool::new(false)),
+            locked_folder_unlocked: AtomicBool::new(false),
+            locked_folder_away_since_ms: std::sync::Mutex::new(None),
+            queue_pause: Arc::new(AtomicBool::new(false)),
+            queue_stop: Arc::new(AtomicBool::new(false)),
+            is_offline: Arc::new(AtomicBool::new(false)),
+            queue_running: Arc::new(AtomicBool::new(false)),
+            queue_state: std::sync::Mutex::new(UploadQueueSnapshot::default()),
+            web_shutdown: Mutex::new(None),
+            tunnel: Arc::new(crate::tunnel::TunnelManager::new(paths.data_dir.clone())),
+            session_clients: Mutex::new(HashMap::new()),
+            session_refresh_lock: Mutex::new(()),
+            thumb_semaphore: Arc::new(Semaphore::new(4)),
+            full_media_semaphore: Arc::new(Semaphore::new(2)),
+            active_priority_fetches: Arc::new(AtomicUsize::new(0)),
+            thumb_inflight: Arc::new(Mutex::new(HashMap::new())),
+            quota_details_cache: Mutex::new(None),
+            media_stream_cache: Mutex::new(HashMap::new()),
+            photo_details_cache: Mutex::new(HashMap::new()),
+            ephemeral_thumbs: Mutex::new(HashMap::new()),
+            thumb_write_counter: Arc::new(AtomicU64::new(0)),
+            exiftool_ver_cache: std::sync::Mutex::new(None),
+            library_sync_lock: Arc::new(Mutex::new(())),
+            locked_live_refresh_ts: Mutex::new(0),
+            sync_timestamps: std::sync::Mutex::new(HashMap::new()),
+            metrics_sampler: std::sync::Mutex::new(crate::metrics::MetricsSampler::default()),
+            vault_migration: std::sync::Mutex::new(VaultMigrationStatus {
+                direction: "encrypt".to_string(),
+                phase: "idle".to_string(),
+                ..Default::default()
+            }),
+            runtime_handle: std::sync::RwLock::new(None),
+        };
+
+        // Without a vault password, Locked Folder stays directly accessible.
+        assert!(!st.locked_folder_access_status().requires_password);
+        assert!(st.ensure_locked_folder_unlocked().is_ok());
+
+        // Enable password -> Locked Folder immediately requires unlock.
+        vault.enable_password("secretpass12").unwrap();
+        assert!(st.locked_folder_access_status().requires_password);
+        assert!(!st.locked_folder_access_status().unlocked);
+        assert_eq!(
+            st.ensure_locked_folder_unlocked().unwrap_err(),
+            LOCKED_FOLDER_PASSWORD_REQUIRED
+        );
+
+        // Wrong password stays locked; right password unlocks.
+        assert!(st.unlock_locked_folder("wrongpass", true).await.is_err());
+        assert!(!st.locked_folder_access_status().unlocked);
+        assert!(st.unlock_locked_folder("secretpass12", true).await.unwrap().unlocked);
+
+        // With timeout=60s, short away keeps unlocked; expired away locks immediately.
+        let _ = st.set_locked_folder_presence(true);
+        assert!(st.ensure_locked_folder_unlocked().is_ok());
+        *st.locked_folder_away_since_ms.lock().unwrap() = Some(Database::now_ms() - 61_000);
+        assert_eq!(
+            st.ensure_locked_folder_unlocked().unwrap_err(),
+            LOCKED_FOLDER_PASSWORD_REQUIRED
+        );
+
+        // With timeout=0s (instant), going away locks immediately.
+        st.db.save_settings(&AppSettings {
+            locked_folder_auto_lock_secs: 0,
+            ..AppSettings::default()
+        })
+        .unwrap();
+        assert!(st.unlock_locked_folder("secretpass12", false).await.unwrap().unlocked);
+        let after_away = st.set_locked_folder_presence(true);
+        assert!(!after_away.unlocked);
     }
 }

@@ -1050,7 +1050,7 @@ pub fn should_resume_phase2(items: &[ReclaimItemRecord]) -> bool {
     let has_phase1 = items.iter().any(|i| {
         matches!(
             i.state.as_str(),
-            "pending" | "downloading" | "verified" | "exif_fixed"
+            "pending" | "downloading" | "verified" | "exif_fixed" | "trashing"
         ) || (i.state == "failed"
             && (i.local_sha1.is_none()
                 || !i
@@ -1161,15 +1161,23 @@ pub async fn run_reclaim_stage_to_trash(
         };
         match item.state.as_str() {
             "exif_fixed" => {
-                let mut updated = item.clone();
-                updated.local_path = Some(local_path.to_string_lossy().to_string());
-                if updated.local_sha1.is_none() {
-                    updated.local_sha1 = sha1_file_hex(&local_path).ok();
+                // Never advance to Trash if the verified local copy disappeared during a crash.
+                if item.local_sha1.is_some() && local_path.is_file() {
+                    let mut updated = item.clone();
+                    updated.local_path = Some(local_path.to_string_lossy().to_string());
+                    verified_for_trash.push(updated);
+                } else {
+                    let _ = db.update_reclaim_item(item.id, "pending", None, None, None, None);
+                    download_queue.push((item, local_path, display_name));
                 }
-                verified_for_trash.push(updated);
             }
             "verified" => {
-                exif_queue.push((item, local_path, display_name));
+                if item.local_sha1.is_some() && local_path.is_file() {
+                    exif_queue.push((item, local_path, display_name));
+                } else {
+                    let _ = db.update_reclaim_item(item.id, "pending", None, None, None, None);
+                    download_queue.push((item, local_path, display_name));
+                }
             }
             "failed" => {
                 // Retry failed Phase 1 items safely: reuse verified local file if present.

@@ -1,6 +1,6 @@
 import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { createPortal } from "react-dom";
-import { AlertTriangle, KeyRound, ShieldAlert, UploadCloud, WifiOff, X } from "lucide-react";
+import { AlertTriangle, KeyRound, Power, ShieldAlert, UploadCloud, WifiOff, X } from "lucide-react";
 import {
   bridge,
   getApiBaseUrl,
@@ -28,6 +28,7 @@ import type {
   PageId,
   QuotaDetails,
   ReclaimJobRecord,
+  ReclaimPowerCountdownEvent,
   ReclaimProgressEvent,
   StorageQuota,
   ToolsStatus,
@@ -170,6 +171,7 @@ export function App() {
     typeof navigator !== "undefined" ? navigator.onLine : true
   );
   const [authAlert, setAuthAlert] = useState<AuthRequiredEvent | null>(null);
+  const [powerCountdown, setPowerCountdown] = useState<ReclaimPowerCountdownEvent | null>(null);
   const [vaultStatus, setVaultStatus] = useState<VaultStatus | null>(null);
   const vaultStatusRef = useRef<VaultStatus | null>(null);
   vaultStatusRef.current = vaultStatus;
@@ -740,6 +742,16 @@ export function App() {
               total: ev.total,
             });
           }
+        } else if (kind === "reclaim:power_countdown") {
+          const ev = payload as ReclaimPowerCountdownEvent;
+          if (ev.error) {
+            setPowerCountdown(null);
+            showToast(t("reclaim.power.errorToast", { error: ev.error }));
+          } else if (ev.cancelled || (ev.remainingSecs <= 0 && !ev.executing)) {
+            setPowerCountdown(null);
+          } else {
+            setPowerCountdown(ev);
+          }
         } else if (
           kind === "auth:complete" ||
           kind === "auth:reverified" ||
@@ -1296,6 +1308,60 @@ export function App() {
           onChangeTheme={handleChangeTheme}
           onChangeLang={handleChangeLang}
         />
+
+        {powerCountdown && (
+          <div className="zq-animate-fade flex flex-wrap items-center justify-between gap-3 border-b border-amber-500/50 bg-amber-500/15 px-4 sm:px-5 py-2.5 text-xs text-amber-100">
+            <div className="flex items-center gap-2.5 min-w-0">
+              <Power className="h-4 w-4 shrink-0 text-amber-400" />
+              <div className="min-w-0">
+                <div className="font-semibold">
+                  {powerCountdown.executing
+                    ? t("reclaim.power.executing", {
+                        action: t(
+                          powerCountdown.action === "sleep"
+                            ? "reclaim.power.sleep"
+                            : powerCountdown.action === "restart"
+                            ? "reclaim.power.restart"
+                            : "reclaim.power.shutdown"
+                        ),
+                      })
+                    : t("reclaim.power.countdownTitle", {
+                        action: t(
+                          powerCountdown.action === "sleep"
+                            ? "reclaim.power.sleep"
+                            : powerCountdown.action === "restart"
+                            ? "reclaim.power.restart"
+                            : "reclaim.power.shutdown"
+                        ),
+                        secs: powerCountdown.remainingSecs,
+                      })}
+                </div>
+                {!powerCountdown.executing && (
+                  <div className="text-[11px] text-amber-200/80">
+                    {t("reclaim.power.countdownDesc")}
+                  </div>
+                )}
+              </div>
+            </div>
+            {!powerCountdown.executing && (
+              <button
+                type="button"
+                onClick={() => {
+                  void bridge
+                    .cancelReclaimPowerAction()
+                    .then(() => {
+                      setPowerCountdown(null);
+                      showToast(t("reclaim.power.cancelledToast"));
+                    })
+                    .catch((e) => showToast(String(e)));
+                }}
+                className="shrink-0 rounded-lg bg-amber-400 px-3 py-1.5 text-xs font-semibold text-zinc-950 hover:bg-amber-300 cursor-pointer"
+              >
+                {t("reclaim.power.cancel")}
+              </button>
+            )}
+          </div>
+        )}
 
         {!online && (
           <div className="zq-animate-fade flex items-center gap-2 border-b border-rose-500/30 bg-rose-500/10 px-4 sm:px-5 py-2 text-xs text-rose-200">

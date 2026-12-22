@@ -7,6 +7,8 @@ import {
   ChevronDown,
   ChevronUp,
   Download,
+  Eye,
+  EyeOff,
   Film,
   HardDrive,
   Image as ImageIcon,
@@ -36,6 +38,7 @@ import {
 } from "../lib/justifiedLayout";
 import type {
   CloudMediaItem,
+  LockedFolderAccessStatus,
   LockedQuotaProbeProgress,
   LockedSyncProgress,
   PhotoRecord,
@@ -103,6 +106,12 @@ export function LockedFolderPage({
 }: LockedFolderPageProps) {
   const { lang, t } = useI18n();
   const [items, setItems] = useState<CloudMediaItem[]>([]);
+  const [accessStatus, setAccessStatus] = useState<LockedFolderAccessStatus | null>(null);
+  const [gatePassword, setGatePassword] = useState("");
+  const [gateShowPw, setGateShowPw] = useState(false);
+  const [gateBusy, setGateBusy] = useState(false);
+  const [gateError, setGateError] = useState("");
+  const awayTimerRef = useRef<number | null>(null);
   const [quotaMetaAvailable, setQuotaMetaAvailable] = useState(false);
   const [syncProgress, setSyncProgress] = useState<LockedSyncProgress | null>(null);
   const [probeProgress, setProbeProgress] = useState<LockedQuotaProbeProgress | null>(null);
@@ -190,6 +199,198 @@ export function LockedFolderPage({
     [onToast, t]
   );
 
+  const wipeMemoryAndLock = useCallback((next?: LockedFolderAccessStatus | null) => {
+    if (awayTimerRef.current !== null) {
+      window.clearTimeout(awayTimerRef.current);
+      awayTimerRef.current = null;
+    }
+    setItems([]);
+    setSelected(new Set());
+    setLightboxIdx(null);
+    setMenu(null);
+    setError("");
+    setSyncProgress(null);
+    setProbeProgress(null);
+    setHasLoaded(false);
+    setLoading(false);
+    loadedKeyRef.current = "";
+    setAccessStatus((prev) =>
+      next ?? (prev ? { ...prev, unlocked: false, away: false, remainingAwaySecs: null } : prev)
+    );
+  }, []);
+
+  const isGateLocked = Boolean(accessStatus?.requiresPassword && !accessStatus.unlocked);
+
+  const handleLockedGateErr = useCallback(
+    (err: unknown): boolean => {
+      const msg = err instanceof Error ? err.message : String(err);
+      if (msg.includes("LOCKED_FOLDER_PASSWORD_REQUIRED")) {
+        wipeMemoryAndLock();
+        return true;
+      }
+      return false;
+    },
+    [wipeMemoryAndLock]
+  );
+
+  const formatGateError = useCallback(
+    (raw: string): string => {
+      if (raw.startsWith("COOLDOWN:")) {
+        const secs = raw.slice("COOLDOWN:".length) || "60";
+        return t("locked.gate.cooldown", { secs });
+      }
+      if (raw.includes("WEB_UNLOCK_DISABLED")) return t("locked.gate.webDisabled");
+      if (raw.includes("WEB_UNLOCK_BLOCKED")) return t("locked.gate.webBlocked");
+      if (raw.includes("Invalid password")) return t("locked.gate.invalidPassword");
+      return raw;
+    },
+    [t]
+  );
+
+  const handleUnlockGate = async (e?: React.FormEvent) => {
+    e?.preventDefault();
+    if (!gatePassword || gateBusy) return;
+    setGateBusy(true);
+    setGateError("");
+    try {
+      const st = await bridge.unlockLockedFolder(gatePassword);
+      setGatePassword("");
+      setGateShowPw(false);
+      setAccessStatus(st);
+      if (st.unlocked) {
+        loadedKeyRef.current = "";
+      }
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      setGateError(formatGateError(msg));
+    } finally {
+      setGateBusy(false);
+    }
+  };
+
+  const handleLockNow = async () => {
+    try {
+      const st = await bridge.lockLockedFolder();
+      wipeMemoryAndLock(st);
+    } catch {
+      wipeMemoryAndLock();
+    }
+  };
+
+  // Query backend access status on mount/account switch (never fetches items while locked).
+  useEffect(() => {
+    let cancelled = false;
+    if (!isActive) return;
+    bridge
+      .getLockedFolderAccessStatus()
+      .then((st) => {
+        if (cancelled) return;
+        setAccessStatus(st);
+        if (st.requiresPassword && !st.unlocked) {
+          wipeMemoryAndLock(st);
+        }
+      })
+      .catch(() => {
+        if (!cancelled) {
+          setAccessStatus({
+            requiresPassword: false,
+            unlocked: true,
+            autoLockSecs: 60,
+            away: false,
+            remainingAwaySecs: null,
+          });
+        }
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [isActive, activeAccountEmail, refreshSignal, wipeMemoryAndLock]);
+
+  // Track leaving screen / minimizing / hiding / blurring window and enforce auto-lock timer.
+  useEffect(() => {
+    if (!accessStatus?.requiresPassword || !accessStatus.unlocked) {
+      if (awayTimerRef.current !== null) {
+        window.clearTimeout(awayTimerRef.current);
+        awayTimerRef.current = null;
+      }
+      return;
+    }
+
+    const markAway = () => {
+      void bridge
+        .setLockedFolderPresence(true)
+        .then((st) => {
+          if (st.requiresPassword && !st.unlocked) {
+            wipeMemoryAndLock(st);
+          } else {
+            setAccessStatus(st);
+          }
+        })
+        .catch(() => {});
+      if (accessStatus.autoLockSecs === 0) {
+        wipeMemoryAndLock();
+        return;
+      }
+      if (awayTimerRef.current === null) {
+        awayTimerRef.current = window.setTimeout(() => {
+          awayTimerRef.current = null;
+          wipeMemoryAndLock();
+          void bridge.lockLockedFolder().catch(() => {});
+        }, accessStatus.autoLockSecs * 1000);
+      }
+    };
+
+    const markBack = () => {
+      if (!isActive || document.visibilityState !== "visible" || !document.hasFocus()) {
+        return;
+      }
+      if (awayTimerRef.current !== null) {
+        window.clearTimeout(awayTimerRef.current);
+        awayTimerRef.current = null;
+      }
+      void bridge
+        .setLockedFolderPresence(false)
+        .then((st) => {
+          setAccessStatus(st);
+          if (st.requiresPassword && !st.unlocked) {
+            wipeMemoryAndLock(st);
+          }
+        })
+        .catch(() => {});
+    };
+
+    if (!isActive || document.visibilityState !== "visible" || !document.hasFocus()) {
+      markAway();
+    } else {
+      markBack();
+    }
+
+    const onVisibility = () => {
+      if (document.visibilityState === "hidden") markAway();
+      else markBack();
+    };
+    const onBlur = () => markAway();
+    const onFocus = () => markBack();
+    const onPageHide = () => markAway();
+
+    document.addEventListener("visibilitychange", onVisibility);
+    window.addEventListener("blur", onBlur);
+    window.addEventListener("focus", onFocus);
+    window.addEventListener("pagehide", onPageHide);
+    return () => {
+      document.removeEventListener("visibilitychange", onVisibility);
+      window.removeEventListener("blur", onBlur);
+      window.removeEventListener("focus", onFocus);
+      window.removeEventListener("pagehide", onPageHide);
+    };
+  }, [
+    isActive,
+    accessStatus?.requiresPassword,
+    accessStatus?.unlocked,
+    accessStatus?.autoLockSecs,
+    wipeMemoryAndLock,
+  ]);
+
   const refreshPendingRelock = useCallback(
     async (autoRecover = false) => {
       if (!activeAccountEmail) {
@@ -229,19 +430,23 @@ export function LockedFolderPage({
           onToast?.(t("locked.syncedToast", { count: snap.totalCount }));
         }
       } catch (e) {
-        setError(e instanceof Error ? e.message : String(e));
+        if (!handleLockedGateErr(e)) {
+          setError(e instanceof Error ? e.message : String(e));
+        }
       } finally {
         setLoading(false);
         setSyncProgress(null);
       }
     },
-    [activeAccountEmail, onToast, t]
+    [activeAccountEmail, handleLockedGateErr, onToast, t]
   );
 
   const loadInitialOrCached = useCallback(async () => {
-    if (!activeAccountEmail) {
-      setLoading(false);
-      setHasLoaded(true);
+    if (!activeAccountEmail || isGateLocked || !accessStatus) {
+      if (!activeAccountEmail) {
+        setLoading(false);
+        setHasLoaded(true);
+      }
       return;
     }
     setError("");
@@ -257,20 +462,28 @@ export function LockedFolderPage({
         setHasLoaded(true);
         return;
       }
-    } catch {
+    } catch (e) {
+      if (handleLockedGateErr(e)) return;
       // ignore cache miss and sync fresh
     }
     await syncFull(true);
     setHasLoaded(true);
-  }, [activeAccountEmail, refreshPendingRelock, syncFull]);
+  }, [
+    activeAccountEmail,
+    accessStatus,
+    handleLockedGateErr,
+    isGateLocked,
+    refreshPendingRelock,
+    syncFull,
+  ]);
 
   useEffect(() => {
-    if (!isActive || !activeAccountEmail) return;
+    if (!isActive || !activeAccountEmail || !accessStatus || isGateLocked) return;
     const key = `${activeAccountEmail}::${refreshSignal}`;
     if (loadedKeyRef.current === key) return;
     loadedKeyRef.current = key;
     void loadInitialOrCached();
-  }, [isActive, activeAccountEmail, refreshSignal, loadInitialOrCached]);
+  }, [isActive, activeAccountEmail, accessStatus, isGateLocked, refreshSignal, loadInitialOrCached]);
 
   useEffect(() => {
     let disposed = false;
@@ -291,7 +504,10 @@ export function LockedFolderPage({
         } else if (kind === "locked:relock_recovered") {
           const ev = payload as { remaining?: number };
           if (typeof ev?.remaining === "number") setPendingRelockCount(ev.remaining);
+        } else if (kind === "locked:access_locked") {
+          wipeMemoryAndLock();
         } else if (kind === "auth:reverified") {
+          if (isGateLocked) return;
           onToast?.(t("locked.reauthSuccess"));
           setError("");
           void refreshPendingRelock(true).then(() => syncFull(true));
@@ -306,7 +522,7 @@ export function LockedFolderPage({
       disposed = true;
       if (cleanup) cleanup();
     };
-  }, [refreshPendingRelock, syncFull, onChanged, onToast, t]);
+  }, [isGateLocked, refreshPendingRelock, syncFull, wipeMemoryAndLock, onChanged, onToast, t]);
 
   const handleOpenReauth = async () => {
     try {
@@ -709,6 +925,82 @@ export function LockedFolderPage({
     [handleDownloadSingle, handleOpenPhoto, lang, onToast, t]
   );
 
+  if (accessStatus === null) {
+    return (
+      <div className="flex h-full min-h-0 items-center justify-center p-6">
+        <Loader2 className="h-6 w-6 animate-spin text-amber-400" />
+      </div>
+    );
+  }
+
+  if (isGateLocked) {
+    return (
+      <div className="flex h-full min-h-0 items-center justify-center overflow-y-auto p-4 sm:p-6">
+        <form
+          onSubmit={(e) => void handleUnlockGate(e)}
+          className="w-full max-w-sm rounded-2xl border border-zinc-800 bg-zinc-950 p-6 shadow-2xl space-y-4"
+        >
+          <div className="flex flex-col items-center text-center gap-2">
+            <div className="flex h-12 w-12 items-center justify-center rounded-2xl border border-amber-500/35 bg-amber-500/10 text-amber-400">
+              <Lock className="h-6 w-6" />
+            </div>
+            <h2 className="text-base font-semibold text-zinc-100">
+              {t("locked.gate.title")}
+            </h2>
+            <p className="text-xs text-zinc-400 leading-relaxed">
+              {t("locked.gate.desc")}
+            </p>
+            <p className="text-[11px] text-amber-300/80">
+              {accessStatus.autoLockSecs === 0
+                ? t("locked.gate.autoLockInstantHint")
+                : t("locked.gate.autoLockHint", { secs: accessStatus.autoLockSecs })}
+            </p>
+          </div>
+
+          <div className="relative">
+            <input
+              type={gateShowPw ? "text" : "password"}
+              autoFocus
+              value={gatePassword}
+              onChange={(e) => setGatePassword(e.target.value)}
+              placeholder={t("locked.gate.placeholder")}
+              className="w-full rounded-xl border border-zinc-800 bg-zinc-900 py-2.5 pl-3 pr-10 text-sm text-zinc-100 outline-none focus:border-amber-500/60"
+            />
+            <button
+              type="button"
+              onClick={() => setGateShowPw((v) => !v)}
+              aria-label={
+                gateShowPw ? t("locked.gate.hidePassword") : t("locked.gate.showPassword")
+              }
+              className="absolute right-2 top-1/2 -translate-y-1/2 rounded-lg p-1.5 text-zinc-400 hover:text-zinc-100 cursor-pointer"
+            >
+              {gateShowPw ? <EyeOff className="h-4 w-4" /> : <Eye className="h-4 w-4" />}
+            </button>
+          </div>
+
+          {gateError && (
+            <div className="rounded-xl border border-rose-500/35 bg-rose-500/10 px-3 py-2 text-xs text-rose-200">
+              {gateError}
+            </div>
+          )}
+
+          <button
+            type="submit"
+            disabled={gateBusy || !gatePassword}
+            className="flex w-full items-center justify-center gap-2 rounded-xl bg-amber-400 px-4 py-2.5 text-sm font-semibold text-zinc-950 hover:bg-amber-300 disabled:opacity-50 cursor-pointer zq-press"
+          >
+            {gateBusy ? (
+              <Loader2 className="h-4 w-4 animate-spin" />
+            ) : (
+              <KeyRound className="h-4 w-4" />
+            )}
+            {t("locked.gate.unlockBtn")}
+          </button>
+        </form>
+      </div>
+    );
+  }
+
   return (
     <div className="flex h-full min-h-0 flex-col overflow-hidden">
       <div className="shrink-0 space-y-2.5 border-b border-zinc-800/80 bg-zinc-950/80 px-3 sm:px-5 py-3">
@@ -749,6 +1041,18 @@ export function LockedFolderPage({
           </div>
 
           <div className="flex shrink-0 items-center gap-1.5 sm:gap-2">
+            {accessStatus.requiresPassword && (
+              <button
+                type="button"
+                onClick={() => void handleLockNow()}
+                title={t("locked.gate.lockNowBtn")}
+                aria-label={t("locked.gate.lockNowBtn")}
+                className="flex items-center justify-center gap-1.5 rounded-lg border border-amber-500/35 bg-amber-500/10 px-2 lg:px-2.5 py-1.5 text-xs font-medium text-amber-200 hover:bg-amber-500/20 cursor-pointer zq-press"
+              >
+                <Lock className="h-3.5 w-3.5 shrink-0" />
+                <span className="hidden lg:inline">{t("locked.gate.lockNowBtn")}</span>
+              </button>
+            )}
             <button
               type="button"
               onClick={() => void syncFull(false)}

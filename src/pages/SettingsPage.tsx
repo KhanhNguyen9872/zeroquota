@@ -2516,6 +2516,68 @@ export function SettingsPage({
                           </button>
                         </div>
                       </div>
+
+                      <div className="rounded-xl border border-zinc-800/80 bg-zinc-900/50 p-3.5 space-y-2.5">
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                          <div className="min-w-0">
+                            <div className="text-xs font-semibold text-zinc-100">
+                              {t("settings.lockedAutoLockTitle")}
+                            </div>
+                            <p className="mt-0.5 text-[11px] text-zinc-400">
+                              {t("settings.lockedAutoLockDesc")}
+                            </p>
+                          </div>
+                        </div>
+                        <div className="flex flex-wrap items-center gap-2">
+                          <input
+                            type="number"
+                            min={0}
+                            max={3600}
+                            value={form.lockedFolderAutoLockSecs ?? 60}
+                            onChange={(e) => {
+                              const raw = Number(e.target.value);
+                              const n = Number.isFinite(raw)
+                                ? Math.max(0, Math.min(3600, Math.floor(raw)))
+                                : 60;
+                              patchForm({ ...form, lockedFolderAutoLockSecs: n });
+                            }}
+                            className="w-28 rounded-lg border border-zinc-800 bg-zinc-950 px-3 py-1.5 text-xs text-zinc-100 outline-none focus:border-emerald-500/50 tabular-nums"
+                          />
+                          <div className="flex flex-wrap gap-1.5">
+                            {[
+                              { s: 0, label: t("settings.lockedAutoLockInstant") },
+                              { s: 30, label: "30s" },
+                              { s: 60, label: "60s" },
+                              { s: 300, label: "5m" },
+                            ].map((opt) => (
+                              <button
+                                key={opt.s}
+                                type="button"
+                                onClick={() =>
+                                  patchForm({ ...form, lockedFolderAutoLockSecs: opt.s })
+                                }
+                                className={`rounded-md border px-2 py-1 text-[10.5px] font-medium cursor-pointer transition-colors ${
+                                  (form.lockedFolderAutoLockSecs ?? 60) === opt.s
+                                    ? "border-emerald-500/60 bg-emerald-500/15 text-emerald-300"
+                                    : "border-zinc-800 bg-zinc-950 text-zinc-400 hover:text-zinc-200"
+                                }`}
+                              >
+                                {opt.label}
+                              </button>
+                            ))}
+                          </div>
+                          {dirty && (
+                            <button
+                              type="button"
+                              onClick={() => void save()}
+                              className="ml-auto inline-flex items-center gap-1.5 rounded-lg bg-emerald-500 px-3 py-1.5 text-xs font-semibold text-zinc-950 hover:bg-emerald-400 cursor-pointer zq-press"
+                            >
+                              <Save className="h-3.5 w-3.5" />
+                              {t("settings.lockedAutoLockSave")}
+                            </button>
+                          )}
+                        </div>
+                      </div>
                     </>
                   )}
 

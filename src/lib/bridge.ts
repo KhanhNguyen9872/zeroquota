@@ -11,6 +11,7 @@ import type {
   DiscardRecoveryResult,
   DuplicateScanResult,
   ErrorReportResult,
+  LockedFolderAccessStatus,
   LockedFolderCacheSnapshot,
   LockedFolderPageResult,
   LockedQuotaProbeResult,
@@ -20,6 +21,7 @@ import type {
   QuotaDetails,
   ReclaimItemRecord,
   ReclaimJobRecord,
+  ReclaimPowerConfig,
   ReclaimStagingStats,
   RichMediaDetails,
   SaveEditedPhotoResult,
@@ -992,6 +994,24 @@ export const bridge = {
           method: "POST",
           body: JSON.stringify({ jobId, skipTrashCheck }),
         }),
+  getReclaimPowerAction: (): Promise<ReclaimPowerConfig> =>
+    isTauri()
+      ? tauriInvoke("get_reclaim_power_action")
+      : apiFetch("/api/reclaimer/power-action"),
+  setReclaimPowerAction: (
+    action: string,
+    scope: string
+  ): Promise<ReclaimPowerConfig> =>
+    isTauri()
+      ? tauriInvoke("set_reclaim_power_action", { action, scope })
+      : apiFetch("/api/reclaimer/power-action", {
+          method: "POST",
+          body: JSON.stringify({ action, scope }),
+        }),
+  cancelReclaimPowerAction: (): Promise<ReclaimPowerConfig> =>
+    isTauri()
+      ? tauriInvoke("cancel_reclaim_power_action")
+      : apiFetch("/api/reclaimer/power-action", { method: "DELETE" }),
 
   listSyncFolders: (): Promise<SyncFolderRecord[]> =>
     isTauri() ? tauriInvoke("list_sync_folders") : apiFetch("/api/sync/folders"),
@@ -1328,6 +1348,28 @@ export const bridge = {
       ? tauriInvoke("list_locked_folder_items", { pageId: pageId || null })
       : apiFetch(`/api/locked${pageId ? `?pageId=${encodeURIComponent(pageId)}` : ""}`),
 
+  getLockedFolderAccessStatus: (): Promise<LockedFolderAccessStatus> =>
+    isTauri()
+      ? tauriInvoke("get_locked_folder_access_status")
+      : apiFetch("/api/locked/access"),
+  unlockLockedFolder: (password: string): Promise<LockedFolderAccessStatus> =>
+    isTauri()
+      ? tauriInvoke("unlock_locked_folder", { password })
+      : apiFetch("/api/locked/unlock", {
+          method: "POST",
+          body: JSON.stringify({ password }),
+        }),
+  lockLockedFolder: (): Promise<LockedFolderAccessStatus> =>
+    isTauri()
+      ? tauriInvoke("lock_locked_folder")
+      : apiFetch("/api/locked/lock", { method: "POST" }),
+  setLockedFolderPresence: (away: boolean): Promise<LockedFolderAccessStatus> =>
+    isTauri()
+      ? tauriInvoke("set_locked_folder_presence", { away })
+      : apiFetch("/api/locked/presence", {
+          method: "POST",
+          body: JSON.stringify({ away }),
+        }),
   getLockedFolderCache: (): Promise<LockedFolderCacheSnapshot> =>
     isTauri()
       ? tauriInvoke("get_locked_folder_cache")

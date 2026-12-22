@@ -256,6 +256,10 @@ pub fn build_router(state: Arc<AppState>, dist_dir: Option<PathBuf>) -> Router {
         .route("/trash/restore", post(api_restore_trash_items))
         .route("/trash/delete", post(api_delete_trash_permanently))
         .route("/trash/empty", post(api_empty_trash))
+        .route("/locked/access", get(api_locked_folder_access_status))
+        .route("/locked/unlock", post(api_unlock_locked_folder))
+        .route("/locked/lock", post(api_lock_locked_folder))
+        .route("/locked/presence", post(api_locked_folder_presence))
         .route("/locked", get(api_list_locked_folder_items))
         .route("/locked/cache", get(api_get_locked_folder_cache))
         .route("/locked/sync", post(api_sync_locked_folder))
@@ -288,6 +292,12 @@ pub fn build_router(state: Arc<AppState>, dist_dir: Option<PathBuf>) -> Router {
         .route("/reclaimer/resume", post(api_reclaim_resume))
         .route("/reclaimer/stop", post(api_reclaim_stop))
         .route("/reclaimer/finalize", post(api_reclaim_finalize))
+        .route(
+            "/reclaimer/power-action",
+            get(api_get_reclaim_power_action)
+                .post(api_set_reclaim_power_action)
+                .delete(api_cancel_reclaim_power_action),
+        )
         .route("/reclaimer/items", get(api_list_reclaim_items))
         .route(
             "/reclaimer/jobs/{job_id}/staging",
@@ -682,6 +692,7 @@ async fn api_set_active_account(
     let _ = state.uploader.creds_set(&req.email).await;
     match state.db.set_active_account(&req.email) {
         Ok(()) => {
+            state.lock_locked_folder();
             state.emit("account:switched", json!({ "email": req.email }));
             let st = state.clone();
             tokio::spawn(async move {
@@ -1456,13 +1467,57 @@ async fn api_empty_trash(State(state): State<Arc<AppState>>) -> impl IntoRespons
     }
 }
 
+fn locked_folder_err(msg: String) -> (StatusCode, Json<ApiError>) {
+    if msg == crate::state::LOCKED_FOLDER_PASSWORD_REQUIRED {
+        (StatusCode::LOCKED, Json(ApiError { error: msg }))
+    } else {
+        internal_err(msg)
+    }
+}
+
+#[derive(Deserialize)]
+struct LockedUnlockReq {
+    password: String,
+}
+
+#[derive(Deserialize)]
+struct LockedPresenceReq {
+    away: bool,
+}
+
+async fn api_locked_folder_access_status(State(state): State<Arc<AppState>>) -> impl IntoResponse {
+    Json(state.locked_folder_access_status())
+}
+
+async fn api_unlock_locked_folder(
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<LockedUnlockReq>,
+) -> impl IntoResponse {
+    match state.unlock_locked_folder(&req.password, true).await {
+        Ok(st) => Json(st).into_response(),
+        Err(e) => (StatusCode::UNAUTHORIZED, Json(ApiError { error: e })).into_response(),
+    }
+}
+
+async fn api_lock_locked_folder(State(state): State<Arc<AppState>>) -> impl IntoResponse {
+    state.lock_locked_folder();
+    Json(state.locked_folder_access_status())
+}
+
+async fn api_locked_folder_presence(
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<LockedPresenceReq>,
+) -> impl IntoResponse {
+    Json(state.set_locked_folder_presence(req.away))
+}
+
 async fn api_list_locked_folder_items(
     State(state): State<Arc<AppState>>,
     Query(q): Query<PageIdQuery>,
 ) -> impl IntoResponse {
     match state.list_locked_folder_page_enriched(q.page_id).await {
         Ok(page) => Json(page).into_response(),
-        Err(e) => internal_err(e).into_response(),
+        Err(e) => locked_folder_err(e).into_response(),
     }
 }
 
@@ -1485,14 +1540,14 @@ async fn api_get_sidebar_badges(
 async fn api_get_locked_folder_cache(State(state): State<Arc<AppState>>) -> impl IntoResponse {
     match state.get_locked_folder_cache().await {
         Ok(snap) => Json(snap).into_response(),
-        Err(e) => internal_err(e).into_response(),
+        Err(e) => locked_folder_err(e).into_response(),
     }
 }
 
 async fn api_sync_locked_folder(State(state): State<Arc<AppState>>) -> impl IntoResponse {
     match state.sync_locked_folder_full().await {
         Ok(snap) => Json(snap).into_response(),
-        Err(e) => internal_err(e).into_response(),
+        Err(e) => locked_folder_err(e).into_response(),
     }
 }
 
@@ -1515,7 +1570,7 @@ async fn api_probe_locked_folder_quota(
         .await
     {
         Ok(res) => Json(res).into_response(),
-        Err(e) => internal_err(e).into_response(),
+        Err(e) => locked_folder_err(e).into_response(),
     }
 }
 
@@ -1531,7 +1586,7 @@ async fn api_smart_reclaim_locked_folder(
 ) -> impl IntoResponse {
     match state.smart_reclaim_locked_folder().await {
         Ok(job) => Json(job).into_response(),
-        Err(e) => internal_err(e).into_response(),
+        Err(e) => locked_folder_err(e).into_response(),
     }
 }
 
@@ -1545,7 +1600,7 @@ async fn api_get_pending_relock_count(State(state): State<Arc<AppState>>) -> imp
 async fn api_recover_pending_relock(State(state): State<Arc<AppState>>) -> impl IntoResponse {
     match state.recover_pending_relock().await {
         Ok(res) => Json(res).into_response(),
-        Err(e) => internal_err(e).into_response(),
+        Err(e) => locked_folder_err(e).into_response(),
     }
 }
 
@@ -1577,7 +1632,7 @@ async fn api_remove_from_locked_folder(
             });
             Json(json!({ "ok": true, "count": count })).into_response()
         }
-        Err(e) => internal_err(e).into_response(),
+        Err(e) => locked_folder_err(e).into_response(),
     }
 }
 
@@ -2066,7 +2121,24 @@ async fn api_reclaim_finalize(
     opts.recursive = false;
     opts.delete_from_host = false;
     let st_cb = state.clone();
+    let last_flush = Arc::new(std::sync::Mutex::new(std::time::Instant::now()));
     let cb: ReclaimProgressCallback = Arc::new(move |ev| {
+        let should_flush = ev.item_id.is_none()
+            || matches!(ev.step.as_str(), "verified" | "exif_fixed" | "done" | "failed" | "skipped")
+                && last_flush
+                    .lock()
+                    .map(|mut t| {
+                        if t.elapsed() >= std::time::Duration::from_millis(1000) {
+                            *t = std::time::Instant::now();
+                            true
+                        } else {
+                            false
+                        }
+                    })
+                    .unwrap_or(false);
+        if should_flush {
+            let _ = st_cb.flush_db_if_dirty(false);
+        }
         st_cb.emit("reclaim:progress", serde_json::to_value(&ev).unwrap_or(json!({})));
     });
     match reclaimer::run_reclaim_finalize(
@@ -2084,6 +2156,7 @@ async fn api_reclaim_finalize(
     .await
     {
         Ok(job) => {
+            let _ = state.flush_db_if_dirty(true);
             if job.status == "done"
                 || (job.status == "completed_with_errors" && job.completed_items > 0)
             {
@@ -2091,11 +2164,43 @@ async fn api_reclaim_finalize(
                     let _ = state.reconcile_space_consuming_after_reclaim(&em).await;
                 }
             }
+            let _ = state.flush_db_if_dirty(true);
             state.emit("reclaim:updated", json!({ "jobId": req.job_id }));
+            if job.status == "done" {
+                state.maybe_trigger_reclaim_power_action(&req.job_id);
+            }
             Json(job).into_response()
         }
-        Err(e) => internal_err(e.to_string()).into_response(),
+        Err(e) => {
+            let _ = state.flush_db_if_dirty(true);
+            internal_err(e.to_string()).into_response()
+        }
     }
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct PowerActionReq {
+    action: String,
+    scope: Option<String>,
+}
+
+async fn api_get_reclaim_power_action(State(state): State<Arc<AppState>>) -> impl IntoResponse {
+    Json(state.get_reclaim_power_action())
+}
+
+async fn api_set_reclaim_power_action(
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<PowerActionReq>,
+) -> impl IntoResponse {
+    match state.set_reclaim_power_action(&req.action, req.scope.as_deref().unwrap_or("this_job")) {
+        Ok(cfg) => Json(cfg).into_response(),
+        Err(e) => bad_req(e).into_response(),
+    }
+}
+
+async fn api_cancel_reclaim_power_action(State(state): State<Arc<AppState>>) -> impl IntoResponse {
+    Json(state.cancel_reclaim_power_action())
 }
 
 #[derive(Deserialize)]

@@ -77,6 +77,11 @@ pub const OPTIMAL_UPLOAD_THREADS: u32 = 6;
 pub const OPTIMAL_DOWNLOAD_CONCURRENCY: usize = 10;
 pub const OPTIMAL_UPLOAD_BATCH_ITEMS: usize = 48;
 pub const OPTIMAL_UPLOAD_BATCH_BYTES: i64 = 256 * 1024 * 1024;
+pub const DEFAULT_LOCKED_FOLDER_AUTO_LOCK_SECS: u32 = 60;
+
+fn default_locked_folder_auto_lock_secs() -> u32 {
+    DEFAULT_LOCKED_FOLDER_AUTO_LOCK_SECS
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
@@ -114,6 +119,8 @@ pub struct AppSettings {
     pub auto_sync_enabled: bool,
     pub auto_start_enabled: bool,
     pub os_notifications_enabled: bool,
+    #[serde(default = "default_locked_folder_auto_lock_secs")]
+    pub locked_folder_auto_lock_secs: u32,
     pub auto_check_updates: bool,
     pub skipped_update_version: String,
     pub theme: String,
@@ -187,6 +194,7 @@ impl Default for AppSettings {
             auto_sync_enabled: false,
             auto_start_enabled: false,
             os_notifications_enabled: true,
+            locked_folder_auto_lock_secs: DEFAULT_LOCKED_FOLDER_AUTO_LOCK_SECS,
             auto_check_updates: true,
             skipped_update_version: String::new(),
             theme: "auto".to_string(),

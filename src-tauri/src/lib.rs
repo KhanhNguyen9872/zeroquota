@@ -541,6 +541,35 @@ async fn list_locked_folder_items(
 }
 
 #[tauri::command]
+fn get_locked_folder_access_status(
+    state: State<'_, Arc<AppState>>,
+) -> zq_core::state::LockedFolderAccessStatus {
+    state.locked_folder_access_status()
+}
+
+#[tauri::command]
+async fn unlock_locked_folder(
+    state: State<'_, Arc<AppState>>,
+    password: String,
+) -> CmdResult<zq_core::state::LockedFolderAccessStatus> {
+    state.unlock_locked_folder(&password, false).await
+}
+
+#[tauri::command]
+fn lock_locked_folder(state: State<'_, Arc<AppState>>) -> zq_core::state::LockedFolderAccessStatus {
+    state.lock_locked_folder();
+    state.locked_folder_access_status()
+}
+
+#[tauri::command]
+fn set_locked_folder_presence(
+    state: State<'_, Arc<AppState>>,
+    away: bool,
+) -> zq_core::state::LockedFolderAccessStatus {
+    state.set_locked_folder_presence(away)
+}
+
+#[tauri::command]
 async fn get_locked_folder_cache(
     state: State<'_, Arc<AppState>>,
 ) -> CmdResult<zq_core::state::LockedFolderCacheSnapshot> {
@@ -701,6 +730,7 @@ async fn set_active_account(state: State<'_, Arc<AppState>>, email: String) -> C
     }
     let _ = state.uploader.creds_set(&email).await;
     state.db.set_active_account(&email).map_err(|e| e.to_string())?;
+    state.lock_locked_folder();
     state.emit("account:switched", json!({ "email": email }));
     let st = state.inner().clone();
     tauri::async_runtime::spawn(async move {
@@ -1465,7 +1495,24 @@ async fn finalize_reclaim(
     opts.recursive = false;
     opts.delete_from_host = false;
     let st_cb = state.inner().clone();
+    let last_flush = Arc::new(std::sync::Mutex::new(std::time::Instant::now()));
     let cb: ReclaimProgressCallback = Arc::new(move |ev| {
+        let should_flush = ev.item_id.is_none()
+            || matches!(ev.step.as_str(), "verified" | "exif_fixed" | "done" | "failed" | "skipped")
+                && last_flush
+                    .lock()
+                    .map(|mut t| {
+                        if t.elapsed() >= std::time::Duration::from_millis(1000) {
+                            *t = std::time::Instant::now();
+                            true
+                        } else {
+                            false
+                        }
+                    })
+                    .unwrap_or(false);
+        if should_flush {
+            let _ = st_cb.flush_db_if_dirty(false);
+        }
         st_cb.emit("reclaim:progress", serde_json::to_value(&ev).unwrap_or(json!({})));
     });
     let res = reclaimer::run_reclaim_finalize(
@@ -1481,14 +1528,44 @@ async fn finalize_reclaim(
         Some(cb),
     )
     .await
-    .map_err(|e| e.to_string())?;
+    .map_err(|e| {
+        let _ = state.flush_db_if_dirty(true);
+        e.to_string()
+    })?;
+    let _ = state.flush_db_if_dirty(true);
     if res.status == "done"
         || (res.status == "completed_with_errors" && res.completed_items > 0)
     {
         let _ = state.reconcile_space_consuming_after_reclaim(&email_for_reconcile).await;
     }
     state.emit("reclaim:updated", json!({ "jobId": job_id }));
+    if res.status == "done" {
+        state.inner().maybe_trigger_reclaim_power_action(&job_id);
+    }
     Ok(res)
+}
+
+#[tauri::command]
+fn get_reclaim_power_action(
+    state: State<'_, Arc<AppState>>,
+) -> zq_core::state::ReclaimPowerConfig {
+    state.get_reclaim_power_action()
+}
+
+#[tauri::command]
+fn set_reclaim_power_action(
+    state: State<'_, Arc<AppState>>,
+    action: String,
+    scope: String,
+) -> CmdResult<zq_core::state::ReclaimPowerConfig> {
+    state.set_reclaim_power_action(&action, &scope)
+}
+
+#[tauri::command]
+fn cancel_reclaim_power_action(
+    state: State<'_, Arc<AppState>>,
+) -> zq_core::state::ReclaimPowerConfig {
+    state.cancel_reclaim_power_action()
 }
 
 fn encode_clipboard_png_and_dibv5(
@@ -2623,11 +2700,11 @@ pub fn run() {
                     .await;
                 });
             }
-            // Background encrypted-DB dirty-flush loop (persists mutations every 3s without blocking queries)
+            // Background encrypted-DB dirty-flush loop (persists mutations every 1s without blocking queries)
             let st_db_flush = boot_state.clone();
             tauri::async_runtime::spawn(async move {
                 loop {
-                    tokio::time::sleep(std::time::Duration::from_secs(3)).await;
+                    tokio::time::sleep(std::time::Duration::from_secs(1)).await;
                     if !st_db_flush.vault.is_locked() {
                         let st_c = st_db_flush.clone();
                         let _ = tokio::task::spawn_blocking(move || {
@@ -2851,6 +2928,10 @@ pub fn run() {
             delete_trash_permanently,
             empty_trash,
             list_locked_folder_items,
+            get_locked_folder_access_status,
+            unlock_locked_folder,
+            lock_locked_folder,
+            set_locked_folder_presence,
             get_locked_folder_cache,
             get_sidebar_badges,
             sync_locked_folder,
@@ -2921,6 +3002,9 @@ pub fn run() {
             stop_reclaim,
             resume_reclaim,
             finalize_reclaim,
+            get_reclaim_power_action,
+            set_reclaim_power_action,
+            cancel_reclaim_power_action,
             list_sync_folders,
             add_sync_folder,
             toggle_sync_folder,
