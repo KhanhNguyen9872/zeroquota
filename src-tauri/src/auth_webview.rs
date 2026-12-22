@@ -10,59 +10,6 @@ const EMBEDDED_SETUP_URL: &str = "https://accounts.google.com/EmbeddedSetup";
 const PHOTOS_TRASH_URL: &str = "https://photos.google.com/trash";
 const PHOTOS_LOCKED_URL: &str = "https://photos.google.com/lockedfolder";
 
-/// Matches Google Pixel XL (marlin, Android 10 QP1A.191005.007.A3) Android System WebView
-/// so `/EmbeddedSetup` device telemetry matches the Android OAuth token exchange fingerprint.
-const PIXEL_ANDROID_UA: &str = "Mozilla/5.0 (Linux; Android 10; Pixel XL Build/QP1A.191005.007.A3; wv) AppleWebKit/537.36 (KHTML, like Gecko) Version/4.0 Chrome/131.0.6778.200 Mobile Safari/537.36";
-
-const PIXEL_ANDROID_INIT_JS: &str = r#"
-(function() {
-  try {
-    const define = (obj, prop, getter) => {
-      try {
-        Object.defineProperty(obj, prop, { get: getter, configurable: true });
-      } catch (_) {}
-    };
-    const proto = Navigator.prototype;
-    define(proto, 'platform', () => 'Linux aarch64');
-    define(proto, 'vendor', () => 'Google Inc.');
-    define(proto, 'maxTouchPoints', () => 5);
-    define(proto, 'webdriver', () => false);
-    const brands = [
-      { brand: 'Chromium', version: '131' },
-      { brand: 'Android WebView', version: '131' },
-      { brand: 'Not_A Brand', version: '24' }
-    ];
-    const fullVersionList = [
-      { brand: 'Chromium', version: '131.0.6778.200' },
-      { brand: 'Android WebView', version: '131.0.6778.200' },
-      { brand: 'Not_A Brand', version: '24.0.0.0' }
-    ];
-    const uaData = {
-      brands,
-      mobile: true,
-      platform: 'Android',
-      getHighEntropyValues: async (hints) => {
-        const out = { brands, mobile: true, platform: 'Android' };
-        if (Array.isArray(hints)) {
-          for (const h of hints) {
-            if (h === 'architecture') out.architecture = 'arm';
-            else if (h === 'bitness') out.bitness = '64';
-            else if (h === 'model') out.model = 'Pixel XL';
-            else if (h === 'platformVersion') out.platformVersion = '10.0.0';
-            else if (h === 'uaFullVersion') out.uaFullVersion = '131.0.6778.200';
-            else if (h === 'fullVersionList') out.fullVersionList = fullVersionList;
-            else if (h === 'wow64') out.wow64 = false;
-          }
-        }
-        return out;
-      },
-      toJSON: () => ({ brands, mobile: true, platform: 'Android' })
-    };
-    define(proto, 'userAgentData', () => uaData);
-  } catch (_) {}
-})();
-"#;
-
 fn apply_shared_browser_args<'a>(
     app: &AppHandle,
     builder: WebviewWindowBuilder<'a, tauri::Wry, AppHandle>,
@@ -152,17 +99,16 @@ pub async fn open_mobile_login_window(
     let blank_url: tauri::Url = "about:blank"
         .parse()
         .map_err(|e| format!("invalid blank url: {e}"))?;
-    // Spoof an authentic Android Pixel XL WebView (User-Agent, Client Hints, navigator.platform,
-    // maxTouchPoints, and mobile viewport) on Google sign-in windows so Google's device telemetry
-    // stays consistent with the Android Pixel XL token exchange.
+    // Use the native system WebView fingerprint (no custom `; wv` User-Agent or Navigator.prototype
+    // tampering) so Google BotGuard never rejects sign-in with "This browser or app may not be secure".
+    // Authentic Pixel XL (`marlin QP1A.191005.007.A3`) identity is applied at the Android OAuth
+    // token exchange (`weblogin.rs`) and `gotohp-cli` upload layer.
     let win = apply_shared_browser_args(
         &app,
         WebviewWindowBuilder::new(&app, "google-login", WebviewUrl::External(blank_url)),
     )
     .title(title)
-    .inner_size(412.0, 732.0)
-    .user_agent(PIXEL_ANDROID_UA)
-    .initialization_script(PIXEL_ANDROID_INIT_JS)
+    .inner_size(460.0, 720.0)
     .incognito(true)
     .resizable(true)
     .center()
@@ -276,9 +222,7 @@ pub async fn open_reauth_window(
         WebviewWindowBuilder::new(&app, "google-reauth", WebviewUrl::External(blank_url)),
     )
         .title(title)
-        .inner_size(412.0, 732.0)
-        .user_agent(PIXEL_ANDROID_UA)
-        .initialization_script(PIXEL_ANDROID_INIT_JS)
+        .inner_size(460.0, 720.0)
         .incognito(true)
         .resizable(true)
         .center()

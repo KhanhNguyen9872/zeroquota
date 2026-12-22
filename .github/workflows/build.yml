@@ -15,28 +15,24 @@ jobs:
           - name: windows-x64
             os: windows-latest
             target: x86_64-pc-windows-msvc
-            bundles: ""
+            bundles: nsis
             artifact_name: zeroquota-windows-x64
             portable_name: zeroquota-windows-x64-portable.zip
             run_tests: true
             paths: |
               target/x86_64-pc-windows-msvc/release/bundle/nsis/*.exe
-              target/x86_64-pc-windows-msvc/release/bundle/msi/*.msi
               src-tauri/target/x86_64-pc-windows-msvc/release/bundle/nsis/*.exe
-              src-tauri/target/x86_64-pc-windows-msvc/release/bundle/msi/*.msi
               target/zeroquota-windows-x64-portable.zip
           - name: windows-x86
             os: windows-latest
             target: i686-pc-windows-msvc
-            bundles: ""
+            bundles: nsis
             artifact_name: zeroquota-windows-x86
             portable_name: zeroquota-windows-x86-portable.zip
             run_tests: false
             paths: |
               target/i686-pc-windows-msvc/release/bundle/nsis/*.exe
-              target/i686-pc-windows-msvc/release/bundle/msi/*.msi
               src-tauri/target/i686-pc-windows-msvc/release/bundle/nsis/*.exe
-              src-tauri/target/i686-pc-windows-msvc/release/bundle/msi/*.msi
               target/zeroquota-windows-x86-portable.zip
           - name: windows-arm64
             os: windows-11-arm
