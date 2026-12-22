@@ -7,6 +7,7 @@
 **A fast, modern desktop client for Google Photos — with automatic sync, Takeout import, and smart storage reclamation.**
 
 [![Latest Release](https://img.shields.io/github/v/release/KhanhNguyen9872/zeroquota?style=flat-square&color=059669)](https://github.com/KhanhNguyen9872/zeroquota/releases)
+[![PWA Connect Hub](https://img.shields.io/badge/PWA_Hub-ZeroQuota_Connect-10b981?style=flat-square)](https://khanhnguyen9872.github.io/zeroquota/)
 [![Platforms](https://img.shields.io/badge/platforms-Windows%20%7C%20macOS%20%7C%20Linux-334155?style=flat-square)](#download--install)
 [![Languages](https://img.shields.io/badge/languages-English%20%7C%20Ti%E1%BA%BFng%20Vi%E1%BB%87t-0284c7?style=flat-square)](#features)
 [![License: MIT](https://img.shields.io/badge/license-MIT-64748b?style=flat-square)](LICENSE)
@@ -54,8 +55,20 @@ ZeroQuota brings a responsive, desktop-native experience to Google Photos across
 - **Auto-Sync & Drag-and-Drop** — Watch local folders for automatic background backups, drag and drop files, folders, or ZIP archives anywhere in the window, and manage a live transfer queue with pause, resume, retry, and history.
 - **Smart Takeout Import** — Import Google Takeout ZIP archives or extracted folders with automatic duplicate skipping and accurate date/timestamp preservation.
 - **Multi-Account & Easy Portability** — Manage multiple Google accounts with isolated libraries, watched folders, queues, and history. Sign in via the built-in window, or import/export accounts via JSON file or clipboard.
-- **Fast & Offline-Ready** — Unified configurable cache folder (thumbnails, photos/video streams, and metadata with max size limit & live folder migration), smart background/foreground resync, plus an optional LAN WebUI for browser access.
+- **Fast, Encrypted & Offline-Ready** — Unified configurable cache folder with local encryption & optional password lock, smart background/foreground resync, plus an optional LAN WebUI paired with the [**ZeroQuota Connect PWA Hub**](https://khanhnguyen9872.github.io/zeroquota/) for mobile/browser access.
 - **Built-in Updater & Safety** — Automatic GitHub Release update checks with changelog overlay and one-click installer, Yes/No confirmations before destructive actions, error capture, and pre-filled GitHub issue reporting.
+
+---
+
+## ZeroQuota Connect (PWA Hub)
+
+Access your desktop ZeroQuota WebUI from your phone or tablet via the hosted HTTPS PWA launcher:
+
+**[https://khanhnguyen9872.github.io/zeroquota/](https://khanhnguyen9872.github.io/zeroquota/)**
+
+- **Installable Offline PWA** — Install directly on Android/Desktop or via **Add to Home Screen** on iOS Safari; works offline even when your PC changes LAN IP.
+- **QR Code Scan & Auto-Connect** — Scan the QR code in **Desktop Settings → Web Access** to save the device automatically and connect (server URLs and access tokens stay strictly in the client-side `#` fragment and local browser storage — never sent to GitHub).
+- **Saved Devices & Live Ping** — Store multiple ZeroQuota instances, monitor **Live / Offline** status and latency (`ms`) for HTTPS/`localhost` servers, and switch devices in one tap.
 
 ---
 
