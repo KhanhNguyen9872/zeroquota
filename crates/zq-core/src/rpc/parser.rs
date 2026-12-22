@@ -169,6 +169,14 @@ pub fn parse_trash_page(data: &Value) -> TrashPage {
     }
 }
 
+fn parse_takes_up_space_code(code: Option<i64>) -> Option<bool> {
+    match code {
+        Some(1) => Some(true),
+        Some(2) => Some(false),
+        _ => None,
+    }
+}
+
 pub fn parse_locked_folder_page(data: &Value) -> LockedFolderPage {
     let next_page_id = get_str(idx(data, 0));
     let items = idx(data, 1)
@@ -184,9 +192,8 @@ pub fn parse_locked_folder_page(data: &Value) -> LockedFolderPage {
                     let q_inner = tail
                         .and_then(|t| t.get("318563170"))
                         .and_then(|v| idx(v, 0));
-                    let takes_up_space = q_inner
-                        .and_then(|q| get_i64(idx(q, 0)))
-                        .map(|c| c == 1);
+                    let takes_up_space =
+                        parse_takes_up_space_code(q_inner.and_then(|q| get_i64(idx(q, 0))));
                     let space_taken = q_inner.and_then(|q| get_i64(idx(q, 1)));
                     let is_original_quality = q_inner
                         .and_then(|q| get_i64(idx(q, 2)))
@@ -223,7 +230,11 @@ pub fn parse_bulk_media_info(data: &Value) -> Vec<BulkMediaInfo> {
     arr.iter()
         .map(|item| {
             let inner = idx(item, 1);
-            let quota_arr = inner.and_then(|v| v.as_array()).and_then(|a| a.last());
+            let quota_arr = inner
+                .and_then(|v| v.as_array())
+                .filter(|a| a.len() > 10)
+                .and_then(|a| a.last())
+                .filter(|q| q.is_array());
             let takes_up_code = quota_arr.and_then(|q| get_i64(idx(q, 0)));
             let quality_code = quota_arr.and_then(|q| get_i64(idx(q, 2)));
             BulkMediaInfo {
@@ -234,7 +245,7 @@ pub fn parse_bulk_media_info(data: &Value) -> Vec<BulkMediaInfo> {
                 timezone_offset: inner.and_then(|v| get_i64(idx(v, 7))),
                 creation_timestamp: inner.and_then(|v| get_i64(idx(v, 8))),
                 size: inner.and_then(|v| get_i64(idx(v, 9))),
-                takes_up_space: takes_up_code.map(|c| c == 1),
+                takes_up_space: parse_takes_up_space_code(takes_up_code),
                 space_taken: quota_arr.and_then(|q| get_i64(idx(q, 1))),
                 is_original_quality: quality_code.map(|c| c == 2),
             }
@@ -263,9 +274,7 @@ pub fn parse_item_info(data: &Value) -> ItemInfo {
     let q_inner = ext_obj
         .and_then(|o| o.get("318563170"))
         .and_then(|v| idx(v, 0));
-    let takes_up = q_inner
-        .and_then(|q| get_i64(idx(q, 0)))
-        .map(|c| c == 1);
+    let takes_up = parse_takes_up_space_code(q_inner.and_then(|q| get_i64(idx(q, 0))));
     let space_taken = q_inner.and_then(|q| get_i64(idx(q, 1)));
     let is_orig = q_inner
         .and_then(|q| get_i64(idx(q, 2)))
@@ -335,7 +344,7 @@ pub fn parse_item_info_ext(data: &Value) -> ItemInfoExt {
         res_height: item.and_then(|i| get_i64(idx(i, 7))),
         dedup_key: item.and_then(|i| get_str(idx(i, 11))),
         albums,
-        takes_up_space: quota.and_then(|q| get_i64(idx(q, 0))).map(|c| c == 1),
+        takes_up_space: parse_takes_up_space_code(quota.and_then(|q| get_i64(idx(q, 0)))),
         space_taken: quota.and_then(|q| get_i64(idx(q, 1))),
         is_original_quality: quota.and_then(|q| get_i64(idx(q, 2))).map(|c| c == 2),
     }
@@ -522,10 +531,18 @@ mod tests {
             [
                 "AF1QipFREE",
                 [null, null, null, "free.jpg", null, null, 1700000000000_i64, 0, 1700000001000_i64, 123456, [2, 0, 1]]
+            ],
+            [
+                "AF1QipUNKNOWN",
+                [null, null, null, "unk.mp4", null, null, 1700000000000_i64, 0, 1700000001000_i64, 999999, [0, 0, 0]]
+            ],
+            [
+                "AF1QipSHORT",
+                [null, null, null, "short.jpg", null, null, 1700000000000_i64, 0, 1700000001000_i64, 5555]
             ]
         ]);
         let parsed = parse_bulk_media_info(&bulk);
-        assert_eq!(parsed.len(), 2);
+        assert_eq!(parsed.len(), 4);
 
         assert_eq!(parsed[0].media_key, "AF1QipORIG");
         assert_eq!(parsed[0].file_name.as_deref(), Some("orig.jpg"));
@@ -538,6 +555,12 @@ mod tests {
         assert_eq!(parsed[1].takes_up_space, Some(false));
         assert_eq!(parsed[1].space_taken, Some(0));
         assert_eq!(parsed[1].is_original_quality, Some(false));
+
+        // Code 0 (UNSPECIFIED/UNKNOWN) and missing quota slot must stay None, NEVER false!
+        assert_eq!(parsed[2].media_key, "AF1QipUNKNOWN");
+        assert_eq!(parsed[2].takes_up_space, None);
+        assert_eq!(parsed[3].media_key, "AF1QipSHORT");
+        assert_eq!(parsed[3].takes_up_space, None);
     }
 
     #[test]

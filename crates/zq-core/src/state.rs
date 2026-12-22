@@ -4622,23 +4622,31 @@ impl AppState {
 
     /// Resolves real quota metadata (`takes_up_space`, `space_taken`, `file_name`, `size`) and
     /// active normal-library `media_key`s for a freshly unlocked micro-batch using `swbisb`
-    /// (`dedup_key` hash -> normal `media_key`) + `EWgK9e`, with an `EzkLib` fallback for any lag.
+    /// (`dedup_key` hash -> normal `media_key`) + `EWgK9e`, with adaptive backoff retries and
+    /// `EzkLib` / direct-key fallbacks until every item has `takes_up_space.is_some()`.
+    /// Exits immediately after pass 0 when all items in the batch already resolved.
     async fn resolve_unlocked_batch_quota(
         &self,
         email: &str,
         items: &mut [crate::rpc::types::MediaItem],
         batch_idxs: &[usize],
+        retry_delays_ms: &[u64],
     ) -> HashMap<usize, String> {
         let mut active_normal_mk: HashMap<usize, String> = HashMap::new();
+        let delays = if retry_delays_ms.is_empty() {
+            &[250u64, 600, 1200, 2000][..]
+        } else {
+            retry_delays_ms
+        };
 
-        for pass in 0..2u8 {
-            if pass == 1 {
-                tokio::time::sleep(Duration::from_millis(450)).await;
+        for (pass, &delay_ms) in delays.iter().enumerate() {
+            if delay_ms > 0 {
+                tokio::time::sleep(Duration::from_millis(delay_ms)).await;
             }
             let missing_idxs: Vec<usize> = batch_idxs
                 .iter()
                 .copied()
-                .filter(|&i| !active_normal_mk.contains_key(&i))
+                .filter(|&i| items[i].takes_up_space.is_none())
                 .collect();
             if missing_idxs.is_empty() {
                 break;
@@ -4669,6 +4677,21 @@ impl AppState {
 
             let mut new_mk_to_idxs: HashMap<String, Vec<usize>> = HashMap::new();
             let mut new_mks: Vec<String> = Vec::new();
+
+            // Re-query any already discovered normal media_keys whose quota field wasn't ready on an earlier pass.
+            for &i in &missing_idxs {
+                if let Some(existing_nmk) = active_normal_mk.get(&i) {
+                    if !existing_nmk.is_empty() {
+                        if !new_mk_to_idxs.contains_key(existing_nmk) {
+                            new_mks.push(existing_nmk.clone());
+                        }
+                        new_mk_to_idxs
+                            .entry(existing_nmk.clone())
+                            .or_default()
+                            .push(i);
+                    }
+                }
+            }
 
             // Primary: swbisb maps dedup_key SHA1 hash -> new normal-library media_key in 1 RPC.
             let req_hashes = hashes_b64.clone();
@@ -4703,28 +4726,40 @@ impl AppState {
                 }
             }
 
-            // Secondary on pass 1: check EzkLib page 1 for any freshly unlocked item missed by swbisb.
-            if pass == 1 && new_mks.len() < hashes_b64.len() {
-                if let Ok(page) = self
-                    .rpc_with_refresh(email, |rpc| async move {
-                        rpc.get_items_by_uploaded_date(None).await
-                    })
-                    .await
-                {
-                    for it in page.items {
-                        if let Some(dk) = it.dedup_key.as_deref().map(str::trim) {
-                            if let Some(idxs) = dk_to_idxs.get(dk) {
-                                if !it.media_key.is_empty()
-                                    && !new_mk_to_idxs.contains_key(&it.media_key)
-                                {
-                                    new_mks.push(it.media_key.clone());
-                                    new_mk_to_idxs
-                                        .entry(it.media_key)
-                                        .or_default()
-                                        .extend(idxs.iter().copied());
+            // Secondary on pass >= 1: check EzkLib page 1 and also try existing media_keys directly.
+            if pass >= 1 && new_mks.len() < hashes_b64.len() {
+                if pass == 1 {
+                    if let Ok(page) = self
+                        .rpc_with_refresh(email, |rpc| async move {
+                            rpc.get_items_by_uploaded_date(None).await
+                        })
+                        .await
+                    {
+                        for it in page.items {
+                            if let Some(dk) = it.dedup_key.as_deref().map(str::trim) {
+                                if let Some(idxs) = dk_to_idxs.get(dk) {
+                                    if !it.media_key.is_empty()
+                                        && !new_mk_to_idxs.contains_key(&it.media_key)
+                                    {
+                                        new_mks.push(it.media_key.clone());
+                                        new_mk_to_idxs
+                                            .entry(it.media_key)
+                                            .or_default()
+                                            .extend(idxs.iter().copied());
+                                    }
                                 }
                             }
                         }
+                    }
+                }
+                for &i in &missing_idxs {
+                    let existing_mk = items[i].media_key.trim();
+                    if !existing_mk.is_empty() && !new_mk_to_idxs.contains_key(existing_mk) {
+                        new_mks.push(existing_mk.to_string());
+                        new_mk_to_idxs
+                            .entry(existing_mk.to_string())
+                            .or_default()
+                            .push(i);
                     }
                 }
             }
@@ -4747,6 +4782,10 @@ impl AppState {
                         }
                     }
                 }
+            }
+
+            if batch_idxs.iter().all(|&i| items[i].takes_up_space.is_some()) {
+                break;
             }
         }
 
@@ -4859,196 +4898,267 @@ impl AppState {
             });
         }
 
-        const PROBE_BATCH_SIZE: usize = 25;
+        // Main sweep + up to 2 automatic retry sweeps with smaller batches and longer settle delays
+        // for any items where Google's `swbisb` hash index lagged on the first pass.
+        const ROUND_CONFIGS: &[(usize, &[u64])] = &[
+            (25, &[250, 600, 1200, 2000]),
+            (10, &[450, 1000, 1800, 2800]),
+            (5, &[700, 1400, 2400, 3500]),
+        ];
+        if rescan_all {
+            for &idx in &target_indices {
+                snap.items[idx].takes_up_space = None;
+            }
+        }
         let mut checked = 0usize;
         let mut matched = 0usize;
         let mut stopped = false;
         let mut warning: Option<String> = None;
 
-        for batch_idxs in target_indices.chunks(PROBE_BATCH_SIZE) {
+        for (round_idx, &(batch_size, retry_delays)) in ROUND_CONFIGS.iter().enumerate() {
             if self.locked_probe_stop.load(Ordering::SeqCst) {
                 stopped = true;
                 break;
             }
-
-            let mut seen_dks = std::collections::HashSet::new();
-            let mut batch_dks: Vec<String> = Vec::with_capacity(batch_idxs.len());
-            for &i in batch_idxs {
-                if let Some(ref dk) = snap.items[i].dedup_key {
-                    let t = dk.trim();
-                    if !t.is_empty() && seen_dks.insert(t.to_string()) {
-                        batch_dks.push(t.to_string());
-                    }
+            let round_targets: Vec<usize> = if round_idx == 0 {
+                target_indices.clone()
+            } else {
+                target_indices
+                    .iter()
+                    .copied()
+                    .filter(|&i| snap.items[i].takes_up_space.is_none())
+                    .collect()
+            };
+            if round_targets.is_empty() {
+                break;
+            }
+            if round_idx > 0 {
+                // Cool down briefly before re-sweeping lagged items so Google's index settles.
+                tokio::time::sleep(Duration::from_millis(1500)).await;
+                if self.locked_probe_stop.load(Ordering::SeqCst) {
+                    stopped = true;
+                    break;
                 }
             }
 
-            if batch_dks.is_empty() {
-                continue;
-            }
+            let mut round_newly_resolved = 0usize;
 
-            // 1. Journal BEFORE unlock (flushed to encrypted SQLite on disk)
-            self.db
-                .add_pending_relock(&email, &batch_dks, "quota_probe")
-                .map_err(|e| e.to_string())?;
-            let _ = self.db.flush_encrypted(&self.vault, true);
-
-            self.emit(
-                "locked:probe_progress",
-                json!({
-                    "phase": "unlocking",
-                    "checked": checked,
-                    "matched": matched,
-                    "total": total_to_check,
-                    "batchSize": batch_dks.len(),
-                    "spaceConsumingCount": snap.space_consuming_count,
-                    "spaceConsumingBytes": snap.space_consuming_bytes,
-                }),
-            );
-
-            // 2. Temporarily unlock micro-batch (Pp2Xxe)
-            let unlock_dks = batch_dks.clone();
-            let unlock_res = self
-                .rpc_with_refresh(&email, move |rpc| {
-                    let d = unlock_dks.clone();
-                    async move { rpc.remove_from_locked_folder(&d).await }
-                })
-                .await;
-
-            if let Err(err) = unlock_res {
-                if let Some((kind, _)) = classify_auth_or_account_error(&err, None) {
-                    if matches!(kind, "rapt_required" | "session_expired") {
-                        let _ = self.db.remove_pending_relock(&email, &batch_dks);
-                        let _ = self.db.flush_encrypted(&self.vault, true);
-                    }
+            for batch_idxs in round_targets.chunks(batch_size) {
+                if self.locked_probe_stop.load(Ordering::SeqCst) {
+                    stopped = true;
+                    break;
                 }
-                self.save_locked_folder_snapshot(&email, &snap).await;
-                self.emit(
-                    "locked:probe_progress",
-                    json!({
-                        "phase": "error",
-                        "checked": checked,
-                        "matched": matched,
-                        "total": total_to_check,
-                        "error": err,
-                    }),
-                );
-                return Err(err);
-            }
 
-            // 3. Query quota while temporarily unlocked via swbisb -> EWgK9e (+ EzkLib fallback)
-            self.emit(
-                "locked:probe_progress",
-                json!({
-                    "phase": "checking",
-                    "checked": checked,
-                    "matched": matched,
-                    "total": total_to_check,
-                    "batchSize": batch_dks.len(),
-                    "spaceConsumingCount": snap.space_consuming_count,
-                    "spaceConsumingBytes": snap.space_consuming_bytes,
-                }),
-            );
-
-            tokio::time::sleep(Duration::from_millis(200)).await;
-            let resolved = self
-                .resolve_unlocked_batch_quota(&email, &mut snap.items, batch_idxs)
-                .await;
-            let batch_matched = resolved.len();
-
-            // 4. GUARANTEED Re-lock (StLnCe) with 3 retries + backoff BEFORE touching any next batch
-            self.emit(
-                "locked:probe_progress",
-                json!({
-                    "phase": "relocking",
-                    "checked": checked,
-                    "matched": matched + batch_matched,
-                    "total": total_to_check,
-                    "batchSize": batch_dks.len(),
-                    "spaceConsumingCount": snap.space_consuming_count,
-                    "spaceConsumingBytes": snap.space_consuming_bytes,
-                }),
-            );
-
-            let mut relocked = false;
-            let mut last_relock_err = String::new();
-            for attempt in 0..3u64 {
-                let dks_req = batch_dks.clone();
-                match self
-                    .rpc_with_refresh(&email, move |rpc| {
-                        let d = dks_req.clone();
-                        async move { rpc.move_to_locked_folder(&d).await }
-                    })
-                    .await
-                {
-                    Ok(()) => {
-                        relocked = true;
-                        break;
-                    }
-                    Err(e) => {
-                        last_relock_err = e;
-                        if attempt < 2 {
-                            tokio::time::sleep(Duration::from_millis(700 * (attempt + 1))).await;
+                let mut seen_dks = std::collections::HashSet::new();
+                let mut batch_dks: Vec<String> = Vec::with_capacity(batch_idxs.len());
+                for &i in batch_idxs {
+                    if let Some(ref dk) = snap.items[i].dedup_key {
+                        let t = dk.trim();
+                        if !t.is_empty() && seen_dks.insert(t.to_string()) {
+                            batch_dks.push(t.to_string());
                         }
                     }
                 }
-            }
 
-            if !relocked {
-                // Keep batch_dks in SQLite pending journal and persist progress so far.
-                let pending_cnt = self.db.count_pending_relock(&email).unwrap_or(batch_dks.len());
-                snap = Self::build_locked_snapshot(
-                    snap.items,
-                    Database::now_ms(),
-                    false,
-                    pending_cnt,
-                );
-                self.save_locked_folder_snapshot(&email, &snap).await;
-                let msg = format!(
-                    "Re-lock interrupted for {} item(s) ({}). They are recorded in the crash-safe recovery journal — re-authorize Locked Folder and click 'Re-lock Pending Items' to move them back immediately.",
-                    pending_cnt, last_relock_err
-                );
+                if batch_dks.is_empty() {
+                    continue;
+                }
+
+                let prev_resolved_in_batch = batch_idxs
+                    .iter()
+                    .filter(|&&i| snap.items[i].takes_up_space.is_some())
+                    .count();
+
+                // 1. Journal BEFORE unlock (flushed to encrypted SQLite on disk)
+                self.db
+                    .add_pending_relock(&email, &batch_dks, "quota_probe")
+                    .map_err(|e| e.to_string())?;
+                let _ = self.db.flush_encrypted(&self.vault, true);
+
                 self.emit(
                     "locked:probe_progress",
                     json!({
-                        "phase": "error",
+                        "phase": "unlocking",
                         "checked": checked,
                         "matched": matched,
                         "total": total_to_check,
-                        "pendingRelockCount": pending_cnt,
-                        "error": msg,
+                        "batchSize": batch_dks.len(),
+                        "spaceConsumingCount": snap.space_consuming_count,
+                        "spaceConsumingBytes": snap.space_consuming_bytes,
                     }),
                 );
-                return Err(msg);
+
+                // 2. Temporarily unlock micro-batch (Pp2Xxe)
+                let unlock_dks = batch_dks.clone();
+                let unlock_res = self
+                    .rpc_with_refresh(&email, move |rpc| {
+                        let d = unlock_dks.clone();
+                        async move { rpc.remove_from_locked_folder(&d).await }
+                    })
+                    .await;
+
+                if let Err(err) = unlock_res {
+                    if let Some((kind, _)) = classify_auth_or_account_error(&err, None) {
+                        if matches!(kind, "rapt_required" | "session_expired") {
+                            let _ = self.db.remove_pending_relock(&email, &batch_dks);
+                            let _ = self.db.flush_encrypted(&self.vault, true);
+                        }
+                    }
+                    self.save_locked_folder_snapshot(&email, &snap).await;
+                    self.emit(
+                        "locked:probe_progress",
+                        json!({
+                            "phase": "error",
+                            "checked": checked,
+                            "matched": matched,
+                            "total": total_to_check,
+                            "error": err,
+                        }),
+                    );
+                    return Err(err);
+                }
+
+                // 3. Query quota while temporarily unlocked via swbisb -> EWgK9e (+ adaptive retries)
+                self.emit(
+                    "locked:probe_progress",
+                    json!({
+                        "phase": "checking",
+                        "checked": checked,
+                        "matched": matched,
+                        "total": total_to_check,
+                        "batchSize": batch_dks.len(),
+                        "spaceConsumingCount": snap.space_consuming_count,
+                        "spaceConsumingBytes": snap.space_consuming_bytes,
+                    }),
+                );
+
+                let _resolved = self
+                    .resolve_unlocked_batch_quota(&email, &mut snap.items, batch_idxs, retry_delays)
+                    .await;
+                let now_resolved_in_batch = batch_idxs
+                    .iter()
+                    .filter(|&&i| snap.items[i].takes_up_space.is_some())
+                    .count();
+                let newly_resolved = now_resolved_in_batch.saturating_sub(prev_resolved_in_batch);
+                round_newly_resolved += newly_resolved;
+
+                // 4. GUARANTEED Re-lock (StLnCe) with 3 retries + backoff BEFORE touching any next batch
+                self.emit(
+                    "locked:probe_progress",
+                    json!({
+                        "phase": "relocking",
+                        "checked": checked,
+                        "matched": matched + newly_resolved,
+                        "total": total_to_check,
+                        "batchSize": batch_dks.len(),
+                        "spaceConsumingCount": snap.space_consuming_count,
+                        "spaceConsumingBytes": snap.space_consuming_bytes,
+                    }),
+                );
+
+                let mut relocked = false;
+                let mut last_relock_err = String::new();
+                for attempt in 0..3u64 {
+                    let dks_req = batch_dks.clone();
+                    match self
+                        .rpc_with_refresh(&email, move |rpc| {
+                            let d = dks_req.clone();
+                            async move { rpc.move_to_locked_folder(&d).await }
+                        })
+                        .await
+                    {
+                        Ok(()) => {
+                            relocked = true;
+                            break;
+                        }
+                        Err(e) => {
+                            last_relock_err = e;
+                            if attempt < 2 {
+                                tokio::time::sleep(Duration::from_millis(700 * (attempt + 1))).await;
+                            }
+                        }
+                    }
+                }
+
+                if !relocked {
+                    // Keep batch_dks in SQLite pending journal and persist progress so far.
+                    let pending_cnt = self.db.count_pending_relock(&email).unwrap_or(batch_dks.len());
+                    snap = Self::build_locked_snapshot(
+                        snap.items,
+                        Database::now_ms(),
+                        false,
+                        pending_cnt,
+                    );
+                    self.save_locked_folder_snapshot(&email, &snap).await;
+                    let msg = format!(
+                        "Re-lock interrupted for {} item(s) ({}). They are recorded in the crash-safe recovery journal — re-authorize Locked Folder and click 'Re-lock Pending Items' to move them back immediately.",
+                        pending_cnt, last_relock_err
+                    );
+                    self.emit(
+                        "locked:probe_progress",
+                        json!({
+                            "phase": "error",
+                            "checked": checked,
+                            "matched": matched,
+                            "total": total_to_check,
+                            "pendingRelockCount": pending_cnt,
+                            "error": msg,
+                        }),
+                    );
+                    return Err(msg);
+                }
+
+                // Re-lock succeeded: remove this micro-batch from crash journal!
+                let _ = self.db.remove_pending_relock(&email, &batch_dks);
+                let _ = self.db.flush_encrypted(&self.vault, true);
+
+                matched = target_indices
+                    .iter()
+                    .filter(|&&i| snap.items[i].takes_up_space.is_some())
+                    .count();
+                if round_idx == 0 {
+                    checked = (checked + batch_idxs.len()).min(total_to_check);
+                } else {
+                    checked = matched;
+                }
+
+                // 5. Checkpoint updated snapshot after EVERY micro-batch
+                let pending_cnt = self.db.count_pending_relock(&email).unwrap_or(0);
+                snap = Self::build_locked_snapshot(snap.items, Database::now_ms(), false, pending_cnt);
+                self.save_locked_folder_snapshot(&email, &snap).await;
+
+                self.emit(
+                    "locked:probe_progress",
+                    json!({
+                        "phase": "progress",
+                        "checked": checked,
+                        "matched": matched,
+                        "total": total_to_check,
+                        "batchSize": batch_dks.len(),
+                        "spaceConsumingCount": snap.space_consuming_count,
+                        "spaceConsumingBytes": snap.space_consuming_bytes,
+                    }),
+                );
+
+                if !self.locked_probe_stop.load(Ordering::SeqCst) {
+                    tokio::time::sleep(Duration::from_millis(150)).await;
+                }
             }
 
-            // Re-lock succeeded: remove this micro-batch from crash journal!
-            let _ = self.db.remove_pending_relock(&email, &batch_dks);
-            let _ = self.db.flush_encrypted(&self.vault, true);
-
-            checked += batch_idxs.len();
-            matched += batch_matched;
-
-            // 5. Checkpoint updated snapshot after EVERY micro-batch
-            let pending_cnt = self.db.count_pending_relock(&email).unwrap_or(0);
-            snap = Self::build_locked_snapshot(snap.items, Database::now_ms(), false, pending_cnt);
-            self.save_locked_folder_snapshot(&email, &snap).await;
-
-            self.emit(
-                "locked:probe_progress",
-                json!({
-                    "phase": "progress",
-                    "checked": checked,
-                    "matched": matched,
-                    "total": total_to_check,
-                    "batchSize": batch_dks.len(),
-                    "spaceConsumingCount": snap.space_consuming_count,
-                    "spaceConsumingBytes": snap.space_consuming_bytes,
-                }),
-            );
-
-            if checked < total_to_check && !self.locked_probe_stop.load(Ordering::SeqCst) {
-                tokio::time::sleep(Duration::from_millis(150)).await;
+            if stopped || (round_idx > 0 && round_newly_resolved == 0) {
+                break;
             }
+        }
+
+        let unresolved_after_all = target_indices
+            .iter()
+            .filter(|&&i| snap.items[i].takes_up_space.is_none())
+            .count();
+        if unresolved_after_all > 0 && !stopped {
+            warning = Some(format!(
+                "Quota scan finished, but {} item(s) still did not return storage quota metadata from Google Photos (click Scan Quota again later to retry).",
+                unresolved_after_all
+            ));
         }
 
         // 6. Refresh fresh `nMFwOc` keys & thumb URLs after bulk unlock/re-lock roundtrip and merge
@@ -5070,6 +5180,10 @@ impl AppState {
             match self.fetch_all_locked_folder_pages(&email, false).await {
                 Ok((mut fresh_items, _)) => {
                     Self::merge_cached_locked_quota(&mut fresh_items, &snap.items);
+                    if !rescan_all {
+                        let quota_map = self.load_locked_quota_map(&email).await;
+                        Self::apply_locked_quota_map(&mut fresh_items, &quota_map);
+                    }
                     self.register_ephemeral_thumbs(&email, &fresh_items).await;
                     let pending_cnt = self.db.count_pending_relock(&email).unwrap_or(0);
                     snap = Self::build_locked_snapshot(
@@ -5475,12 +5589,17 @@ impl AppState {
                 }),
             );
 
-            tokio::time::sleep(Duration::from_millis(200)).await;
             let active_normal_mk = self
-                .resolve_unlocked_batch_quota(&email, &mut snap.items, batch_idxs)
+                .resolve_unlocked_batch_quota(
+                    &email,
+                    &mut snap.items,
+                    batch_idxs,
+                    &[250, 600, 1200, 2000],
+                )
                 .await;
 
             // 4. Split: zero-quota -> re-lock & skip immediately; space-consuming -> queue for reclaim!
+            // Unresolved items (takes_up_space == None) are re-locked safely WITHOUT counting as zero-quota.
             let mut to_relock_skip: Vec<String> = Vec::new();
             for &i in batch_idxs {
                 let it = &snap.items[i];
@@ -5497,7 +5616,9 @@ impl AppState {
                             to_relock_skip.push(dk.clone());
                         }
                     }
-                    skipped_zero_quota += 1;
+                    if it.takes_up_space == Some(false) {
+                        skipped_zero_quota += 1;
+                    }
                 }
             }
 
