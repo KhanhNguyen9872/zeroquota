@@ -15,6 +15,7 @@ use crate::vault::DataVault;
 const ANDROID_AUTH_ENDPOINT: &str = "https://android.clients.google.com/auth";
 const GMS_SIG: &str = "38918a453d07199354f8b19af05ec6562ced5788";
 const WEBLOGIN_SERVICE: &str = "weblogin:continue=https%3A%2F%2Fphotos.google.com%2F";
+const PIXEL_GMS_UA: &str = "GoogleAuth/1.4 (marlin QP1A.191005.007.A3); gzip";
 const CHROME_UA: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
 
 pub fn read_gotohp_config_text(config_path: &Path, vault: Option<&DataVault>) -> Result<String, String> {
@@ -161,14 +162,14 @@ pub async fn mint_photos_web_session(
         .append_pair("device_country", "us")
         .append_pair("operatorCountry", "us")
         .append_pair("lang", "en")
-        .append_pair("sdk_version", "28")
+        .append_pair("sdk_version", "29")
         .append_pair("google_play_services_version", "240913000")
         .finish();
 
     let auth_body = http
         .post(ANDROID_AUTH_ENDPOINT)
         .header(CONTENT_TYPE, "application/x-www-form-urlencoded")
-        .header(USER_AGENT, "GoogleAuth/1.4")
+        .header(USER_AGENT, PIXEL_GMS_UA)
         .body(form)
         .send()
         .await?
@@ -318,14 +319,14 @@ pub async fn mint_weblogin_merge_url_with_vault(
         .append_pair("device_country", "us")
         .append_pair("operatorCountry", "us")
         .append_pair("lang", "en")
-        .append_pair("sdk_version", "28")
+        .append_pair("sdk_version", "29")
         .append_pair("google_play_services_version", "240913000")
         .finish();
 
     let auth_body = http
         .post(ANDROID_AUTH_ENDPOINT)
         .header(CONTENT_TYPE, "application/x-www-form-urlencoded")
-        .header(USER_AGENT, "GoogleAuth/1.4")
+        .header(USER_AGENT, PIXEL_GMS_UA)
         .body(form)
         .send()
         .await
