@@ -119,6 +119,15 @@ pub async fn open_mobile_login_window(
     win.navigate(url)
         .map_err(|e| format!("failed navigating login window: {e}"))?;
 
+    state.emit(
+        "auth:progress",
+        json!({
+            "stage": "window_opened",
+            "webOnly": web_only,
+            "email": effective_email,
+        }),
+    );
+
     spawn_cookie_watcher(app, win, state, web_only, effective_email);
 
     Ok(())
@@ -232,6 +241,16 @@ pub async fn open_reauth_window(
     delete_all_cookies(&win).await;
     win.navigate(url)
         .map_err(|e| format!("failed navigating verification window: {e}"))?;
+
+    state.emit(
+        "auth:progress",
+        json!({
+            "stage": "window_opened",
+            "webOnly": true,
+            "reauth": true,
+            "email": active_email,
+        }),
+    );
 
     spawn_reauth_watcher(app, win, state, target, active_email);
     Ok(())
@@ -353,6 +372,10 @@ fn spawn_reauth_watcher(
 
         for tick in 0..800u32 {
             if app.get_webview_window("google-reauth").is_none() {
+                state.emit(
+                    "auth:progress",
+                    json!({ "stage": "window_closed", "reauth": true }),
+                );
                 return;
             }
             tokio::time::sleep(std::time::Duration::from_millis(500)).await;
@@ -420,6 +443,10 @@ fn spawn_reauth_watcher(
             );
             return;
         }
+        state.emit(
+            "auth:progress",
+            json!({ "stage": "window_closed", "reauth": true }),
+        );
     });
 }
 
@@ -442,6 +469,10 @@ fn spawn_cookie_watcher(
             let mut ticks_bypassed_auth: u32 = 0;
             for _ in 0..800 {
                 if app.get_webview_window("google-login").is_none() {
+                    state.emit(
+                        "auth:progress",
+                        json!({ "stage": "window_closed", "webOnly": false }),
+                    );
                     return;
                 }
                 tokio::time::sleep(std::time::Duration::from_millis(500)).await;
@@ -571,11 +602,16 @@ fn spawn_cookie_watcher(
                     return;
                 }
             }
+            state.emit(
+                "auth:progress",
+                json!({ "stage": "window_closed", "webOnly": false }),
+            );
             return;
         }
 
         // Fallback web-only sign-in / Link Library (only reached if silent MergeSession failed)
         let mut ticks_on_photos: u32 = 0;
+        let mut completed_web = false;
         for _ in 0..800 {
             if app.get_webview_window("google-login").is_none() {
                 break;
@@ -622,8 +658,15 @@ fn spawn_cookie_watcher(
                         "health": health,
                     }),
                 );
+                completed_web = true;
                 break;
             }
+        }
+        if !completed_web {
+            state.emit(
+                "auth:progress",
+                json!({ "stage": "window_closed", "webOnly": true }),
+            );
         }
     });
 }

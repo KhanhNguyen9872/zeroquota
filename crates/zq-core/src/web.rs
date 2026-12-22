@@ -27,7 +27,7 @@ use crate::reclaimer::{
 };
 use crate::rpc::GooglePhotosRpcClient;
 use crate::state::AppState;
-use crate::takeout::run_smart_takeout_import;
+use crate::takeout::run_smart_takeout_import_with_progress;
 
 pub fn is_loopback_host(host: &str) -> bool {
     matches!(
@@ -2203,7 +2203,14 @@ async fn api_takeout_import(
     opts.delete_from_host = false;
     opts.date_from_filename = true;
     let et = state.exiftool_path();
-    match run_smart_takeout_import(
+    let st_ev = state.clone();
+    let progress_cb: crate::takeout::TakeoutProgressCallback = Arc::new(move |ev| {
+        st_ev.emit(
+            "takeout:progress",
+            serde_json::to_value(&ev).unwrap_or(json!({})),
+        );
+    });
+    match run_smart_takeout_import_with_progress(
         &state.db,
         state.uploader.as_ref(),
         et.as_deref(),
@@ -2213,6 +2220,7 @@ async fn api_takeout_import(
         settings.default_timezone_offset_hours,
         &opts,
         req.dry_run.unwrap_or(false),
+        Some(progress_cb),
     )
     .await
     {

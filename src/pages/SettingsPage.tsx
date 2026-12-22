@@ -18,6 +18,7 @@ import {
   Languages,
   Loader2,
   Lock,
+  Monitor,
   Moon,
   Palette,
   RefreshCw,
@@ -37,6 +38,7 @@ import { copyTextToClipboard } from "../lib/clipboard";
 import { buildBlankBugReportUrl } from "../lib/errorReporter";
 import { formatBytes } from "../lib/format";
 import { useI18n, type Language, type ThemeMode } from "../lib/i18n";
+import { resolveTimezoneOptions } from "../lib/timezones";
 import type {
   AppSettings,
   CacheStats,
@@ -668,7 +670,7 @@ export function SettingsPage({
       </div>
 
       {/* Main Responsive Settings Grid */}
-      <div className="grid grid-cols-1 lg:grid-cols-[224px_minmax(0,1fr)] gap-5 items-start">
+      <div className="grid grid-cols-1 lg:grid-cols-[248px_minmax(0,1fr)] gap-5 items-start">
         {/* Desktop left category rail */}
         <nav
           aria-label="Settings categories"
@@ -710,7 +712,7 @@ export function SettingsPage({
         </nav>
 
         {/* Focused Right Content Pane */}
-        <div className="min-w-0 max-w-3xl space-y-4">
+        <div className="w-full min-w-0 space-y-4">
           {/* TAB 1: GENERAL */}
           {activeTab === "general" && (
             <>
@@ -727,8 +729,19 @@ export function SettingsPage({
                     <div className="inline-flex rounded-lg border border-zinc-700 bg-zinc-950 p-0.5 text-xs">
                       <button
                         type="button"
+                        onClick={() => applyTheme("auto")}
+                        className={`flex items-center gap-1.5 rounded-md px-2.5 py-1.5 font-medium cursor-pointer ${
+                          theme === "auto"
+                            ? "bg-emerald-500 text-zinc-950"
+                            : "text-zinc-400 hover:text-zinc-100"
+                        }`}
+                      >
+                        <Monitor className="h-3.5 w-3.5" /> {t("settings.themeAuto")}
+                      </button>
+                      <button
+                        type="button"
                         onClick={() => applyTheme("light")}
-                        className={`flex items-center gap-1.5 rounded-md px-3 py-1.5 font-medium cursor-pointer ${
+                        className={`flex items-center gap-1.5 rounded-md px-2.5 py-1.5 font-medium cursor-pointer ${
                           theme === "light"
                             ? "bg-emerald-500 text-zinc-950"
                             : "text-zinc-400 hover:text-zinc-100"
@@ -739,7 +752,7 @@ export function SettingsPage({
                       <button
                         type="button"
                         onClick={() => applyTheme("dark")}
-                        className={`flex items-center gap-1.5 rounded-md px-3 py-1.5 font-medium cursor-pointer ${
+                        className={`flex items-center gap-1.5 rounded-md px-2.5 py-1.5 font-medium cursor-pointer ${
                           theme === "dark"
                             ? "bg-emerald-500 text-zinc-950"
                             : "text-zinc-400 hover:text-zinc-100"
@@ -823,20 +836,61 @@ export function SettingsPage({
                   />
                 </div>
                 <div className="pt-2 border-t border-zinc-800/70">
-                  <label className="block space-y-1.5 max-w-xs text-xs">
-                    <span className="text-zinc-400">{t("settings.timezone")}</span>
-                    <input
-                      type="number"
-                      value={form.defaultTimezoneOffsetHours}
-                      onChange={(e) =>
-                        patchForm({
-                          ...form,
-                          defaultTimezoneOffsetHours: Number(e.target.value) || 0,
-                        })
-                      }
-                      className="w-full rounded-lg border border-zinc-800 bg-zinc-900 px-3 py-2 text-zinc-100 outline-none focus:border-emerald-500/50 tabular-nums"
-                    />
-                  </label>
+                  {(() => {
+                    const { options, selectedIana, osTz } = resolveTimezoneOptions(
+                      form.defaultTimezoneName,
+                      form.defaultTimezoneOffsetHours
+                    );
+                    const isOsMatch =
+                      selectedIana === osTz.iana &&
+                      form.defaultTimezoneOffsetHours === osTz.offsetHours;
+                    return (
+                      <div className="space-y-1.5 max-w-md text-xs">
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="text-zinc-300 font-medium">
+                            {t("settings.timezone")}
+                          </span>
+                          {!isOsMatch && (
+                            <button
+                              type="button"
+                              onClick={() =>
+                                patchForm({
+                                  ...form,
+                                  defaultTimezoneName: osTz.iana,
+                                  defaultTimezoneOffsetHours: osTz.offsetHours,
+                                })
+                              }
+                              className="text-[11px] font-medium text-emerald-400 hover:underline cursor-pointer"
+                            >
+                              {t("settings.timezoneUseOs")}
+                            </button>
+                          )}
+                        </div>
+                        <select
+                          value={selectedIana}
+                          onChange={(e) => {
+                            const picked = options.find((o) => o.iana === e.target.value);
+                            if (!picked) return;
+                            patchForm({
+                              ...form,
+                              defaultTimezoneName: picked.iana,
+                              defaultTimezoneOffsetHours: picked.offsetHours,
+                            });
+                          }}
+                          className="w-full rounded-lg border border-zinc-800 bg-zinc-900 px-3 py-2 text-xs text-zinc-100 outline-none focus:border-emerald-500/50 cursor-pointer"
+                        >
+                          {options.map((opt) => (
+                            <option key={opt.iana} value={opt.iana}>
+                              {opt.label}
+                            </option>
+                          ))}
+                        </select>
+                        <p className="text-[11px] text-zinc-500">
+                          {t("settings.timezoneHint", { os: osTz.label })}
+                        </p>
+                      </div>
+                    );
+                  })()}
                 </div>
               </SectionCard>
             </>

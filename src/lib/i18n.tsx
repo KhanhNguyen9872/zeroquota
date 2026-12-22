@@ -9,10 +9,18 @@ import {
 } from "react";
 
 export type Language = "en" | "vi";
-export type ThemeMode = "light" | "dark";
+export type ThemeMode = "auto" | "light" | "dark";
 
 const THEME_KEY = "zq_theme";
 const LANG_KEY = "zq_lang";
+
+export function resolveEffectiveTheme(mode: ThemeMode): "light" | "dark" {
+  if (mode === "dark" || mode === "light") return mode;
+  if (typeof window !== "undefined" && window.matchMedia) {
+    return window.matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light";
+  }
+  return "light";
+}
 
 export function getCurrentLang(): Language {
   try {
@@ -24,9 +32,11 @@ export function getCurrentLang(): Language {
 
 export function getCurrentTheme(): ThemeMode {
   try {
-    return localStorage.getItem(THEME_KEY) === "dark" ? "dark" : "light";
+    const raw = localStorage.getItem(THEME_KEY);
+    if (raw === "dark" || raw === "light" || raw === "auto") return raw;
+    return "auto";
   } catch {
-    return "light";
+    return "auto";
   }
 }
 
@@ -254,6 +264,8 @@ const EN = {
   "topbar.trashNeededPill": "Empty Trash needed",
   "topbar.toDark": "Switch to dark mode",
   "topbar.toLight": "Switch to light mode",
+  "topbar.toAuto": "Switch to system theme (Auto)",
+  "topbar.themeAuto": "Theme: Auto (System) — click for Dark",
   "topbar.switchLang": "Switch language (English / Tiếng Việt)",
   "topbar.helpTour": "Interactive UI Guide",
 
@@ -392,6 +404,10 @@ const EN = {
   "photos.emptyTitle": "No photos cached for this filter",
   "photos.emptyDescBefore": "Connect a Google account and click",
   "photos.emptyDescAfter": "in the top bar.",
+  "photos.emptyLibraryTitle": "This account has no photos yet",
+  "photos.emptyLibraryDesc": "Upload photos or videos, or click Sync Library to refresh from Google Photos.",
+  "photos.emptyFilterTitle": "No photos match these filters",
+  "photos.emptyFilterDesc": "Try adjusting or resetting your search and filter criteria.",
   "photos.deselectDay": "Deselect day",
   "photos.selectDay": "Select all in this day",
   "photos.loadedOf": "Loaded {loaded} of {total} cached items",
@@ -730,11 +746,17 @@ const EN = {
   "sync.confirmRemoveTitle": "Remove Watched Folder?",
   "sync.confirmRemoveDesc": "Stop auto-syncing \"{path}\"? Local files will NOT be deleted.",
   "sync.confirmRemoveBtn": "Yes, Remove",
+  "sync.quickUploadTitle": "Quick Upload",
+  "sync.foldersActiveBadge": "{enabled}/{total} active",
+  "sync.historyCountBadge": "{count} entries",
 
   // TakeoutPage
   "takeout.title": "Smart Takeout Import",
   "takeout.subtitle": "Import Google Takeout ZIPs or folders with automatic deduplication and date preservation.",
   "takeout.placeholder": "Select a takeout-*.zip or folder",
+  "takeout.pickZip": "Pick ZIP",
+  "takeout.pickFolder": "Pick Folder",
+  "takeout.zipStreamHint": "Streams directly from ZIP in small batches (zero full extraction to disk).",
   "takeout.preview": "Preview",
   "takeout.importing": "Importing...",
   "takeout.import": "Import",
@@ -757,6 +779,10 @@ const EN = {
   "takeout.colDuplicates": "Duplicates",
   "takeout.colUploaded": "Uploaded",
   "takeout.colDate": "Date",
+  "takeout.progressScanning": "Scanning archive & matching metadata...",
+  "takeout.progressExif": "Preparing batch & embedding dates...",
+  "takeout.progressUploading": "Uploading batch to Google Photos...",
+  "takeout.progressFinalizing": "Finalizing import...",
 
   // AccountsPage
   "accounts.title": "Google Accounts",
@@ -831,12 +857,25 @@ const EN = {
   "accounts.confirmSwitchTitle": "Switch account and pause active tasks?",
   "accounts.confirmSwitchDesc": "{from} currently has active tasks ({tasks}). Switching to {to} will pause them cleanly (progress is saved and can be resumed later).",
   "accounts.confirmSwitchBtn": "Yes, Pause & Switch",
+  "accounts.checkAllHealth": "Check All",
+  "accounts.checkingAllHealth": "Checking ({done}/{total})...",
+  "accounts.storageUsedLabel": "Storage",
+  "accounts.noStorageInfo": "Sync to load storage quota",
+  "accounts.oauthWaitingTitle": "Waiting for Google Sign-In window...",
+  "accounts.oauthWaitingDesc": "Complete sign-in in the Google popup window. ZeroQuota will verify and link your account automatically.",
+  "accounts.oauthVerifyingTitle": "Verifying Google account & linking library...",
+  "accounts.checkingJsonTitle": "Checking & importing credentials...",
+  "accounts.checkingJsonDesc": "Validating tokens, checking account session, and saving encrypted credentials.",
+  "accounts.openingPopup": "Opening Google window...",
+  "accounts.emptyTitle": "No Google accounts connected yet",
+  "accounts.emptyDesc": "Sign in with Google or import a ZeroQuota JSON backup to browse photos, sync folders, and reclaim storage.",
 
   // SettingsPage
   "settings.pageSubtitle": "Configure appearance, transfer speeds, local encryption, cache, and remote WebUI.",
   "settings.appearanceTitle": "Appearance & Language",
   "settings.appearanceDesc": "Customize the interface theme and display language.",
   "settings.themeLabel": "Theme",
+  "settings.themeAuto": "Auto",
   "settings.themeLight": "Light",
   "settings.themeDark": "Dark",
   "settings.languageLabel": "Language",
@@ -913,7 +952,9 @@ const EN = {
   "settings.uploadLimit": "Upload Limit",
   "settings.bandwidthNoLimit": "No limit",
   "settings.bandwidthHint": "Applies globally across all concurrent threads immediately after saving.",
-  "settings.timezone": "Timezone (UTC offset)",
+  "settings.timezone": "Timezone",
+  "settings.timezoneHint": "Defaults to your OS timezone ({os}). Used for filename date parsing and EXIF fallback.",
+  "settings.timezoneUseOs": "Use System",
   "settings.webAccess": "Web Access",
   "settings.webAccessDesc": "Open ZeroQuota from a browser on your network.",
   "settings.host": "Host",
@@ -965,8 +1006,13 @@ const EN = {
   "wizard.welcomeDesc": "Let's get your workspace ready in under a minute. Pick your preferred language and theme first.",
   "wizard.languageLabel": "Display Language",
   "wizard.themeLabel": "Appearance",
+  "wizard.themeAuto": "Auto (System)",
   "wizard.themeLight": "Light",
   "wizard.themeDark": "Dark",
+  "wizard.timezoneLabel": "Timezone",
+  "wizard.step1Short": "Preferences",
+  "wizard.step2Short": "Account",
+  "wizard.step3Short": "Ready",
   "wizard.accountTitle": "Connect Your Google Account",
   "wizard.accountDesc": "Sign in to browse your Google Photos library, sync folders, and reclaim Drive storage.",
   "wizard.connectedAs": "Connected as {email}",
@@ -998,6 +1044,7 @@ const EN = {
   "tour.prev": "Back",
   "tour.next": "Next",
   "tour.done": "Done",
+  "tour.keyboardHint": "← → navigate · Esc close",
   "tour.account.title": "Account & Storage Bar",
   "tour.account.desc": "Shows your active Google account and real-time storage bar. Click here anytime to inspect per-service usage and Google One plan details.",
   "tour.sync.title": "Sync Library",
@@ -1431,6 +1478,8 @@ const VI: Record<TranslationKey, string> = {
   "topbar.trashNeededPill": "Cần dọn thùng rác",
   "topbar.toDark": "Chuyển sang chế độ tối",
   "topbar.toLight": "Chuyển sang chế độ sáng",
+  "topbar.toAuto": "Chuyển sang giao diện tự động theo hệ thống",
+  "topbar.themeAuto": "Giao diện: Tự động (theo máy) — bấm để chuyển Tối",
   "topbar.switchLang": "Đổi ngôn ngữ (English / Tiếng Việt)",
   "topbar.helpTour": "Hướng dẫn giao diện",
 
@@ -1566,9 +1615,13 @@ const VI: Record<TranslationKey, string> = {
   "photos.confirmLockTitle": "Chuyển {count} mục vào Ảnh bí mật?",
   "photos.confirmLockDesc": "Các mục đã chọn sẽ được ẩn khỏi thư viện chính và chuyển vào Thư mục khoá (Ảnh bí mật) của Google Photos.",
   "photos.confirmLockBtn": "Có, chuyển",
-  "photos.emptyTitle": "Không có ảnh phù hợp bộ lọc này",
+  "photos.emptyTitle": "Chưa có tài khoản hoặc chưa đồng bộ",
   "photos.emptyDescBefore": "Kết nối tài khoản Google và nhấn",
   "photos.emptyDescAfter": "ở thanh trên cùng.",
+  "photos.emptyLibraryTitle": "Tài khoản này chưa có ảnh hay video nào",
+  "photos.emptyLibraryDesc": "Tải lên ảnh/video mới hoặc nhấn Đồng bộ thư viện để làm mới từ Google Photos.",
+  "photos.emptyFilterTitle": "Không có ảnh nào khớp bộ lọc hiện tại",
+  "photos.emptyFilterDesc": "Hãy thử thay đổi từ khóa tìm kiếm hoặc đặt lại bộ lọc.",
   "photos.deselectDay": "Bỏ chọn ngày này",
   "photos.selectDay": "Chọn tất cả trong ngày",
   "photos.loadedOf": "Đã tải {loaded} / {total} mục đã lưu",
@@ -1907,11 +1960,17 @@ const VI: Record<TranslationKey, string> = {
   "sync.confirmRemoveTitle": "Xóa thư mục theo dõi?",
   "sync.confirmRemoveDesc": "Ngừng tự động đồng bộ \"{path}\"? Tệp trên máy sẽ KHÔNG bị xóa.",
   "sync.confirmRemoveBtn": "Có, xóa",
+  "sync.quickUploadTitle": "Tải lên nhanh",
+  "sync.foldersActiveBadge": "{enabled}/{total} đang bật",
+  "sync.historyCountBadge": "{count} mục",
 
   // TakeoutPage
   "takeout.title": "Nhập Takeout thông minh",
   "takeout.subtitle": "Nhập file ZIP hoặc thư mục Google Takeout, tự động lọc trùng và giữ đúng ngày giờ.",
   "takeout.placeholder": "Chọn tệp takeout-*.zip hoặc thư mục",
+  "takeout.pickZip": "Chọn ZIP",
+  "takeout.pickFolder": "Chọn thư mục",
+  "takeout.zipStreamHint": "Đọc trực tiếp từ file ZIP theo từng lô nhỏ (không giải nén toàn bộ ra ổ cứng).",
   "takeout.preview": "Xem trước",
   "takeout.importing": "Đang nhập...",
   "takeout.import": "Nhập",
@@ -1934,6 +1993,10 @@ const VI: Record<TranslationKey, string> = {
   "takeout.colDuplicates": "Trùng lặp",
   "takeout.colUploaded": "Đã tải lên",
   "takeout.colDate": "Ngày",
+  "takeout.progressScanning": "Đang quét gói nén & khớp metadata...",
+  "takeout.progressExif": "Đang chuẩn bị lô tệp & ghi ngày chụp...",
+  "takeout.progressUploading": "Đang tải lô tệp lên Google Photos...",
+  "takeout.progressFinalizing": "Đang hoàn tất nhập dữ liệu...",
 
   // AccountsPage
   "accounts.title": "Tài khoản Google",
@@ -2008,12 +2071,25 @@ const VI: Record<TranslationKey, string> = {
   "accounts.confirmSwitchTitle": "Đổi tài khoản và tạm dừng tác vụ?",
   "accounts.confirmSwitchDesc": "{from} đang chạy tác vụ ({tasks}). Chuyển sang {to} sẽ tạm dừng toàn bộ tiến trình này (tiến độ đã lưu, có thể tiếp tục sau).",
   "accounts.confirmSwitchBtn": "Có, tạm dừng & đổi",
+  "accounts.checkAllHealth": "Kiểm tra tất cả",
+  "accounts.checkingAllHealth": "Đang kiểm tra ({done}/{total})...",
+  "accounts.storageUsedLabel": "Dung lượng",
+  "accounts.noStorageInfo": "Đồng bộ để tải thông tin bộ nhớ",
+  "accounts.oauthWaitingTitle": "Đang chờ cửa sổ đăng nhập Google...",
+  "accounts.oauthWaitingDesc": "Hãy hoàn tất đăng nhập trên cửa sổ Google vừa mở. ZeroQuota sẽ tự xác minh và liên kết tài khoản.",
+  "accounts.oauthVerifyingTitle": "Đang xác minh tài khoản Google & liên kết thư viện...",
+  "accounts.checkingJsonTitle": "Đang kiểm tra & nhập thông tin JSON...",
+  "accounts.checkingJsonDesc": "Đang xác thực token, kiểm tra phiên đăng nhập và lưu dữ liệu mã hóa.",
+  "accounts.openingPopup": "Đang mở cửa sổ Google...",
+  "accounts.emptyTitle": "Chưa kết nối tài khoản Google nào",
+  "accounts.emptyDesc": "Đăng nhập bằng Google hoặc nhập tệp JSON sao lưu để xem thư viện, tự đồng bộ thư mục và thu hồi dung lượng.",
 
   // SettingsPage
   "settings.pageSubtitle": "Cấu hình giao diện, giới hạn băng thông, mã hóa cục bộ, cache và WebUI từ xa.",
   "settings.appearanceTitle": "Giao diện & Ngôn ngữ",
   "settings.appearanceDesc": "Tùy chỉnh chế độ sáng/tối và ngôn ngữ hiển thị.",
   "settings.themeLabel": "Giao diện",
+  "settings.themeAuto": "Tự động",
   "settings.themeLight": "Sáng",
   "settings.themeDark": "Tối",
   "settings.languageLabel": "Ngôn ngữ",
@@ -2090,7 +2166,9 @@ const VI: Record<TranslationKey, string> = {
   "settings.uploadLimit": "Giới hạn tải lên (Upload)",
   "settings.bandwidthNoLimit": "Không giới hạn",
   "settings.bandwidthHint": "Áp dụng tổng cho toàn bộ luồng tải song song ngay sau khi lưu.",
-  "settings.timezone": "Múi giờ (lệch UTC)",
+  "settings.timezone": "Múi giờ",
+  "settings.timezoneHint": "Mặc định theo hệ điều hành ({os}). Dùng khi phân tích ngày từ tên tệp và ghi EXIF.",
+  "settings.timezoneUseOs": "Theo máy",
   "settings.webAccess": "Truy cập Web",
   "settings.webAccessDesc": "Mở ZeroQuota từ trình duyệt trong mạng của bạn.",
   "settings.host": "Host",
@@ -2142,8 +2220,13 @@ const VI: Record<TranslationKey, string> = {
   "wizard.welcomeDesc": "Cùng thiết lập nhanh trong chưa đầy 1 phút. Trước tiên hãy chọn ngôn ngữ và giao diện bạn thích.",
   "wizard.languageLabel": "Ngôn ngữ hiển thị",
   "wizard.themeLabel": "Giao diện",
+  "wizard.themeAuto": "Tự động (theo máy)",
   "wizard.themeLight": "Sáng",
   "wizard.themeDark": "Tối",
+  "wizard.timezoneLabel": "Múi giờ",
+  "wizard.step1Short": "Tùy chọn",
+  "wizard.step2Short": "Tài khoản",
+  "wizard.step3Short": "Hoàn tất",
   "wizard.accountTitle": "Kết nối tài khoản Google",
   "wizard.accountDesc": "Đăng nhập để xem thư viện Google Photos, tự đồng bộ thư mục và thu hồi dung lượng Drive.",
   "wizard.connectedAs": "Đã kết nối: {email}",
@@ -2175,6 +2258,7 @@ const VI: Record<TranslationKey, string> = {
   "tour.prev": "Quay lại",
   "tour.next": "Tiếp theo",
   "tour.done": "Hoàn tất",
+  "tour.keyboardHint": "← → chuyển bước · Esc đóng",
   "tour.account.title": "Tài khoản & Thanh dung lượng",
   "tour.account.desc": "Hiển thị tài khoản đang dùng và thanh bộ nhớ Google Drive. Nhấn vào đây để xem chi tiết dung lượng từng dịch vụ và gói Google One.",
   "tour.sync.title": "Đồng bộ thư viện",
@@ -2420,12 +2504,20 @@ export function I18nProvider({ children }: { children: ReactNode }) {
   const [lang, setLangState] = useState<Language>(getCurrentLang);
 
   useEffect(() => {
-    document.documentElement.dataset.theme = theme;
+    const apply = () => {
+      document.documentElement.dataset.theme = resolveEffectiveTheme(theme);
+    };
+    apply();
     try {
       localStorage.setItem(THEME_KEY, theme);
     } catch {
       // ignore storage errors
     }
+    if (theme !== "auto" || typeof window === "undefined" || !window.matchMedia) return;
+    const mq = window.matchMedia("(prefers-color-scheme: dark)");
+    const onChange = () => apply();
+    mq.addEventListener("change", onChange);
+    return () => mq.removeEventListener("change", onChange);
   }, [theme]);
 
   useEffect(() => {
@@ -2438,7 +2530,7 @@ export function I18nProvider({ children }: { children: ReactNode }) {
   }, [lang]);
 
   const setTheme = useCallback((next: ThemeMode) => {
-    document.documentElement.dataset.theme = next;
+    document.documentElement.dataset.theme = resolveEffectiveTheme(next);
     try {
       localStorage.setItem(THEME_KEY, next);
     } catch {
@@ -2459,8 +2551,8 @@ export function I18nProvider({ children }: { children: ReactNode }) {
 
   const toggleTheme = useCallback(() => {
     setThemeState((prev) => {
-      const next: ThemeMode = prev === "light" ? "dark" : "light";
-      document.documentElement.dataset.theme = next;
+      const next: ThemeMode = prev === "auto" ? "dark" : prev === "dark" ? "light" : "auto";
+      document.documentElement.dataset.theme = resolveEffectiveTheme(next);
       try {
         localStorage.setItem(THEME_KEY, next);
       } catch {

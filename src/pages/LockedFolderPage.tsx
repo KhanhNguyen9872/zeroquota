@@ -4,6 +4,8 @@ import {
   AlertTriangle,
   Check,
   CheckSquare,
+  ChevronDown,
+  ChevronUp,
   Download,
   Film,
   HardDrive,
@@ -15,6 +17,7 @@ import {
   RefreshCw,
   ScanSearch,
   Search,
+  SlidersHorizontal,
   Sparkles,
   Square,
   Trash2,
@@ -24,6 +27,7 @@ import {
 import { bridge, isTauri } from "../lib/bridge";
 import { formatBytes, formatDate } from "../lib/format";
 import { useI18n } from "../lib/i18n";
+import { isDesktopViewport } from "../lib/viewport";
 import {
   HEADER_HEIGHT,
   packJustifiedRows,
@@ -38,6 +42,7 @@ import type {
 } from "../lib/types";
 import { useCloudDrag } from "../lib/useCloudDrag";
 import { CloudActionDock } from "../components/CloudActionDock";
+import { Collapsible } from "../components/Collapsible";
 import { ConfirmDialog } from "../components/ConfirmDialog";
 import { ContextMenu, type ContextMenuItem, type ContextMenuState } from "../components/ContextMenu";
 import { InlineErrorAlert } from "../components/ErrorBanner";
@@ -112,6 +117,7 @@ export function LockedFolderPage({
   const [error, setError] = useState("");
   const [filterMode, setFilterMode] = useState<LockedFilterMode>("all");
   const [search, setSearch] = useState("");
+  const [filtersExpanded, setFiltersExpanded] = useState(() => isDesktopViewport());
   const [selectMode, setSelectMode] = useState(false);
   const [selected, setSelected] = useState<Set<string>>(new Set());
   const [confirmKind, setConfirmKind] = useState<
@@ -795,71 +801,97 @@ export function LockedFolderPage({
           </div>
         </div>
 
-        <div className="flex flex-wrap items-center justify-between gap-2">
-          <div className="flex flex-wrap items-center gap-1.5">
-            {(
-              [
-                { id: "all", label: t("locked.filterAll"), icon: ImageIcon },
-                { id: "space", label: t("locked.filterSpace"), icon: HardDrive },
-                { id: "photos", label: t("locked.filterPhotos"), icon: ImageIcon },
-                { id: "videos", label: t("locked.filterVideos"), icon: Film },
-              ] as const
-            ).map(({ id, label, icon: Icon }) => (
-              <button
-                key={id}
-                type="button"
-                onClick={() => setFilterMode(id)}
-                className={`inline-flex items-center gap-1 rounded-lg border px-2 py-1 text-[11px] font-medium transition cursor-pointer ${
-                  filterMode === id
-                    ? "border-emerald-500/40 bg-emerald-500/15 text-emerald-300"
-                    : "border-zinc-800 bg-zinc-900 text-zinc-400 hover:text-zinc-200"
-                }`}
-              >
-                <Icon className="h-3 w-3 shrink-0" />
-                {label}
-                {id === "space" && spaceStats.count > 0 && (
-                  <span className="rounded bg-amber-500/20 px-1 text-[10px] font-semibold text-amber-300 tabular-nums">
-                    {spaceStats.count}
-                  </span>
-                )}
-              </button>
-            ))}
-          </div>
+        <div className="flex items-center justify-between gap-2 pt-0.5">
+          <button
+            type="button"
+            onClick={() => setFiltersExpanded((v) => !v)}
+            className={`inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1 text-xs font-medium transition cursor-pointer ${
+              filtersExpanded || filterMode !== "all" || search.trim()
+                ? "border-emerald-500/40 bg-emerald-500/15 text-emerald-300"
+                : "border-zinc-800 bg-zinc-900 text-zinc-300 hover:bg-zinc-800"
+            }`}
+          >
+            <SlidersHorizontal className="h-3.5 w-3.5 shrink-0" />
+            <span>{t("ui.searchAndFilters")}</span>
+            {(filterMode !== "all" ? 1 : 0) + (search.trim() ? 1 : 0) > 0 && (
+              <span className="rounded-full bg-emerald-500 px-1.5 text-[10px] font-bold text-zinc-950">
+                {(filterMode !== "all" ? 1 : 0) + (search.trim() ? 1 : 0)}
+              </span>
+            )}
+            {filtersExpanded ? (
+              <ChevronUp className="h-3.5 w-3.5 shrink-0" />
+            ) : (
+              <ChevronDown className="h-3.5 w-3.5 shrink-0" />
+            )}
+          </button>
 
-          <div className="flex items-center gap-1.5 min-w-0 flex-1 sm:flex-initial justify-end">
+          <button
+            type="button"
+            onClick={() => {
+              if (selectMode) {
+                setSelectMode(false);
+                setSelected(new Set());
+              } else {
+                setSelectMode(true);
+              }
+            }}
+            className={`inline-flex shrink-0 items-center gap-1 rounded-lg border px-2 py-1 text-[11px] font-medium transition cursor-pointer ${
+              selectMode || selected.size > 0
+                ? "border-emerald-500/50 bg-emerald-500/15 text-emerald-300"
+                : "border-zinc-800 bg-zinc-900 text-zinc-300 hover:bg-zinc-800"
+            }`}
+            title={selectMode ? t("photos.exitSelectMode") : t("photos.selectMode")}
+          >
+            <CheckSquare className="h-3.5 w-3.5" />
+            <span className="hidden sm:inline">
+              {selectMode ? t("photos.exitSelectMode") : t("photos.selectMode")}
+            </span>
+          </button>
+        </div>
+
+        <Collapsible open={filtersExpanded}>
+          <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
+            <div className="flex flex-wrap items-center gap-1.5">
+              {(
+                [
+                  { id: "all", label: t("locked.filterAll"), icon: ImageIcon },
+                  { id: "space", label: t("locked.filterSpace"), icon: HardDrive },
+                  { id: "photos", label: t("locked.filterPhotos"), icon: ImageIcon },
+                  { id: "videos", label: t("locked.filterVideos"), icon: Film },
+                ] as const
+              ).map(({ id, label, icon: Icon }) => (
+                <button
+                  key={id}
+                  type="button"
+                  onClick={() => setFilterMode(id)}
+                  className={`inline-flex items-center gap-1 rounded-lg border px-2 py-1 text-[11px] font-medium transition cursor-pointer ${
+                    filterMode === id
+                      ? "border-emerald-500/40 bg-emerald-500/15 text-emerald-300"
+                      : "border-zinc-800 bg-zinc-900 text-zinc-400 hover:text-zinc-200"
+                  }`}
+                >
+                  <Icon className="h-3 w-3 shrink-0" />
+                  {label}
+                  {id === "space" && spaceStats.count > 0 && (
+                    <span className="rounded bg-amber-500/20 px-1 text-[10px] font-semibold text-amber-300 tabular-nums">
+                      {spaceStats.count}
+                    </span>
+                  )}
+                </button>
+              ))}
+            </div>
+
             <div className="relative min-w-0 flex-1 sm:flex-initial">
               <Search className="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-zinc-500" />
               <input
                 value={search}
                 onChange={(e) => setSearch(e.target.value)}
                 placeholder={t("locked.searchPlaceholder")}
-                className="w-full sm:w-44 rounded-lg border border-zinc-800 bg-zinc-900 py-1 pl-8 pr-2.5 text-xs text-zinc-200 placeholder-zinc-500 outline-none focus:border-emerald-500/50"
+                className="w-full sm:w-52 rounded-lg border border-zinc-800 bg-zinc-900 py-1 pl-8 pr-2.5 text-xs text-zinc-200 placeholder-zinc-500 outline-none focus:border-emerald-500/50"
               />
             </div>
-            <button
-              type="button"
-              onClick={() => {
-                if (selectMode) {
-                  setSelectMode(false);
-                  setSelected(new Set());
-                } else {
-                  setSelectMode(true);
-                }
-              }}
-              className={`inline-flex shrink-0 items-center gap-1 rounded-lg border px-2 py-1 text-[11px] font-medium transition cursor-pointer ${
-                selectMode || selected.size > 0
-                  ? "border-emerald-500/50 bg-emerald-500/15 text-emerald-300"
-                  : "border-zinc-800 bg-zinc-900 text-zinc-300 hover:bg-zinc-800"
-              }`}
-              title={selectMode ? t("photos.exitSelectMode") : t("photos.selectMode")}
-            >
-              <CheckSquare className="h-3.5 w-3.5" />
-              <span className="hidden sm:inline">
-                {selectMode ? t("photos.exitSelectMode") : t("photos.selectMode")}
-              </span>
-            </button>
           </div>
-        </div>
+        </Collapsible>
       </div>
 
       {pendingRelockCount > 0 && busyAction !== "scan_quota" && busyAction !== "smart_reclaim" && (

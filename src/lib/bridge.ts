@@ -87,6 +87,7 @@ const BRIDGE_EVENT_NAMES = [
   "vault:recovery_required",
   "vault:status_changed",
   "vault:migration_progress",
+  "takeout:progress",
   "app:second_instance",
 ] as const;
 

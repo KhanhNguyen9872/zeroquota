@@ -3,10 +3,12 @@ import {
   Check,
   CheckCircle2,
   ClipboardPaste,
+  CloudUpload,
   Copy,
   Download,
   FileJson,
   Globe,
+  HardDrive,
   KeyRound,
   Loader2,
   Plus,
@@ -37,6 +39,13 @@ interface AccountsPageProps {
 
 type AddMode = "oauth" | "file" | "paste";
 
+interface OAuthFlowState {
+  stage: "opening" | "waiting_window" | "connecting" | "linking";
+  email?: string;
+  webOnly?: boolean;
+  detail?: string;
+}
+
 export function AccountsPage({
   accounts,
   syncing = false,
@@ -50,7 +59,9 @@ export function AccountsPage({
   const [pendingRemoveEmail, setPendingRemoveEmail] = useState<string | null>(null);
   const [healthMap, setHealthMap] = useState<Record<string, AccountHealthStatus>>({});
   const [checkingEmail, setCheckingEmail] = useState<string | null>(null);
+  const [checkingAll, setCheckingAll] = useState<{ done: number; total: number } | null>(null);
   const [switchingEmail, setSwitchingEmail] = useState<string | null>(null);
+  const [oauthState, setOauthState] = useState<OAuthFlowState | null>(null);
   const [pendingSwitch, setPendingSwitch] = useState<{
     targetEmail: string;
     activeEmail: string;
@@ -152,14 +163,14 @@ export function AccountsPage({
   useEffect(() => {
     if (!addOpen && !exportOpen) return;
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape") {
+      if (e.key === "Escape" && !busy) {
         if (exportOpen) setExportOpen(false);
         else if (addOpen) setAddOpen(false);
       }
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [addOpen, exportOpen]);
+  }, [addOpen, exportOpen, busy]);
 
   useEffect(() => {
     let disposed = false;
@@ -167,14 +178,43 @@ export function AccountsPage({
     bridge
       .subscribeEvents((kind, payload) => {
         if (kind === "auth:progress") {
-          const data = payload as { message?: string; stage?: string; email?: string };
-          if (data?.stage === "mobile_connecting") {
-            setMsg(t("accounts.authConnecting"));
+          const data = payload as {
+            message?: string;
+            stage?: string;
+            email?: string;
+            webOnly?: boolean;
+          };
+          if (data?.stage === "window_opened") {
+            setOauthState({
+              stage: "waiting_window",
+              email: data.email || undefined,
+              webOnly: Boolean(data.webOnly),
+            });
+            setError("");
+          } else if (data?.stage === "window_closed") {
+            setOauthState((prev) =>
+              prev && (prev.stage === "opening" || prev.stage === "waiting_window")
+                ? null
+                : prev
+            );
+          } else if (data?.stage === "mobile_connecting") {
+            setOauthState({
+              stage: "connecting",
+              email: data.email || undefined,
+              detail: t("accounts.authConnecting"),
+            });
+            setMsg("");
             setError("");
           } else if (data?.stage === "mobile_connected") {
-            setMsg(t("accounts.authConnectedLinking", { email: data.email || "" }));
+            setOauthState({
+              stage: "linking",
+              email: data.email || undefined,
+              detail: t("accounts.authConnectedLinking", { email: data.email || "" }),
+            });
+            setMsg("");
             setError("");
           } else if (data?.stage === "mobile_error") {
+            setOauthState(null);
             const raw = data.message || "";
             setError(
               raw.toLowerCase().includes("no email")
@@ -189,6 +229,7 @@ export function AccountsPage({
           onChanged();
         } else if (kind === "auth:complete" || kind === "auth:reverified") {
           const data = payload as { email?: string; health?: AccountHealthStatus | null };
+          setOauthState(null);
           setMsg(
             data?.email
               ? t("accounts.msgSignedIn", { email: data.email })
@@ -218,11 +259,22 @@ export function AccountsPage({
 
   const openSignIn = async (webOnly = false, emailHint?: string) => {
     setError("");
-    setMsg(webOnly ? t("accounts.msgLinkWeb") : t("accounts.msgPopup"));
+    setMsg("");
+    setOauthState({
+      stage: "opening",
+      email: emailHint,
+      webOnly,
+    });
     try {
       await bridge.openMobileLogin(webOnly, emailHint);
+      setOauthState((prev) =>
+        prev && prev.stage === "opening"
+          ? { stage: "waiting_window", email: emailHint, webOnly }
+          : prev
+      );
       if (!webOnly) setAddOpen(false);
     } catch (e) {
+      setOauthState(null);
       setError(String(e));
     }
   };
@@ -238,6 +290,25 @@ export function AccountsPage({
     } finally {
       setCheckingEmail(null);
     }
+  };
+
+  const checkAllHealth = async () => {
+    if (accounts.length === 0 || checkingAll !== null) return;
+    setError("");
+    setCheckingAll({ done: 0, total: accounts.length });
+    for (let i = 0; i < accounts.length; i++) {
+      const email = accounts[i].email;
+      setCheckingEmail(email);
+      try {
+        const status = await bridge.checkAccountHealth(email);
+        setHealthMap((prev) => ({ ...prev, [email]: status }));
+      } catch {
+        // continue checking remaining accounts
+      }
+      setCheckingAll({ done: i + 1, total: accounts.length });
+    }
+    setCheckingEmail(null);
+    setCheckingAll(null);
   };
 
   const healthLabelKey = (status: string) => {
@@ -416,8 +487,16 @@ export function AccountsPage({
     }
   };
 
+  const oauthBannerTitle =
+    oauthState?.stage === "opening"
+      ? t("accounts.openingPopup")
+      : oauthState?.stage === "waiting_window"
+      ? t("accounts.oauthWaitingTitle")
+      : oauthState?.detail || t("accounts.oauthVerifyingTitle");
+
   return (
     <div className="h-full overflow-y-auto overflow-x-hidden overscroll-y-contain p-4 pb-[calc(1.25rem+env(safe-area-inset-bottom))] sm:p-6 sm:pb-8 space-y-4 sm:space-y-5">
+      {/* Page Header */}
       <div className="flex flex-wrap items-center justify-between gap-3 sm:gap-4 rounded-2xl border border-zinc-800 bg-zinc-900/60 p-4 sm:p-5">
         <div className="flex items-center gap-3 min-w-0">
           <div className="flex h-9 w-9 sm:h-10 sm:w-10 shrink-0 items-center justify-center rounded-xl border border-emerald-500/30 bg-emerald-500/15 text-emerald-400">
@@ -434,24 +513,44 @@ export function AccountsPage({
                 </span>
               )}
             </div>
-            <p className="mt-0.5 text-xs text-zinc-400">
-              {t("accounts.subtitle")}
-            </p>
+            <p className="mt-0.5 text-xs text-zinc-400">{t("accounts.subtitle")}</p>
           </div>
         </div>
         <div className="flex flex-wrap items-center gap-2 shrink-0">
           {accounts.length > 0 && (
-            <button
-              onClick={() => openExportModal(undefined)}
-              className="flex items-center gap-1.5 rounded-xl border border-zinc-700 bg-zinc-900 px-3 py-2 text-xs font-medium text-zinc-200 hover:bg-zinc-800 cursor-pointer zq-press"
-            >
-              <Download className="h-3.5 w-3.5" />
-              {t("accounts.exportAll")}
-            </button>
+            <>
+              <button
+                type="button"
+                disabled={checkingAll !== null || checkingEmail !== null}
+                onClick={() => void checkAllHealth()}
+                className="flex items-center gap-1.5 rounded-xl border border-zinc-700 bg-zinc-900 px-3 py-2 text-xs font-medium text-zinc-200 hover:bg-zinc-800 disabled:opacity-50 cursor-pointer zq-press"
+              >
+                {checkingAll ? (
+                  <Loader2 className="h-3.5 w-3.5 animate-spin text-sky-400" />
+                ) : (
+                  <ShieldCheck className="h-3.5 w-3.5 text-sky-400" />
+                )}
+                {checkingAll
+                  ? t("accounts.checkingAllHealth", {
+                      done: checkingAll.done,
+                      total: checkingAll.total,
+                    })
+                  : t("accounts.checkAllHealth")}
+              </button>
+              <button
+                type="button"
+                onClick={() => void openExportModal(undefined)}
+                className="flex items-center gap-1.5 rounded-xl border border-zinc-700 bg-zinc-900 px-3 py-2 text-xs font-medium text-zinc-200 hover:bg-zinc-800 cursor-pointer zq-press"
+              >
+                <Download className="h-3.5 w-3.5" />
+                {t("accounts.exportAll")}
+              </button>
+            </>
           )}
           <button
+            type="button"
             onClick={() => {
-              setAddMode("oauth");
+              setAddMode(isTauri() ? "oauth" : "file");
               setError("");
               setAddOpen(true);
             }}
@@ -463,11 +562,72 @@ export function AccountsPage({
         </div>
       </div>
 
-      {msg && (
-        <div className="rounded-xl border border-emerald-500/30 bg-emerald-500/10 p-3 text-xs text-emerald-200">
-          {msg}
+      {/* Live Animated OAuth / Verification Banner */}
+      {oauthState && (
+        <div className="relative overflow-hidden rounded-2xl border border-sky-500/40 bg-sky-500/10 p-4 zq-animate-toast">
+          <div className="flex items-start justify-between gap-3">
+            <div className="flex items-start gap-3 min-w-0">
+              <div className="relative flex h-9 w-9 shrink-0 items-center justify-center rounded-xl bg-sky-500/20 text-sky-300">
+                <Loader2 className="h-4 w-4 animate-spin" />
+                <span className="absolute -right-0.5 -top-0.5 h-2.5 w-2.5 rounded-full bg-sky-400 animate-ping" />
+              </div>
+              <div className="min-w-0">
+                <div className="text-xs sm:text-sm font-semibold text-sky-100">
+                  {oauthBannerTitle}
+                </div>
+                <p className="mt-0.5 text-[11px] text-sky-200/80">
+                  {oauthState.email
+                    ? `${oauthState.email} — ${t("accounts.oauthWaitingDesc")}`
+                    : t("accounts.oauthWaitingDesc")}
+                </p>
+              </div>
+            </div>
+            <button
+              type="button"
+              onClick={() => setOauthState(null)}
+              title={t("common.close")}
+              className="rounded-lg p-1 text-sky-300/70 hover:bg-sky-500/20 hover:text-sky-100 cursor-pointer shrink-0"
+            >
+              <X className="h-3.5 w-3.5" />
+            </button>
+          </div>
+          <div className="mt-3 h-1 w-full overflow-hidden rounded-full bg-sky-950/80">
+            <div className="h-full w-2/5 rounded-full bg-sky-400 animate-pulse" />
+          </div>
         </div>
       )}
+
+      {/* Live Animated JSON Checking Banner (visible if modal closed or inline) */}
+      {busy && !addOpen && (
+        <div className="flex items-center gap-3 rounded-2xl border border-emerald-500/40 bg-emerald-500/10 p-4 zq-animate-toast">
+          <Loader2 className="h-4 w-4 shrink-0 animate-spin text-emerald-400" />
+          <div className="min-w-0">
+            <div className="text-xs font-semibold text-emerald-100">
+              {t("accounts.checkingJsonTitle")}
+            </div>
+            <div className="text-[11px] text-emerald-200/75">
+              {t("accounts.checkingJsonDesc")}
+            </div>
+          </div>
+        </div>
+      )}
+
+      {msg && (
+        <div className="flex items-center justify-between gap-2 rounded-xl border border-emerald-500/30 bg-emerald-500/10 px-3.5 py-2.5 text-xs text-emerald-200 zq-animate-toast">
+          <span className="flex items-center gap-2 min-w-0">
+            <CheckCircle2 className="h-4 w-4 shrink-0 text-emerald-400" />
+            <span className="break-words">{msg}</span>
+          </span>
+          <button
+            type="button"
+            onClick={() => setMsg("")}
+            className="rounded p-0.5 text-emerald-300/70 hover:text-emerald-100 cursor-pointer shrink-0"
+          >
+            <X className="h-3.5 w-3.5" />
+          </button>
+        </div>
+      )}
+
       {error && (
         <InlineErrorAlert
           message={error}
@@ -476,16 +636,45 @@ export function AccountsPage({
         />
       )}
 
-      <div className="rounded-2xl border border-zinc-800 bg-zinc-950 p-5 space-y-3">
-        <h3 className="flex items-center gap-2 text-sm font-semibold text-zinc-100">
-          <ShieldCheck className="h-4 w-4 text-emerald-400" />
-          {t("accounts.connected")}
-        </h3>
-        {accounts.length === 0 ? (
-          <p className="text-xs text-zinc-500">{t("accounts.empty")}</p>
-        ) : (
-          <div className="space-y-2">
-            {accounts.map((a) => (
+      {/* Account Cards */}
+      {accounts.length === 0 ? (
+        <div className="flex flex-col items-center justify-center rounded-2xl border border-dashed border-zinc-800 bg-zinc-950/60 px-6 py-12 text-center">
+          <div className="flex h-12 w-12 items-center justify-center rounded-2xl border border-emerald-500/30 bg-emerald-500/10 text-emerald-400">
+            <Users className="h-6 w-6" />
+          </div>
+          <h3 className="mt-3 text-sm font-semibold text-zinc-100">
+            {t("accounts.emptyTitle")}
+          </h3>
+          <p className="mt-1 max-w-md text-xs leading-relaxed text-zinc-400">
+            {t("accounts.emptyDesc")}
+          </p>
+          <button
+            type="button"
+            onClick={() => {
+              setAddMode(isTauri() ? "oauth" : "file");
+              setError("");
+              setAddOpen(true);
+            }}
+            className="mt-4 inline-flex items-center gap-1.5 rounded-xl bg-emerald-500 px-4 py-2 text-xs font-semibold text-zinc-950 hover:bg-emerald-400 cursor-pointer zq-press"
+          >
+            <Plus className="h-3.5 w-3.5" />
+            {t("accounts.addAccount")}
+          </button>
+        </div>
+      ) : (
+        <div className="grid grid-cols-1 xl:grid-cols-2 gap-3.5">
+          {accounts.map((a) => {
+            const pct =
+              a.totalAvailable > 0
+                ? Math.min(100, (a.totalUsed / a.totalAvailable) * 100)
+                : 0;
+            const health = healthMap[a.email];
+            const isOauthForThis =
+              oauthState !== null &&
+              oauthState.email?.toLowerCase() === a.email.toLowerCase();
+            const initial = (a.email.trim()[0] || "G").toUpperCase();
+
+            return (
               <div
                 key={a.email}
                 onContextMenu={(e) => {
@@ -517,7 +706,9 @@ export function AccountsPage({
                       label: t("accounts.relinkWeb"),
                       icon: <Globe className="h-3.5 w-3.5" />,
                       onSelect: () => {
-                        void requestSwitchAccount(a.email, () => openSignIn(true, a.email));
+                        void requestSwitchAccount(a.email, () =>
+                          openSignIn(true, a.email)
+                        );
                       },
                     },
                     {
@@ -525,7 +716,9 @@ export function AccountsPage({
                       label: t("accounts.reOauth"),
                       icon: <KeyRound className="h-3.5 w-3.5 text-amber-400" />,
                       onSelect: () => {
-                        void requestSwitchAccount(a.email, () => openSignIn(false, a.email));
+                        void requestSwitchAccount(a.email, () =>
+                          openSignIn(false, a.email)
+                        );
                       },
                     },
                     {
@@ -560,114 +753,236 @@ export function AccountsPage({
                   );
                   setMenu({ x: e.clientX, y: e.clientY, header: a.email, items });
                 }}
-                className={`flex flex-wrap items-center justify-between gap-3 rounded-xl border p-4 text-xs ${
+                className={`flex flex-col justify-between gap-4 rounded-2xl border p-4 sm:p-5 transition ${
                   a.isActive
-                    ? "border-emerald-500/40 bg-emerald-500/10"
-                    : "border-zinc-800 bg-zinc-900/50"
+                    ? "border-emerald-500/45 bg-emerald-500/[0.06]"
+                    : "border-zinc-800 bg-zinc-950 hover:border-zinc-700"
                 }`}
               >
-                <div className="min-w-0">
-                  <div className="flex flex-wrap items-center gap-2 font-semibold text-zinc-100">
-                    <span className="truncate">{a.email}</span>
-                    {a.isActive && (
-                      <span className="inline-flex items-center gap-1 rounded-full bg-emerald-500/20 px-2 py-0.5 text-[10px] text-emerald-300">
-                        <CheckCircle2 className="h-3 w-3" /> {t("accounts.activeBadge")}
-                      </span>
-                    )}
-                    {healthMap[a.email] && (
-                      <span
-                        title={healthMap[a.email].message}
-                        className={`inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[10px] ${
-                          healthMap[a.email].status === "ok"
-                            ? "bg-emerald-500/15 text-emerald-300"
-                            : ["account_locked", "account_disabled", "account_blocked"].includes(
-                                healthMap[a.email].status
-                              )
-                            ? "bg-rose-500/20 text-rose-300"
-                            : "bg-amber-500/20 text-amber-300"
-                        }`}
-                      >
-                        {healthMap[a.email].status === "ok" ? (
-                          <ShieldCheck className="h-3 w-3" />
-                        ) : (
-                          <ShieldAlert className="h-3 w-3" />
+                {/* Top: Identity + Badges */}
+                <div className="flex items-start justify-between gap-3">
+                  <div className="flex items-start gap-3 min-w-0">
+                    <div
+                      className={`flex h-10 w-10 shrink-0 items-center justify-center rounded-xl text-sm font-bold ${
+                        a.isActive
+                          ? "bg-emerald-500/20 text-emerald-300 ring-1 ring-emerald-500/40"
+                          : "bg-zinc-900 text-zinc-300 ring-1 ring-zinc-800"
+                      }`}
+                    >
+                      {initial}
+                    </div>
+                    <div className="min-w-0">
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        <span
+                          className="text-sm font-semibold text-zinc-100 break-all sm:truncate"
+                          title={a.email}
+                        >
+                          {a.email}
+                        </span>
+                        <button
+                          type="button"
+                          title={t("accounts.copyEmail")}
+                          onClick={() => {
+                            void copyTextToClipboard(a.email);
+                            setMsg(t("accounts.copiedEmail"));
+                          }}
+                          className="rounded p-0.5 text-zinc-500 hover:bg-zinc-800 hover:text-zinc-200 cursor-pointer shrink-0"
+                        >
+                          <Copy className="h-3 w-3" />
+                        </button>
+                      </div>
+                      <div className="mt-1 flex flex-wrap items-center gap-1.5">
+                        {a.isActive && (
+                          <span className="inline-flex items-center gap-1 rounded-full bg-emerald-500/20 px-2 py-0.5 text-[10px] font-semibold text-emerald-300">
+                            <CheckCircle2 className="h-3 w-3" />{" "}
+                            {t("accounts.activeBadge")}
+                          </span>
                         )}
-                        {t(healthLabelKey(healthMap[a.email].status))}
-                      </span>
-                    )}
+                        {health && (
+                          <span
+                            title={health.message}
+                            className={`inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[10px] font-medium ${
+                              health.status === "ok"
+                                ? "bg-emerald-500/15 text-emerald-300"
+                                : [
+                                    "account_locked",
+                                    "account_disabled",
+                                    "account_blocked",
+                                  ].includes(health.status)
+                                ? "bg-rose-500/20 text-rose-300"
+                                : "bg-amber-500/20 text-amber-300"
+                            }`}
+                          >
+                            {health.status === "ok" ? (
+                              <ShieldCheck className="h-3 w-3" />
+                            ) : (
+                              <ShieldAlert className="h-3 w-3" />
+                            )}
+                            {t(healthLabelKey(health.status))}
+                          </span>
+                        )}
+                      </div>
+                    </div>
                   </div>
-                  <div className="mt-1 flex flex-wrap items-center gap-3 text-[11px] text-zinc-400">
-                    <span>{t("accounts.uploadsLabel")} {a.hasMobileAuth ? t("accounts.ready") : t("accounts.notLinked")}</span>
-                    <span>{t("accounts.libraryLabel")} {a.hasWebSession ? t("accounts.ready") : t("accounts.notLinked")}</span>
-                    <span>
-                      {formatBytes(a.totalUsed)} / {formatBytes(a.totalAvailable)}
-                    </span>
-                  </div>
-                </div>
-                <div className="flex flex-wrap items-center gap-2">
                   <button
-                    onClick={() => void checkHealth(a.email)}
-                    disabled={checkingEmail === a.email}
-                    className="flex items-center gap-1.5 rounded-lg border border-zinc-700 bg-zinc-900 px-3 py-1.5 font-medium text-zinc-200 hover:bg-zinc-800 disabled:opacity-50 cursor-pointer"
-                  >
-                    {checkingEmail === a.email ? (
-                      <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                    ) : (
-                      <ShieldCheck className="h-3.5 w-3.5" />
-                    )}
-                    {checkingEmail === a.email ? t("accounts.checkingHealth") : t("accounts.checkHealth")}
-                  </button>
-                  {isTauri() && (
-                    <button
-                      onClick={() => void requestSwitchAccount(a.email, () => openSignIn(false, a.email))}
-                      className="flex items-center gap-1.5 rounded-lg border border-amber-500/40 bg-amber-500/15 px-3 py-1.5 font-medium text-amber-200 hover:bg-amber-500/25 cursor-pointer"
-                    >
-                      <KeyRound className="h-3.5 w-3.5" /> {t("accounts.reOauth")}
-                    </button>
-                  )}
-                  <button
-                    onClick={() => openExportModal(a.email)}
-                    className="flex items-center gap-1.5 rounded-lg border border-zinc-700 bg-zinc-900 px-3 py-1.5 font-medium text-zinc-200 hover:bg-zinc-800 cursor-pointer"
-                  >
-                    <Download className="h-3.5 w-3.5" /> {t("accounts.export")}
-                  </button>
-                  {!a.hasWebSession && isTauri() && (
-                    <button
-                      onClick={() => void requestSwitchAccount(a.email, () => openSignIn(true, a.email))}
-                      className="flex items-center gap-1.5 rounded-lg border border-sky-500/40 bg-sky-500/15 px-3 py-1.5 font-medium text-sky-200 hover:bg-sky-500/25 cursor-pointer"
-                    >
-                      <Globe className="h-3.5 w-3.5" /> {t("accounts.linkLibrary")}
-                    </button>
-                  )}
-                  {!a.isActive && (
-                    <button
-                      disabled={switchingEmail !== null}
-                      onClick={() => void requestSwitchAccount(a.email)}
-                      className="inline-flex items-center gap-1.5 rounded-lg bg-zinc-100 px-3 py-1.5 font-semibold text-zinc-950 hover:opacity-90 disabled:opacity-50 cursor-pointer"
-                    >
-                      {switchingEmail === a.email && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
-                      {t("accounts.use")}
-                    </button>
-                  )}
-                  <button
+                    type="button"
                     onClick={() => setPendingRemoveEmail(a.email)}
-                    className="rounded-lg p-1.5 text-zinc-500 hover:bg-zinc-800 hover:text-rose-400 cursor-pointer"
+                    className="rounded-lg p-1.5 text-zinc-500 hover:bg-zinc-800 hover:text-rose-400 cursor-pointer shrink-0"
                     title={t("accounts.removeAccount")}
                   >
                     <Trash2 className="h-4 w-4" />
                   </button>
                 </div>
+
+                {/* Middle: Storage Meter & Auth Capability Pills */}
+                <div className="space-y-2.5">
+                  <div className="rounded-xl border border-zinc-800/80 bg-zinc-900/50 p-3 space-y-1.5">
+                    <div className="flex items-center justify-between gap-2 text-[11px]">
+                      <span className="inline-flex items-center gap-1.5 font-medium text-zinc-400">
+                        <HardDrive className="h-3.5 w-3.5 text-zinc-500" />
+                        {t("accounts.storageUsedLabel")}
+                      </span>
+                      <span className="font-medium text-zinc-200 tabular-nums">
+                        {a.totalAvailable > 0
+                          ? `${formatBytes(a.totalUsed)} / ${formatBytes(a.totalAvailable)} (${Math.round(pct)}%)`
+                          : t("accounts.noStorageInfo")}
+                      </span>
+                    </div>
+                    <div className="h-1.5 w-full overflow-hidden rounded-full bg-zinc-800">
+                      <div
+                        className={`h-full rounded-full transition-all duration-500 ${
+                          pct > 85
+                            ? "bg-rose-500"
+                            : pct > 60
+                            ? "bg-amber-400"
+                            : "bg-emerald-400"
+                        }`}
+                        style={{ width: `${a.totalAvailable > 0 ? Math.max(pct, 1) : 0}%` }}
+                      />
+                    </div>
+                  </div>
+
+                  <div className="flex flex-wrap items-center gap-2 text-[11px]">
+                    <span
+                      className={`inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1 ${
+                        a.hasMobileAuth
+                          ? "border-emerald-500/30 bg-emerald-500/10 text-emerald-300"
+                          : "border-zinc-800 bg-zinc-900 text-zinc-400"
+                      }`}
+                    >
+                      <CloudUpload className="h-3 w-3 shrink-0" />
+                      {t("accounts.uploadsLabel")}{" "}
+                      <strong>
+                        {a.hasMobileAuth ? t("accounts.ready") : t("accounts.notLinked")}
+                      </strong>
+                    </span>
+                    <span
+                      className={`inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1 ${
+                        a.hasWebSession
+                          ? "border-sky-500/30 bg-sky-500/10 text-sky-300"
+                          : "border-zinc-800 bg-zinc-900 text-zinc-400"
+                      }`}
+                    >
+                      <Globe className="h-3 w-3 shrink-0" />
+                      {t("accounts.libraryLabel")}{" "}
+                      <strong>
+                        {a.hasWebSession ? t("accounts.ready") : t("accounts.notLinked")}
+                      </strong>
+                    </span>
+                  </div>
+                </div>
+
+                {/* Bottom: Clean Action Bar */}
+                <div className="flex flex-wrap items-center gap-2 border-t border-zinc-800/80 pt-3 text-xs">
+                  {!a.isActive && (
+                    <button
+                      type="button"
+                      disabled={switchingEmail !== null}
+                      onClick={() => void requestSwitchAccount(a.email)}
+                      className="inline-flex items-center gap-1.5 rounded-lg bg-emerald-500 px-3 py-1.5 font-semibold text-zinc-950 hover:bg-emerald-400 disabled:opacity-50 cursor-pointer zq-press"
+                    >
+                      {switchingEmail === a.email ? (
+                        <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                      ) : (
+                        <Check className="h-3.5 w-3.5" />
+                      )}
+                      {t("accounts.use")}
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    onClick={() => void checkHealth(a.email)}
+                    disabled={checkingEmail === a.email || checkingAll !== null}
+                    className="inline-flex items-center gap-1.5 rounded-lg border border-zinc-700 bg-zinc-900 px-2.5 py-1.5 font-medium text-zinc-200 hover:bg-zinc-800 disabled:opacity-50 cursor-pointer zq-press"
+                  >
+                    {checkingEmail === a.email ? (
+                      <Loader2 className="h-3.5 w-3.5 animate-spin text-sky-400" />
+                    ) : (
+                      <ShieldCheck className="h-3.5 w-3.5 text-sky-400" />
+                    )}
+                    {checkingEmail === a.email
+                      ? t("accounts.checkingHealth")
+                      : t("accounts.checkHealth")}
+                  </button>
+                  {isTauri() && (
+                    <button
+                      type="button"
+                      disabled={isOauthForThis}
+                      onClick={() =>
+                        void requestSwitchAccount(a.email, () =>
+                          openSignIn(false, a.email)
+                        )
+                      }
+                      className="inline-flex items-center gap-1.5 rounded-lg border border-amber-500/40 bg-amber-500/15 px-2.5 py-1.5 font-medium text-amber-200 hover:bg-amber-500/25 disabled:opacity-60 cursor-pointer zq-press"
+                    >
+                      {isOauthForThis && !oauthState?.webOnly ? (
+                        <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                      ) : (
+                        <KeyRound className="h-3.5 w-3.5" />
+                      )}
+                      {t("accounts.reOauth")}
+                    </button>
+                  )}
+                  {!a.hasWebSession && isTauri() && (
+                    <button
+                      type="button"
+                      disabled={isOauthForThis}
+                      onClick={() =>
+                        void requestSwitchAccount(a.email, () =>
+                          openSignIn(true, a.email)
+                        )
+                      }
+                      className="inline-flex items-center gap-1.5 rounded-lg border border-sky-500/40 bg-sky-500/15 px-2.5 py-1.5 font-medium text-sky-200 hover:bg-sky-500/25 disabled:opacity-60 cursor-pointer zq-press"
+                    >
+                      {isOauthForThis && oauthState?.webOnly ? (
+                        <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                      ) : (
+                        <Globe className="h-3.5 w-3.5" />
+                      )}
+                      {t("accounts.linkLibrary")}
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    onClick={() => void openExportModal(a.email)}
+                    className="inline-flex items-center gap-1.5 rounded-lg border border-zinc-700 bg-zinc-900 px-2.5 py-1.5 font-medium text-zinc-200 hover:bg-zinc-800 cursor-pointer zq-press"
+                  >
+                    <Download className="h-3.5 w-3.5" /> {t("accounts.export")}
+                  </button>
+                </div>
               </div>
-            ))}
-          </div>
-        )}
-      </div>
+            );
+          })}
+        </div>
+      )}
 
       {/* Add Account Modal (3 options: OAuth / JSON File / Paste JSON) */}
       {addOpen && (
         <div
           className="zq-animate-fade fixed inset-0 z-50 flex items-center justify-center bg-black/75 p-4 backdrop-blur-sm"
-          onClick={() => setAddOpen(false)}
+          onClick={() => {
+            if (!busy) setAddOpen(false);
+          }}
         >
           <div
             className="zq-animate-scale w-full max-w-lg rounded-2xl border border-zinc-800 bg-zinc-950 p-5 shadow-2xl space-y-4"
@@ -679,8 +994,10 @@ export function AccountsPage({
                 {t("accounts.addModalTitle")}
               </h3>
               <button
+                type="button"
+                disabled={busy}
                 onClick={() => setAddOpen(false)}
-                className="rounded-lg p-1 text-zinc-400 hover:bg-zinc-800 hover:text-zinc-100 cursor-pointer"
+                className="rounded-lg p-1 text-zinc-400 hover:bg-zinc-800 hover:text-zinc-100 disabled:opacity-40 cursor-pointer"
               >
                 <X className="h-4 w-4" />
               </button>
@@ -690,12 +1007,18 @@ export function AccountsPage({
               {[
                 { id: "oauth" as const, label: t("accounts.tabOauth"), icon: KeyRound },
                 { id: "file" as const, label: t("accounts.tabFile"), icon: FileJson },
-                { id: "paste" as const, label: t("accounts.tabPaste"), icon: ClipboardPaste },
+                {
+                  id: "paste" as const,
+                  label: t("accounts.tabPaste"),
+                  icon: ClipboardPaste,
+                },
               ].map(({ id, label, icon: Icon }) => (
                 <button
                   key={id}
+                  type="button"
+                  disabled={busy}
                   onClick={() => setAddMode(id)}
-                  className={`flex items-center justify-center gap-1.5 rounded-xl border px-3 py-2 text-xs font-medium transition cursor-pointer ${
+                  className={`flex items-center justify-center gap-1.5 rounded-xl border px-3 py-2 text-xs font-medium transition cursor-pointer disabled:opacity-50 ${
                     addMode === id
                       ? "border-emerald-500/50 bg-emerald-500/15 text-emerald-300"
                       : "border-zinc-800 bg-zinc-900 text-zinc-400 hover:text-zinc-200"
@@ -707,15 +1030,39 @@ export function AccountsPage({
               ))}
             </div>
 
+            {/* Inline animated checking banner when validating JSON or manual creds */}
+            {busy && (
+              <div className="flex items-start gap-3 rounded-xl border border-emerald-500/40 bg-emerald-500/10 p-3.5 zq-animate-toast">
+                <Loader2 className="mt-0.5 h-4 w-4 shrink-0 animate-spin text-emerald-400" />
+                <div className="min-w-0">
+                  <div className="text-xs font-semibold text-emerald-100">
+                    {t("accounts.checkingJsonTitle")}
+                  </div>
+                  <div className="mt-0.5 text-[11px] text-emerald-200/80">
+                    {t("accounts.checkingJsonDesc")}
+                  </div>
+                </div>
+              </div>
+            )}
+
             {addMode === "oauth" && (
               <div className="space-y-4">
                 <button
-                  onClick={() => openSignIn(false)}
-                  disabled={!isTauri()}
-                  className="flex w-full items-center justify-center gap-2 rounded-xl bg-emerald-500 px-4 py-3 text-xs font-semibold text-zinc-950 hover:bg-emerald-400 disabled:opacity-50 cursor-pointer"
+                  type="button"
+                  onClick={() => void openSignIn(false)}
+                  disabled={!isTauri() || oauthState?.stage === "opening"}
+                  className="flex w-full items-center justify-center gap-2 rounded-xl bg-emerald-500 px-4 py-3 text-xs font-semibold text-zinc-950 hover:bg-emerald-400 disabled:opacity-50 cursor-pointer zq-press"
                 >
-                  <Plus className="h-4 w-4" />
-                  {isTauri() ? t("accounts.signInGoogle") : t("accounts.desktopOnly")}
+                  {oauthState?.stage === "opening" ? (
+                    <Loader2 className="h-4 w-4 animate-spin" />
+                  ) : (
+                    <KeyRound className="h-4 w-4" />
+                  )}
+                  {oauthState?.stage === "opening"
+                    ? t("accounts.openingPopup")
+                    : isTauri()
+                    ? t("accounts.signInGoogle")
+                    : t("accounts.desktopOnly")}
                 </button>
 
                 <div className="space-y-2.5 border-t border-zinc-800 pt-3">
@@ -725,20 +1072,23 @@ export function AccountsPage({
                   <input
                     value={oauthToken}
                     onChange={(e) => setOauthToken(e.target.value)}
+                    disabled={busy}
                     placeholder={t("accounts.oauthPlaceholder")}
                     className="w-full rounded-xl border border-zinc-800 bg-zinc-900 px-3 py-2 text-xs text-zinc-200 placeholder-zinc-500 outline-none focus:border-emerald-500/50"
                   />
                   <textarea
                     value={webCookies}
                     onChange={(e) => setWebCookies(e.target.value)}
+                    disabled={busy}
                     placeholder={t("accounts.cookiesPlaceholder")}
                     rows={2}
                     className="w-full rounded-xl border border-zinc-800 bg-zinc-900 px-3 py-2 text-xs text-zinc-200 placeholder-zinc-500 outline-none focus:border-emerald-500/50"
                   />
                   <button
-                    onClick={addManual}
+                    type="button"
+                    onClick={() => void addManual()}
                     disabled={busy || (!oauthToken.trim() && !webCookies.trim())}
-                    className="inline-flex items-center gap-1.5 rounded-xl bg-zinc-100 px-4 py-2 text-xs font-semibold text-zinc-950 hover:opacity-90 disabled:opacity-50 cursor-pointer"
+                    className="inline-flex items-center gap-1.5 rounded-xl bg-zinc-100 px-4 py-2 text-xs font-semibold text-zinc-950 hover:opacity-90 disabled:opacity-50 cursor-pointer zq-press"
                   >
                     {busy && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
                     {busy ? t("accounts.connecting") : t("accounts.connectManual")}
@@ -750,9 +1100,7 @@ export function AccountsPage({
             {addMode === "file" && (
               <div className="space-y-3 py-4 text-center">
                 <FileJson className="mx-auto h-10 w-10 text-emerald-400" />
-                <p className="text-xs text-zinc-400">
-                  {t("accounts.fileHint")}
-                </p>
+                <p className="text-xs text-zinc-400">{t("accounts.fileHint")}</p>
                 <input
                   ref={webFileInputRef}
                   type="file"
@@ -761,11 +1109,16 @@ export function AccountsPage({
                   onChange={handleWebFileSelected}
                 />
                 <button
-                  onClick={handleImportFile}
+                  type="button"
+                  onClick={() => void handleImportFile()}
                   disabled={busy}
-                  className="inline-flex items-center gap-2 rounded-xl bg-emerald-500 px-5 py-2.5 text-xs font-semibold text-zinc-950 hover:bg-emerald-400 disabled:opacity-50 cursor-pointer"
+                  className="inline-flex items-center gap-2 rounded-xl bg-emerald-500 px-5 py-2.5 text-xs font-semibold text-zinc-950 hover:bg-emerald-400 disabled:opacity-50 cursor-pointer zq-press"
                 >
-                  {busy ? <Loader2 className="h-4 w-4 animate-spin" /> : <Upload className="h-4 w-4" />}
+                  {busy ? (
+                    <Loader2 className="h-4 w-4 animate-spin" />
+                  ) : (
+                    <Upload className="h-4 w-4" />
+                  )}
                   {busy ? t("accounts.importing") : t("accounts.chooseJson")}
                 </button>
               </div>
@@ -776,17 +1129,23 @@ export function AccountsPage({
                 <textarea
                   value={pasteJson}
                   onChange={(e) => setPasteJson(e.target.value)}
+                  disabled={busy}
                   placeholder='{"format":"zeroquota-accounts-v1","accounts":[...]}'
                   rows={8}
                   className="w-full rounded-xl border border-zinc-800 bg-zinc-900 p-3 font-mono text-[11px] text-zinc-200 placeholder-zinc-600 outline-none focus:border-emerald-500/50"
                 />
                 <div className="flex justify-end">
                   <button
-                    onClick={handleImportPaste}
+                    type="button"
+                    onClick={() => void handleImportPaste()}
                     disabled={busy || !pasteJson.trim()}
-                    className="inline-flex items-center gap-2 rounded-xl bg-emerald-500 px-4 py-2 text-xs font-semibold text-zinc-950 hover:bg-emerald-400 disabled:opacity-50 cursor-pointer"
+                    className="inline-flex items-center gap-2 rounded-xl bg-emerald-500 px-4 py-2 text-xs font-semibold text-zinc-950 hover:bg-emerald-400 disabled:opacity-50 cursor-pointer zq-press"
                   >
-                    {busy ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Upload className="h-3.5 w-3.5" />}
+                    {busy ? (
+                      <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                    ) : (
+                      <Upload className="h-3.5 w-3.5" />
+                    )}
                     {busy ? t("accounts.importing") : t("accounts.importJson")}
                   </button>
                 </div>
@@ -796,7 +1155,7 @@ export function AccountsPage({
         </div>
       )}
 
-      {/* Export Account Modal (2 options: Copy Clipboard / Save JSON File) */}
+      {/* Export Account Modal */}
       {exportOpen && (
         <div
           className="zq-animate-fade fixed inset-0 z-50 flex items-center justify-center bg-black/75 p-4 backdrop-blur-sm"
@@ -816,6 +1175,7 @@ export function AccountsPage({
                 </span>
               </h3>
               <button
+                type="button"
                 onClick={() => setExportOpen(false)}
                 className="rounded-lg p-1 text-zinc-400 hover:bg-zinc-800 hover:text-zinc-100 cursor-pointer"
               >
@@ -836,8 +1196,9 @@ export function AccountsPage({
               <>
                 <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
                   <button
-                    onClick={handleCopyExport}
-                    className="flex items-center justify-center gap-2 rounded-xl border border-zinc-700 bg-zinc-900 px-4 py-3 text-xs font-semibold text-zinc-100 hover:bg-zinc-800 cursor-pointer"
+                    type="button"
+                    onClick={() => void handleCopyExport()}
+                    className="flex items-center justify-center gap-2 rounded-xl border border-zinc-700 bg-zinc-900 px-4 py-3 text-xs font-semibold text-zinc-100 hover:bg-zinc-800 cursor-pointer zq-press"
                   >
                     {copied ? (
                       <>
@@ -852,11 +1213,16 @@ export function AccountsPage({
                     )}
                   </button>
                   <button
+                    type="button"
                     disabled={savingExport}
-                    onClick={handleSaveExportFile}
-                    className="flex items-center justify-center gap-2 rounded-xl bg-emerald-500 px-4 py-3 text-xs font-semibold text-zinc-950 hover:bg-emerald-400 disabled:opacity-50 cursor-pointer"
+                    onClick={() => void handleSaveExportFile()}
+                    className="flex items-center justify-center gap-2 rounded-xl bg-emerald-500 px-4 py-3 text-xs font-semibold text-zinc-950 hover:bg-emerald-400 disabled:opacity-50 cursor-pointer zq-press"
                   >
-                    {savingExport ? <Loader2 className="h-4 w-4 animate-spin" /> : <Download className="h-4 w-4" />}
+                    {savingExport ? (
+                      <Loader2 className="h-4 w-4 animate-spin" />
+                    ) : (
+                      <Download className="h-4 w-4" />
+                    )}
                     {t("accounts.exportJsonFile")}
                   </button>
                 </div>
@@ -900,7 +1266,9 @@ export function AccountsPage({
       <ConfirmDialog
         open={pendingRemoveEmail !== null}
         title={t("accounts.confirmRemoveTitle")}
-        description={t("accounts.confirmRemoveDesc", { email: pendingRemoveEmail || "" })}
+        description={t("accounts.confirmRemoveDesc", {
+          email: pendingRemoveEmail || "",
+        })}
         confirmLabel={t("accounts.confirmRemoveBtn")}
         cancelLabel={t("common.no")}
         danger

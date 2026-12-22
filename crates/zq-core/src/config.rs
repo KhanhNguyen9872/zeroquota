@@ -99,6 +99,8 @@ pub struct AppSettings {
     pub date_from_filename: bool,
     pub delete_from_host: bool,
     pub default_timezone_offset_hours: i32,
+    #[serde(default)]
+    pub default_timezone_name: String,
     pub web_enabled: bool,
     pub web_host: String,
     pub web_port: u16,
@@ -140,6 +142,11 @@ impl AppSettings {
     }
 }
 
+pub fn detect_os_timezone_offset_hours() -> i32 {
+    let secs = chrono::Local::now().offset().local_minus_utc();
+    (secs / 3600).clamp(-12, 14)
+}
+
 impl Default for AppSettings {
     fn default() -> Self {
         Self {
@@ -162,7 +169,8 @@ impl Default for AppSettings {
             disable_unsupported_filter: false,
             date_from_filename: true,
             delete_from_host: false,
-            default_timezone_offset_hours: 7,
+            default_timezone_offset_hours: detect_os_timezone_offset_hours(),
+            default_timezone_name: String::new(),
             web_enabled: false,
             web_host: "127.0.0.1".to_string(),
             web_port: 47821,
@@ -172,7 +180,7 @@ impl Default for AppSettings {
             os_notifications_enabled: true,
             auto_check_updates: true,
             skipped_update_version: String::new(),
-            theme: "light".to_string(),
+            theme: "auto".to_string(),
             language: "en".to_string(),
             cache_dir: String::new(),
             cache_max_size_mb: 5120,
@@ -216,7 +224,7 @@ pub struct BootPrefs {
 impl Default for BootPrefs {
     fn default() -> Self {
         Self {
-            theme: "light".to_string(),
+            theme: "auto".to_string(),
             language: "en".to_string(),
             web_enabled: false,
             web_host: "127.0.0.1".to_string(),

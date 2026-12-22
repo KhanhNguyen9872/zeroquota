@@ -252,8 +252,8 @@ export function ProductTour({
 
   if (!mounted || !step) return null;
 
-  const popW = Math.min(340, Math.max(240, viewport.w - 24));
-  const estH = 210;
+  const popW = Math.min(360, Math.max(250, viewport.w - 24));
+  const estH = 235;
   let popLeft = Math.round((viewport.w - popW) / 2);
   let popTop = Math.round((viewport.h - estH) / 2);
 
@@ -319,7 +319,7 @@ export function ProductTour({
       {/* Emerald highlight ring around spotlighted control */}
       {rect && (
         <div
-          className="pointer-events-none absolute rounded-xl border-2 border-emerald-400 shadow-[0_0_0_4px_rgba(16,185,129,0.22)] transition-all duration-[220ms] ease-[cubic-bezier(0.22,1,0.36,1)]"
+          className="pointer-events-none absolute rounded-xl border-2 border-emerald-400 shadow-[0_0_0_4px_rgba(16,185,129,0.24),0_0_24px_rgba(16,185,129,0.28)] transition-all duration-[220ms] ease-[cubic-bezier(0.22,1,0.36,1)]"
           style={{
             left: rect.left,
             top: rect.top,
@@ -338,20 +338,29 @@ export function ProductTour({
           top: popTop,
           width: popW,
         }}
-        className={`absolute z-10 rounded-2xl border border-emerald-500/40 bg-zinc-950 p-4 shadow-2xl transition-[left,top,transform,opacity] duration-[220ms] ease-[cubic-bezier(0.22,1,0.36,1)] ${
+        className={`absolute z-10 overflow-hidden rounded-2xl border border-emerald-500/45 bg-zinc-950/95 backdrop-blur-md shadow-2xl transition-[left,top,transform,opacity] duration-[220ms] ease-[cubic-bezier(0.22,1,0.36,1)] ${
           visible ? "opacity-100 scale-100" : "opacity-0 scale-95"
         }`}
       >
+        <div className="h-1 w-full bg-zinc-900">
+          <div
+            className="h-full bg-emerald-400 transition-all duration-300 ease-out"
+            style={{
+              width: `${((safeIndex + 1) / Math.max(1, visibleSteps.length)) * 100}%`,
+            }}
+          />
+        </div>
+        <div className="p-4">
         <div className="flex items-start justify-between gap-2">
-          <div className="flex items-center gap-2 min-w-0">
-            <span className="flex h-7 w-7 shrink-0 items-center justify-center rounded-lg bg-emerald-500/15 text-emerald-400">
+          <div className="flex items-center gap-2.5 min-w-0">
+            <span className="flex h-8 w-8 shrink-0 items-center justify-center rounded-xl border border-emerald-500/30 bg-emerald-500/15 text-emerald-400">
               <HelpCircle className="h-4 w-4" />
             </span>
             <div className="min-w-0">
               <h3 className="text-sm font-bold text-zinc-100 leading-tight">
                 {t(step.titleKey)}
               </h3>
-              <div className="text-[10px] font-medium text-emerald-400 tabular-nums">
+              <div className="text-[10px] font-semibold text-emerald-400 tabular-nums">
                 {t("tour.stepOf", {
                   current: safeIndex + 1,
                   total: visibleSteps.length,
@@ -373,26 +382,31 @@ export function ProductTour({
           {t(step.descKey)}
         </p>
 
-        {/* Progress dots */}
-        <div className="mt-3 flex items-center gap-1">
-          {visibleSteps.map((s, idx) => (
-            <button
-              key={s.target}
-              type="button"
-              onClick={() => setStepIndex(idx)}
-              aria-label={t(s.titleKey)}
-              className={`h-1.5 rounded-full transition-all duration-200 cursor-pointer ${
-                idx === safeIndex
-                  ? "w-5 bg-emerald-400"
-                  : idx < safeIndex
-                  ? "w-1.5 bg-emerald-500/50"
-                  : "w-1.5 bg-zinc-700"
-              }`}
-            />
-          ))}
+        {/* Progress dots + keyboard hint */}
+        <div className="mt-3 flex items-center justify-between gap-2">
+          <div className="flex items-center gap-1">
+            {visibleSteps.map((s, idx) => (
+              <button
+                key={s.target}
+                type="button"
+                onClick={() => setStepIndex(idx)}
+                aria-label={t(s.titleKey)}
+                className={`h-1.5 rounded-full transition-all duration-200 cursor-pointer ${
+                  idx === safeIndex
+                    ? "w-5 bg-emerald-400"
+                    : idx < safeIndex
+                    ? "w-2 bg-emerald-500/50 hover:bg-emerald-400/70"
+                    : "w-1.5 bg-zinc-700 hover:bg-zinc-600"
+                }`}
+              />
+            ))}
+          </div>
+          <span className="hidden sm:inline text-[10px] text-zinc-500">
+            {t("tour.keyboardHint")}
+          </span>
         </div>
 
-        <div className="mt-3.5 flex items-center justify-between gap-2">
+        <div className="mt-3.5 flex items-center justify-between gap-2 border-t border-zinc-800/80 pt-3">
           <button
             type="button"
             onClick={finish}
@@ -423,6 +437,7 @@ export function ProductTour({
               {!isLast && <ChevronRight className="h-3.5 w-3.5" />}
             </button>
           </div>
+        </div>
         </div>
       </div>
     </div>,

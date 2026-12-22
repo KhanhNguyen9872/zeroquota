@@ -1469,12 +1469,34 @@ export function PhotosPage({
             })}
           </div>
         ) : items.length === 0 ? (
-          <div className="flex h-64 flex-col items-center justify-center gap-2 text-center">
-            <p className="text-sm font-medium text-zinc-300">{t("photos.emptyTitle")}</p>
-            <p className="text-xs text-zinc-500">
-              {t("photos.emptyDescBefore")} <strong>{t("topbar.syncLibrary")}</strong>{" "}
-              {t("photos.emptyDescAfter")}
-            </p>
+          <div className="flex h-64 flex-col items-center justify-center gap-2.5 px-4 text-center">
+            {!activeAccountEmail ? (
+              <>
+                <p className="text-sm font-medium text-zinc-300">{t("photos.emptyTitle")}</p>
+                <p className="text-xs text-zinc-500">
+                  {t("photos.emptyDescBefore")} <strong>{t("topbar.syncLibrary")}</strong>{" "}
+                  {t("photos.emptyDescAfter")}
+                </p>
+              </>
+            ) : hasAnyFilter ? (
+              <>
+                <p className="text-sm font-medium text-zinc-300">{t("photos.emptyFilterTitle")}</p>
+                <p className="text-xs text-zinc-500">{t("photos.emptyFilterDesc")}</p>
+                <button
+                  type="button"
+                  onClick={resetAllFilters}
+                  className="mt-1 inline-flex items-center gap-1.5 rounded-xl border border-zinc-700 bg-zinc-900 px-3 py-1.5 text-xs font-medium text-zinc-200 hover:bg-zinc-800 cursor-pointer zq-press"
+                >
+                  <RotateCcw className="h-3.5 w-3.5" />
+                  {t("photos.resetFilters")}
+                </button>
+              </>
+            ) : (
+              <>
+                <p className="text-sm font-medium text-zinc-300">{t("photos.emptyLibraryTitle")}</p>
+                <p className="max-w-sm text-xs text-zinc-500">{t("photos.emptyLibraryDesc")}</p>
+              </>
+            )}
           </div>
         ) : (
           <div

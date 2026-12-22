@@ -255,6 +255,15 @@ export interface TakeoutRunRecord {
   createdAt: number;
 }
 
+export interface TakeoutProgressEvent {
+  runId: string;
+  phase: "indexing" | "scanning" | "staging" | "exif" | "uploading" | "done" | string;
+  processed: number;
+  total: number;
+  percent: number;
+  message: string;
+}
+
 export interface TakeoutReport {
   runId: string;
   totalMedia: number;
@@ -333,6 +342,7 @@ export interface AppSettings {
   dateFromFilename: boolean;
   deleteFromHost: boolean;
   defaultTimezoneOffsetHours: number;
+  defaultTimezoneName?: string;
   webEnabled: boolean;
   webHost: string;
   webPort: number;
@@ -342,7 +352,7 @@ export interface AppSettings {
   osNotificationsEnabled?: boolean;
   autoCheckUpdates: boolean;
   skippedUpdateVersion?: string;
-  theme: "light" | "dark";
+  theme: "light" | "dark" | "auto";
   language: "en" | "vi";
   cacheDir: string;
   cacheMaxSizeMb: number;

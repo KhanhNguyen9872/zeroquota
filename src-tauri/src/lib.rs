@@ -20,7 +20,9 @@ use zq_core::quota_details::QuotaDetails;
 use zq_core::reclaimer::{self, LiveReclaimCloudClient, ReclaimProgressCallback};
 use zq_core::rpc::{types::RichMediaDetails, GooglePhotosRpcClient};
 use zq_core::sync_engine::UploadQueueSnapshot;
-use zq_core::takeout::{run_smart_takeout_import, TakeoutReport};
+use zq_core::takeout::{
+    run_smart_takeout_import_with_progress, TakeoutProgressCallback, TakeoutReport,
+};
 use zq_core::uploader::UploadSummary;
 use zq_core::web;
 use zq_core::AppState;
@@ -1848,7 +1850,14 @@ async fn import_takeout(
     opts.delete_from_host = false;
     opts.date_from_filename = true;
     let et = state.exiftool_path();
-    let rep = run_smart_takeout_import(
+    let st_ev = state.inner().clone();
+    let progress_cb: TakeoutProgressCallback = Arc::new(move |ev| {
+        st_ev.emit(
+            "takeout:progress",
+            serde_json::to_value(&ev).unwrap_or(json!({})),
+        );
+    });
+    let rep = run_smart_takeout_import_with_progress(
         &state.db,
         state.uploader.as_ref(),
         et.as_deref(),
@@ -1858,6 +1867,7 @@ async fn import_takeout(
         settings.default_timezone_offset_hours,
         &opts,
         dry_run.unwrap_or(false),
+        Some(progress_cb),
     )
     .await
     .map_err(|e| e.to_string())?;
@@ -2583,7 +2593,14 @@ pub fn run() {
             });
             let boot_settings = boot_state.settings();
             if let Some(main_win) = app.get_webview_window("main") {
-                let bg = if boot_settings.theme.eq_ignore_ascii_case("dark") {
+                let is_dark = if boot_settings.theme.eq_ignore_ascii_case("dark") {
+                    true
+                } else if boot_settings.theme.eq_ignore_ascii_case("light") {
+                    false
+                } else {
+                    matches!(main_win.theme(), Ok(tauri::Theme::Dark))
+                };
+                let bg = if is_dark {
                     tauri::window::Color(9, 9, 11, 255)
                 } else {
                     tauri::window::Color(248, 250, 252, 255)

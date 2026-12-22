@@ -8,7 +8,15 @@
     <script>
       try {
         var t = localStorage.getItem("zq_theme");
-        document.documentElement.dataset.theme = t === "dark" ? "dark" : "light";
+        var resolved =
+          t === "dark"
+            ? "dark"
+            : t === "light"
+              ? "light"
+              : window.matchMedia && window.matchMedia("(prefers-color-scheme: dark)").matches
+                ? "dark"
+                : "light";
+        document.documentElement.dataset.theme = resolved;
         var l = localStorage.getItem("zq_lang");
         document.documentElement.lang = l === "vi" ? "vi" : "en";
       } catch (e) {}

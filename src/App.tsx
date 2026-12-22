@@ -300,7 +300,10 @@ export function App() {
       if (!prefsHydratedRef.current) {
         prefsHydratedRef.current = true;
         try {
-          if (!localStorage.getItem("zq_theme") && (s.theme === "dark" || s.theme === "light")) {
+          if (
+            !localStorage.getItem("zq_theme") &&
+            (s.theme === "dark" || s.theme === "light" || s.theme === "auto")
+          ) {
             setTheme(s.theme);
           }
           if (!localStorage.getItem("zq_lang") && (s.language === "vi" || s.language === "en")) {
@@ -1492,6 +1495,16 @@ export function App() {
             onSaveAutoStart={async (enabled) => {
               if (!settings) return;
               const next = { ...settings, autoStartEnabled: enabled };
+              setSettings(next);
+              await bridge.saveSettings(next);
+            }}
+            onSaveTimezone={async (tzName, offsetHours) => {
+              if (!settings) return;
+              const next = {
+                ...settings,
+                defaultTimezoneName: tzName,
+                defaultTimezoneOffsetHours: offsetHours,
+              };
               setSettings(next);
               await bridge.saveSettings(next);
             }}

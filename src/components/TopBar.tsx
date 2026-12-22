@@ -1,4 +1,4 @@
-import { ChevronRight, Globe, HelpCircle, KeyRound, Loader2, Menu, Moon, RefreshCw, Sun, Trash2, Upload } from "lucide-react";
+import { ChevronRight, Globe, HelpCircle, KeyRound, Loader2, Menu, Monitor, Moon, RefreshCw, Sun, Trash2, Upload } from "lucide-react";
 import { isTauri } from "../lib/bridge";
 import { formatBytes } from "../lib/format";
 import { useI18n, type Language, type ThemeMode } from "../lib/i18n";
@@ -68,10 +68,18 @@ export function TopBar({
     : t("topbar.quotaTooltip");
 
   const handleToggleTheme = () => {
-    const next: ThemeMode = theme === "light" ? "dark" : "light";
+    const next: ThemeMode =
+      theme === "auto" ? "dark" : theme === "dark" ? "light" : "auto";
     if (onChangeTheme) onChangeTheme(next);
     else toggleTheme();
   };
+
+  const themeTooltip =
+    theme === "auto"
+      ? t("topbar.themeAuto")
+      : theme === "dark"
+      ? t("topbar.toLight")
+      : t("topbar.toDark");
 
   const handleToggleLang = () => {
     const next: Language = lang === "en" ? "vi" : "en";
@@ -236,11 +244,17 @@ export function TopBar({
         <button
           type="button"
           onClick={handleToggleTheme}
-          title={theme === "light" ? t("topbar.toDark") : t("topbar.toLight")}
-          aria-label={theme === "light" ? t("topbar.toDark") : t("topbar.toLight")}
+          title={themeTooltip}
+          aria-label={themeTooltip}
           className="hidden md:flex h-8 w-8 items-center justify-center rounded-lg border border-zinc-700 bg-zinc-900 text-zinc-200 hover:bg-zinc-800 cursor-pointer zq-press"
         >
-          {theme === "light" ? <Moon className="h-3.5 w-3.5" /> : <Sun className="h-3.5 w-3.5" />}
+          {theme === "auto" ? (
+            <Monitor className="h-3.5 w-3.5 text-emerald-400" />
+          ) : theme === "light" ? (
+            <Sun className="h-3.5 w-3.5 text-amber-400" />
+          ) : (
+            <Moon className="h-3.5 w-3.5 text-sky-400" />
+          )}
         </button>
         {onStartTour && (
           <button
