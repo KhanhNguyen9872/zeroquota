@@ -33,8 +33,13 @@ export function VaultRecoveryModal({
   const { t } = useI18n();
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
+  const [typedConfirm, setTypedConfirm] = useState("");
 
   if (!open || !status.recovery?.pending) return null;
+
+  const confirmPhrase = t("vault.confirmPhrase");
+  const canDiscard =
+    typedConfirm.trim().toLocaleLowerCase() === confirmPhrase.trim().toLocaleLowerCase();
 
   const items = status.recovery.items ?? [];
   const totalBytes = items.reduce((acc, it) => acc + (it.sizeBytes || 0), 0);
@@ -128,6 +133,26 @@ export function VaultRecoveryModal({
           <span>{t("vault.recoveryCloudSafeNote", { size: formatBytes(totalBytes) })}</span>
         </div>
 
+        <div className="space-y-2 rounded-xl border border-rose-500/25 bg-rose-500/5 p-3">
+          <label className="block text-[11px] leading-relaxed text-zinc-300">
+            {t("vault.confirmPhrasePrompt", { phrase: confirmPhrase })}
+          </label>
+          <input
+            type="text"
+            value={typedConfirm}
+            disabled={busy}
+            onChange={(e) => setTypedConfirm(e.target.value)}
+            onKeyDown={(e) => {
+              if (e.key === "Enter" && canDiscard && !busy) {
+                e.preventDefault();
+                void handleDiscard();
+              }
+            }}
+            placeholder={confirmPhrase}
+            className="w-full rounded-lg border border-zinc-700 bg-zinc-900 px-3 py-2 text-xs text-zinc-100 placeholder-zinc-500 outline-none focus:border-rose-500/60 disabled:opacity-50"
+          />
+        </div>
+
         {error && (
           <div className="rounded-xl border border-rose-500/35 bg-rose-500/10 px-3 py-2 text-xs text-rose-300">
             {error}
@@ -156,9 +181,9 @@ export function VaultRecoveryModal({
           </button>
           <button
             type="button"
-            disabled={busy}
+            disabled={busy || !canDiscard}
             onClick={() => void handleDiscard()}
-            className="inline-flex items-center gap-1.5 rounded-lg bg-amber-400 px-3.5 py-2 text-xs font-semibold text-zinc-950 hover:bg-amber-300 cursor-pointer disabled:opacity-50 zq-press"
+            className="inline-flex items-center gap-1.5 rounded-lg bg-amber-400 px-3.5 py-2 text-xs font-semibold text-zinc-950 hover:bg-amber-300 cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed zq-press"
           >
             {busy ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Trash2 className="h-3.5 w-3.5" />}
             {t("vault.recoveryDiscardBtn")}

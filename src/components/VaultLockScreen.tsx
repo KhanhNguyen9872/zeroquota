@@ -124,6 +124,8 @@ export function VaultLockScreen({ onUnlocked }: VaultLockScreenProps) {
         confirmLabel={t("vault.confirmResetBtn")}
         cancelLabel={t("common.no")}
         danger
+        requireConfirmText={t("vault.confirmPhrase")}
+        confirmPrompt={t("vault.confirmPhrasePrompt", { phrase: t("vault.confirmPhrase") })}
         onCancel={() => setConfirmReset(false)}
         onConfirm={() => void handleReset()}
       />

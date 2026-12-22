@@ -2190,6 +2190,8 @@ export function SettingsPage({
         confirmLabel={t("vault.confirmResetBtn")}
         cancelLabel={t("common.no")}
         danger
+        requireConfirmText={t("vault.confirmPhrase")}
+        confirmPrompt={t("vault.confirmPhrasePrompt", { phrase: t("vault.confirmPhrase") })}
         onCancel={() => setConfirmVaultReset(false)}
         onConfirm={() => void handleResetVault()}
       />

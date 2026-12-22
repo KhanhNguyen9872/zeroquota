@@ -1,4 +1,4 @@
-import { useEffect } from "react";
+import { useEffect, useState } from "react";
 import { AlertTriangle, X } from "lucide-react";
 import { useI18n } from "../lib/i18n";
 import { useAnimatedPresence } from "../lib/useAnimatedPresence";
@@ -10,6 +10,8 @@ interface ConfirmDialogProps {
   confirmLabel?: string;
   cancelLabel?: string;
   danger?: boolean;
+  requireConfirmText?: string;
+  confirmPrompt?: string;
   onConfirm: () => void;
   onCancel: () => void;
 }
@@ -21,14 +23,20 @@ export function ConfirmDialog({
   confirmLabel,
   cancelLabel,
   danger = true,
+  requireConfirmText,
+  confirmPrompt,
   onConfirm,
   onCancel,
 }: ConfirmDialogProps) {
   const { t } = useI18n();
   const { mounted, visible } = useAnimatedPresence(open, 190);
+  const [typedConfirm, setTypedConfirm] = useState("");
 
   useEffect(() => {
-    if (!open) return;
+    if (!open) {
+      setTypedConfirm("");
+      return;
+    }
     const onKey = (e: KeyboardEvent) => {
       if (e.key === "Escape") onCancel();
     };
@@ -38,9 +46,13 @@ export function ConfirmDialog({
 
   if (!mounted) return null;
 
+  const expected = requireConfirmText?.trim() ?? "";
+  const canConfirm =
+    !expected || typedConfirm.trim().toLocaleLowerCase() === expected.toLocaleLowerCase();
+
   return (
     <div
-      className={`fixed inset-0 z-[100] flex items-center justify-center bg-black/75 p-4 backdrop-blur-sm transition-opacity duration-[190ms] ease-out ${
+      className={`fixed inset-0 z-[190] flex items-center justify-center bg-black/75 p-4 backdrop-blur-sm transition-opacity duration-[190ms] ease-out ${
         visible ? "opacity-100" : "opacity-0 pointer-events-none"
       }`}
       onClick={onCancel}
@@ -77,16 +89,41 @@ export function ConfirmDialog({
           </button>
         </div>
 
+        {expected && (
+          <div className="space-y-2 rounded-xl border border-rose-500/25 bg-rose-500/5 p-3">
+            <label className="block text-[11px] leading-relaxed text-zinc-300">
+              {confirmPrompt || expected}
+            </label>
+            <input
+              type="text"
+              autoFocus
+              value={typedConfirm}
+              onChange={(e) => setTypedConfirm(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key === "Enter" && canConfirm) {
+                  e.preventDefault();
+                  onConfirm();
+                }
+              }}
+              placeholder={expected}
+              className="w-full rounded-lg border border-zinc-700 bg-zinc-900 px-3 py-2 text-xs text-zinc-100 placeholder-zinc-500 outline-none focus:border-rose-500/60"
+            />
+          </div>
+        )}
+
         <div className="flex items-center justify-end gap-2 pt-1">
           <button
+            type="button"
             onClick={onCancel}
             className="rounded-xl border border-zinc-700 bg-zinc-900 px-4 py-2 text-xs font-medium text-zinc-200 hover:bg-zinc-800 cursor-pointer zq-press"
           >
             {cancelLabel || t("common.cancel")}
           </button>
           <button
+            type="button"
+            disabled={!canConfirm}
             onClick={onConfirm}
-            className={`rounded-xl px-4 py-2 text-xs font-semibold cursor-pointer zq-press ${
+            className={`rounded-xl px-4 py-2 text-xs font-semibold cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed zq-press ${
               danger
                 ? "bg-rose-500 text-white hover:bg-rose-400"
                 : "bg-emerald-500 text-zinc-950 hover:bg-emerald-400"
