@@ -136,12 +136,17 @@ export function App() {
     usedByGphotos: 0,
   });
   const [quotaDetails, setQuotaDetails] = useState<QuotaDetails | null>(null);
+  const [quotaDetailsByAccount, setQuotaDetailsByAccount] = useState<
+    Record<string, QuotaDetails>
+  >({});
   const [settings, setSettings] = useState<AppSettings | null>(null);
   const [tools, setTools] = useState<ToolsStatus | null>(null);
   const [spaceCount, setSpaceCount] = useState(0);
   const [spaceBytes, setSpaceBytes] = useState(0);
   const [bannerDismissed, setBannerDismissed] = useState(false);
   const [quotaModalOpen, setQuotaModalOpen] = useState(false);
+  const [quotaModalEmail, setQuotaModalEmail] = useState<string | null>(null);
+  const lastActiveAccountEmailRef = useRef<string>("");
   const [updateInfo, setUpdateInfo] = useState<UpdateInfo | null>(null);
   const [updateCheckState, setUpdateCheckState] = useState<UpdateCheckState>({
     status: "idle",
@@ -158,6 +163,8 @@ export function App() {
   );
   const [authAlert, setAuthAlert] = useState<AuthRequiredEvent | null>(null);
   const [vaultStatus, setVaultStatus] = useState<VaultStatus | null>(null);
+  const vaultStatusRef = useRef<VaultStatus | null>(null);
+  vaultStatusRef.current = vaultStatus;
   const [vaultMigration, setVaultMigration] = useState<VaultMigrationStatus | null>(null);
   const [recoveryDismissed, setRecoveryDismissed] = useState(false);
   const [syncing, setSyncing] = useState(false);
@@ -265,6 +272,32 @@ export function App() {
     }, 3500);
   }, []);
 
+  const resetAccountScopedUi = useCallback((nextEmail?: string) => {
+    const normalized = (nextEmail || "").trim().toLowerCase();
+    lastActiveAccountEmailRef.current = normalized;
+    // Immediately unmount all inactive account-scoped pages so zero stale DOM/data leaks across accounts
+    setMountedPages(new Set([pageRef.current]));
+    setActiveAlbumFilter("");
+    setAuthAlert(null);
+    setBannerDismissed(false);
+    setSpaceCount(0);
+    setSpaceBytes(0);
+    setCachedTotal(null);
+    setAlbumsList([]);
+    setTrashBadge({ count: 0, hasMore: false });
+    setLockedCount(0);
+    setLockedHasMore(false);
+    setLockedSpace({ count: 0, bytes: 0 });
+    setDupSummary({ count: 0, wastedBytes: 0 });
+    setSyncFoldersMeta({ total: 0, enabled: 0 });
+    setUploadQueue(EMPTY_QUEUE);
+    setActiveReclaim(null);
+    setQuota({ totalUsed: 0, totalAvailable: 0, usedByGphotos: 0 });
+    setQuotaDetails(null);
+    remoteBadgeProbedForRef.current = "";
+    remoteBadgeInFlightRef.current = "";
+  }, []);
+
   const refreshAll = useCallback(async () => {
     try {
       const [accs, q, s, pq, allQ, uq, rjobs, cachedBadges] = await Promise.all([
@@ -282,6 +315,7 @@ export function App() {
       setSettings(s);
       setUploadQueue(uq);
       setActiveReclaim(pickActiveReclaim(rjobs));
+      bridge.getVaultStatus().then(setVaultStatus).catch(() => {});
       if (!onboardingCheckedRef.current) {
         onboardingCheckedRef.current = true;
         try {
@@ -319,10 +353,24 @@ export function App() {
           autoSyncedEmailsRef.current.delete(seen);
         }
       }
-      if (accs.some((a) => a.isActive)) {
-        const activeAcc = accs.find((a) => a.isActive);
-        const activeEm = activeAcc?.email || "";
-        const activeKey = activeEm.toLowerCase();
+      const activeAcc = accs.find((a) => a.isActive);
+      const activeEm = activeAcc?.email || "";
+      const activeKey = activeEm.toLowerCase();
+      if (
+        lastActiveAccountEmailRef.current &&
+        lastActiveAccountEmailRef.current !== activeKey
+      ) {
+        // Active account changed (e.g. switched/removed/imported) -> unmount stale pages immediately
+        setMountedPages(new Set([pageRef.current]));
+        setActiveAlbumFilter("");
+        setAuthAlert(null);
+        setQuotaDetails(null);
+        remoteBadgeProbedForRef.current = "";
+        remoteBadgeInFlightRef.current = "";
+      }
+      lastActiveAccountEmailRef.current = activeKey;
+
+      if (activeAcc) {
         setSpaceCount(pq.totalSpaceConsuming);
         setSpaceBytes(pq.bytesSpaceConsuming);
         setCachedTotal(allQ.total);
@@ -337,8 +385,21 @@ export function App() {
             count: cachedBadges.trashCount,
             hasMore: cachedBadges.trashHasMore,
           });
+        } else {
+          setLockedCount(0);
+          setLockedHasMore(false);
+          setLockedSpace({ count: 0, bytes: 0 });
+          setTrashBadge({ count: 0, hasMore: false });
         }
-        bridge.getQuotaDetails(false).then(setQuotaDetails).catch(() => {});
+        bridge
+          .getQuotaDetails(false, activeEm)
+          .then((qd) => {
+            if (lastActiveAccountEmailRef.current === activeKey) {
+              setQuotaDetails(qd);
+            }
+            setQuotaDetailsByAccount((prev) => ({ ...prev, [activeKey]: qd }));
+          })
+          .catch(() => {});
         bridge.listAlbums().then(setAlbumsList).catch(() => {});
         bridge
           .listSyncFolders()
@@ -562,10 +623,38 @@ export function App() {
             setVaultStatus(vs);
             setRecoveryDismissed(false);
           }
+        } else if (kind === "vault:locked_http") {
+          bridge
+            .getVaultStatus()
+            .then((vs) => {
+              setVaultStatus(vs);
+              if (vs.locked) {
+                setQuotaModalOpen(false);
+                setUpdateModalOpen(false);
+                setWizardOpen(false);
+                setTourOpen(false);
+              }
+            })
+            .catch(() => {});
         } else if (kind === "vault:status_changed") {
           const vs = payload as VaultStatus;
           if (vs && typeof vs.locked === "boolean") {
+            const wasLocked = Boolean(vaultStatusRef.current?.locked);
             setVaultStatus(vs);
+            if (vs.locked) {
+              setQuotaModalOpen(false);
+              setUpdateModalOpen(false);
+              setWizardOpen(false);
+              setTourOpen(false);
+            } else if (wasLocked) {
+              if (vs.autoResetTriggered) {
+                showToast(tRef.current("vault.autoResetToast"));
+              }
+              setRecoveryDismissed(false);
+              remoteBadgeProbedForRef.current = "";
+              setRefreshSignal((n) => n + 1);
+              scheduleRefreshAll();
+            }
           }
         } else if (kind === "vault:migration_progress") {
           const ms = payload as VaultMigrationStatus;
@@ -616,11 +705,10 @@ export function App() {
           kind === "takeout:done" ||
           kind === "upload:done"
         ) {
-          if (
-            kind === "auth:complete" ||
-            kind === "auth:reverified" ||
-            kind === "account:switched"
-          ) {
+          if (kind === "account:switched") {
+            const ev = payload as { email?: string };
+            resetAccountScopedUi(ev?.email);
+          } else if (kind === "auth:complete" || kind === "auth:reverified") {
             setAuthAlert(null);
           }
           setRefreshSignal((n) => n + 1);
@@ -1035,6 +1123,8 @@ export function App() {
         }
       }}
     >
+      {!vaultLocked && !vaultMigrating && vaultStatus !== null && (
+        <>
       <Sidebar
         active={page}
         onSelect={setPage}
@@ -1077,7 +1167,10 @@ export function App() {
           onNavigate={setPage}
           onSyncLibrary={handleSyncLibrary}
           onQuickUpload={handleQuickUpload}
-          onOpenQuotaDetails={() => setQuotaModalOpen(true)}
+          onOpenQuotaDetails={() => {
+            setQuotaModalEmail(null);
+            setQuotaModalOpen(true);
+          }}
           onOpenWebToken={() => {
             setWebTokenRequired(false);
             setWebTokenReason("");
@@ -1190,20 +1283,24 @@ export function App() {
         <ActivityTray currentPage={page} onNavigate={setPage} />
 
         <main className="min-h-0 flex-1 overflow-hidden">
-          <KeepAlivePane active={page === "photos"}>
-            <PhotosPage
-              isActive={page === "photos"}
-              activeAccountEmail={activeAccount?.email || ""}
-              refreshSignal={refreshSignal}
-              initialAlbumKey={activeAlbumFilter}
-              onChanged={refreshAll}
-              onToast={showToast}
-            />
-          </KeepAlivePane>
+          {mountedPages.has("photos") && (
+            <KeepAlivePane active={page === "photos"}>
+              <PhotosPage
+                key={activeAccount?.email.toLowerCase() || "__none__"}
+                isActive={page === "photos"}
+                activeAccountEmail={activeAccount?.email || ""}
+                refreshSignal={refreshSignal}
+                initialAlbumKey={activeAlbumFilter}
+                onChanged={refreshAll}
+                onToast={showToast}
+              />
+            </KeepAlivePane>
+          )}
           <Suspense fallback={<PageRouteSkeleton />}>
             {mountedPages.has("albums") && (
               <KeepAlivePane active={page === "albums"}>
                 <AlbumsPage
+                  key={activeAccount?.email.toLowerCase() || "__none__"}
                   isActive={page === "albums"}
                   activeAccountEmail={activeAccount?.email || ""}
                   refreshSignal={refreshSignal}
@@ -1223,6 +1320,7 @@ export function App() {
             {mountedPages.has("trash") && (
               <KeepAlivePane active={page === "trash"}>
                 <TrashPage
+                  key={activeAccount?.email.toLowerCase() || "__none__"}
                   isActive={page === "trash"}
                   activeAccountEmail={activeAccount?.email || ""}
                   refreshSignal={refreshSignal}
@@ -1235,6 +1333,7 @@ export function App() {
             {mountedPages.has("locked") && (
               <KeepAlivePane active={page === "locked"}>
                 <LockedFolderPage
+                  key={activeAccount?.email.toLowerCase() || "__none__"}
                   isActive={page === "locked"}
                   activeAccountEmail={activeAccount?.email || ""}
                   refreshSignal={refreshSignal}
@@ -1248,6 +1347,7 @@ export function App() {
             {mountedPages.has("duplicates") && (
               <KeepAlivePane active={page === "duplicates"}>
                 <DuplicatesPage
+                  key={activeAccount?.email.toLowerCase() || "__none__"}
                   isActive={page === "duplicates"}
                   activeAccountEmail={activeAccount?.email || ""}
                   refreshSignal={refreshSignal}
@@ -1260,6 +1360,7 @@ export function App() {
             {mountedPages.has("reclaimer") && (
               <KeepAlivePane active={page === "reclaimer"}>
                 <ReclaimerPage
+                  key={activeAccount?.email.toLowerCase() || "__none__"}
                   isActive={page === "reclaimer"}
                   spaceConsumingCount={spaceCount}
                   spaceConsumingBytes={spaceBytes}
@@ -1279,6 +1380,7 @@ export function App() {
             {mountedPages.has("sync") && (
               <KeepAlivePane active={page === "sync"}>
                 <SyncPage
+                  key={activeAccount?.email.toLowerCase() || "__none__"}
                   refreshSignal={refreshSignal}
                   activeAccountEmail={activeAccount?.email}
                   autoSyncEnabled={Boolean(settings?.autoSyncEnabled)}
@@ -1293,7 +1395,11 @@ export function App() {
             )}
             {mountedPages.has("takeout") && (
               <KeepAlivePane active={page === "takeout"}>
-                <TakeoutPage initialPath={takeoutPrefill} refreshSignal={refreshSignal} />
+                <TakeoutPage
+                  key={activeAccount?.email.toLowerCase() || "__none__"}
+                  initialPath={takeoutPrefill}
+                  refreshSignal={refreshSignal}
+                />
               </KeepAlivePane>
             )}
             {mountedPages.has("accounts") && (
@@ -1302,10 +1408,28 @@ export function App() {
                   accounts={accounts}
                   syncing={syncing}
                   liveActivity={liveActivity}
+                  quotaDetailsByAccount={quotaDetailsByAccount}
+                  onQuotaDetailsLoaded={(em, details) => {
+                    const k = em.toLowerCase();
+                    setQuotaDetailsByAccount((prev) => ({ ...prev, [k]: details }));
+                    if (activeAccount && activeAccount.email.toLowerCase() === k) {
+                      setQuotaDetails(details);
+                    }
+                  }}
+                  onOpenQuotaDetails={(em) => {
+                    setQuotaModalEmail(em);
+                    setQuotaModalOpen(true);
+                  }}
+                  onAccountSwitched={(em) => {
+                    resetAccountScopedUi(em);
+                    setRefreshSignal((n) => n + 1);
+                    void refreshAll();
+                  }}
                   onChanged={handleRefreshAndBump}
                   onSyncAccount={async (email) => {
                     if (!activeAccount || activeAccount.email !== email) {
                       await bridge.setActiveAccount(email);
+                      resetAccountScopedUi(email);
                       await refreshAll();
                     }
                     void handleSyncLibrary();
@@ -1341,6 +1465,8 @@ export function App() {
           </Suspense>
         </main>
       </div>
+        </>
+      )}
 
       <input
         ref={browserUploadInputRef}
@@ -1396,6 +1522,9 @@ export function App() {
             setVaultStatus(next);
             setRecoveryDismissed(false);
             remoteBadgeProbedForRef.current = "";
+            if (next.autoResetTriggered) {
+              showToast(t("vault.autoResetToast"));
+            }
             bridge
               .getVaultMigrationStatus()
               .then((ms) => {
@@ -1442,23 +1571,51 @@ export function App() {
               setWebTokenRequired(false);
               setWebTokenReason("");
               showToast(t("webAuth.connectedToast"));
+              bridge.getVaultStatus().then(setVaultStatus).catch(() => {});
               setRefreshSignal((n) => n + 1);
               void refreshAll();
             }}
           />
         )}
 
-        {quotaModalOpen && !vaultBlockingUi && (
-          <QuotaModal
-            open={quotaModalOpen}
-            initialDetails={quotaDetails}
-            spaceConsumingCount={spaceCount}
-            spaceConsumingBytes={spaceBytes}
-            onClose={() => setQuotaModalOpen(false)}
-            onLoaded={setQuotaDetails}
-            onOpenReclaimer={() => setPage("reclaimer")}
-          />
-        )}
+        {quotaModalOpen && !vaultBlockingUi && (() => {
+          const targetEmail = quotaModalEmail || activeAccount?.email || undefined;
+          const targetKey = targetEmail ? targetEmail.toLowerCase() : "";
+          const isTargetActive =
+            !quotaModalEmail ||
+            (activeAccount !== null &&
+              activeAccount.email.toLowerCase() === targetKey);
+          const initial = targetKey
+            ? quotaDetailsByAccount[targetKey] || (isTargetActive ? quotaDetails : null)
+            : quotaDetails;
+          return (
+            <QuotaModal
+              open={quotaModalOpen}
+              accountEmail={targetEmail}
+              initialDetails={initial}
+              spaceConsumingCount={isTargetActive ? spaceCount : 0}
+              spaceConsumingBytes={isTargetActive ? spaceBytes : 0}
+              onClose={() => {
+                setQuotaModalOpen(false);
+                setQuotaModalEmail(null);
+              }}
+              onLoaded={(d) => {
+                const k = (d.accountEmail || targetEmail || "").toLowerCase();
+                if (k) {
+                  setQuotaDetailsByAccount((prev) => ({ ...prev, [k]: d }));
+                }
+                if (isTargetActive) {
+                  setQuotaDetails(d);
+                }
+              }}
+              onOpenReclaimer={() => {
+                setQuotaModalOpen(false);
+                setQuotaModalEmail(null);
+                setPage("reclaimer");
+              }}
+            />
+          );
+        })()}
 
         {updateModalOpen && !vaultBlockingUi && (
           <UpdateModal

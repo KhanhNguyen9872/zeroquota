@@ -57,6 +57,12 @@ textarea,
   touch-action: manipulation;
 }
 
+/* Hide Edge/WebView2 native password reveal/clear icons so custom toggle never duplicates */
+input[type="password"]::-ms-reveal,
+input[type="password"]::-ms-clear {
+  display: none;
+}
+
 /* Crisp custom scrollbars */
 ::-webkit-scrollbar {
   width: 8px;

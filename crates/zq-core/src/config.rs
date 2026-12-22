@@ -219,6 +219,7 @@ pub struct BootPrefs {
     pub web_enabled: bool,
     pub web_host: String,
     pub web_port: u16,
+    pub web_token: String,
 }
 
 impl Default for BootPrefs {
@@ -229,6 +230,7 @@ impl Default for BootPrefs {
             web_enabled: false,
             web_host: "127.0.0.1".to_string(),
             web_port: 47821,
+            web_token: String::new(),
         }
     }
 }
@@ -241,6 +243,7 @@ impl BootPrefs {
             web_enabled: s.web_enabled,
             web_host: s.web_host.clone(),
             web_port: s.web_port,
+            web_token: s.web_token.clone(),
         }
     }
 

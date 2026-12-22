@@ -799,8 +799,11 @@ fn get_network_status(state: State<'_, Arc<AppState>>) -> CmdResult<bool> {
 async fn get_quota_details(
     state: State<'_, Arc<AppState>>,
     refresh: Option<bool>,
+    email: Option<String>,
 ) -> CmdResult<QuotaDetails> {
-    state.get_quota_details(refresh.unwrap_or(false)).await
+    state
+        .get_quota_details_for(email.as_deref(), refresh.unwrap_or(false))
+        .await
 }
 
 #[tauri::command]
@@ -2137,6 +2140,18 @@ async fn disable_vault_encryption(
 }
 
 #[tauri::command]
+fn update_vault_policy(
+    state: State<'_, Arc<AppState>>,
+    max_failed_attempts: u32,
+    cooldown_after_attempts: u32,
+    cooldown_seconds: u32,
+) -> CmdResult<zq_core::vault::VaultStatus> {
+    state
+        .inner()
+        .update_vault_policy(max_failed_attempts, cooldown_after_attempts, cooldown_seconds)
+}
+
+#[tauri::command]
 async fn reset_vault(state: State<'_, Arc<AppState>>) -> CmdResult<zq_core::vault::VaultStatus> {
     state.inner().reset_vault_and_cache().await
 }
@@ -2739,10 +2754,19 @@ pub fn run() {
             let app_bg = app.handle().clone();
             tauri::async_runtime::spawn(async move {
                 let _ = st_sync.purge_corrupt_thumb_cache();
-                if settings.auto_sync_enabled {
-                    let _ = st_sync.start_auto_sync().await;
-                }
-                if settings.web_enabled {
+                if !st_sync.vault.is_locked() {
+                    if settings.auto_sync_enabled {
+                        let _ = st_sync.start_auto_sync().await;
+                    }
+                    if settings.web_enabled {
+                        let _ = web::start_web_server(st_sync.clone(), &settings.web_host, settings.web_port).await;
+                    }
+                } else if settings.web_enabled
+                    && (zq_core::web::is_loopback_host(&settings.web_host)
+                        || !settings.web_token.trim().is_empty())
+                {
+                    // Even when WebUI starts on boot while locked, bearer_auth blocks all data
+                    // endpoints with 423 Locked and requires both webToken + Vault password.
                     let _ = web::start_web_server(st_sync.clone(), &settings.web_host, settings.web_port).await;
                 }
                 let st_prune = st_sync.clone();
@@ -2887,6 +2911,7 @@ pub fn run() {
             disable_vault_password,
             enable_vault_encryption,
             disable_vault_encryption,
+            update_vault_policy,
             reset_vault,
             discard_undecryptable_data,
             open_data_dir,

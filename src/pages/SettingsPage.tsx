@@ -6,6 +6,7 @@ import {
   Bell,
   Bug,
   Check,
+  Clock,
   Copy,
   Download,
   Eye,
@@ -225,13 +226,16 @@ export function SettingsPage({
   const [vaultCurPw, setVaultCurPw] = useState("");
   const [showVaultPw, setShowVaultPw] = useState(false);
   const [vaultAction, setVaultAction] = useState<
-    null | "enable" | "change" | "disable" | "lock" | "reset" | "enc_on" | "enc_off"
+    null | "enable" | "change" | "disable" | "lock" | "reset" | "enc_on" | "enc_off" | "policy"
   >(null);
   const vaultBusy = vaultAction !== null;
   const [vaultMsg, setVaultMsg] = useState("");
   const [vaultErr, setVaultErr] = useState("");
   const [confirmVaultReset, setConfirmVaultReset] = useState(false);
   const [confirmDisableEncryption, setConfirmDisableEncryption] = useState(false);
+  const [policyMaxAttempts, setPolicyMaxAttempts] = useState<number>(10);
+  const [policyCooldownEvery, setPolicyCooldownEvery] = useState<number>(3);
+  const [policyCooldownSecs, setPolicyCooldownSecs] = useState<number>(60);
 
   // Support deep-link focus (e.g. clicking Speed Limit pill in Sidebar jumps to Transfers -> Bandwidth)
   useEffect(() => {
@@ -424,6 +428,41 @@ export function SettingsPage({
       setVaultPw1("");
       setVaultPw2("");
       applyVaultUpdate(next, t("vault.encryptionDisabledToast"));
+    } catch (e) {
+      setVaultErr(e instanceof Error ? e.message : String(e));
+    } finally {
+      setVaultAction(null);
+    }
+  };
+
+  useEffect(() => {
+    if (!vaultStatus) return;
+    if (typeof vaultStatus.maxFailedAttempts === "number") {
+      setPolicyMaxAttempts(vaultStatus.maxFailedAttempts);
+    }
+    if (typeof vaultStatus.cooldownAfterAttempts === "number") {
+      setPolicyCooldownEvery(vaultStatus.cooldownAfterAttempts);
+    }
+    if (typeof vaultStatus.cooldownSeconds === "number") {
+      setPolicyCooldownSecs(vaultStatus.cooldownSeconds);
+    }
+  }, [
+    vaultStatus?.maxFailedAttempts,
+    vaultStatus?.cooldownAfterAttempts,
+    vaultStatus?.cooldownSeconds,
+  ]);
+
+  const handleSaveVaultPolicy = async () => {
+    setVaultMsg("");
+    setVaultErr("");
+    setVaultAction("policy");
+    try {
+      const next = await bridge.updateVaultPolicy(
+        policyMaxAttempts,
+        policyCooldownEvery,
+        policyCooldownSecs
+      );
+      applyVaultUpdate(next, t("vault.policySaved"));
     } catch (e) {
       setVaultErr(e instanceof Error ? e.message : String(e));
     } finally {
@@ -2000,6 +2039,166 @@ export function SettingsPage({
                           </div>
                         </div>
                       )}
+
+                      {/* Failed Attempt Limits & Cooldown Policy */}
+                      <div className="rounded-xl border border-zinc-800/90 bg-zinc-900/45 p-4 space-y-4">
+                        <div className="flex items-start gap-2.5">
+                          <Clock className="h-4 w-4 shrink-0 text-emerald-400 mt-0.5" />
+                          <div className="min-w-0">
+                            <div className="text-xs font-semibold text-zinc-100">
+                              {t("vault.policyTitle")}
+                            </div>
+                            <p className="mt-0.5 text-[11px] leading-relaxed text-zinc-400">
+                              {t("vault.policyDesc")}
+                            </p>
+                          </div>
+                        </div>
+
+                        <div className="grid gap-4 lg:grid-cols-3">
+                          {/* Max failed attempts */}
+                          <div className="space-y-2">
+                            <label className="block text-[11px] font-medium text-zinc-300">
+                              {t("vault.maxAttemptsLabel")}
+                            </label>
+                            <input
+                              type="number"
+                              min={0}
+                              max={50}
+                              value={policyMaxAttempts}
+                              disabled={vaultBusy}
+                              onChange={(e) => {
+                                const n = Math.max(0, Math.min(50, Number(e.target.value) || 0));
+                                setPolicyMaxAttempts(n);
+                              }}
+                              className="w-full rounded-lg border border-zinc-800 bg-zinc-950 px-3 py-1.5 text-xs text-zinc-100 outline-none focus:border-emerald-500/50 tabular-nums"
+                            />
+                            <div className="flex flex-wrap gap-1.5">
+                              {[0, 5, 10, 15, 20].map((v) => (
+                                <button
+                                  key={v}
+                                  type="button"
+                                  disabled={vaultBusy}
+                                  onClick={() => setPolicyMaxAttempts(v)}
+                                  className={`rounded-md border px-2 py-0.5 text-[10px] font-medium cursor-pointer transition-colors ${
+                                    policyMaxAttempts === v
+                                      ? "border-emerald-500/60 bg-emerald-500/15 text-emerald-300"
+                                      : "border-zinc-800 bg-zinc-950 text-zinc-400 hover:text-zinc-200"
+                                  }`}
+                                >
+                                  {v === 0 ? t("vault.offOption") : `${v}`}
+                                </button>
+                              ))}
+                            </div>
+                            <p className="text-[10.5px] text-zinc-500">
+                              {t("vault.maxAttemptsHint")}
+                            </p>
+                          </div>
+
+                          {/* Cooldown trigger every N attempts */}
+                          <div className="space-y-2">
+                            <label className="block text-[11px] font-medium text-zinc-300">
+                              {t("vault.cooldownEveryLabel")}
+                            </label>
+                            <input
+                              type="number"
+                              min={0}
+                              max={20}
+                              value={policyCooldownEvery}
+                              disabled={vaultBusy}
+                              onChange={(e) => {
+                                const n = Math.max(0, Math.min(20, Number(e.target.value) || 0));
+                                setPolicyCooldownEvery(n);
+                              }}
+                              className="w-full rounded-lg border border-zinc-800 bg-zinc-950 px-3 py-1.5 text-xs text-zinc-100 outline-none focus:border-emerald-500/50 tabular-nums"
+                            />
+                            <div className="flex flex-wrap gap-1.5">
+                              {[0, 1, 3, 5].map((v) => (
+                                <button
+                                  key={v}
+                                  type="button"
+                                  disabled={vaultBusy}
+                                  onClick={() => setPolicyCooldownEvery(v)}
+                                  className={`rounded-md border px-2 py-0.5 text-[10px] font-medium cursor-pointer transition-colors ${
+                                    policyCooldownEvery === v
+                                      ? "border-emerald-500/60 bg-emerald-500/15 text-emerald-300"
+                                      : "border-zinc-800 bg-zinc-950 text-zinc-400 hover:text-zinc-200"
+                                  }`}
+                                >
+                                  {v === 0
+                                    ? t("vault.offOption")
+                                    : t("vault.everyNAttempts", { count: v })}
+                                </button>
+                              ))}
+                            </div>
+                            <p className="text-[10.5px] text-zinc-500">
+                              {t("vault.cooldownEveryHint")}
+                            </p>
+                          </div>
+
+                          {/* Cooldown duration in seconds */}
+                          <div className="space-y-2">
+                            <label className="block text-[11px] font-medium text-zinc-300">
+                              {t("vault.cooldownDurationLabel")}
+                            </label>
+                            <input
+                              type="number"
+                              min={10}
+                              max={3600}
+                              value={policyCooldownSecs}
+                              disabled={vaultBusy || policyCooldownEvery === 0}
+                              onChange={(e) => {
+                                const n = Math.max(
+                                  10,
+                                  Math.min(3600, Number(e.target.value) || 60)
+                                );
+                                setPolicyCooldownSecs(n);
+                              }}
+                              className="w-full rounded-lg border border-zinc-800 bg-zinc-950 px-3 py-1.5 text-xs text-zinc-100 outline-none focus:border-emerald-500/50 tabular-nums disabled:opacity-50"
+                            />
+                            <div className="flex flex-wrap gap-1.5">
+                              {[
+                                { s: 30, label: "30s" },
+                                { s: 60, label: "1m" },
+                                { s: 120, label: "2m" },
+                                { s: 300, label: "5m" },
+                              ].map((opt) => (
+                                <button
+                                  key={opt.s}
+                                  type="button"
+                                  disabled={vaultBusy || policyCooldownEvery === 0}
+                                  onClick={() => setPolicyCooldownSecs(opt.s)}
+                                  className={`rounded-md border px-2 py-0.5 text-[10px] font-medium cursor-pointer transition-colors disabled:opacity-50 ${
+                                    policyCooldownSecs === opt.s
+                                      ? "border-emerald-500/60 bg-emerald-500/15 text-emerald-300"
+                                      : "border-zinc-800 bg-zinc-950 text-zinc-400 hover:text-zinc-200"
+                                  }`}
+                                >
+                                  {opt.label}
+                                </button>
+                              ))}
+                            </div>
+                            <p className="text-[10.5px] text-zinc-500">
+                              {t("vault.cooldownDurationHint")}
+                            </p>
+                          </div>
+                        </div>
+
+                        <div className="flex justify-end pt-1">
+                          <button
+                            type="button"
+                            disabled={vaultBusy}
+                            onClick={() => void handleSaveVaultPolicy()}
+                            className="inline-flex items-center gap-1.5 rounded-lg bg-emerald-500 px-3.5 py-1.5 text-xs font-semibold text-zinc-950 hover:bg-emerald-400 disabled:opacity-50 cursor-pointer zq-press"
+                          >
+                            {vaultAction === "policy" ? (
+                              <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                            ) : (
+                              <Save className="h-3.5 w-3.5" />
+                            )}
+                            {t("vault.savePolicyBtn")}
+                          </button>
+                        </div>
+                      </div>
                     </>
                   )}
 

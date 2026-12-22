@@ -464,7 +464,7 @@ export function TrashPage({
             </div>
           </div>
 
-          <div className="flex flex-wrap items-center gap-1.5 sm:gap-2 shrink-0">
+          <div className="flex w-full sm:w-auto min-w-0 flex-wrap items-center gap-1.5 sm:gap-2">
             <button
               type="button"
               onClick={() => void loadPage(null, false)}

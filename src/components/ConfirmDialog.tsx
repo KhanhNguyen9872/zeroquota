@@ -1,4 +1,5 @@
 import { useEffect, useState } from "react";
+import { createPortal } from "react-dom";
 import { AlertTriangle, X } from "lucide-react";
 import { useI18n } from "../lib/i18n";
 import { useAnimatedPresence } from "../lib/useAnimatedPresence";
@@ -60,7 +61,7 @@ export function ConfirmDialog({
   const passwordReady = !requirePassword || typedPassword.length > 0;
   const canConfirm = textMatches && passwordReady;
 
-  return (
+  return createPortal(
     <div
       className={`fixed inset-0 z-[190] flex items-center justify-center bg-black/75 p-4 backdrop-blur-sm transition-opacity duration-[190ms] ease-out ${
         visible ? "opacity-100" : "opacity-0 pointer-events-none"
@@ -168,6 +169,7 @@ export function ConfirmDialog({
           </button>
         </div>
       </div>
-    </div>
+    </div>,
+    document.body
   );
 }

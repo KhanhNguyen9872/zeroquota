@@ -628,6 +628,14 @@ export interface VaultStatus {
   cipher: string;
   kdf: string;
   createdAtMs: number;
+  maxFailedAttempts?: number;
+  cooldownAfterAttempts?: number;
+  cooldownSeconds?: number;
+  failedAttempts?: number;
+  remainingAttempts?: number | null;
+  cooldownUntilMs?: number;
+  cooldownRemainingSecs?: number;
+  autoResetTriggered?: boolean;
   recovery?: VaultRecoveryState;
 }
 

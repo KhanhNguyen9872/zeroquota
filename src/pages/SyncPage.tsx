@@ -375,7 +375,7 @@ export function SyncPage({
               </p>
             </div>
           </div>
-          <div className="flex flex-wrap items-center gap-2 shrink-0">
+          <div className="flex w-full sm:w-auto min-w-0 flex-wrap items-center gap-2">
             {onToggleAutoSync && (
               <button
                 type="button"

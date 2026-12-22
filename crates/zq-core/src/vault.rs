@@ -15,20 +15,51 @@ const VAULT_MAGIC: &[u8; 6] = b"ZQENC1";
 const VAULT_VERSION: u32 = 2;
 const PBKDF2_ITERATIONS: u32 = 310_000;
 pub const MIN_PASSWORD_LEN: usize = 8;
+pub const DEFAULT_MAX_FAILED_ATTEMPTS: u32 = 10;
+pub const DEFAULT_COOLDOWN_AFTER_ATTEMPTS: u32 = 3;
+pub const DEFAULT_COOLDOWN_SECONDS: u32 = 60;
 const DEK_LEN: usize = 32;
 const SALT_LEN: usize = 16;
 const HKDF_INFO_KEK_V2: &[u8] = b"zeroquota-vault-kek-v2";
 const HKDF_INFO_BOOT_PREFS: &[u8] = b"zeroquota-boot-prefs-v2";
 
+fn default_max_failed_attempts() -> u32 {
+    DEFAULT_MAX_FAILED_ATTEMPTS
+}
+
+fn default_cooldown_after_attempts() -> u32 {
+    DEFAULT_COOLDOWN_AFTER_ATTEMPTS
+}
+
+fn default_cooldown_seconds() -> u32 {
+    DEFAULT_COOLDOWN_SECONDS
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct VaultMeta {
     version: u32,
-    mode: String, // "basic" | "password"
+    mode: String, // "basic" | "password" | "disabled"
     salt_b64: String,
     iterations: u32,
     wrapped_dek_b64: String,
     created_at_ms: i64,
+    #[serde(default = "default_max_failed_attempts")]
+    max_failed_attempts: u32,
+    #[serde(default = "default_cooldown_after_attempts")]
+    cooldown_after_attempts: u32,
+    #[serde(default = "default_cooldown_seconds")]
+    cooldown_seconds: u32,
+    #[serde(default)]
+    failed_attempts: u32,
+    #[serde(default)]
+    cooldown_until_ms: i64,
+}
+
+#[derive(Debug, Clone)]
+pub enum UnlockOutcome {
+    Unlocked(VaultStatus),
+    MaxAttemptsReached,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -63,6 +94,22 @@ pub struct VaultStatus {
     pub cipher: String,
     pub kdf: String,
     pub created_at_ms: i64,
+    #[serde(default = "default_max_failed_attempts")]
+    pub max_failed_attempts: u32,
+    #[serde(default = "default_cooldown_after_attempts")]
+    pub cooldown_after_attempts: u32,
+    #[serde(default = "default_cooldown_seconds")]
+    pub cooldown_seconds: u32,
+    #[serde(default)]
+    pub failed_attempts: u32,
+    #[serde(default)]
+    pub remaining_attempts: Option<u32>,
+    #[serde(default)]
+    pub cooldown_until_ms: i64,
+    #[serde(default)]
+    pub cooldown_remaining_secs: u64,
+    #[serde(default)]
+    pub auto_reset_triggered: bool,
     #[serde(default)]
     pub recovery: VaultRecoveryState,
 }
@@ -151,6 +198,11 @@ impl DataVault {
                     iterations: 0,
                     wrapped_dek_b64: String::new(),
                     created_at_ms: now_ms(),
+                    max_failed_attempts: DEFAULT_MAX_FAILED_ATTEMPTS,
+                    cooldown_after_attempts: DEFAULT_COOLDOWN_AFTER_ATTEMPTS,
+                    cooldown_seconds: DEFAULT_COOLDOWN_SECONDS,
+                    failed_attempts: 0,
+                    cooldown_until_ms: 0,
                 };
                 (fallback_meta, fallback_dek)
             });
@@ -198,6 +250,11 @@ impl DataVault {
             iterations: 0,
             wrapped_dek_b64: wrapped,
             created_at_ms: now_ms(),
+            max_failed_attempts: DEFAULT_MAX_FAILED_ATTEMPTS,
+            cooldown_after_attempts: DEFAULT_COOLDOWN_AFTER_ATTEMPTS,
+            cooldown_seconds: DEFAULT_COOLDOWN_SECONDS,
+            failed_attempts: 0,
+            cooldown_until_ms: 0,
         };
         Self::write_meta(vault_path, &meta)?;
         Ok((meta, dek))
@@ -443,6 +500,17 @@ impl DataVault {
     fn build_status(&self, guard: &VaultInner) -> VaultStatus {
         let is_disabled = guard.meta.mode == "disabled";
         let is_pw = guard.meta.mode == "password";
+        let now = now_ms();
+        let cooldown_remaining_secs = if is_pw && guard.meta.cooldown_until_ms > now {
+            ((guard.meta.cooldown_until_ms - now + 999) / 1000) as u64
+        } else {
+            0
+        };
+        let remaining_attempts = if is_pw && guard.meta.max_failed_attempts > 0 {
+            Some(guard.meta.max_failed_attempts.saturating_sub(guard.meta.failed_attempts))
+        } else {
+            None
+        };
         VaultStatus {
             initialized: true,
             enabled: !is_disabled,
@@ -462,6 +530,18 @@ impl DataVault {
                 "OS Keyring".to_string()
             },
             created_at_ms: guard.meta.created_at_ms,
+            max_failed_attempts: guard.meta.max_failed_attempts,
+            cooldown_after_attempts: guard.meta.cooldown_after_attempts,
+            cooldown_seconds: guard.meta.cooldown_seconds,
+            failed_attempts: if is_pw { guard.meta.failed_attempts } else { 0 },
+            remaining_attempts,
+            cooldown_until_ms: if cooldown_remaining_secs > 0 {
+                guard.meta.cooldown_until_ms
+            } else {
+                0
+            },
+            cooldown_remaining_secs,
+            auto_reset_triggered: false,
             recovery: self.recovery_state(),
         }
     }
@@ -548,6 +628,11 @@ impl DataVault {
             iterations: 0,
             wrapped_dek_b64: String::new(),
             created_at_ms: guard.meta.created_at_ms,
+            max_failed_attempts: guard.meta.max_failed_attempts,
+            cooldown_after_attempts: guard.meta.cooldown_after_attempts,
+            cooldown_seconds: guard.meta.cooldown_seconds,
+            failed_attempts: 0,
+            cooldown_until_ms: 0,
         };
         Self::write_meta(&self.vault_path, &meta)?;
         guard.meta = meta;
@@ -588,19 +673,93 @@ impl DataVault {
             iterations: PBKDF2_ITERATIONS,
             wrapped_dek_b64: wrapped,
             created_at_ms: guard.meta.created_at_ms,
+            max_failed_attempts: guard.meta.max_failed_attempts,
+            cooldown_after_attempts: guard.meta.cooldown_after_attempts,
+            cooldown_seconds: guard.meta.cooldown_seconds,
+            failed_attempts: 0,
+            cooldown_until_ms: 0,
         };
         Self::write_meta(&self.vault_path, &meta)?;
         guard.meta = meta;
         Ok(self.build_status(&guard))
     }
 
+    pub fn update_policy(
+        &self,
+        max_failed_attempts: u32,
+        cooldown_after_attempts: u32,
+        cooldown_seconds: u32,
+    ) -> Result<VaultStatus, String> {
+        let mut guard = self.inner.write().unwrap_or_else(|e| e.into_inner());
+        if guard.meta.mode != "disabled" && guard.dek.is_none() {
+            return Err("Vault is locked".to_string());
+        }
+        guard.meta.max_failed_attempts = if max_failed_attempts == 0 {
+            0
+        } else {
+            max_failed_attempts.clamp(3, 50)
+        };
+        guard.meta.cooldown_after_attempts = if cooldown_after_attempts == 0 {
+            0
+        } else {
+            cooldown_after_attempts.clamp(1, 20)
+        };
+        guard.meta.cooldown_seconds = cooldown_seconds.clamp(10, 3600);
+        Self::write_meta(&self.vault_path, &guard.meta)?;
+        Ok(self.build_status(&guard))
+    }
+
     pub fn unlock(&self, password: &str) -> Result<VaultStatus, String> {
+        match self.unlock_checked(password)? {
+            UnlockOutcome::Unlocked(st) => Ok(st),
+            UnlockOutcome::MaxAttemptsReached => {
+                Err("Maximum failed password attempts reached".to_string())
+            }
+        }
+    }
+
+    pub fn unlock_checked(&self, password: &str) -> Result<UnlockOutcome, String> {
         let mut guard = self.inner.write().unwrap_or_else(|e| e.into_inner());
         if guard.meta.mode != "password" {
-            return Ok(self.build_status(&guard));
+            return Ok(UnlockOutcome::Unlocked(self.build_status(&guard)));
         }
-        let dek = self.unwrap_password_meta(&guard.meta, password)?;
+        let now = now_ms();
+        if guard.meta.cooldown_until_ms > now {
+            let rem_secs = ((guard.meta.cooldown_until_ms - now + 999) / 1000) as u64;
+            return Err(format!("COOLDOWN:{rem_secs}"));
+        }
+        let dek = match self.unwrap_password_meta(&guard.meta, password) {
+            Ok(d) => d,
+            Err(err) if err == "Invalid password" => {
+                guard.meta.failed_attempts = guard.meta.failed_attempts.saturating_add(1);
+                if guard.meta.max_failed_attempts > 0
+                    && guard.meta.failed_attempts >= guard.meta.max_failed_attempts
+                {
+                    let _ = Self::write_meta(&self.vault_path, &guard.meta);
+                    return Ok(UnlockOutcome::MaxAttemptsReached);
+                }
+                if guard.meta.cooldown_after_attempts > 0
+                    && guard.meta.cooldown_seconds > 0
+                    && guard
+                        .meta
+                        .failed_attempts
+                        .is_multiple_of(guard.meta.cooldown_after_attempts)
+                {
+                    guard.meta.cooldown_until_ms =
+                        now.saturating_add(i64::from(guard.meta.cooldown_seconds) * 1000);
+                } else if guard.meta.cooldown_until_ms > 0 && guard.meta.cooldown_until_ms <= now {
+                    guard.meta.cooldown_until_ms = 0;
+                }
+                let _ = Self::write_meta(&self.vault_path, &guard.meta);
+                return Err("Invalid password".to_string());
+            }
+            Err(err) => return Err(err),
+        };
+        let had_attempts = guard.meta.failed_attempts > 0 || guard.meta.cooldown_until_ms > 0;
+        guard.meta.failed_attempts = 0;
+        guard.meta.cooldown_until_ms = 0;
         // Transparently upgrade legacy v1 password-only vaults to v2 (Password + OS Keyring)
+        let mut wrote_meta = false;
         if guard.meta.version < VAULT_VERSION {
             let mut device_secret = [0u8; DEK_LEN];
             let mut new_salt = [0u8; SALT_LEN];
@@ -628,9 +787,15 @@ impl DataVault {
                                 iterations: PBKDF2_ITERATIONS,
                                 wrapped_dek_b64: wrapped,
                                 created_at_ms: guard.meta.created_at_ms,
+                                max_failed_attempts: guard.meta.max_failed_attempts,
+                                cooldown_after_attempts: guard.meta.cooldown_after_attempts,
+                                cooldown_seconds: guard.meta.cooldown_seconds,
+                                failed_attempts: 0,
+                                cooldown_until_ms: 0,
                             };
                             if Self::write_meta(&self.vault_path, &upgraded).is_ok() {
                                 guard.meta = upgraded;
+                                wrote_meta = true;
                             }
                         }
                     }
@@ -639,8 +804,11 @@ impl DataVault {
             }
             device_secret.fill(0);
         }
+        if had_attempts && !wrote_meta {
+            let _ = Self::write_meta(&self.vault_path, &guard.meta);
+        }
         guard.dek = Some(dek);
-        Ok(self.build_status(&guard))
+        Ok(UnlockOutcome::Unlocked(self.build_status(&guard)))
     }
 
     pub fn lock(&self) -> Result<VaultStatus, String> {
@@ -699,6 +867,11 @@ impl DataVault {
             iterations: PBKDF2_ITERATIONS,
             wrapped_dek_b64: wrapped,
             created_at_ms: guard.meta.created_at_ms,
+            max_failed_attempts: guard.meta.max_failed_attempts,
+            cooldown_after_attempts: guard.meta.cooldown_after_attempts,
+            cooldown_seconds: guard.meta.cooldown_seconds,
+            failed_attempts: 0,
+            cooldown_until_ms: 0,
         };
         Self::write_meta(&self.vault_path, &meta)?;
         guard.meta = meta;
@@ -735,6 +908,11 @@ impl DataVault {
             iterations: 0,
             wrapped_dek_b64: wrapped,
             created_at_ms: guard.meta.created_at_ms,
+            max_failed_attempts: guard.meta.max_failed_attempts,
+            cooldown_after_attempts: guard.meta.cooldown_after_attempts,
+            cooldown_seconds: guard.meta.cooldown_seconds,
+            failed_attempts: 0,
+            cooldown_until_ms: 0,
         };
         Self::write_meta(&self.vault_path, &meta)?;
         guard.meta = meta;
@@ -913,6 +1091,11 @@ mod tests {
             iterations: 10_000,
             wrapped_dek_b64: wrapped,
             created_at_ms: now_ms(),
+            max_failed_attempts: DEFAULT_MAX_FAILED_ATTEMPTS,
+            cooldown_after_attempts: DEFAULT_COOLDOWN_AFTER_ATTEMPTS,
+            cooldown_seconds: DEFAULT_COOLDOWN_SECONDS,
+            failed_attempts: 0,
+            cooldown_until_ms: 0,
         };
         DataVault::write_meta(&dir.path().join("vault.json"), &legacy_meta).unwrap();
         let ct = aead_encrypt(&rng, &dek, b"legacy payload").unwrap();
@@ -942,5 +1125,60 @@ mod tests {
             vault.decrypt_boot_prefs_or_plain(&enc).unwrap(),
             br#"{"theme":"dark"}"#
         );
+    }
+
+    #[test]
+    fn test_vault_lockout_cooldown_persists_across_reopen_and_triggers_max_attempts() {
+        let dir = tempfile::tempdir().unwrap();
+        let vault = DataVault::open(dir.path().to_path_buf(), true);
+        vault.enable_password("correctPass99").unwrap();
+        let pol = vault.update_policy(4, 2, 60).unwrap();
+        assert_eq!(pol.max_failed_attempts, 4);
+        assert_eq!(pol.cooldown_after_attempts, 2);
+        assert_eq!(pol.cooldown_seconds, 60);
+
+        vault.lock().unwrap();
+        // Cannot change policy while locked
+        assert!(vault.update_policy(0, 0, 10).is_err());
+
+        // Attempt 1 fails -> remaining 3, no cooldown yet
+        assert!(vault.unlock_checked("wrong111").is_err());
+        let st1 = vault.status();
+        assert_eq!(st1.failed_attempts, 1);
+        assert_eq!(st1.remaining_attempts, Some(3));
+        assert_eq!(st1.cooldown_remaining_secs, 0);
+
+        // Attempt 2 fails -> remaining 2, 60s cooldown triggered and persisted
+        assert!(vault.unlock_checked("wrong222").is_err());
+        let st2 = vault.status();
+        assert_eq!(st2.failed_attempts, 2);
+        assert_eq!(st2.remaining_attempts, Some(2));
+        assert!(st2.cooldown_remaining_secs >= 58);
+
+        // Simulate app restart: reopen vault from disk -> cooldown & count MUST persist
+        drop(vault);
+        let reopened = DataVault::open(dir.path().to_path_buf(), true);
+        let st_reopen = reopened.status();
+        assert_eq!(st_reopen.failed_attempts, 2);
+        assert_eq!(st_reopen.remaining_attempts, Some(2));
+        assert!(st_reopen.cooldown_remaining_secs >= 58);
+        // Even correct password is blocked while cooldown is active
+        let cd_err = reopened.unlock_checked("correctPass99").unwrap_err();
+        assert!(cd_err.starts_with("COOLDOWN:"), "got {cd_err}");
+
+        // Expire cooldown cleanly in memory/file to test reaching max attempts (3 -> 4)
+        {
+            let mut g = reopened.inner.write().unwrap();
+            g.meta.cooldown_until_ms = 0;
+            DataVault::write_meta(&reopened.vault_path, &g.meta).unwrap();
+        }
+        assert!(reopened.unlock_checked("wrong333").is_err());
+        assert_eq!(reopened.status().remaining_attempts, Some(1));
+
+        // Attempt 4 hits max_failed_attempts=4 -> returns MaxAttemptsReached
+        match reopened.unlock_checked("wrong444").unwrap() {
+            UnlockOutcome::MaxAttemptsReached => {}
+            UnlockOutcome::Unlocked(_) => panic!("expected MaxAttemptsReached"),
+        }
     }
 }

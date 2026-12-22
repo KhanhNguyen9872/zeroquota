@@ -154,6 +154,7 @@ async fn bearer_auth(
             path,
             "/api/health"
                 | "/api/metrics"
+                | "/api/ws"
                 | "/api/vault/status"
                 | "/api/vault/unlock"
                 | "/api/vault/reset"
@@ -178,6 +179,7 @@ pub fn build_router(state: Arc<AppState>, dist_dir: Option<PathBuf>) -> Router {
         .route("/vault/password/disable", post(api_vault_disable_password))
         .route("/vault/encryption/enable", post(api_vault_enable_encryption))
         .route("/vault/encryption/disable", post(api_vault_disable_encryption))
+        .route("/vault/policy", post(api_vault_update_policy))
         .route("/vault/reset", post(api_vault_reset))
         .route("/vault/recovery/discard", post(api_vault_discard_recovery))
         .route("/accounts", get(api_list_accounts).post(api_add_account_manual))
@@ -469,6 +471,28 @@ async fn api_vault_disable_encryption(
     }
 }
 
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct VaultPolicyReq {
+    max_failed_attempts: u32,
+    cooldown_after_attempts: u32,
+    cooldown_seconds: u32,
+}
+
+async fn api_vault_update_policy(
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<VaultPolicyReq>,
+) -> impl IntoResponse {
+    match state.update_vault_policy(
+        req.max_failed_attempts,
+        req.cooldown_after_attempts,
+        req.cooldown_seconds,
+    ) {
+        Ok(status) => Json(status).into_response(),
+        Err(e) => bad_req(e).into_response(),
+    }
+}
+
 async fn api_vault_reset(State(state): State<Arc<AppState>>) -> impl IntoResponse {
     match state.reset_vault_and_cache().await {
         Ok(status) => Json(status).into_response(),
@@ -706,13 +730,17 @@ async fn api_sync_library(State(state): State<Arc<AppState>>) -> impl IntoRespon
 #[derive(Deserialize)]
 struct RefreshQuery {
     refresh: Option<u8>,
+    email: Option<String>,
 }
 
 async fn api_get_quota_details(
     State(state): State<Arc<AppState>>,
     Query(q): Query<RefreshQuery>,
 ) -> impl IntoResponse {
-    match state.get_quota_details(q.refresh.unwrap_or(0) != 0).await {
+    match state
+        .get_quota_details_for(q.email.as_deref(), q.refresh.unwrap_or(0) != 0)
+        .await
+    {
         Ok(d) => Json(d).into_response(),
         Err(e) => internal_err(e).into_response(),
     }
@@ -2333,6 +2361,12 @@ async fn handle_ws(state: Arc<AppState>, mut socket: WebSocket) {
     loop {
         tokio::select! {
             Ok(ev) = rx.recv() => {
+                // Never forward sensitive library/account/transfer events while vault is locked.
+                if state.vault.is_locked()
+                    && !matches!(ev.kind.as_str(), "vault:status_changed" | "vault:migration_progress")
+                {
+                    continue;
+                }
                 if let Ok(txt) = serde_json::to_string(&ev) {
                     if socket.send(Message::Text(txt.into())).await.is_err() {
                         break;
@@ -2340,6 +2374,9 @@ async fn handle_ws(state: Arc<AppState>, mut socket: WebSocket) {
                 }
             }
             Ok(sev) = sync_rx.recv() => {
+                if state.vault.is_locked() {
+                    continue;
+                }
                 let txt = json!({ "kind": "sync:event", "payload": sev }).to_string();
                 if socket.send(Message::Text(txt.into())).await.is_err() {
                     break;
@@ -2427,5 +2464,89 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(ok.status(), StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn test_non_loopback_locked_vault_preserves_web_token_and_blocks_data() {
+        let tmp = tempfile::tempdir().unwrap();
+        let paths = AppPaths::from_base_dir(tmp.path());
+        let state = AppState::for_tests(
+            paths.clone(),
+            Database::open_in_memory().unwrap(),
+            Arc::new(MockUploadEngine),
+        );
+        let mut s = state.settings();
+        s.web_enabled = true;
+        s.web_host = "0.0.0.0".to_string();
+        s.web_token = "lan-secret-token".to_string();
+        state.persist_settings(&s).unwrap();
+        state.enable_vault_password("strongPass123").unwrap();
+
+        let locked = state.lock_vault().await.unwrap();
+        assert!(locked.locked);
+
+        let app = build_router(state.clone(), None);
+
+        // 1. Vault status succeeds with valid webToken even when locked on 0.0.0.0
+        let st_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/vault/status")
+                    .header(header::AUTHORIZATION, "Bearer lan-secret-token")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(st_res.status(), StatusCode::OK);
+        let st_body = st_res.into_body().collect().await.unwrap().to_bytes();
+        let st_json: serde_json::Value = serde_json::from_slice(&st_body).unwrap();
+        assert_eq!(st_json["locked"], true);
+
+        // 2. All data endpoints are blocked with 423 Locked while vault is locked
+        for path in ["/api/photos", "/api/accounts"] {
+            let blocked = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .uri(path)
+                        .header(header::AUTHORIZATION, "Bearer lan-secret-token")
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(blocked.status(), StatusCode::LOCKED, "expected 423 for {path}");
+        }
+
+        // 3. Unlock via WebUI API works with valid webToken + password
+        let unlock_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/api/vault/unlock")
+                    .header(header::AUTHORIZATION, "Bearer lan-secret-token")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(r#"{"password":"strongPass123"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(unlock_res.status(), StatusCode::OK);
+
+        // 4. Data endpoints work again once unlocked
+        let ok_res = app
+            .oneshot(
+                Request::builder()
+                    .uri("/api/accounts")
+                    .header(header::AUTHORIZATION, "Bearer lan-secret-token")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(ok_res.status(), StatusCode::OK);
     }
 }

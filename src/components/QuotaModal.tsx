@@ -17,6 +17,7 @@ import type { QuotaDetails } from "../lib/types";
 
 interface QuotaModalProps {
   open: boolean;
+  accountEmail?: string;
   initialDetails?: QuotaDetails | null;
   spaceConsumingCount: number;
   spaceConsumingBytes: number;
@@ -35,6 +36,7 @@ function formatExpiry(sec: number, lang: "en" | "vi"): string {
 
 export function QuotaModal({
   open,
+  accountEmail,
   initialDetails = null,
   spaceConsumingCount,
   spaceConsumingBytes,
@@ -48,14 +50,14 @@ export function QuotaModal({
   const [error, setError] = useState("");
 
   useEffect(() => {
-    if (initialDetails) setDetails(initialDetails);
-  }, [initialDetails]);
+    setDetails(initialDetails);
+  }, [initialDetails, accountEmail]);
 
   const load = async (refresh = false) => {
     setLoading(true);
     setError("");
     try {
-      const res = await bridge.getQuotaDetails(refresh);
+      const res = await bridge.getQuotaDetails(refresh, accountEmail);
       setDetails(res);
       if (onLoaded) onLoaded(res);
     } catch (e) {
@@ -66,8 +68,8 @@ export function QuotaModal({
   };
 
   useEffect(() => {
-    if (open) load(false);
-  }, [open]);
+    if (open) void load(false);
+  }, [open, accountEmail]);
 
   useEffect(() => {
     if (!open) return;

@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from "react";
 import {
   Check,
   CheckCircle2,
+  ChevronRight,
   ClipboardPaste,
   CloudUpload,
   Copy,
@@ -24,7 +25,12 @@ import { bridge, isTauri } from "../lib/bridge";
 import { copyTextToClipboard } from "../lib/clipboard";
 import { formatBytes } from "../lib/format";
 import { useI18n } from "../lib/i18n";
-import type { AccountHealthStatus, AccountRecord, LiveActivity } from "../lib/types";
+import type {
+  AccountHealthStatus,
+  AccountRecord,
+  LiveActivity,
+  QuotaDetails,
+} from "../lib/types";
 import { ConfirmDialog } from "../components/ConfirmDialog";
 import { ContextMenu, type ContextMenuState } from "../components/ContextMenu";
 import { InlineErrorAlert } from "../components/ErrorBanner";
@@ -33,6 +39,10 @@ interface AccountsPageProps {
   accounts: AccountRecord[];
   syncing?: boolean;
   liveActivity?: LiveActivity;
+  quotaDetailsByAccount?: Record<string, QuotaDetails>;
+  onQuotaDetailsLoaded?: (email: string, details: QuotaDetails) => void;
+  onOpenQuotaDetails?: (email: string) => void;
+  onAccountSwitched?: (email: string) => void;
   onChanged: () => void;
   onSyncAccount?: (email: string) => void;
 }
@@ -50,6 +60,10 @@ export function AccountsPage({
   accounts,
   syncing = false,
   liveActivity,
+  quotaDetailsByAccount = {},
+  onQuotaDetailsLoaded,
+  onOpenQuotaDetails,
+  onAccountSwitched,
   onChanged,
   onSyncAccount,
 }: AccountsPageProps) {
@@ -58,6 +72,8 @@ export function AccountsPage({
   const [error, setError] = useState("");
   const [pendingRemoveEmail, setPendingRemoveEmail] = useState<string | null>(null);
   const [healthMap, setHealthMap] = useState<Record<string, AccountHealthStatus>>({});
+  const [localQuotaDetails, setLocalQuotaDetails] = useState<Record<string, QuotaDetails>>({});
+  const fetchedQuotaRef = useRef<Set<string>>(new Set());
   const [checkingEmail, setCheckingEmail] = useState<string | null>(null);
   const [checkingAll, setCheckingAll] = useState<{ done: number; total: number } | null>(null);
   const [switchingEmail, setSwitchingEmail] = useState<string | null>(null);
@@ -70,11 +86,41 @@ export function AccountsPage({
   } | null>(null);
   const [menu, setMenu] = useState<ContextMenuState | null>(null);
 
+  // Load real per-account Google One multi-service breakdown (Drive/Gmail/Photos) for every card
+  useEffect(() => {
+    let cancelled = false;
+    for (const a of accounts) {
+      const key = a.email.toLowerCase();
+      if (quotaDetailsByAccount[key] || localQuotaDetails[key] || fetchedQuotaRef.current.has(key)) {
+        continue;
+      }
+      fetchedQuotaRef.current.add(key);
+      bridge
+        .getQuotaDetails(false, a.email)
+        .then((d) => {
+          if (cancelled) return;
+          if (d.accountEmail && d.accountEmail.toLowerCase() !== key) return;
+          setLocalQuotaDetails((prev) => ({ ...prev, [key]: d }));
+          onQuotaDetailsLoaded?.(a.email, d);
+        })
+        .catch(() => {
+          fetchedQuotaRef.current.delete(key);
+        });
+    }
+    return () => {
+      cancelled = true;
+    };
+  }, [accounts, quotaDetailsByAccount, localQuotaDetails, onQuotaDetailsLoaded]);
+
   const performSwitchAccount = async (targetEmail: string, afterSwitch?: () => void) => {
     setSwitchingEmail(targetEmail);
     try {
       await bridge.setActiveAccount(targetEmail);
-      onChanged();
+      if (onAccountSwitched) {
+        onAccountSwitched(targetEmail);
+      } else {
+        onChanged();
+      }
       afterSwitch?.();
     } catch (e) {
       setError(String(e));
@@ -516,7 +562,7 @@ export function AccountsPage({
             <p className="mt-0.5 text-xs text-zinc-400">{t("accounts.subtitle")}</p>
           </div>
         </div>
-        <div className="flex flex-wrap items-center gap-2 shrink-0">
+        <div className="flex w-full sm:w-auto min-w-0 flex-wrap items-center gap-2">
           {accounts.length > 0 && (
             <>
               <button
@@ -664,14 +710,23 @@ export function AccountsPage({
       ) : (
         <div className="grid grid-cols-1 xl:grid-cols-2 gap-3.5">
           {accounts.map((a) => {
-            const pct =
-              a.totalAvailable > 0
-                ? Math.min(100, (a.totalUsed / a.totalAvailable) * 100)
-                : 0;
+            const emailKey = a.email.toLowerCase();
+            const qDetails = quotaDetailsByAccount[emailKey] || localQuotaDetails[emailKey] || null;
+            const totalBytes = qDetails?.totalBytes || a.totalAvailable || 0;
+            const usedBytes = qDetails ? qDetails.usedBytes : a.totalUsed;
+            const pct = totalBytes > 0 ? Math.min(100, (usedBytes / totalBytes) * 100) : 0;
+            const hasBreakdown =
+              qDetails !== null &&
+              qDetails.totalBytes > 0 &&
+              qDetails.services.length > 0;
+            const fallbackOtherBytes = Math.max(0, a.totalUsed - (a.usedByGphotos || 0));
+            const breakdownTooltip = hasBreakdown
+              ? qDetails.services.map((s) => `${s.name}: ${s.label}`).join(" · ")
+              : t("topbar.quotaTooltip");
             const health = healthMap[a.email];
             const isOauthForThis =
               oauthState !== null &&
-              oauthState.email?.toLowerCase() === a.email.toLowerCase();
+              oauthState.email?.toLowerCase() === emailKey;
             const initial = (a.email.trim()[0] || "G").toUpperCase();
 
             return (
@@ -771,10 +826,10 @@ export function AccountsPage({
                     >
                       {initial}
                     </div>
-                    <div className="min-w-0">
-                      <div className="flex flex-wrap items-center gap-1.5">
+                    <div className="min-w-0 flex-1">
+                      <div className="flex items-center gap-1.5 min-w-0">
                         <span
-                          className="text-sm font-semibold text-zinc-100 break-all sm:truncate"
+                          className="text-sm font-semibold text-zinc-100 truncate min-w-0"
                           title={a.email}
                         >
                           {a.email}
@@ -834,33 +889,119 @@ export function AccountsPage({
                   </button>
                 </div>
 
-                {/* Middle: Storage Meter & Auth Capability Pills */}
+                {/* Middle: Clickable Multi-Color Storage Meter (opens QuotaModal) & Auth Capability Pills */}
                 <div className="space-y-2.5">
-                  <div className="rounded-xl border border-zinc-800/80 bg-zinc-900/50 p-3 space-y-1.5">
+                  <button
+                    type="button"
+                    onClick={() => onOpenQuotaDetails?.(a.email)}
+                    title={breakdownTooltip}
+                    className="group w-full text-left rounded-xl border border-zinc-800/80 bg-zinc-900/50 p-3 space-y-2 transition-colors hover:border-emerald-500/40 hover:bg-zinc-900/80 cursor-pointer"
+                  >
                     <div className="flex items-center justify-between gap-2 text-[11px]">
-                      <span className="inline-flex items-center gap-1.5 font-medium text-zinc-400">
-                        <HardDrive className="h-3.5 w-3.5 text-zinc-500" />
+                      <span className="inline-flex items-center gap-1.5 font-medium text-zinc-400 group-hover:text-zinc-200 transition-colors">
+                        <HardDrive className="h-3.5 w-3.5 text-zinc-500 group-hover:text-emerald-400 transition-colors" />
                         {t("accounts.storageUsedLabel")}
                       </span>
-                      <span className="font-medium text-zinc-200 tabular-nums">
-                        {a.totalAvailable > 0
-                          ? `${formatBytes(a.totalUsed)} / ${formatBytes(a.totalAvailable)} (${Math.round(pct)}%)`
+                      <span className="inline-flex items-center gap-1 font-medium text-zinc-200 tabular-nums">
+                        {totalBytes > 0
+                          ? `${formatBytes(usedBytes)} / ${formatBytes(totalBytes)} (${Math.round(pct)}%)`
                           : t("accounts.noStorageInfo")}
+                        <ChevronRight className="h-3.5 w-3.5 text-zinc-500 transition-transform group-hover:translate-x-0.5 group-hover:text-emerald-400" />
                       </span>
                     </div>
-                    <div className="h-1.5 w-full overflow-hidden rounded-full bg-zinc-800">
-                      <div
-                        className={`h-full rounded-full transition-all duration-500 ${
-                          pct > 85
-                            ? "bg-rose-500"
-                            : pct > 60
-                            ? "bg-amber-400"
-                            : "bg-emerald-400"
-                        }`}
-                        style={{ width: `${a.totalAvailable > 0 ? Math.max(pct, 1) : 0}%` }}
-                      />
-                    </div>
-                  </div>
+
+                    {hasBreakdown ? (
+                      <div className="flex h-2 w-full overflow-hidden rounded-full bg-zinc-800/90">
+                        {qDetails.services.map((s) => {
+                          const w = (s.bytes / qDetails.totalBytes) * 100;
+                          if (w <= 0) return null;
+                          return (
+                            <div
+                              key={s.code}
+                              className="h-full transition-all duration-500 ease-out"
+                              style={{
+                                width: `${Math.max(w, 1.2)}%`,
+                                backgroundColor: s.colorHex,
+                              }}
+                              title={`${s.name}: ${s.label}`}
+                            />
+                          );
+                        })}
+                      </div>
+                    ) : totalBytes > 0 ? (
+                      <div className="flex h-2 w-full overflow-hidden rounded-full bg-zinc-800/90">
+                        {fallbackOtherBytes > 0 && (
+                          <div
+                            className="h-full transition-all duration-500 ease-out"
+                            style={{
+                              width: `${Math.max((fallbackOtherBytes / totalBytes) * 100, 1.2)}%`,
+                              backgroundColor: "#4285F4",
+                            }}
+                            title={`${t("accounts.storageOtherLabel")}: ${formatBytes(fallbackOtherBytes)}`}
+                          />
+                        )}
+                        {(a.usedByGphotos || 0) > 0 && (
+                          <div
+                            className="h-full transition-all duration-500 ease-out"
+                            style={{
+                              width: `${Math.max(((a.usedByGphotos || 0) / totalBytes) * 100, 1.2)}%`,
+                              backgroundColor: "#FBBC04",
+                            }}
+                            title={`${t("accounts.storagePhotosLabel")}: ${formatBytes(a.usedByGphotos || 0)}`}
+                          />
+                        )}
+                      </div>
+                    ) : (
+                      <div className="h-2 w-full overflow-hidden rounded-full bg-zinc-800/90" />
+                    )}
+
+                    {/* Service Color Legend */}
+                    {hasBreakdown ? (
+                      <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-[10px] text-zinc-400">
+                        {qDetails.services
+                          .filter((s) => s.bytes > 0)
+                          .map((s) => (
+                            <span key={s.code} className="inline-flex items-center gap-1">
+                              <span
+                                className="h-2 w-2 rounded-full shrink-0"
+                                style={{ backgroundColor: s.colorHex }}
+                              />
+                              <span>{s.name}:</span>
+                              <span className="font-medium text-zinc-300 tabular-nums">
+                                {s.label}
+                              </span>
+                            </span>
+                          ))}
+                      </div>
+                    ) : totalBytes > 0 && usedBytes > 0 ? (
+                      <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-[10px] text-zinc-400">
+                        {fallbackOtherBytes > 0 && (
+                          <span className="inline-flex items-center gap-1">
+                            <span
+                              className="h-2 w-2 rounded-full shrink-0"
+                              style={{ backgroundColor: "#4285F4" }}
+                            />
+                            <span>{t("accounts.storageOtherLabel")}:</span>
+                            <span className="font-medium text-zinc-300 tabular-nums">
+                              {formatBytes(fallbackOtherBytes)}
+                            </span>
+                          </span>
+                        )}
+                        {(a.usedByGphotos || 0) > 0 && (
+                          <span className="inline-flex items-center gap-1">
+                            <span
+                              className="h-2 w-2 rounded-full shrink-0"
+                              style={{ backgroundColor: "#FBBC04" }}
+                            />
+                            <span>{t("accounts.storagePhotosLabel")}:</span>
+                            <span className="font-medium text-zinc-300 tabular-nums">
+                              {formatBytes(a.usedByGphotos || 0)}
+                            </span>
+                          </span>
+                        )}
+                      </div>
+                    ) : null}
+                  </button>
 
                   <div className="flex flex-wrap items-center gap-2 text-[11px]">
                     <span

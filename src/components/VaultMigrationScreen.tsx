@@ -70,14 +70,14 @@ export function VaultMigrationScreen({ status }: VaultMigrationScreenProps) {
 
   return (
     <div
-      className={`fixed inset-0 z-[178] flex items-center justify-center bg-zinc-950/95 p-4 backdrop-blur-md transition-opacity duration-[240ms] ease-out ${
+      className={`fixed inset-0 z-[178] flex items-center justify-center bg-zinc-950 p-4 transition-opacity duration-[240ms] ease-out ${
         visible ? "opacity-100" : "opacity-0 pointer-events-none"
       }`}
       role="status"
       aria-live="polite"
     >
       <div
-        className={`w-full max-w-sm rounded-3xl border border-zinc-800 bg-zinc-900/95 p-6 shadow-2xl space-y-5 transition-[transform,opacity] duration-[240ms] ease-[cubic-bezier(0.22,1,0.36,1)] ${
+        className={`w-full max-w-sm rounded-3xl border border-zinc-800 bg-zinc-900 p-6 shadow-2xl space-y-5 transition-[transform,opacity] duration-[240ms] ease-[cubic-bezier(0.22,1,0.36,1)] ${
           visible ? "scale-100 translate-y-0 opacity-100" : "scale-95 translate-y-2 opacity-0"
         }`}
       >

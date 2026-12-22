@@ -888,7 +888,7 @@ export function ReclaimerPage({
             </div>
           </div>
 
-          <div className="flex flex-wrap items-center gap-2 sm:gap-3 shrink-0 ml-auto">
+          <div className="flex w-full sm:w-auto min-w-0 flex-wrap items-center gap-2 sm:gap-3 sm:ml-auto">
             <div className="text-right">
               <div className="text-base sm:text-xl font-bold text-amber-300 leading-tight tabular-nums">{formatBytes(spaceConsumingBytes)}</div>
               <div className="text-[10px] sm:text-[11px] text-zinc-400">
@@ -926,7 +926,7 @@ export function ReclaimerPage({
               </div>
             </div>
           </div>
-          <div className="flex flex-wrap items-center gap-2 shrink-0">
+          <div className="flex w-full sm:w-auto min-w-0 flex-wrap items-center gap-2">
             {onOpenLockedFolder && (
               <button
                 type="button"

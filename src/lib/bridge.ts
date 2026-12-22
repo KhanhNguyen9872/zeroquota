@@ -274,7 +274,7 @@ export async function verifyWebToken(
     headers.Authorization = `Bearer ${cleaned}`;
   }
   try {
-    const res = await fetch("/api/accounts", { headers });
+    const res = await fetch("/api/vault/status", { headers });
     if (res.ok) {
       return { ok: true };
     }
@@ -298,6 +298,9 @@ async function apiFetch<T>(path: string, init?: RequestInit): Promise<T> {
   if (!res.ok) {
     const err = await res.json().catch(() => ({ error: res.statusText }));
     const msg = err.error || `HTTP ${res.status}`;
+    if (res.status === 423) {
+      dispatchAppEvent("vault:locked_http", {});
+    }
     if (res.status === 401 && !isTauri()) {
       notifyWebUnauthorized(msg);
       throw new WebUnauthorizedError(msg);
@@ -401,10 +404,16 @@ export const bridge = {
   getQuota: (): Promise<StorageQuota> =>
     isTauri() ? tauriInvoke("get_quota") : apiFetch("/api/quota"),
 
-  getQuotaDetails: (refresh = false): Promise<QuotaDetails> =>
-    isTauri()
-      ? tauriInvoke("get_quota_details", { refresh })
-      : apiFetch(`/api/quota/details?refresh=${refresh ? 1 : 0}`),
+  getQuotaDetails: (refresh = false, email?: string): Promise<QuotaDetails> => {
+    if (isTauri()) {
+      return tauriInvoke("get_quota_details", { refresh, email: email || null });
+    }
+    const qs = new URLSearchParams();
+    if (refresh) qs.set("refresh", "1");
+    if (email) qs.set("email", email);
+    const q = qs.toString();
+    return apiFetch(`/api/quota/details${q ? `?${q}` : ""}`);
+  },
 
   getPhotoDetails: (mediaKey: string): Promise<RichMediaDetails> =>
     isTauri()
@@ -1046,6 +1055,26 @@ export const bridge = {
       : apiFetch("/api/vault/encryption/disable", {
           method: "POST",
           body: JSON.stringify({ password: password || null }),
+        }),
+
+  updateVaultPolicy: (
+    maxFailedAttempts: number,
+    cooldownAfterAttempts: number,
+    cooldownSeconds: number
+  ): Promise<VaultStatus> =>
+    isTauri()
+      ? tauriInvoke("update_vault_policy", {
+          maxFailedAttempts,
+          cooldownAfterAttempts,
+          cooldownSeconds,
+        })
+      : apiFetch("/api/vault/policy", {
+          method: "POST",
+          body: JSON.stringify({
+            maxFailedAttempts,
+            cooldownAfterAttempts,
+            cooldownSeconds,
+          }),
         }),
 
   resetVault: (): Promise<VaultStatus> =>

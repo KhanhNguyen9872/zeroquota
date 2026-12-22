@@ -1002,6 +1002,7 @@ impl AppState {
                 s.web_enabled = bp.web_enabled;
                 s.web_host = bp.web_host;
                 s.web_port = bp.web_port;
+                s.web_token = bp.web_token;
             }
             return s;
         }
@@ -2539,34 +2540,62 @@ impl AppState {
 
     /// Unlocks the vault with `password`, unseals `zeroquota.db.enc` into memory,
     /// recovers interrupted jobs/queue, and migrates any remaining plaintext local files.
+    /// If consecutive wrong attempts reach the configured `max_failed_attempts`, automatically
+    /// resets the vault & wipes unrecoverable encrypted local data cleanly.
     pub async fn unlock_vault(
         self: &Arc<Self>,
         password: String,
     ) -> Result<crate::vault::VaultStatus, String> {
         let st = self.clone();
-        let status = tokio::task::spawn_blocking(move || -> Result<crate::vault::VaultStatus, String> {
-            let status = st.vault.unlock(&password)?;
-            st.db.unseal_from_vault(&st.vault)?;
-            let _ = st.db.recover_interrupted_on_boot();
-            let saved_queue = st.db.load_queue_items().unwrap_or_default();
-            if let Ok(mut guard) = st.queue_state.lock() {
-                guard.items = saved_queue;
-                recompute_queue_stats(&mut guard);
-            }
-            if let Ok(cur_settings) = st.db.get_settings() {
-                st.bandwidth.apply_settings(
-                    cur_settings.download_limit_kbps,
-                    cur_settings.upload_limit_kbps,
-                    &cur_settings.proxy_url,
-                );
-                crate::config::BootPrefs::from_settings(&cur_settings)
-                    .save_encrypted(&st.paths.boot_prefs_path, &st.vault);
-            }
-            let _ = st.prepare_vault_migration_if_needed();
-            Ok(status)
-        })
+        let outcome = tokio::task::spawn_blocking(
+            move || -> Result<crate::vault::UnlockOutcome, String> {
+                match st.vault.unlock_checked(&password)? {
+                    crate::vault::UnlockOutcome::MaxAttemptsReached => {
+                        Ok(crate::vault::UnlockOutcome::MaxAttemptsReached)
+                    }
+                    crate::vault::UnlockOutcome::Unlocked(status) => {
+                        st.db.unseal_from_vault(&st.vault)?;
+                        let _ = st.db.recover_interrupted_on_boot();
+                        let saved_queue = st.db.load_queue_items().unwrap_or_default();
+                        if let Ok(mut guard) = st.queue_state.lock() {
+                            guard.items = saved_queue;
+                            recompute_queue_stats(&mut guard);
+                        }
+                        if let Ok(cur_settings) = st.db.get_settings() {
+                            st.bandwidth.apply_settings(
+                                cur_settings.download_limit_kbps,
+                                cur_settings.upload_limit_kbps,
+                                &cur_settings.proxy_url,
+                            );
+                            crate::config::BootPrefs::from_settings(&cur_settings)
+                                .save_encrypted(&st.paths.boot_prefs_path, &st.vault);
+                        }
+                        let _ = st.prepare_vault_migration_if_needed();
+                        Ok(crate::vault::UnlockOutcome::Unlocked(status))
+                    }
+                }
+            },
+        )
         .await
         .map_err(|e| e.to_string())??;
+
+        let status = match outcome {
+            crate::vault::UnlockOutcome::MaxAttemptsReached => {
+                let mut reset_status = self.reset_vault_and_cache().await?;
+                reset_status.auto_reset_triggered = true;
+                self.emit(
+                    "vault:status_changed",
+                    serde_json::to_value(&reset_status).unwrap_or_default(),
+                );
+                return Ok(reset_status);
+            }
+            crate::vault::UnlockOutcome::Unlocked(st_ok) => st_ok,
+        };
+
+        self.emit(
+            "vault:status_changed",
+            serde_json::to_value(&status).unwrap_or_default(),
+        );
 
         let st_bg = self.clone();
         self.spawn_bg(async move {
@@ -2576,11 +2605,25 @@ impl AppState {
                 let _ = st_mig.run_pending_vault_transition_or_migration();
             })
             .await;
-            if st_bg.settings().auto_sync_enabled {
+            let cur = st_bg.settings();
+            if cur.auto_sync_enabled {
                 let _ = st_bg.start_auto_sync().await;
+            }
+            if cur.web_enabled {
+                let _ = crate::web::start_web_server(st_bg.clone(), &cur.web_host, cur.web_port).await;
             }
         });
         Ok(status)
+    }
+
+    pub fn update_vault_policy(
+        &self,
+        max_failed_attempts: u32,
+        cooldown_after_attempts: u32,
+        cooldown_seconds: u32,
+    ) -> Result<crate::vault::VaultStatus, String> {
+        self.vault
+            .update_policy(max_failed_attempts, cooldown_after_attempts, cooldown_seconds)
     }
 
     /// Scans encrypted local files (`gotohp.config`, `secrets.fallback.json`, and cache files)
@@ -2794,7 +2837,12 @@ impl AppState {
         if let Ok(mut guard) = self.queue_state.lock() {
             *guard = UploadQueueSnapshot::default();
         }
-        self.vault.lock()
+        let status = self.vault.lock()?;
+        self.emit(
+            "vault:status_changed",
+            serde_json::to_value(&status).unwrap_or_default(),
+        );
+        Ok(status)
     }
 
     /// Resets the encryption vault key:
@@ -2867,6 +2915,10 @@ impl AppState {
             crate::config::BootPrefs::from_settings(&cur_settings)
                 .save_encrypted(&self.paths.boot_prefs_path, &self.vault);
         }
+        self.emit(
+            "vault:status_changed",
+            serde_json::to_value(&status).unwrap_or_default(),
+        );
         Ok(status)
     }
 
@@ -2888,6 +2940,10 @@ impl AppState {
         self.spawn_bg(async move {
             let _ = tokio::task::spawn_blocking(move || st_bg.migrate_all_local_data_to_encrypted()).await;
         });
+        self.emit(
+            "vault:status_changed",
+            serde_json::to_value(&status).unwrap_or_default(),
+        );
         Ok(status)
     }
 
@@ -2902,6 +2958,10 @@ impl AppState {
             crate::config::BootPrefs::from_settings(&cur_settings)
                 .save_encrypted(&self.paths.boot_prefs_path, &self.vault);
         }
+        self.emit(
+            "vault:status_changed",
+            serde_json::to_value(&status).unwrap_or_default(),
+        );
         Ok(status)
     }
 
@@ -2915,6 +2975,10 @@ impl AppState {
             crate::config::BootPrefs::from_settings(&cur_settings)
                 .save_encrypted(&self.paths.boot_prefs_path, &self.vault);
         }
+        self.emit(
+            "vault:status_changed",
+            serde_json::to_value(&status).unwrap_or_default(),
+        );
         Ok(status)
     }
 
@@ -6396,9 +6460,21 @@ impl AppState {
             .await
     }
 
-    /// Fetches detailed Google One + per-service storage quota (cached for 5 minutes).
+    /// Fetches detailed Google One + per-service storage quota for the active account (cached for 5 minutes).
     pub async fn get_quota_details(&self, force_refresh: bool) -> Result<QuotaDetails, String> {
-        let email = self.active_email()?;
+        self.get_quota_details_for(None, force_refresh).await
+    }
+
+    /// Fetches detailed Google One + per-service storage quota for a specific account (or active account if `None`).
+    pub async fn get_quota_details_for(
+        &self,
+        email_opt: Option<&str>,
+        force_refresh: bool,
+    ) -> Result<QuotaDetails, String> {
+        let email = match email_opt.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(e) => e.to_string(),
+            None => self.active_email()?,
+        };
         let now = Database::now_ms();
         let quota_file_name = format!("quota_{}.json", sanitize_thumb_key(&email.trim().to_lowercase()));
         let quota_meta_dir = self.metadata_cache_dir_for(&email);
@@ -6406,7 +6482,7 @@ impl AppState {
         let legacy_quota_disk_path = self.metadata_cache_dir().join(&quota_file_name);
         if !force_refresh {
             if let Some((cached_email, cached_at, details)) = self.quota_details_cache.lock().await.as_ref() {
-                if cached_email == &email && now - *cached_at < 300_000 {
+                if cached_email.eq_ignore_ascii_case(&email) && now - *cached_at < 300_000 {
                     return Ok(details.clone());
                 }
             }
@@ -6416,8 +6492,14 @@ impl AppState {
                     if let Ok(plain) = self.vault.decrypt_or_plain(&raw_bytes) {
                         if let Ok(entry) = serde_json::from_slice::<CachedJsonEntry<QuotaDetails>>(&plain) {
                             if offline || now - entry.cached_at_ms < DISK_QUOTA_DETAILS_TTL_MS {
-                                *self.quota_details_cache.lock().await =
-                                    Some((email.clone(), entry.cached_at_ms, entry.data.clone()));
+                                if self
+                                    .active_email()
+                                    .ok()
+                                    .is_some_and(|a| a.eq_ignore_ascii_case(&email))
+                                {
+                                    *self.quota_details_cache.lock().await =
+                                        Some((email.clone(), entry.cached_at_ms, entry.data.clone()));
+                                }
                                 return Ok(entry.data);
                             }
                         }
@@ -6439,7 +6521,13 @@ impl AppState {
                         .map(|s| s.bytes)
                         .unwrap_or(0),
                 );
-                *self.quota_details_cache.lock().await = Some((email.clone(), now, details.clone()));
+                if self
+                    .active_email()
+                    .ok()
+                    .is_some_and(|a| a.eq_ignore_ascii_case(&email))
+                {
+                    *self.quota_details_cache.lock().await = Some((email.clone(), now, details.clone()));
+                }
                 let _ = tokio::fs::create_dir_all(&quota_meta_dir).await;
                 self.ensure_account_cache_tag(&email);
                 if let Ok(payload) = serde_json::to_vec(&CachedJsonEntry {
@@ -6456,8 +6544,13 @@ impl AppState {
             }
         }
 
-        // Fallback to cached DB / EzwWhf quota
-        let acc = self.db.active_account().map_err(|e| e.to_string())?;
+        // Fallback to cached DB / EzwWhf quota for this specific account
+        let acc = self
+            .db
+            .list_accounts()
+            .map_err(|e| e.to_string())?
+            .into_iter()
+            .find(|a| a.email.eq_ignore_ascii_case(&email));
         let (total, used, photos_used) = if let Ok(rpc) = self.rpc_client_for(&email) {
             if let Ok(q) = rpc.get_storage_quota().await {
                 let _ = self
