@@ -176,6 +176,8 @@ pub struct SyncHistoryRecord {
 pub struct ReclaimJobRecord {
     pub id: String,
     pub account_email: String,
+    #[serde(default)]
+    pub name: String,
     pub status: String,
     pub total_items: i64,
     pub completed_items: i64,
@@ -755,6 +757,7 @@ impl Database {
             CREATE TABLE IF NOT EXISTS reclaim_jobs (
                 id TEXT PRIMARY KEY,
                 account_email TEXT NOT NULL,
+                name TEXT NOT NULL DEFAULT '',
                 status TEXT NOT NULL,
                 total_items INTEGER NOT NULL DEFAULT 0,
                 completed_items INTEGER NOT NULL DEFAULT 0,
@@ -820,6 +823,7 @@ impl Database {
         )?;
         // Idempotent migrations for existing SQLite databases
         for sql in [
+            "ALTER TABLE reclaim_jobs ADD COLUMN name TEXT NOT NULL DEFAULT ''",
             "ALTER TABLE reclaim_items ADD COLUMN is_video INTEGER NOT NULL DEFAULT 0",
             "ALTER TABLE reclaim_items ADD COLUMN is_favorite INTEGER NOT NULL DEFAULT 0",
             "ALTER TABLE reclaim_items ADD COLUMN is_archived INTEGER NOT NULL DEFAULT 0",
@@ -2733,6 +2737,46 @@ impl Database {
 
     // ---------------- Reclaimer ----------------
 
+    fn auto_reclaim_job_name(items: &[PhotoRecord], is_locked: bool, now_ms: i64) -> String {
+        let date_label = chrono::DateTime::from_timestamp_millis(now_ms)
+            .map(|dt| dt.format("%Y-%m-%d").to_string())
+            .unwrap_or_else(|| "Reclaim".to_string());
+        let n = items.len();
+        if n == 1 {
+            let fname = items[0].filename.trim();
+            if !fname.is_empty() {
+                let short: String = fname.chars().take(36).collect();
+                return if is_locked {
+                    format!("Locked · {short}")
+                } else {
+                    short
+                };
+            }
+        }
+        if is_locked {
+            return format!("Locked Folder ({n}) · {date_label}");
+        }
+        let video_count = items.iter().filter(|i| i.is_video).count();
+        if n > 0 && video_count == n {
+            format!("Videos ({n}) · {date_label}")
+        } else if n > 0 && video_count == 0 {
+            format!("Photos ({n}) · {date_label}")
+        } else {
+            format!("Library ({n}) · {date_label}")
+        }
+    }
+
+    fn fallback_job_name(total_items: i64, has_locked: bool, created_at: i64) -> String {
+        let date_label = chrono::DateTime::from_timestamp_millis(created_at)
+            .map(|dt| dt.format("%Y-%m-%d").to_string())
+            .unwrap_or_else(|| "Reclaim".to_string());
+        if has_locked {
+            format!("Locked Folder ({total_items}) · {date_label}")
+        } else {
+            format!("Library ({total_items}) · {date_label}")
+        }
+    }
+
     pub fn create_reclaim_job(&self, account_email: &str, items: &[PhotoRecord]) -> Result<ReclaimJobRecord, DbError> {
         self.create_reclaim_job_with_locked(account_email, items, false)
     }
@@ -2745,12 +2789,13 @@ impl Database {
     ) -> Result<ReclaimJobRecord, DbError> {
         let id = uuid::Uuid::new_v4().to_string();
         let now = Self::now_ms();
+        let name = Self::auto_reclaim_job_name(items, is_locked, now);
         let mut conn = self.conn.lock().unwrap();
         let tx = conn.transaction()?;
         tx.execute(
-            "INSERT INTO reclaim_jobs (id, account_email, status, total_items, completed_items, failed_items, bytes_reclaimed, created_at, updated_at)
-             VALUES (?1, ?2, 'pending', ?3, 0, 0, 0, ?4, ?4)",
-            params![id, account_email, items.len() as i64, now],
+            "INSERT INTO reclaim_jobs (id, account_email, name, status, total_items, completed_items, failed_items, bytes_reclaimed, created_at, updated_at)
+             VALUES (?1, ?2, ?3, 'pending', ?4, 0, 0, 0, ?5, ?5)",
+            params![id, account_email, name, items.len() as i64, now],
         )?;
         {
             let mut stmt = tx.prepare(
@@ -2783,6 +2828,7 @@ impl Database {
         Ok(ReclaimJobRecord {
             id,
             account_email: account_email.to_string(),
+            name,
             status: "pending".to_string(),
             total_items: items.len() as i64,
             completed_items: 0,
@@ -2791,6 +2837,24 @@ impl Database {
             created_at: now,
             updated_at: now,
         })
+    }
+
+    pub fn rename_reclaim_job(&self, job_id: &str, name: &str) -> Result<Option<ReclaimJobRecord>, DbError> {
+        let trimmed: String = name.trim().chars().take(80).collect();
+        if trimmed.is_empty() {
+            return Err(DbError::Invalid("Job name cannot be empty.".into()));
+        }
+        {
+            let conn = self.conn.lock().unwrap();
+            let affected = conn.execute(
+                "UPDATE reclaim_jobs SET name = ?2, updated_at = ?3 WHERE id = ?1",
+                params![job_id, trimmed, Self::now_ms()],
+            )?;
+            if affected == 0 {
+                return Ok(None);
+            }
+        }
+        self.get_reclaim_job(job_id)
     }
 
     pub fn update_reclaim_job_status(&self, job_id: &str, status: &str) -> Result<(), DbError> {
@@ -2812,20 +2876,31 @@ impl Database {
         let conn = self.conn.lock().unwrap();
         let rec = conn
             .query_row(
-                "SELECT id, account_email, status, total_items, completed_items, failed_items, bytes_reclaimed, created_at, updated_at
-                 FROM reclaim_jobs WHERE id = ?1",
+                "SELECT j.id, j.account_email, j.name, j.status, j.total_items, j.completed_items, j.failed_items, j.bytes_reclaimed, j.created_at, j.updated_at,
+                        EXISTS(SELECT 1 FROM reclaim_items ri WHERE ri.job_id = j.id AND ri.is_locked = 1)
+                 FROM reclaim_jobs j WHERE j.id = ?1",
                 params![job_id],
                 |r| {
+                    let stored_name: String = r.get(2)?;
+                    let total_items: i64 = r.get(4)?;
+                    let created_at: i64 = r.get(8)?;
+                    let has_locked: bool = r.get::<_, i64>(10).unwrap_or(0) != 0;
+                    let name = if stored_name.trim().is_empty() {
+                        Self::fallback_job_name(total_items, has_locked, created_at)
+                    } else {
+                        stored_name
+                    };
                     Ok(ReclaimJobRecord {
                         id: r.get(0)?,
                         account_email: r.get(1)?,
-                        status: r.get(2)?,
-                        total_items: r.get(3)?,
-                        completed_items: r.get(4)?,
-                        failed_items: r.get(5)?,
-                        bytes_reclaimed: r.get(6)?,
-                        created_at: r.get(7)?,
-                        updated_at: r.get(8)?,
+                        name,
+                        status: r.get(3)?,
+                        total_items,
+                        completed_items: r.get(5)?,
+                        failed_items: r.get(6)?,
+                        bytes_reclaimed: r.get(7)?,
+                        created_at,
+                        updated_at: r.get(9)?,
                     })
                 },
             )
@@ -2836,45 +2911,46 @@ impl Database {
     pub fn list_reclaim_jobs(&self, account_email: Option<&str>) -> Result<Vec<ReclaimJobRecord>, DbError> {
         let conn = self.read_conn.lock().unwrap();
         let mut out = Vec::new();
+        let map_row = |r: &rusqlite::Row<'_>| -> rusqlite::Result<ReclaimJobRecord> {
+            let stored_name: String = r.get(2)?;
+            let total_items: i64 = r.get(4)?;
+            let created_at: i64 = r.get(8)?;
+            let has_locked: bool = r.get::<_, i64>(10).unwrap_or(0) != 0;
+            let name = if stored_name.trim().is_empty() {
+                Self::fallback_job_name(total_items, has_locked, created_at)
+            } else {
+                stored_name
+            };
+            Ok(ReclaimJobRecord {
+                id: r.get(0)?,
+                account_email: r.get(1)?,
+                name,
+                status: r.get(3)?,
+                total_items,
+                completed_items: r.get(5)?,
+                failed_items: r.get(6)?,
+                bytes_reclaimed: r.get(7)?,
+                created_at,
+                updated_at: r.get(9)?,
+            })
+        };
         if let Some(email) = account_email.filter(|s| !s.trim().is_empty()) {
             let mut stmt = conn.prepare(
-                "SELECT id, account_email, status, total_items, completed_items, failed_items, bytes_reclaimed, created_at, updated_at
-                 FROM reclaim_jobs WHERE account_email = ?1 ORDER BY created_at DESC LIMIT 25",
+                "SELECT j.id, j.account_email, j.name, j.status, j.total_items, j.completed_items, j.failed_items, j.bytes_reclaimed, j.created_at, j.updated_at,
+                        EXISTS(SELECT 1 FROM reclaim_items ri WHERE ri.job_id = j.id AND ri.is_locked = 1)
+                 FROM reclaim_jobs j WHERE j.account_email = ?1 ORDER BY j.created_at DESC LIMIT 25",
             )?;
-            let rows = stmt.query_map(params![email], |r| {
-                Ok(ReclaimJobRecord {
-                    id: r.get(0)?,
-                    account_email: r.get(1)?,
-                    status: r.get(2)?,
-                    total_items: r.get(3)?,
-                    completed_items: r.get(4)?,
-                    failed_items: r.get(5)?,
-                    bytes_reclaimed: r.get(6)?,
-                    created_at: r.get(7)?,
-                    updated_at: r.get(8)?,
-                })
-            })?;
+            let rows = stmt.query_map(params![email], map_row)?;
             for row in rows {
                 out.push(row?);
             }
         } else {
             let mut stmt = conn.prepare(
-                "SELECT id, account_email, status, total_items, completed_items, failed_items, bytes_reclaimed, created_at, updated_at
-                 FROM reclaim_jobs ORDER BY created_at DESC LIMIT 25",
+                "SELECT j.id, j.account_email, j.name, j.status, j.total_items, j.completed_items, j.failed_items, j.bytes_reclaimed, j.created_at, j.updated_at,
+                        EXISTS(SELECT 1 FROM reclaim_items ri WHERE ri.job_id = j.id AND ri.is_locked = 1)
+                 FROM reclaim_jobs j ORDER BY j.created_at DESC LIMIT 25",
             )?;
-            let rows = stmt.query_map([], |r| {
-                Ok(ReclaimJobRecord {
-                    id: r.get(0)?,
-                    account_email: r.get(1)?,
-                    status: r.get(2)?,
-                    total_items: r.get(3)?,
-                    completed_items: r.get(4)?,
-                    failed_items: r.get(5)?,
-                    bytes_reclaimed: r.get(6)?,
-                    created_at: r.get(7)?,
-                    updated_at: r.get(8)?,
-                })
-            })?;
+            let rows = stmt.query_map([], map_row)?;
             for row in rows {
                 out.push(row?);
             }

@@ -3,6 +3,7 @@ import { useVirtualizer } from "@tanstack/react-virtual";
 import {
   AlertTriangle,
   Bug,
+  Check,
   CheckCircle2,
   CheckSquare,
   ChevronDown,
@@ -14,6 +15,7 @@ import {
   Lock,
   Maximize2,
   Pause,
+  Pencil,
   Play,
   RefreshCw,
   RotateCw,
@@ -174,6 +176,9 @@ export function ReclaimerPage({
     null | "start" | "stop" | "force" | "cleanup" | "delete_job" | "clear_jobs" | "trash_detected"
   >(null);
   const [pendingDeleteJobId, setPendingDeleteJobId] = useState<string | null>(null);
+  const [editingJobId, setEditingJobId] = useState<string | null>(null);
+  const [editingJobName, setEditingJobName] = useState("");
+  const [savingJobName, setSavingJobName] = useState(false);
   const [menu, setMenu] = useState<ContextMenuState | null>(null);
   const [stagingStats, setStagingStats] = useState<ReclaimStagingStats | null>(null);
   const [cleanupTarget, setCleanupTarget] = useState<{
@@ -810,6 +815,31 @@ export function ReclaimerPage({
     await reportAndOpenGitHubIssue(firstErr, reportText, "reclaim:job");
   };
 
+  const startEditingJobName = (job: ReclaimJobRecord) => {
+    setEditingJobId(job.id);
+    setEditingJobName(job.name || "");
+  };
+
+  const commitJobRename = async (jobId: string) => {
+    const trimmed = editingJobName.trim();
+    const current = jobs.find((j) => j.id === jobId);
+    if (!trimmed || (current && trimmed === current.name)) {
+      setEditingJobId(null);
+      return;
+    }
+    setSavingJobName(true);
+    try {
+      const updated = await bridge.renameReclaimJob(jobId, trimmed);
+      setJobs((prev) => prev.map((j) => (j.id === jobId ? updated : j)));
+      setEditingJobId(null);
+      onToast?.(t("reclaim.jobRenamedToast"));
+    } catch (e) {
+      setError(String(e));
+    } finally {
+      setSavingJobName(false);
+    }
+  };
+
   const openJobItemDetail = (it: ReclaimItemRecord, el: HTMLElement) => {
     const r = el.getBoundingClientRect();
     const origin = { left: r.left, top: r.top, width: r.width, height: r.height };
@@ -1261,9 +1291,9 @@ export function ReclaimerPage({
           )}
         </div>
       ) : (
-        <div className="grid gap-5 lg:grid-cols-3">
-        <div className="rounded-2xl border border-zinc-800 bg-zinc-950 p-4 space-y-2">
-          <div className="mb-2 flex items-center justify-between gap-2">
+        <div className="grid gap-4 lg:grid-cols-[240px_minmax(0,1fr)] xl:grid-cols-[260px_minmax(0,1fr)] items-start">
+        <div className="rounded-2xl border border-zinc-800 bg-zinc-950 p-3 space-y-2 min-w-0">
+          <div className="mb-1.5 flex items-center justify-between gap-2">
             <h3 className="flex items-center gap-1.5 text-xs font-semibold uppercase tracking-wider text-zinc-500">
               <ListChecks className="h-3.5 w-3.5 text-emerald-400" />
               {t("reclaim.jobs")}
@@ -1272,7 +1302,7 @@ export function ReclaimerPage({
               <button
                 type="button"
                 onClick={() => setConfirmKind("clear_jobs")}
-                className="flex items-center gap-1 rounded-lg border border-zinc-700 bg-zinc-900 px-2 py-1 text-[10.5px] font-medium text-zinc-300 hover:bg-zinc-800 hover:text-rose-300 cursor-pointer"
+                className="flex items-center gap-1 rounded-lg border border-zinc-700 bg-zinc-900 px-2 py-1 text-[10.5px] font-medium text-zinc-300 hover:bg-zinc-800 hover:text-rose-300 cursor-pointer zq-press"
               >
                 <Trash2 className="h-3 w-3" />
                 {t("reclaim.clearJobs")}
@@ -1286,6 +1316,16 @@ export function ReclaimerPage({
           ) : (
             jobs.map((j) => {
               const isJobActive = ["running", "reuploading"].includes(j.status);
+              const isEditingThis = editingJobId === j.id;
+              const jobLabel = j.name?.trim() || `${tStatus(j.status)} (${j.totalItems})`;
+              const statusDotCls =
+                j.status === "done"
+                  ? "bg-emerald-500/20 text-emerald-300"
+                  : isJobActive
+                  ? "bg-sky-500/20 text-sky-300"
+                  : j.status === "failed" || j.status === "completed_with_errors"
+                  ? "bg-rose-500/20 text-rose-300"
+                  : "bg-amber-500/20 text-amber-300";
               return (
                 <div
                   key={j.id}
@@ -1293,6 +1333,7 @@ export function ReclaimerPage({
                   tabIndex={0}
                   onClick={() => setActiveJobId(j.id)}
                   onKeyDown={(e) => {
+                    if (isEditingThis) return;
                     if (e.key === "Enter" || e.key === " ") {
                       e.preventDefault();
                       setActiveJobId(j.id);
@@ -1304,8 +1345,14 @@ export function ReclaimerPage({
                     setMenu({
                       x: e.clientX,
                       y: e.clientY,
-                      header: `${tStatus(j.status)} · ${j.completedItems}/${j.totalItems}`,
+                      header: jobLabel,
                       items: [
+                        {
+                          id: "job-rename",
+                          label: t("reclaim.renameJob"),
+                          icon: <Pencil className="h-3.5 w-3.5" />,
+                          onSelect: () => startEditingJobName(j),
+                        },
                         {
                           id: "job-del",
                           label: t("reclaim.deleteJob"),
@@ -1328,37 +1375,100 @@ export function ReclaimerPage({
                       ],
                     });
                   }}
-                  className={`group w-full rounded-xl border p-3 text-left transition cursor-pointer ${
+                  className={`group w-full rounded-xl border p-2.5 text-left transition cursor-pointer ${
                     j.id === activeJobId
                       ? "border-emerald-500/40 bg-emerald-500/10"
                       : "border-zinc-800 bg-zinc-900/50 hover:border-zinc-700"
                   }`}
                 >
-                  <div className="flex items-center justify-between gap-2 text-xs">
-                    <span className="font-semibold text-zinc-200">{tStatus(j.status)}</span>
-                    <div className="flex items-center gap-1.5">
-                      <span className="text-zinc-500">
-                        {j.completedItems}/{j.totalItems}
+                  {isEditingThis ? (
+                    <div
+                      className="flex items-center gap-1"
+                      onClick={(e) => e.stopPropagation()}
+                    >
+                      <input
+                        autoFocus
+                        value={editingJobName}
+                        maxLength={80}
+                        placeholder={t("reclaim.renamePlaceholder")}
+                        onChange={(e) => setEditingJobName(e.target.value)}
+                        onKeyDown={(e) => {
+                          e.stopPropagation();
+                          if (e.key === "Enter") void commitJobRename(j.id);
+                          if (e.key === "Escape") setEditingJobId(null);
+                        }}
+                        className="min-w-0 flex-1 rounded-md border border-emerald-500/50 bg-zinc-950 px-2 py-1 text-xs text-zinc-100 outline-none"
+                      />
+                      <button
+                        type="button"
+                        disabled={savingJobName}
+                        onClick={() => void commitJobRename(j.id)}
+                        className="rounded-md bg-emerald-500 p-1 text-zinc-950 hover:bg-emerald-400 cursor-pointer shrink-0"
+                        title={t("common.save")}
+                      >
+                        {savingJobName ? (
+                          <Loader2 className="h-3 w-3 animate-spin" />
+                        ) : (
+                          <Check className="h-3 w-3" />
+                        )}
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setEditingJobId(null)}
+                        className="rounded-md p-1 text-zinc-400 hover:bg-zinc-800 hover:text-zinc-200 cursor-pointer shrink-0"
+                        title={t("common.cancel")}
+                      >
+                        <X className="h-3 w-3" />
+                      </button>
+                    </div>
+                  ) : (
+                    <div className="flex items-start justify-between gap-1.5 text-xs">
+                      <span
+                        title={jobLabel}
+                        className="min-w-0 flex-1 truncate font-semibold text-zinc-100 leading-snug"
+                      >
+                        {jobLabel}
                       </span>
-                      {!isJobActive && (
+                      <div className="flex items-center gap-0.5 shrink-0">
                         <button
                           type="button"
-                          title={t("reclaim.deleteJob")}
+                          title={t("reclaim.renameJob")}
                           onClick={(e) => {
                             e.stopPropagation();
-                            setPendingDeleteJobId(j.id);
-                            setConfirmKind("delete_job");
+                            startEditingJobName(j);
                           }}
-                          className="rounded-md p-1 text-zinc-500 hover:bg-zinc-800 hover:text-rose-400 cursor-pointer"
+                          className="rounded-md p-1 text-zinc-500 opacity-70 group-hover:opacity-100 hover:bg-zinc-800 hover:text-emerald-400 cursor-pointer"
                         >
-                          <Trash2 className="h-3 w-3" />
+                          <Pencil className="h-3 w-3" />
                         </button>
-                      )}
+                        {!isJobActive && (
+                          <button
+                            type="button"
+                            title={t("reclaim.deleteJob")}
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              setPendingDeleteJobId(j.id);
+                              setConfirmKind("delete_job");
+                            }}
+                            className="rounded-md p-1 text-zinc-500 opacity-70 group-hover:opacity-100 hover:bg-zinc-800 hover:text-rose-400 cursor-pointer"
+                          >
+                            <Trash2 className="h-3 w-3" />
+                          </button>
+                        )}
+                      </div>
                     </div>
+                  )}
+                  <div className="mt-1.5 flex items-center justify-between gap-1.5 text-[10.5px]">
+                    <span className={`rounded px-1.5 py-0.5 font-medium truncate ${statusDotCls}`}>
+                      {tStatus(j.status)}
+                    </span>
+                    <span className="text-zinc-400 tabular-nums shrink-0">
+                      {j.completedItems}/{j.totalItems}
+                    </span>
                   </div>
-                  <div className="mt-1 flex items-center justify-between text-[11px] text-zinc-400">
-                    <span>{t("reclaim.freed", { size: formatBytes(j.bytesReclaimed) })}</span>
-                    <span>{formatDate(j.createdAt, lang)}</span>
+                  <div className="mt-1 flex items-center justify-between gap-1 text-[10px] text-zinc-500">
+                    <span className="truncate">{t("reclaim.freed", { size: formatBytes(j.bytesReclaimed) })}</span>
+                    <span className="shrink-0">{formatDate(j.createdAt, lang)}</span>
                   </div>
                 </div>
               );
@@ -1366,15 +1476,68 @@ export function ReclaimerPage({
           )}
         </div>
 
-        <div className="lg:col-span-2 rounded-2xl border border-zinc-800 bg-zinc-950 p-4 space-y-4">
+        <div className="min-w-0 rounded-2xl border border-zinc-800 bg-zinc-950 p-4 space-y-4">
           {!activeJob ? (
             <p className="text-xs text-zinc-500">{t("reclaim.selectJob")}</p>
           ) : (
             <>
               <div className="flex flex-wrap items-center justify-between gap-2">
-                <div>
-                  <div className="text-sm font-semibold text-zinc-100">{tStatus(activeJob.status)}</div>
-                  <div className="text-xs text-zinc-400">
+                <div className="min-w-0">
+                  {editingJobId === activeJob.id ? (
+                    <div className="flex items-center gap-1.5">
+                      <input
+                        autoFocus
+                        value={editingJobName}
+                        maxLength={80}
+                        placeholder={t("reclaim.renamePlaceholder")}
+                        onChange={(e) => setEditingJobName(e.target.value)}
+                        onKeyDown={(e) => {
+                          if (e.key === "Enter") void commitJobRename(activeJob.id);
+                          if (e.key === "Escape") setEditingJobId(null);
+                        }}
+                        className="w-56 sm:w-72 max-w-full rounded-lg border border-emerald-500/50 bg-zinc-900 px-2.5 py-1 text-sm font-semibold text-zinc-100 outline-none"
+                      />
+                      <button
+                        type="button"
+                        disabled={savingJobName}
+                        onClick={() => void commitJobRename(activeJob.id)}
+                        className="rounded-lg bg-emerald-500 p-1.5 text-zinc-950 hover:bg-emerald-400 cursor-pointer"
+                        title={t("common.save")}
+                      >
+                        {savingJobName ? (
+                          <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                        ) : (
+                          <Check className="h-3.5 w-3.5" />
+                        )}
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setEditingJobId(null)}
+                        className="rounded-lg p-1.5 text-zinc-400 hover:bg-zinc-800 hover:text-zinc-200 cursor-pointer"
+                        title={t("common.cancel")}
+                      >
+                        <X className="h-3.5 w-3.5" />
+                      </button>
+                    </div>
+                  ) : (
+                    <div className="flex items-center gap-1.5 min-w-0">
+                      <span className="text-sm font-semibold text-zinc-100 truncate">
+                        {activeJob.name?.trim() || tStatus(activeJob.status)}
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => startEditingJobName(activeJob)}
+                        title={t("reclaim.renameJob")}
+                        className="rounded-md p-1 text-zinc-500 hover:bg-zinc-800 hover:text-emerald-400 cursor-pointer shrink-0"
+                      >
+                        <Pencil className="h-3.5 w-3.5" />
+                      </button>
+                      <span className="rounded-md bg-zinc-800/90 px-1.5 py-0.5 text-[10px] font-medium text-zinc-300 shrink-0">
+                        {tStatus(activeJob.status)}
+                      </span>
+                    </div>
+                  )}
+                  <div className="mt-0.5 text-xs text-zinc-400">
                     {t("reclaim.summary", {
                       done: activeJob.completedItems,
                       failed: activeJob.failedItems,

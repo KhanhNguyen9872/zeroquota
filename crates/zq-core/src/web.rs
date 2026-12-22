@@ -237,6 +237,7 @@ pub fn build_router(state: Arc<AppState>, dist_dir: Option<PathBuf>) -> Router {
         .route("/queue/clear", post(api_clear_queue))
         .route("/reclaimer/jobs", get(api_list_reclaim_jobs).delete(api_clear_reclaim_jobs))
         .route("/reclaimer/jobs/{job_id}", delete(api_delete_reclaim_job))
+        .route("/reclaimer/jobs/{job_id}/rename", post(api_rename_reclaim_job))
         .route("/reclaimer/start", post(api_reclaim_start))
         .route("/reclaimer/start-locked", post(api_reclaim_start_locked))
         .route("/reclaimer/pause", post(api_reclaim_pause))
@@ -1789,6 +1790,27 @@ async fn api_list_reclaim_jobs(State(state): State<Arc<AppState>>) -> impl IntoR
     };
     match state.db.list_reclaim_jobs(Some(&email)) {
         Ok(j) => Json(j).into_response(),
+        Err(e) => internal_err(e.to_string()).into_response(),
+    }
+}
+
+#[derive(Deserialize)]
+struct RenameJobReq {
+    name: String,
+}
+
+async fn api_rename_reclaim_job(
+    State(state): State<Arc<AppState>>,
+    AxumPath(job_id): AxumPath<String>,
+    Json(req): Json<RenameJobReq>,
+) -> impl IntoResponse {
+    match state.db.rename_reclaim_job(&job_id, &req.name) {
+        Ok(Some(job)) => {
+            state.emit("reclaim:updated", json!({ "jobId": job.id, "name": job.name }));
+            Json(job).into_response()
+        }
+        Ok(None) => (StatusCode::NOT_FOUND, Json(json!({ "error": "Reclaim job not found" }))).into_response(),
+        Err(crate::db::DbError::Invalid(msg)) => bad_req(msg).into_response(),
         Err(e) => internal_err(e.to_string()).into_response(),
     }
 }

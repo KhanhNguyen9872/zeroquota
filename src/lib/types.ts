@@ -183,6 +183,7 @@ export interface UploadSummary {
 export interface ReclaimJobRecord {
   id: string;
   accountEmail: string;
+  name: string;
   status: string;
   totalItems: number;
   completedItems: number;

@@ -815,6 +815,14 @@ export const bridge = {
   listReclaimJobs: (): Promise<ReclaimJobRecord[]> =>
     isTauri() ? tauriInvoke("list_reclaim_jobs") : apiFetch("/api/reclaimer/jobs"),
 
+  renameReclaimJob: (jobId: string, name: string): Promise<ReclaimJobRecord> =>
+    isTauri()
+      ? tauriInvoke("rename_reclaim_job", { jobId, name })
+      : apiFetch<ReclaimJobRecord>(`/api/reclaimer/jobs/${encodeURIComponent(jobId)}/rename`, {
+          method: "POST",
+          body: JSON.stringify({ name }),
+        }),
+
   deleteReclaimJob: (jobId: string): Promise<boolean> =>
     isTauri()
       ? tauriInvoke("delete_reclaim_job", { jobId })

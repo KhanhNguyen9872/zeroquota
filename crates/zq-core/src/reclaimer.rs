@@ -1365,11 +1365,14 @@ pub async fn run_reclaim_stage_to_trash(
                         .and_then(|e| e.to_str())
                         .unwrap_or("jpg")
                         .to_uppercase();
+                    let detected_type = exif::detect_real_file_type(local_path)
+                        .map(|s| s.to_string())
+                        .unwrap_or_else(|| if ext == "JPG" { "JPEG".to_string() } else { ext });
                     with_exif.push((
                         entry,
                         ExifWriteItem {
                             path: local_path.clone(),
-                            file_type: if ext == "JPG" { "JPEG".to_string() } else { ext },
+                            file_type: detected_type,
                             dt: dt_utc.with_timezone(&tz),
                         },
                     ));
@@ -1427,6 +1430,7 @@ pub async fn run_reclaim_stage_to_trash(
                 } else {
                     // Fallback per-item ONLY for this chunk so valid files proceed safely while bad files fail.
                     for ((item, local_path, display_name), write_item) in with_exif {
+                        let fallback_ts = write_item.dt.timestamp();
                         let et_one = et.to_path_buf();
                         let one_res = tokio::task::spawn_blocking(move || {
                             exif::write_dates_batch(&et_one, &[write_item])
@@ -1435,7 +1439,18 @@ pub async fn run_reclaim_stage_to_trash(
                         .map_err(|e| ReclaimError::Io(std::io::Error::other(e.to_string())))?;
 
                         match one_res {
-                            Ok(rep) if rep.errors.is_empty() => {
+                            Ok(rep)
+                                if rep.errors.is_empty()
+                                    || rep
+                                        .errors
+                                        .iter()
+                                        .all(|e| exif::is_nonfatal_exif_write_limitation(e)) =>
+                            {
+                                if !rep.errors.is_empty() {
+                                    // Preserve original capture date via filesystem mtime for
+                                    // valid containers ExifTool cannot rewrite (e.g. fragmented MP4).
+                                    let _ = exif::set_file_mtime(local_path, fallback_ts);
+                                }
                                 db.update_reclaim_item(
                                     item.id,
                                     "exif_fixed",

@@ -510,6 +510,75 @@ pub fn describe_media_header(path: &Path) -> String {
     format!("size={size}, head={hex}")
 }
 
+/// Detects the actual media container/image format from file magic bytes (ignoring mismatched extensions,
+/// e.g. a PNG saved with a `.jpg` filename so ExifTool temp-rename works automatically).
+pub fn detect_real_file_type(path: &Path) -> Option<&'static str> {
+    use std::io::Read;
+    let mut f = std::fs::File::open(path).ok()?;
+    let mut buf = [0u8; 32];
+    let n = f.read(&mut buf).ok()?;
+    detect_real_file_type_bytes(&buf[..n])
+}
+
+fn detect_real_file_type_bytes(buf: &[u8]) -> Option<&'static str> {
+    let n = buf.len();
+    if n < 8 {
+        return None;
+    }
+    if buf[0] == 0xFF && buf[1] == 0xD8 && buf[2] == 0xFF {
+        return Some("JPEG");
+    }
+    if buf.starts_with(&[0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A]) {
+        return Some("PNG");
+    }
+    if &buf[0..4] == b"RIFF" && n >= 12 {
+        if &buf[8..12] == b"WEBP" {
+            return Some("WEBP");
+        }
+        if &buf[8..12] == b"AVI " {
+            return Some("AVI");
+        }
+    }
+    if buf.starts_with(b"GIF87a") || buf.starts_with(b"GIF89a") {
+        return Some("GIF");
+    }
+    if n >= 12 && &buf[4..8] == b"ftyp" {
+        let brand = &buf[8..12];
+        if brand == b"qt  " {
+            return Some("MOV");
+        }
+        if matches!(brand, b"heic" | b"heix" | b"mif1" | b"msf1" | b"hevc" | b"hevx") {
+            return Some("HEIC");
+        }
+        if matches!(brand, b"avif" | b"avis") {
+            return Some("AVIF");
+        }
+        return Some("MP4");
+    }
+    if n >= 12
+        && matches!(
+            &buf[4..8],
+            b"moov" | b"mdat" | b"wide" | b"free" | b"skip" | b"pnot"
+        )
+    {
+        return Some("MOV");
+    }
+    if buf.starts_with(&[0x1A, 0x45, 0xDF, 0xA3]) {
+        return Some("MKV");
+    }
+    None
+}
+
+/// Returns `true` when an ExifTool error reflects a known container writing limitation
+/// (e.g. fragmented MP4 / `moof` atoms from Twitter/TikTok/DASH) rather than file corruption.
+/// For these valid media files, filesystem `mtime` + Google Photos upload metadata preserve the date safely.
+pub fn is_nonfatal_exif_write_limitation(err_line: &str) -> bool {
+    let lower = err_line.to_ascii_lowercase();
+    lower.contains("can't yet handle movie fragments")
+        || (lower.contains("writing of ") && lower.contains("not yet supported"))
+        || (lower.contains("can't write ") && lower.contains("files"))
+}
+
 fn is_valid_media_header_bytes(buf: &[u8]) -> bool {
     let n = buf.len();
     if n < 8 {
@@ -684,6 +753,26 @@ mod tests {
         assert!(!is_valid_media_header_bytes(b"<!DOCTYPE html><html><body>404</body></html>"));
         assert!(!is_valid_media_header_bytes(b"  <html><head></head></html>"));
         assert!(!is_valid_media_header_bytes(b"{\"error\":\"not found\"}"));
+
+        // Real file type detection (e.g. PNG bytes in a .jpg filename, MOV vs MP4)
+        assert_eq!(
+            detect_real_file_type_bytes(&[0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0, 0, 0, 0]),
+            Some("PNG")
+        );
+        assert_eq!(
+            detect_real_file_type_bytes(b"\x00\x00\x00\x14ftypqt  \x00\x00\x00\x00"),
+            Some("MOV")
+        );
+        assert_eq!(
+            detect_real_file_type_bytes(b"\x00\x00\x00\x18ftypisom\x00\x00\x02\x00"),
+            Some("MP4")
+        );
+        assert!(is_nonfatal_exif_write_limitation(
+            "Error: Can't yet handle movie fragments when writing - foo.mp4"
+        ));
+        assert!(!is_nonfatal_exif_write_limitation(
+            "Error: File is truncated - foo.jpg"
+        ));
     }
 
     #[test]

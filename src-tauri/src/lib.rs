@@ -1325,6 +1325,21 @@ fn list_reclaim_jobs(state: State<'_, Arc<AppState>>) -> CmdResult<Vec<ReclaimJo
 }
 
 #[tauri::command]
+fn rename_reclaim_job(
+    state: State<'_, Arc<AppState>>,
+    job_id: String,
+    name: String,
+) -> CmdResult<ReclaimJobRecord> {
+    let job = state
+        .db
+        .rename_reclaim_job(&job_id, &name)
+        .map_err(|e| e.to_string())?
+        .ok_or_else(|| "Reclaim job not found".to_string())?;
+    state.emit("reclaim:updated", json!({ "jobId": job.id, "name": job.name }));
+    Ok(job)
+}
+
+#[tauri::command]
 fn delete_reclaim_job(state: State<'_, Arc<AppState>>, job_id: String) -> CmdResult<bool> {
     let deleted = state.db.delete_reclaim_job(&job_id).map_err(|e| e.to_string())?;
     if deleted {
@@ -2779,6 +2794,7 @@ pub fn run() {
             clear_upload_queue,
             list_reclaim_jobs,
             delete_reclaim_job,
+            rename_reclaim_job,
             clear_reclaim_jobs,
             list_reclaim_items,
             get_reclaim_staging_stats,
