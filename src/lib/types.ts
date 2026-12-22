@@ -348,6 +348,7 @@ export interface AppSettings {
   webPort: number;
   webToken: string;
   webTunnelEnabled?: boolean;
+  webTunnelProvider?: string;
   webPublicUrl?: string;
   autoSyncEnabled: boolean;
   autoStartEnabled: boolean;
@@ -393,7 +394,8 @@ export interface CacheStats {
 }
 
 export interface TunnelStatus {
-  status: "stopped" | "installing" | "starting" | "running" | "error";
+  status: "stopped" | "installing" | "starting" | "verifying" | "running" | "error";
+  provider?: string | null;
   publicUrl: string | null;
   error: string | null;
   installed: boolean;

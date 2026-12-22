@@ -7,7 +7,8 @@ use tokio::sync::{oneshot, Mutex};
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TunnelStatus {
-    pub status: String, // "stopped" | "installing" | "starting" | "running" | "error"
+    pub status: String, // "stopped" | "installing" | "starting" | "verifying" | "running" | "error"
+    pub provider: Option<String>, // "localhost_run" | "cloudflare"
     pub public_url: Option<String>,
     pub error: Option<String>,
     pub installed: bool,
@@ -19,9 +20,10 @@ impl TunnelStatus {
     pub fn stopped(bin: Option<PathBuf>) -> Self {
         Self {
             status: "stopped".to_string(),
+            provider: None,
             public_url: None,
             error: None,
-            installed: bin.is_some(),
+            installed: bin.is_some() || detect_ssh_binary().is_some(),
             binary_path: bin.map(|p| p.to_string_lossy().to_string()),
             target_url: None,
         }
@@ -33,12 +35,47 @@ pub fn parse_trycloudflare_url(line: &str) -> Option<String> {
     re.find(line).map(|m| m.as_str().to_string())
 }
 
+pub fn parse_localhost_run_url(line: &str) -> Option<String> {
+    if let Ok(val) = serde_json::from_str::<serde_json::Value>(line.trim()) {
+        if let Some(addr) = val
+            .get("data")
+            .and_then(|d| d.get("address"))
+            .and_then(|a| a.as_str())
+            .filter(|s| s.ends_with(".lhr.life") || s.ends_with(".localhost.run"))
+        {
+            return Some(format!("https://{addr}"));
+        }
+    }
+    let re = regex::Regex::new(r"https://[a-zA-Z0-9.-]+\.lhr\.life").ok()?;
+    re.find(line).map(|m| m.as_str().to_string())
+}
+
 fn bin_filename() -> &'static str {
     if cfg!(windows) {
         "cloudflared.exe"
     } else {
         "cloudflared"
     }
+}
+
+pub fn detect_ssh_binary() -> Option<PathBuf> {
+    let name = if cfg!(windows) { "ssh.exe" } else { "ssh" };
+    if let Some(paths) = std::env::var_os("PATH") {
+        for dir in std::env::split_paths(&paths) {
+            let cand = dir.join(name);
+            if cand.is_file() {
+                return Some(cand);
+            }
+        }
+    }
+    #[cfg(windows)]
+    {
+        let sys = PathBuf::from(r"C:\Windows\System32\OpenSSH\ssh.exe");
+        if sys.is_file() {
+            return Some(sys);
+        }
+    }
+    None
 }
 
 pub fn detect_cloudflared_binary(data_dir: &Path) -> Option<PathBuf> {
@@ -206,6 +243,57 @@ pub async fn ensure_cloudflared_binary(
     Ok(dest)
 }
 
+/// Verifies that the generated public HTTPS tunnel URL actually resolves DNS, completes TLS,
+/// and serves ZeroQuota's `/api/health` endpoint (`{"ok":true,"service":"zeroquota"}`).
+async fn verify_public_tunnel_health(
+    public_url: &str,
+    proxy: Option<&str>,
+    delays_ms: &[u64],
+) -> Result<(), String> {
+    let mut builder = reqwest::Client::builder()
+        .user_agent("ZeroQuota/tunnel-health-check")
+        .connect_timeout(std::time::Duration::from_secs(6))
+        .timeout(std::time::Duration::from_secs(8));
+    if let Some(p) = proxy.filter(|s| !s.trim().is_empty()) {
+        if let Ok(prx) = reqwest::Proxy::all(p.trim()) {
+            builder = builder.proxy(prx);
+        }
+    }
+    let client = builder.build().map_err(|e| e.to_string())?;
+    let health_url = format!("{}/api/health", public_url.trim_end_matches('/'));
+    let mut last_err = String::from("no response");
+
+    for &delay in delays_ms {
+        if delay > 0 {
+            tokio::time::sleep(std::time::Duration::from_millis(delay)).await;
+        }
+        match client.get(&health_url).send().await {
+            Ok(resp) if resp.status().is_success() => {
+                if let Ok(val) = resp.json::<serde_json::Value>().await {
+                    if val.get("service").and_then(|v| v.as_str()) == Some("zeroquota")
+                        && val.get("ok").and_then(|v| v.as_bool()) == Some(true)
+                    {
+                        return Ok(());
+                    }
+                    last_err = "unexpected /api/health payload (possible interstitial page)".to_string();
+                } else {
+                    last_err = "non-JSON response from /api/health".to_string();
+                }
+            }
+            Ok(resp) => {
+                last_err = format!("HTTP {}", resp.status().as_u16());
+            }
+            Err(e) => {
+                last_err = e.to_string();
+            }
+        }
+    }
+
+    Err(format!(
+        "Tunnel URL {public_url} failed live HTTPS reachability check ({last_err})"
+    ))
+}
+
 pub struct TunnelManager {
     data_dir: PathBuf,
     status: Arc<RwLock<TunnelStatus>>,
@@ -232,6 +320,8 @@ impl TunnelManager {
             if let Some(bin) = detect_cloudflared_binary(&self.data_dir) {
                 st.installed = true;
                 st.binary_path = Some(bin.to_string_lossy().to_string());
+            } else if detect_ssh_binary().is_some() {
+                st.installed = true;
             }
         }
         st
@@ -240,7 +330,7 @@ impl TunnelManager {
     pub fn is_active(&self) -> bool {
         self.status
             .read()
-            .map(|g| matches!(g.status.as_str(), "starting" | "running"))
+            .map(|g| matches!(g.status.as_str(), "starting" | "verifying" | "running"))
             .unwrap_or(false)
     }
 
@@ -263,68 +353,107 @@ impl TunnelManager {
         next
     }
 
+    /// Starts an HTTPS tunnel using the requested provider:
+    /// - `"auto"` (default): tries `localhost.run` (built-in SSH, verified live `/api/health`) first,
+    ///   then falls back to `cloudflare` (`cloudflared`) if SSH is unavailable or fails.
+    /// - `"localhost_run"`: uses built-in `ssh` reverse tunnel (`https://*.lhr.life`).
+    /// - `"cloudflare"`: uses `cloudflared` quick tunnel (`https://*.trycloudflare.com`).
     pub async fn start(
+        &self,
+        local_port: u16,
+        provider_pref: &str,
+        proxy: Option<String>,
+        on_status: Arc<dyn Fn(TunnelStatus) + Send + Sync>,
+    ) -> Result<TunnelStatus, String> {
+        if let Some(tx) = self.shutdown.lock().await.take() {
+            let _ = tx.send(());
+        }
+
+        let order: Vec<&str> = match provider_pref.trim().to_ascii_lowercase().as_str() {
+            "localhost_run" | "lhr" | "ssh" => vec!["localhost_run"],
+            "cloudflare" | "cloudflared" => vec!["cloudflare"],
+            _ => vec!["localhost_run", "cloudflare"],
+        };
+
+        let mut errors: Vec<String> = Vec::new();
+        for provider in order {
+            let res = match provider {
+                "localhost_run" => {
+                    self.start_localhost_run(local_port, proxy.clone(), on_status.clone())
+                        .await
+                }
+                _ => {
+                    self.start_cloudflare(local_port, proxy.clone(), on_status.clone())
+                        .await
+                }
+            };
+            match res {
+                Ok(st) => return Ok(st),
+                Err(e) => errors.push(format!("{provider}: {e}")),
+            }
+        }
+
+        let msg = errors.join(" | ");
+        self.set_status(
+            TunnelStatus {
+                status: "error".to_string(),
+                provider: None,
+                public_url: None,
+                error: Some(msg.clone()),
+                installed: detect_ssh_binary().is_some()
+                    || detect_cloudflared_binary(&self.data_dir).is_some(),
+                binary_path: None,
+                target_url: Some(format!("http://127.0.0.1:{local_port}")),
+            },
+            &on_status,
+        );
+        Err(msg)
+    }
+
+    async fn start_localhost_run(
         &self,
         local_port: u16,
         proxy: Option<String>,
         on_status: Arc<dyn Fn(TunnelStatus) + Send + Sync>,
     ) -> Result<TunnelStatus, String> {
-        // Stop any previous tunnel cleanly first
-        if let Some(tx) = self.shutdown.lock().await.take() {
-            let _ = tx.send(());
-        }
-
+        let ssh = detect_ssh_binary()
+            .ok_or_else(|| "System OpenSSH client (ssh) not found in PATH".to_string())?;
+        let ssh_str = ssh.to_string_lossy().to_string();
         let target_url = format!("http://127.0.0.1:{local_port}");
-        let existing_bin = detect_cloudflared_binary(&self.data_dir);
-        if existing_bin.is_none() {
-            self.set_status(
-                TunnelStatus {
-                    status: "installing".to_string(),
-                    public_url: None,
-                    error: None,
-                    installed: false,
-                    binary_path: None,
-                    target_url: Some(target_url.clone()),
-                },
-                &on_status,
-            );
-        }
+        let null_known_hosts = if cfg!(windows) { "NUL" } else { "/dev/null" };
 
-        let bin = match ensure_cloudflared_binary(&self.data_dir, proxy.as_deref()).await {
-            Ok(p) => p,
-            Err(e) => {
-                let st = TunnelStatus {
-                    status: "error".to_string(),
-                    public_url: None,
-                    error: Some(e.clone()),
-                    installed: false,
-                    binary_path: None,
-                    target_url: Some(target_url),
-                };
-                self.set_status(st, &on_status);
-                return Err(e);
-            }
-        };
-
-        let bin_str = bin.to_string_lossy().to_string();
         self.set_status(
             TunnelStatus {
                 status: "starting".to_string(),
+                provider: Some("localhost_run".to_string()),
                 public_url: None,
                 error: None,
                 installed: true,
-                binary_path: Some(bin_str.clone()),
+                binary_path: Some(ssh_str.clone()),
                 target_url: Some(target_url.clone()),
             },
             &on_status,
         );
 
-        let mut cmd = tokio::process::Command::new(&bin);
+        let mut cmd = tokio::process::Command::new(&ssh);
         cmd.args([
-            "tunnel",
-            "--no-autoupdate",
-            "--url",
-            &target_url,
+            "-o",
+            "StrictHostKeyChecking=no",
+            "-o",
+            &format!("UserKnownHostsFile={null_known_hosts}"),
+            "-o",
+            "BatchMode=yes",
+            "-o",
+            "ExitOnForwardFailure=yes",
+            "-o",
+            "ServerAliveInterval=30",
+            "-o",
+            "ServerAliveCountMax=3",
+            "-R",
+            &format!("80:127.0.0.1:{local_port}"),
+            "nokey@localhost.run",
+            "--",
+            "--output=json",
         ])
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
@@ -337,24 +466,187 @@ impl TunnelManager {
             cmd.creation_flags(CREATE_NO_WINDOW);
         }
 
-        let mut child = match cmd.spawn() {
-            Ok(c) => c,
-            Err(e) => {
-                let msg = format!("Failed starting cloudflared: {e}");
-                self.set_status(
-                    TunnelStatus {
-                        status: "error".to_string(),
-                        public_url: None,
-                        error: Some(msg.clone()),
-                        installed: true,
-                        binary_path: Some(bin_str),
-                        target_url: Some(target_url),
-                    },
-                    &on_status,
-                );
-                return Err(msg);
+        let mut child = cmd
+            .spawn()
+            .map_err(|e| format!("Failed starting ssh tunnel: {e}"))?;
+
+        let (url_tx, url_rx) = oneshot::channel::<String>();
+        let url_tx = Arc::new(Mutex::new(Some(url_tx)));
+        let last_err_line = Arc::new(Mutex::new(String::new()));
+        let status_arc_rot = self.status.clone();
+        let cb_rot = on_status.clone();
+
+        if let Some(stdout) = child.stdout.take() {
+            let utx = url_tx.clone();
+            let s_arc = status_arc_rot.clone();
+            let cb = cb_rot.clone();
+            tokio::spawn(async move {
+                let mut lines = BufReader::new(stdout).lines();
+                while let Ok(Some(line)) = lines.next_line().await {
+                    if let Some(found) = parse_localhost_run_url(&line) {
+                        let first = utx.lock().await.take();
+                        if let Some(tx) = first {
+                            let _ = tx.send(found);
+                        } else if let Ok(mut g) = s_arc.write() {
+                            if g.status == "running" && g.public_url.as_deref() != Some(&found) {
+                                g.public_url = Some(found);
+                                cb(g.clone());
+                            }
+                        }
+                    }
+                }
+            });
+        }
+        if let Some(stderr) = child.stderr.take() {
+            let utx = url_tx.clone();
+            let err_buf = last_err_line.clone();
+            tokio::spawn(async move {
+                let mut lines = BufReader::new(stderr).lines();
+                while let Ok(Some(line)) = lines.next_line().await {
+                    if let Some(found) = parse_localhost_run_url(&line) {
+                        if let Some(tx) = utx.lock().await.take() {
+                            let _ = tx.send(found);
+                        }
+                    } else if !line.trim().is_empty() && !line.contains("Permanently added") {
+                        *err_buf.lock().await = line;
+                    }
+                }
+            });
+        }
+
+        let public_url = match tokio::time::timeout(std::time::Duration::from_secs(20), url_rx).await {
+            Ok(Ok(u)) => u,
+            _ => {
+                let _ = child.kill().await;
+                let hint = last_err_line.lock().await.clone();
+                return Err(if hint.is_empty() {
+                    "Timed out waiting for localhost.run HTTPS URL".to_string()
+                } else {
+                    format!("localhost.run failed: {hint}")
+                });
             }
         };
+
+        self.set_status(
+            TunnelStatus {
+                status: "verifying".to_string(),
+                provider: Some("localhost_run".to_string()),
+                public_url: Some(public_url.clone()),
+                error: None,
+                installed: true,
+                binary_path: Some(ssh_str.clone()),
+                target_url: Some(target_url.clone()),
+            },
+            &on_status,
+        );
+
+        if let Err(e) =
+            verify_public_tunnel_health(&public_url, proxy.as_deref(), &[600, 1500, 2500]).await
+        {
+            let _ = child.kill().await;
+            return Err(e);
+        }
+
+        let (stop_tx, mut stop_rx) = oneshot::channel::<()>();
+        *self.shutdown.lock().await = Some(stop_tx);
+
+        let running_status = TunnelStatus {
+            status: "running".to_string(),
+            provider: Some("localhost_run".to_string()),
+            public_url: Some(public_url),
+            error: None,
+            installed: true,
+            binary_path: Some(ssh_str.clone()),
+            target_url: Some(target_url),
+        };
+        self.set_status(running_status.clone(), &on_status);
+
+        let status_arc = self.status.clone();
+        let cb = on_status.clone();
+        tokio::spawn(async move {
+            tokio::select! {
+                _ = &mut stop_rx => {
+                    let _ = child.kill().await;
+                }
+                exit = child.wait() => {
+                    let msg = match exit {
+                        Ok(code) if code.success() => None,
+                        Ok(code) => Some(format!("localhost.run SSH tunnel disconnected ({code})")),
+                        Err(e) => Some(format!("SSH tunnel monitor error: {e}")),
+                    };
+                    let next = TunnelStatus {
+                        status: if msg.is_some() { "error".to_string() } else { "stopped".to_string() },
+                        provider: Some("localhost_run".to_string()),
+                        public_url: None,
+                        error: msg,
+                        installed: true,
+                        binary_path: Some(ssh_str),
+                        target_url: None,
+                    };
+                    if let Ok(mut g) = status_arc.write() {
+                        *g = next.clone();
+                    }
+                    cb(next);
+                }
+            }
+        });
+
+        Ok(running_status)
+    }
+
+    async fn start_cloudflare(
+        &self,
+        local_port: u16,
+        proxy: Option<String>,
+        on_status: Arc<dyn Fn(TunnelStatus) + Send + Sync>,
+    ) -> Result<TunnelStatus, String> {
+        let target_url = format!("http://127.0.0.1:{local_port}");
+        if detect_cloudflared_binary(&self.data_dir).is_none() {
+            self.set_status(
+                TunnelStatus {
+                    status: "installing".to_string(),
+                    provider: Some("cloudflare".to_string()),
+                    public_url: None,
+                    error: None,
+                    installed: false,
+                    binary_path: None,
+                    target_url: Some(target_url.clone()),
+                },
+                &on_status,
+            );
+        }
+
+        let bin = ensure_cloudflared_binary(&self.data_dir, proxy.as_deref()).await?;
+        let bin_str = bin.to_string_lossy().to_string();
+        self.set_status(
+            TunnelStatus {
+                status: "starting".to_string(),
+                provider: Some("cloudflare".to_string()),
+                public_url: None,
+                error: None,
+                installed: true,
+                binary_path: Some(bin_str.clone()),
+                target_url: Some(target_url.clone()),
+            },
+            &on_status,
+        );
+
+        let mut cmd = tokio::process::Command::new(&bin);
+        cmd.args(["tunnel", "--no-autoupdate", "--url", &target_url])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .kill_on_drop(true);
+
+        #[cfg(windows)]
+        {
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+            cmd.creation_flags(CREATE_NO_WINDOW);
+        }
+
+        let mut child = cmd
+            .spawn()
+            .map_err(|e| format!("Failed starting cloudflared: {e}"))?;
 
         let (url_tx, url_rx) = oneshot::channel::<String>();
         let url_tx = Arc::new(Mutex::new(Some(url_tx)));
@@ -390,43 +682,51 @@ impl TunnelManager {
             });
         }
 
-        let (stop_tx, mut stop_rx) = oneshot::channel::<()>();
-        *self.shutdown.lock().await = Some(stop_tx);
-
-        let url_res = tokio::time::timeout(std::time::Duration::from_secs(30), url_rx).await;
-        let public_url = match url_res {
+        let public_url = match tokio::time::timeout(std::time::Duration::from_secs(25), url_rx).await {
             Ok(Ok(u)) => u,
             _ => {
                 let _ = child.kill().await;
-                let _ = self.shutdown.lock().await.take();
                 let hint = last_err_line.lock().await.clone();
-                let msg = if hint.is_empty() {
-                    "Timed out waiting for Cloudflare Quick Tunnel URL (check internet connection or firewall).".to_string()
+                return Err(if hint.is_empty() {
+                    "Timed out waiting for Cloudflare Quick Tunnel URL".to_string()
                 } else {
-                    format!("Cloudflare Quick Tunnel failed to start: {hint}")
-                };
-                self.set_status(
-                    TunnelStatus {
-                        status: "error".to_string(),
-                        public_url: None,
-                        error: Some(msg.clone()),
-                        installed: true,
-                        binary_path: Some(bin_str),
-                        target_url: Some(target_url),
-                    },
-                    &on_status,
-                );
-                return Err(msg);
+                    format!("Cloudflare Quick Tunnel failed: {hint}")
+                });
             }
         };
 
+        self.set_status(
+            TunnelStatus {
+                status: "verifying".to_string(),
+                provider: Some("cloudflare".to_string()),
+                public_url: Some(public_url.clone()),
+                error: None,
+                installed: true,
+                binary_path: Some(bin_str.clone()),
+                target_url: Some(target_url.clone()),
+            },
+            &on_status,
+        );
+
+        // Wait briefly for Cloudflare edge DNS propagation, then verify real HTTPS reachability.
+        if let Err(e) =
+            verify_public_tunnel_health(&public_url, proxy.as_deref(), &[2500, 3000, 4000]).await
+        {
+            let _ = child.kill().await;
+            return Err(e);
+        }
+
+        let (stop_tx, mut stop_rx) = oneshot::channel::<()>();
+        *self.shutdown.lock().await = Some(stop_tx);
+
         let running_status = TunnelStatus {
             status: "running".to_string(),
+            provider: Some("cloudflare".to_string()),
             public_url: Some(public_url),
             error: None,
             installed: true,
             binary_path: Some(bin_str.clone()),
-            target_url: Some(target_url.clone()),
+            target_url: Some(target_url),
         };
         self.set_status(running_status.clone(), &on_status);
 
@@ -445,6 +745,7 @@ impl TunnelManager {
                     };
                     let next = TunnelStatus {
                         status: if msg.is_some() { "error".to_string() } else { "stopped".to_string() },
+                        provider: Some("cloudflare".to_string()),
                         public_url: None,
                         error: msg,
                         installed: true,
@@ -475,6 +776,21 @@ mod tests {
             Some("https://gentle-river-4291.trycloudflare.com")
         );
         assert_eq!(parse_trycloudflare_url("no url here"), None);
+    }
+
+    #[test]
+    fn test_parse_localhost_run_url() {
+        let json_line = r#"{"type":"run.localhost.tunnel.registered","data":{"address":"de141120d663a5.app.lhr.life","port":80}}"#;
+        assert_eq!(
+            parse_localhost_run_url(json_line).as_deref(),
+            Some("https://de141120d663a5.app.lhr.life")
+        );
+        let plain_line = "tunneled with tls termination, https://abc123.lhr.life";
+        assert_eq!(
+            parse_localhost_run_url(plain_line).as_deref(),
+            Some("https://abc123.lhr.life")
+        );
+        assert_eq!(parse_localhost_run_url("unrelated output"), None);
     }
 
     #[test]

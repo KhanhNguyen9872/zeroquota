@@ -305,6 +305,17 @@ pub struct PendingRelockResult {
     pub error: Option<String>,
 }
 
+/// Tiny encrypted crash-recovery WAL written before temporarily unlocking a Locked Folder batch.
+/// Replaces full multi-MB SQLite re-encryption on every batch while preserving identical crash safety.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct PendingRelockWal {
+    email: String,
+    dedup_keys: Vec<String>,
+    reason: String,
+    created_at_ms: i64,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
 pub struct SidebarBadgeCounts {
@@ -1031,7 +1042,14 @@ impl AppState {
                     serde_json::to_value(&status).unwrap_or_default(),
                 );
             });
-        self.tunnel.start(settings.web_port, proxy, cb).await
+        let provider = if settings.web_tunnel_provider.trim().is_empty() {
+            "auto"
+        } else {
+            settings.web_tunnel_provider.trim()
+        };
+        self.tunnel
+            .start(settings.web_port, provider, proxy, cb)
+            .await
     }
 
     pub async fn stop_tunnel(self: &Arc<Self>) -> crate::tunnel::TunnelStatus {
@@ -4357,6 +4375,7 @@ impl AppState {
     /// and hydrates `ephemeral_thumbs` so thumbnails & downloads resolve immediately.
     pub async fn get_locked_folder_cache(&self) -> Result<LockedFolderCacheSnapshot, String> {
         let email = self.active_email()?;
+        self.absorb_pending_relock_wal_into_db();
         let pending_relock_count = self.db.count_pending_relock(&email).unwrap_or(0);
         let path = self.locked_folder_cache_path(&email);
         if let Ok(raw) = tokio::fs::read(&path).await {
@@ -4514,6 +4533,7 @@ impl AppState {
         Self::apply_locked_quota_map(&mut all_items, &quota_map);
 
         let now = Database::now_ms();
+        self.absorb_pending_relock_wal_into_db();
         let pending_relock_count = self.db.count_pending_relock(&email).unwrap_or(0);
         let snap = Self::build_locked_snapshot(all_items, now, false, pending_relock_count);
         self.save_locked_folder_snapshot(&email, &snap).await;
@@ -4536,8 +4556,77 @@ impl AppState {
         self.locked_probe_stop.store(true, Ordering::SeqCst);
     }
 
+    fn pending_relock_wal_path(&self) -> PathBuf {
+        self.paths.data_dir.join("pending_relock_wal.enc")
+    }
+
+    /// Atomically writes a small (~2 KB) encrypted crash-recovery WAL before unlocking a Locked
+    /// Folder batch, avoiding multi-MB full SQLite re-encryption on every batch.
+    fn write_pending_relock_wal(
+        &self,
+        email: &str,
+        dedup_keys: &[String],
+        reason: &str,
+    ) -> Result<(), String> {
+        if dedup_keys.is_empty() {
+            self.clear_pending_relock_wal();
+            return Ok(());
+        }
+        let wal = PendingRelockWal {
+            email: email.to_string(),
+            dedup_keys: dedup_keys.to_vec(),
+            reason: reason.to_string(),
+            created_at_ms: Database::now_ms(),
+        };
+        let payload = serde_json::to_vec(&wal).map_err(|e| format!("WAL serialize failed: {e}"))?;
+        let enc = self
+            .vault
+            .encrypt_bytes(&payload)
+            .map_err(|e| format!("WAL encrypt failed: {e}"))?;
+        let path = self.pending_relock_wal_path();
+        let tmp = path.with_extension("enc.tmp");
+        std::fs::write(&tmp, enc).map_err(|e| format!("WAL write failed: {e}"))?;
+        if let Err(e) = std::fs::rename(&tmp, &path) {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(format!("WAL rename failed: {e}"));
+        }
+        Ok(())
+    }
+
+    fn clear_pending_relock_wal(&self) {
+        let path = self.pending_relock_wal_path();
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(path.with_extension("enc.tmp"));
+    }
+
+    /// Absorbs any surviving crash-orphaned `pending_relock_wal.enc` into SQLite
+    /// `locked_probe_pending` so normal recovery picks it up seamlessly after an abrupt exit.
+    fn absorb_pending_relock_wal_into_db(&self) {
+        let path = self.pending_relock_wal_path();
+        let Ok(raw) = std::fs::read(&path) else {
+            return;
+        };
+        let Ok(plain) = self.vault.decrypt_or_plain(&raw) else {
+            return;
+        };
+        let Ok(wal) = serde_json::from_slice::<PendingRelockWal>(&plain) else {
+            let _ = std::fs::remove_file(&path);
+            return;
+        };
+        if !wal.dedup_keys.is_empty()
+            && self
+                .db
+                .add_pending_relock(&wal.email, &wal.dedup_keys, &wal.reason)
+                .is_ok()
+        {
+            let _ = self.db.flush_encrypted(&self.vault, true);
+        }
+        let _ = std::fs::remove_file(&path);
+    }
+
     pub fn get_pending_relock_count(&self) -> Result<usize, String> {
         let email = self.active_email()?;
+        self.absorb_pending_relock_wal_into_db();
         let pending = self
             .db
             .list_pending_relock(&email)
@@ -4619,6 +4708,7 @@ impl AppState {
     /// back in Locked Folder or deleted, so they are cleanly cleared from the pending journal.
     pub async fn recover_pending_relock(&self) -> Result<PendingRelockResult, String> {
         let email = self.active_email()?;
+        self.absorb_pending_relock_wal_into_db();
         let all_pending = self
             .db
             .list_pending_relock(&email)
@@ -4858,15 +4948,16 @@ impl AppState {
     }
 
     /// Crash-safe micro-batch quota scanner for Locked Folder:
-    /// Processes 20 items at a time:
-    ///   1. Persists `dedup_key`s into encrypted SQLite `locked_probe_pending` BEFORE unlock.
-    ///   2. Temporarily unlocks the 20 items (`Pp2Xxe`).
+    /// Processes 50 items at a time (with 20/8-item retry sweeps for any lagged items):
+    ///   1. Atomically writes a tiny encrypted WAL sidecar (`pending_relock_wal.enc`) and records
+    ///      `dedup_key`s in `locked_probe_pending` BEFORE unlock.
+    ///   2. Temporarily unlocks the batch (`Pp2Xxe`, single RPC).
     ///   3. Reads real storage quota (`takes_up_space`, `space_taken`, `file_name`, `size`) via
-    ///      `EWgK9e` + `swbisb` hash lookup fallback (handles `media_key` rotation on unlock).
-    ///   4. Unconditionally re-locks the 20 items (`StLnCe`, up to 3 retries with backoff) and
-    ///      removes them from `locked_probe_pending` ONLY after `StLnCe` succeeds.
-    ///   5. Checkpoints encrypted `locked_folder_all.json` after every batch so stop/RAPT expiry
-    ///      resumes cleanly without re-unlocking already checked items.
+    ///      `swbisb` + `EWgK9e` with adaptive backoff retries.
+    ///   4. Unconditionally re-locks the batch (`StLnCe`, up to 3 retries with backoff) and clears
+    ///      the WAL + pending journal ONLY after `StLnCe` succeeds.
+    ///   5. Periodically checkpoints encrypted `locked_folder_all.json` (every 4 batches or 8s,
+    ///      plus always on stop/error/completion) so stop/RAPT expiry resumes cleanly.
     pub async fn probe_locked_folder_quota(
         &self,
         rescan_all: bool,
@@ -4963,13 +5054,15 @@ impl AppState {
             });
         }
 
-        // Main sweep + up to 2 automatic retry sweeps with smaller batches and longer settle delays
-        // for any items where Google's `swbisb` hash index lagged on the first pass.
+        // Main sweep (50/batch: single Pp2Xxe + swbisb + EWgK9e + StLnCe RPC per batch) + up to 2
+        // automatic retry sweeps with smaller batches and longer settle delays for lagged items.
         const ROUND_CONFIGS: &[(usize, &[u64])] = &[
-            (25, &[250, 600, 1200, 2000]),
-            (10, &[450, 1000, 1800, 2800]),
-            (5, &[700, 1400, 2400, 3500]),
+            (50, &[120, 400, 900, 1600]),
+            (20, &[350, 900, 1800, 2800]),
+            (8, &[600, 1300, 2400]),
         ];
+        const SNAPSHOT_CHECKPOINT_BATCHES: usize = 4;
+        const SNAPSHOT_CHECKPOINT_SECS: u64 = 8;
         if rescan_all {
             for &idx in &target_indices {
                 snap.items[idx].takes_up_space = None;
@@ -4979,6 +5072,9 @@ impl AppState {
         let mut matched = 0usize;
         let mut stopped = false;
         let mut warning: Option<String> = None;
+        let mut batches_since_checkpoint = 0usize;
+        let mut last_checkpoint = std::time::Instant::now();
+        let mut snapshot_dirty = false;
 
         for (round_idx, &(batch_size, retry_delays)) in ROUND_CONFIGS.iter().enumerate() {
             if self.locked_probe_stop.load(Ordering::SeqCst) {
@@ -4999,7 +5095,7 @@ impl AppState {
             }
             if round_idx > 0 {
                 // Cool down briefly before re-sweeping lagged items so Google's index settles.
-                tokio::time::sleep(Duration::from_millis(1500)).await;
+                tokio::time::sleep(Duration::from_millis(1200)).await;
                 if self.locked_probe_stop.load(Ordering::SeqCst) {
                     stopped = true;
                     break;
@@ -5034,11 +5130,11 @@ impl AppState {
                     .filter(|&&i| snap.items[i].takes_up_space.is_some())
                     .count();
 
-                // 1. Journal BEFORE unlock (flushed to encrypted SQLite on disk)
+                // 1. Journal BEFORE unlock via atomic ~2 KB encrypted WAL (no full DB rewrite per batch)
                 self.db
                     .add_pending_relock(&email, &batch_dks, "quota_probe")
                     .map_err(|e| e.to_string())?;
-                let _ = self.db.flush_encrypted(&self.vault, true);
+                self.write_pending_relock_wal(&email, &batch_dks, "quota_probe")?;
 
                 self.emit(
                     "locked:probe_progress",
@@ -5066,8 +5162,14 @@ impl AppState {
                     if let Some((kind, _)) = classify_auth_or_account_error(&err, None) {
                         if matches!(kind, "rapt_required" | "session_expired") {
                             let _ = self.db.remove_pending_relock(&email, &batch_dks);
+                            self.clear_pending_relock_wal();
+                        } else {
                             let _ = self.db.flush_encrypted(&self.vault, true);
+                            self.clear_pending_relock_wal();
                         }
+                    } else {
+                        let _ = self.db.flush_encrypted(&self.vault, true);
+                        self.clear_pending_relock_wal();
                     }
                     self.save_locked_folder_snapshot(&email, &snap).await;
                     self.emit(
@@ -5146,7 +5248,9 @@ impl AppState {
                 }
 
                 if !relocked {
-                    // Keep batch_dks in SQLite pending journal and persist progress so far.
+                    // Promote WAL into encrypted SQLite pending journal and persist progress so far.
+                    let _ = self.db.flush_encrypted(&self.vault, true);
+                    self.clear_pending_relock_wal();
                     let pending_cnt = self.db.count_pending_relock(&email).unwrap_or(batch_dks.len());
                     snap = Self::build_locked_snapshot(
                         snap.items,
@@ -5173,9 +5277,9 @@ impl AppState {
                     return Err(msg);
                 }
 
-                // Re-lock succeeded: remove this micro-batch from crash journal!
+                // Re-lock succeeded: clear in-memory pending journal & tiny WAL sidecar!
                 let _ = self.db.remove_pending_relock(&email, &batch_dks);
-                let _ = self.db.flush_encrypted(&self.vault, true);
+                self.clear_pending_relock_wal();
 
                 matched = target_indices
                     .iter()
@@ -5187,10 +5291,19 @@ impl AppState {
                     checked = matched;
                 }
 
-                // 5. Checkpoint updated snapshot after EVERY micro-batch
+                // 5. Update in-memory totals immediately and checkpoint snapshot every 4 batches or 8s
                 let pending_cnt = self.db.count_pending_relock(&email).unwrap_or(0);
                 snap = Self::build_locked_snapshot(snap.items, Database::now_ms(), false, pending_cnt);
-                self.save_locked_folder_snapshot(&email, &snap).await;
+                batches_since_checkpoint += 1;
+                snapshot_dirty = true;
+                if batches_since_checkpoint >= SNAPSHOT_CHECKPOINT_BATCHES
+                    || last_checkpoint.elapsed() >= Duration::from_secs(SNAPSHOT_CHECKPOINT_SECS)
+                {
+                    self.save_locked_folder_snapshot(&email, &snap).await;
+                    batches_since_checkpoint = 0;
+                    last_checkpoint = std::time::Instant::now();
+                    snapshot_dirty = false;
+                }
 
                 self.emit(
                     "locked:probe_progress",
@@ -5204,16 +5317,17 @@ impl AppState {
                         "spaceConsumingBytes": snap.space_consuming_bytes,
                     }),
                 );
-
-                if !self.locked_probe_stop.load(Ordering::SeqCst) {
-                    tokio::time::sleep(Duration::from_millis(150)).await;
-                }
             }
 
             if stopped || (round_idx > 0 && round_newly_resolved == 0) {
                 break;
             }
         }
+
+        if snapshot_dirty {
+            self.save_locked_folder_snapshot(&email, &snap).await;
+        }
+        let _ = self.db.flush_encrypted(&self.vault, false);
 
         let unresolved_after_all = target_indices
             .iter()
@@ -5572,15 +5686,23 @@ impl AppState {
             return Err("All Locked Folder items are already zero-quota (0 items use storage).".to_string());
         }
 
-        const BATCH_SIZE: usize = 25;
+        const BATCH_SIZE: usize = 50;
+        const SNAPSHOT_CHECKPOINT_BATCHES: usize = 4;
+        const SNAPSHOT_CHECKPOINT_SECS: u64 = 8;
         let mut checked = 0usize;
         let mut skipped_zero_quota = 0usize;
         let mut space_items: Vec<crate::rpc::types::MediaItem> = Vec::new();
         let mut space_bytes_found = 0i64;
+        let mut kept_unlocked_dks: Vec<String> = Vec::new();
+        let mut batches_since_checkpoint = 0usize;
+        let mut last_checkpoint = std::time::Instant::now();
+        let mut snapshot_dirty = false;
 
         for batch_idxs in target_indices.chunks(BATCH_SIZE) {
             if self.locked_probe_stop.load(Ordering::SeqCst) {
                 // Safely re-lock any space-consuming items that were unlocked during this cancelled pass
+                let _ = self.db.flush_encrypted(&self.vault, true);
+                self.clear_pending_relock_wal();
                 let _ = self.recover_pending_relock().await;
                 self.save_locked_folder_snapshot(&email, &snap).await;
                 return Err("Smart Reclaim stopped by user. All items have been safely moved back to Locked Folder.".to_string());
@@ -5600,11 +5722,13 @@ impl AppState {
                 continue;
             }
 
-            // 1. Record in crash-safe SQLite journal BEFORE unlock
+            // 1. Record in crash-safe WAL + SQLite BEFORE unlock (no multi-MB DB flush per batch)
             self.db
                 .add_pending_relock(&email, &batch_dks, "smart_reclaim")
                 .map_err(|e| e.to_string())?;
-            let _ = self.db.flush_encrypted(&self.vault, true);
+            let mut wal_dks = kept_unlocked_dks.clone();
+            wal_dks.extend(batch_dks.iter().cloned());
+            self.write_pending_relock_wal(&email, &wal_dks, "smart_reclaim")?;
 
             self.emit(
                 "locked:probe_progress",
@@ -5632,9 +5756,10 @@ impl AppState {
                 if let Some((kind, _)) = classify_auth_or_account_error(&err, None) {
                     if matches!(kind, "rapt_required" | "session_expired") {
                         let _ = self.db.remove_pending_relock(&email, &batch_dks);
-                        let _ = self.db.flush_encrypted(&self.vault, true);
                     }
                 }
+                let _ = self.db.flush_encrypted(&self.vault, true);
+                self.clear_pending_relock_wal();
                 self.save_locked_folder_snapshot(&email, &snap).await;
                 return Err(err);
             }
@@ -5659,7 +5784,7 @@ impl AppState {
                     &email,
                     &mut snap.items,
                     batch_idxs,
-                    &[250, 600, 1200, 2000],
+                    &[120, 400, 900, 1600],
                 )
                 .await;
 
@@ -5672,6 +5797,12 @@ impl AppState {
                     let mut seed_item = it.clone();
                     if let Some(nmk) = active_normal_mk.get(&i) {
                         seed_item.media_key = nmk.clone();
+                    }
+                    if let Some(ref dk) = seed_item.dedup_key {
+                        let t = dk.trim();
+                        if !t.is_empty() {
+                            kept_unlocked_dks.push(t.to_string());
+                        }
                     }
                     space_bytes_found += seed_item.space_taken.or(seed_item.size).unwrap_or(0).max(0);
                     space_items.push(seed_item);
@@ -5725,6 +5856,8 @@ impl AppState {
                     }
                 }
                 if !relocked {
+                    let _ = self.db.flush_encrypted(&self.vault, true);
+                    self.clear_pending_relock_wal();
                     let pending_cnt = self.db.count_pending_relock(&email).unwrap_or(to_relock_skip.len());
                     snap = Self::build_locked_snapshot(snap.items, Database::now_ms(), false, pending_cnt);
                     self.save_locked_folder_snapshot(&email, &snap).await;
@@ -5734,13 +5867,22 @@ impl AppState {
                     ));
                 }
                 let _ = self.db.remove_pending_relock(&email, &to_relock_skip);
-                let _ = self.db.flush_encrypted(&self.vault, true);
             }
+            let _ = self.write_pending_relock_wal(&email, &kept_unlocked_dks, "smart_reclaim");
 
             checked += batch_idxs.len();
             let pending_cnt = self.db.count_pending_relock(&email).unwrap_or(0);
             snap = Self::build_locked_snapshot(snap.items, Database::now_ms(), false, pending_cnt);
-            self.save_locked_folder_snapshot(&email, &snap).await;
+            batches_since_checkpoint += 1;
+            snapshot_dirty = true;
+            if batches_since_checkpoint >= SNAPSHOT_CHECKPOINT_BATCHES
+                || last_checkpoint.elapsed() >= Duration::from_secs(SNAPSHOT_CHECKPOINT_SECS)
+            {
+                self.save_locked_folder_snapshot(&email, &snap).await;
+                batches_since_checkpoint = 0;
+                last_checkpoint = std::time::Instant::now();
+                snapshot_dirty = false;
+            }
 
             self.emit(
                 "locked:probe_progress",
@@ -5755,11 +5897,13 @@ impl AppState {
                     "spaceConsumingBytes": space_bytes_found,
                 }),
             );
-
-            if checked < total_to_check && !self.locked_probe_stop.load(Ordering::SeqCst) {
-                tokio::time::sleep(Duration::from_millis(120)).await;
-            }
         }
+
+        if snapshot_dirty {
+            self.save_locked_folder_snapshot(&email, &snap).await;
+        }
+        let _ = self.db.flush_encrypted(&self.vault, true);
+        self.clear_pending_relock_wal();
 
         if space_items.is_empty() {
             return Err("All Locked Folder items are already zero-quota (0 items use storage).".to_string());
@@ -8836,5 +8980,193 @@ mod tests {
         assert!(crate::vault::DataVault::is_encrypted_blob(&std::fs::read(&t2).unwrap()));
         assert!(paths.db_path.with_extension("db.enc").is_file());
         assert!(!paths.db_path.exists());
+    }
+
+    #[tokio::test]
+    async fn test_locked_probe_wal_crash_recovery_and_checkpoint_bench() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = AppPaths::from_base_dir(dir.path());
+        paths.ensure_dirs().unwrap();
+        let vault = Arc::new(crate::vault::DataVault::open(paths.data_dir.clone(), true));
+        let db = Database::open_encrypted(&paths.db_path, &vault).unwrap();
+        let email = "bench-locked@gmail.com";
+        db.upsert_account(email, Some(false), Some(true), true)
+            .unwrap();
+
+        // Populate realistic ~2,000 library rows so DB size resembles a live account (~0.8-1 MB)
+        let mut lib_items = Vec::with_capacity(2000);
+        for i in 0..2000usize {
+            lib_items.push(crate::rpc::types::MediaItem {
+                media_key: format!("AF1QipBenchLibKey_{i:06}"),
+                dedup_key: Some(format!("dedup_lib_{i:06}_abcdef1234567890")),
+                file_name: Some(format!("IMG_{i:06}.jpg")),
+                thumb: Some(format!("https://lh3.googleusercontent.com/pw/bench_{i:06}")),
+                size: Some(2_500_000),
+                takes_up_space: Some(i % 4 == 0),
+                space_taken: Some(if i % 4 == 0 { 2_500_000 } else { 0 }),
+                ..Default::default()
+            });
+        }
+        db.upsert_media_items(email, &lib_items).unwrap();
+        db.flush_encrypted(&vault, true).unwrap();
+
+        let secrets = SecretStore::file_only_for_tests_with_vault(
+            paths.fallback_secrets_path.clone(),
+            vault.clone(),
+        );
+        let (sync_tx, _) = broadcast::channel(8);
+        let (events_tx, _) = broadcast::channel(8);
+        let state = Arc::new(AppState {
+            paths: paths.clone(),
+            db,
+            secrets,
+            vault: vault.clone(),
+            bandwidth: Arc::new(crate::bandwidth::BandwidthManager::default()),
+            uploader: Arc::new(crate::uploader::MockUploadEngine),
+            sync_manager: SyncManager::new(),
+            sync_tx,
+            events_tx,
+            reclaim_pause: Arc::new(AtomicBool::new(false)),
+            reclaim_stop: Arc::new(AtomicBool::new(false)),
+            reclaim_running_job: std::sync::Mutex::new(None),
+            locked_probe_running: Arc::new(AtomicBool::new(false)),
+            locked_probe_stop: Arc::new(AtomicBool::new(false)),
+            queue_pause: Arc::new(AtomicBool::new(false)),
+            queue_stop: Arc::new(AtomicBool::new(false)),
+            is_offline: Arc::new(AtomicBool::new(false)),
+            queue_running: Arc::new(AtomicBool::new(false)),
+            queue_state: std::sync::Mutex::new(UploadQueueSnapshot::default()),
+            web_shutdown: Mutex::new(None),
+            tunnel: Arc::new(crate::tunnel::TunnelManager::new(paths.data_dir.clone())),
+            session_clients: Mutex::new(HashMap::new()),
+            session_refresh_lock: Mutex::new(()),
+            thumb_semaphore: Arc::new(Semaphore::new(4)),
+            full_media_semaphore: Arc::new(Semaphore::new(2)),
+            active_priority_fetches: Arc::new(AtomicUsize::new(0)),
+            thumb_inflight: Arc::new(Mutex::new(HashMap::new())),
+            quota_details_cache: Mutex::new(None),
+            media_stream_cache: Mutex::new(HashMap::new()),
+            photo_details_cache: Mutex::new(HashMap::new()),
+            ephemeral_thumbs: Mutex::new(HashMap::new()),
+            thumb_write_counter: Arc::new(AtomicU64::new(0)),
+            exiftool_ver_cache: std::sync::Mutex::new(None),
+            library_sync_lock: Arc::new(Mutex::new(())),
+            locked_live_refresh_ts: Mutex::new(0),
+            sync_timestamps: std::sync::Mutex::new(HashMap::new()),
+            metrics_sampler: std::sync::Mutex::new(crate::metrics::MetricsSampler::default()),
+            vault_migration: std::sync::Mutex::new(VaultMigrationStatus {
+                direction: "encrypt".to_string(),
+                phase: "idle".to_string(),
+                ..Default::default()
+            }),
+            runtime_handle: std::sync::RwLock::new(None),
+        });
+
+        // Part 1: Verify crash recovery from encrypted WAL sidecar without full DB flush
+        let crash_dks: Vec<String> = (0..50).map(|i| format!("crash_dk_{i:03}")).collect();
+        state
+            .write_pending_relock_wal(email, &crash_dks, "quota_probe")
+            .unwrap();
+        let wal_bytes = std::fs::read(state.pending_relock_wal_path()).unwrap();
+        assert!(crate::vault::DataVault::is_encrypted_blob(&wal_bytes));
+        assert_eq!(state.get_pending_relock_count().unwrap(), 50);
+        assert!(!state.pending_relock_wal_path().exists());
+        state.db.remove_pending_relock(email, &crash_dks).unwrap();
+        state.db.flush_encrypted(&state.vault, true).unwrap();
+
+        // Part 2: Benchmark local I/O & crypto overhead on 4,645 Locked Folder items
+        // Measure 20 batches of old pattern (batch=25, 2x full DB flush + full snapshot per batch)
+        // vs 10 batches of new pattern (batch=50, 2KB WAL + snapshot every 4 batches) covering the same 500 items,
+        // then scale cleanly to 4,645 items (186 vs 93 batches).
+        let mut items: Vec<crate::rpc::types::MediaItem> = (0..4645usize)
+            .map(|i| crate::rpc::types::MediaItem {
+                media_key: format!("AF1QipLocked_{i:05}"),
+                dedup_key: Some(format!("locked_dk_{i:05}_xyz987654321")),
+                file_name: Some(format!("VID_{i:05}.mp4")),
+                thumb: Some(format!("https://lh3.googleusercontent.com/pw/locked_{i:05}")),
+                size: Some(3_000_000),
+                takes_up_space: Some(i % 6 == 0),
+                space_taken: Some(if i % 6 == 0 { 3_000_000 } else { 0 }),
+                ..Default::default()
+            })
+            .collect();
+        let mut snap = AppState::build_locked_snapshot(items.clone(), Database::now_ms(), false, 0);
+        state.save_locked_folder_snapshot(email, &snap).await;
+
+        let sample_items = 500usize;
+        let old_batches = sample_items / 25; // 20 batches
+        let new_batches = sample_items / 50; // 10 batches
+        let opt100_batches = sample_items / 100; // 5 batches
+        let batch25: Vec<String> = (0..25).map(|i| format!("b25_dk_{i:03}")).collect();
+        let batch50: Vec<String> = (0..50).map(|i| format!("b50_dk_{i:03}")).collect();
+        let batch100: Vec<String> = (0..100).map(|i| format!("b100_dk_{i:03}")).collect();
+
+        let t_old = std::time::Instant::now();
+        for b in 0..old_batches {
+            state.db.add_pending_relock(email, &batch25, "quota_probe").unwrap();
+            state.db.flush_encrypted(&state.vault, true).unwrap();
+            state.db.remove_pending_relock(email, &batch25).unwrap();
+            state.db.flush_encrypted(&state.vault, true).unwrap();
+            snap.items[b].takes_up_space = Some(b % 2 == 0);
+            snap = AppState::build_locked_snapshot(snap.items, Database::now_ms(), false, 0);
+            state.save_locked_folder_snapshot(email, &snap).await;
+        }
+        let old_ms = t_old.elapsed().as_secs_f64() * 1000.0;
+
+        items.iter_mut().take(10).for_each(|it| it.takes_up_space = Some(true));
+        snap = AppState::build_locked_snapshot(items.clone(), Database::now_ms(), false, 0);
+
+        let t_new = std::time::Instant::now();
+        for b in 0..new_batches {
+            state.db.add_pending_relock(email, &batch50, "quota_probe").unwrap();
+            state.write_pending_relock_wal(email, &batch50, "quota_probe").unwrap();
+            state.db.remove_pending_relock(email, &batch50).unwrap();
+            state.clear_pending_relock_wal();
+            snap.items[100 + b].takes_up_space = Some(b % 2 == 0);
+            snap = AppState::build_locked_snapshot(snap.items, Database::now_ms(), false, 0);
+            if (b + 1) % 4 == 0 || b + 1 == new_batches {
+                state.save_locked_folder_snapshot(email, &snap).await;
+            }
+        }
+        let new_ms = t_new.elapsed().as_secs_f64() * 1000.0;
+
+        snap = AppState::build_locked_snapshot(items, Database::now_ms(), false, 0);
+        let t_100 = std::time::Instant::now();
+        for b in 0..opt100_batches {
+            state.db.add_pending_relock(email, &batch100, "quota_probe").unwrap();
+            state.write_pending_relock_wal(email, &batch100, "quota_probe").unwrap();
+            state.db.remove_pending_relock(email, &batch100).unwrap();
+            state.clear_pending_relock_wal();
+            snap.items[200 + b].takes_up_space = Some(b % 2 == 0);
+            snap = AppState::build_locked_snapshot(snap.items, Database::now_ms(), false, 0);
+            if (b + 1) % 4 == 0 || b + 1 == opt100_batches {
+                state.save_locked_folder_snapshot(email, &snap).await;
+            }
+        }
+        let b100_ms = t_100.elapsed().as_secs_f64() * 1000.0;
+
+        let db_enc_size = std::fs::metadata(paths.db_path.with_extension("db.enc"))
+            .map(|m| m.len())
+            .unwrap_or(0);
+        let snap_enc_size = std::fs::metadata(state.locked_folder_cache_path(email))
+            .map(|m| m.len())
+            .unwrap_or(0);
+        let quota_map_size = std::fs::metadata(state.locked_quota_map_path(email))
+            .map(|m| m.len())
+            .unwrap_or(0);
+        let scale = 4645.0 / (sample_items as f64);
+        println!(
+            "[LOCKED_SCAN_BENCH] 500 items local overhead: OLD(batch=25,2xDB+snap)={old_ms:.1}ms vs NEW(batch=50,WAL+snap/4)={new_ms:.1}ms ({:.2}x faster) vs OPT(batch=100,WAL+snap/4)={b100_ms:.1}ms ({:.2}x faster) | scaled 4,645 items: OLD={:.2}s vs B50={:.2}s vs B100={:.2}s | sizes: db.enc={}KB snap={}KB qmap={}KB wal={}B",
+            old_ms / new_ms.max(0.1),
+            old_ms / b100_ms.max(0.1),
+            (old_ms * scale) / 1000.0,
+            (new_ms * scale) / 1000.0,
+            (b100_ms * scale) / 1000.0,
+            db_enc_size / 1024,
+            snap_enc_size / 1024,
+            quota_map_size / 1024,
+            wal_bytes.len(),
+        );
+        assert!(new_ms < old_ms);
     }
 }

@@ -108,6 +108,8 @@ pub struct AppSettings {
     #[serde(default)]
     pub web_tunnel_enabled: bool,
     #[serde(default)]
+    pub web_tunnel_provider: String,
+    #[serde(default)]
     pub web_public_url: String,
     pub auto_sync_enabled: bool,
     pub auto_start_enabled: bool,
@@ -180,6 +182,7 @@ impl Default for AppSettings {
             web_port: 47821,
             web_token: String::new(),
             web_tunnel_enabled: false,
+            web_tunnel_provider: "auto".to_string(),
             web_public_url: String::new(),
             auto_sync_enabled: false,
             auto_start_enabled: false,
@@ -229,6 +232,8 @@ pub struct BootPrefs {
     #[serde(default)]
     pub web_tunnel_enabled: bool,
     #[serde(default)]
+    pub web_tunnel_provider: String,
+    #[serde(default)]
     pub web_public_url: String,
 }
 
@@ -242,6 +247,7 @@ impl Default for BootPrefs {
             web_port: 47821,
             web_token: String::new(),
             web_tunnel_enabled: false,
+            web_tunnel_provider: "auto".to_string(),
             web_public_url: String::new(),
         }
     }
@@ -257,6 +263,7 @@ impl BootPrefs {
             web_port: s.web_port,
             web_token: s.web_token.clone(),
             web_tunnel_enabled: s.web_tunnel_enabled,
+            web_tunnel_provider: s.web_tunnel_provider.clone(),
             web_public_url: s.web_public_url.clone(),
         }
     }

@@ -1359,6 +1359,9 @@ export function SettingsPage({
                         <span className="inline-flex items-center gap-1 rounded-full border border-emerald-500/40 bg-emerald-500/15 px-2 py-0.5 text-[10px] font-semibold text-emerald-300">
                           <span className="h-1.5 w-1.5 rounded-full bg-emerald-400" />
                           {t("settings.tunnelRunning")}
+                          {tunnelStatus.provider
+                            ? ` · ${tunnelStatus.provider === "localhost_run" ? "localhost.run" : "Cloudflare"}`
+                            : ""}
                         </span>
                       ) : tunnelStatus?.status === "installing" ? (
                         <span className="inline-flex items-center gap-1 rounded-full border border-sky-500/40 bg-sky-500/15 px-2 py-0.5 text-[10px] font-semibold text-sky-300">
@@ -1369,6 +1372,11 @@ export function SettingsPage({
                         <span className="inline-flex items-center gap-1 rounded-full border border-amber-500/40 bg-amber-500/15 px-2 py-0.5 text-[10px] font-semibold text-amber-300">
                           <Loader2 className="h-3 w-3 animate-spin" />
                           {t("settings.tunnelStarting")}
+                        </span>
+                      ) : tunnelStatus?.status === "verifying" ? (
+                        <span className="inline-flex items-center gap-1 rounded-full border border-sky-500/40 bg-sky-500/15 px-2 py-0.5 text-[10px] font-semibold text-sky-300">
+                          <Loader2 className="h-3 w-3 animate-spin" />
+                          {t("settings.tunnelVerifying")}
                         </span>
                       ) : null}
                     </div>
@@ -1385,12 +1393,19 @@ export function SettingsPage({
                       try {
                         if (
                           tunnelStatus?.status === "running" ||
-                          tunnelStatus?.status === "starting"
+                          tunnelStatus?.status === "starting" ||
+                          tunnelStatus?.status === "verifying"
                         ) {
                           const st = await bridge.stopTunnel();
                           setTunnelStatus(st);
                           patchForm({ ...form, webTunnelEnabled: false });
                         } else {
+                          if (dirty) {
+                            const saved = await bridge.saveSettings(form);
+                            setForm(saved);
+                            onSaved(saved);
+                            setDirty(false);
+                          }
                           const st = await bridge.startTunnel();
                           setTunnelStatus(st);
                           const refreshed = await bridge.getSettings().catch(() => null);
@@ -1408,7 +1423,9 @@ export function SettingsPage({
                       }
                     }}
                     className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-semibold cursor-pointer disabled:opacity-50 shrink-0 ${
-                      tunnelStatus?.status === "running" || tunnelStatus?.status === "starting"
+                      tunnelStatus?.status === "running" ||
+                      tunnelStatus?.status === "starting" ||
+                      tunnelStatus?.status === "verifying"
                         ? "border border-rose-500/40 bg-rose-500/15 text-rose-300 hover:bg-rose-500/25"
                         : "bg-emerald-500 text-zinc-950 hover:bg-emerald-400"
                     }`}
@@ -1418,10 +1435,42 @@ export function SettingsPage({
                     ) : (
                       <Globe className="h-3.5 w-3.5" />
                     )}
-                    {tunnelStatus?.status === "running" || tunnelStatus?.status === "starting"
+                    {tunnelStatus?.status === "running" ||
+                    tunnelStatus?.status === "starting" ||
+                    tunnelStatus?.status === "verifying"
                       ? t("settings.tunnelStop")
                       : t("settings.tunnelStart")}
                   </button>
+                </div>
+
+                <div className="flex flex-wrap items-center gap-2">
+                  <span className="text-[11px] text-zinc-400">{t("settings.tunnelProvider")}:</span>
+                  <div className="inline-flex rounded-lg border border-zinc-800 bg-zinc-950 p-0.5 text-[11px]">
+                    {(
+                      [
+                        { id: "auto", label: t("settings.tunnelProviderAuto") },
+                        { id: "localhost_run", label: "localhost.run" },
+                        { id: "cloudflare", label: "Cloudflare" },
+                      ] as const
+                    ).map((opt) => {
+                      const active = (form.webTunnelProvider || "auto") === opt.id;
+                      return (
+                        <button
+                          key={opt.id}
+                          type="button"
+                          disabled={tunnelBusy}
+                          onClick={() => patchForm({ ...form, webTunnelProvider: opt.id })}
+                          className={`rounded-md px-2 py-1 font-medium cursor-pointer transition ${
+                            active
+                              ? "bg-emerald-500/20 text-emerald-300"
+                              : "text-zinc-400 hover:text-zinc-200"
+                          }`}
+                        >
+                          {opt.label}
+                        </button>
+                      );
+                    })}
+                  </div>
                 </div>
 
                 {tunnelStatus?.publicUrl && (
