@@ -1904,70 +1904,82 @@ export function ReclaimerPage({
                 </div>
               )}
 
-              {(errorSummary.failedItems.length > 0 ||
-                activeJob.status === "failed" ||
-                activeJob.status === "completed_with_errors") && (
-                <div className="rounded-xl border border-rose-500/35 bg-rose-500/10 p-3 space-y-2 text-xs text-rose-200">
-                  <div className="flex flex-wrap items-center justify-between gap-2">
-                    <div className="flex items-center gap-2 font-medium">
-                      <AlertTriangle className="h-4 w-4 shrink-0 text-rose-400" />
-                      <span>
-                        {t("reclaim.errorBannerTitle", {
-                          count: Math.max(activeJob.failedItems, errorSummary.failedItems.length),
-                        })}
-                      </span>
-                    </div>
-                    <div className="flex flex-wrap items-center gap-1.5">
-                      {errorSummary.failedItems.length > 0 && (
-                        <button
-                          type="button"
-                          onClick={() => setJobItemFilter("failed")}
-                          className="rounded-lg border border-rose-500/40 bg-rose-500/15 px-2.5 py-1 text-[11px] font-medium hover:bg-rose-500/25 cursor-pointer"
-                        >
-                          {t("reclaim.filterFailedOnly")}
-                        </button>
-                      )}
-                      {errorSummary.failedItems.length > 0 && (
-                        <>
+              {(() => {
+                const failedItemCount = Math.max(
+                  activeJob.failedItems,
+                  errorSummary.failedItems.length
+                );
+                if (
+                  failedItemCount === 0 &&
+                  activeJob.status !== "failed" &&
+                  activeJob.status !== "completed_with_errors"
+                ) {
+                  return null;
+                }
+                return (
+                  <div className="rounded-xl border border-rose-500/35 bg-rose-500/10 p-3 space-y-2 text-xs text-rose-200">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div className="flex items-center gap-2 font-medium">
+                        <AlertTriangle className="h-4 w-4 shrink-0 text-rose-400" />
+                        <span>
+                          {failedItemCount > 0
+                            ? t("reclaim.errorBannerTitle", { count: failedItemCount })
+                            : t("reclaim.jobFailedNoItems")}
+                        </span>
+                      </div>
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        {errorSummary.failedItems.length > 0 && (
                           <button
                             type="button"
-                            onClick={() => void copyErrorReport()}
-                            className="flex items-center gap-1 rounded-lg border border-rose-500/40 bg-rose-500/15 px-2.5 py-1 text-[11px] font-medium hover:bg-rose-500/25 cursor-pointer zq-press"
+                            onClick={() => setJobItemFilter("failed")}
+                            className="rounded-lg border border-rose-500/40 bg-rose-500/15 px-2.5 py-1 text-[11px] font-medium hover:bg-rose-500/25 cursor-pointer"
                           >
-                            <Copy className="h-3 w-3" /> {t("reclaim.copyErrorReport")}
+                            {t("reclaim.filterFailedOnly")}
                           </button>
+                        )}
+                        {errorSummary.failedItems.length > 0 && (
+                          <>
+                            <button
+                              type="button"
+                              onClick={() => void copyErrorReport()}
+                              className="flex items-center gap-1 rounded-lg border border-rose-500/40 bg-rose-500/15 px-2.5 py-1 text-[11px] font-medium hover:bg-rose-500/25 cursor-pointer zq-press"
+                            >
+                              <Copy className="h-3 w-3" /> {t("reclaim.copyErrorReport")}
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => void reportJobErrorsToGitHub()}
+                              className="flex items-center gap-1 rounded-lg bg-rose-500/85 px-2.5 py-1 text-[11px] font-semibold text-white hover:bg-rose-500 cursor-pointer zq-press"
+                            >
+                              <Bug className="h-3 w-3" /> {t("error.reportShort")}
+                            </button>
+                          </>
+                        )}
+                        {!isRunning && (
                           <button
                             type="button"
-                            onClick={() => void reportJobErrorsToGitHub()}
-                            className="flex items-center gap-1 rounded-lg bg-rose-500/85 px-2.5 py-1 text-[11px] font-semibold text-white hover:bg-rose-500 cursor-pointer zq-press"
+                            onClick={() => void resume(activeJob.id)}
+                            disabled={busy}
+                            className="flex items-center gap-1 rounded-lg bg-emerald-500 px-2.5 py-1 text-[11px] font-semibold text-zinc-950 hover:bg-emerald-400 disabled:opacity-50 cursor-pointer"
                           >
-                            <Bug className="h-3 w-3" /> {t("error.reportShort")}
+                            <Play className="h-3 w-3" />{" "}
+                            {failedItemCount > 0 ? t("reclaim.retryFailed") : t("reclaim.resume")}
                           </button>
-                        </>
-                      )}
-                      {!isRunning && (
-                        <button
-                          type="button"
-                          onClick={() => void resume(activeJob.id)}
-                          disabled={busy}
-                          className="flex items-center gap-1 rounded-lg bg-emerald-500 px-2.5 py-1 text-[11px] font-semibold text-zinc-950 hover:bg-emerald-400 disabled:opacity-50 cursor-pointer"
-                        >
-                          <Play className="h-3 w-3" /> {t("reclaim.retryFailed")}
-                        </button>
-                      )}
+                        )}
+                      </div>
                     </div>
+                    {errorSummary.topErrors.length > 0 && (
+                      <ul className="space-y-1 text-[11px] text-rose-200/90 pl-6 list-disc">
+                        {errorSummary.topErrors.map(([msg, count]) => (
+                          <li key={msg} className="break-words">
+                            <span className="font-semibold">{count}×</span> — {msg}
+                          </li>
+                        ))}
+                      </ul>
+                    )}
                   </div>
-                  {errorSummary.topErrors.length > 0 && (
-                    <ul className="space-y-1 text-[11px] text-rose-200/90 pl-6 list-disc">
-                      {errorSummary.topErrors.map(([msg, count]) => (
-                        <li key={msg} className="break-words">
-                          <span className="font-semibold">{count}×</span> — {msg}
-                        </li>
-                      ))}
-                    </ul>
-                  )}
-                </div>
-              )}
+                );
+              })()}
 
               {/* Job Items Filter & Search Bar */}
               <div className="flex flex-wrap items-center justify-between gap-2">

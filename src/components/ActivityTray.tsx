@@ -110,6 +110,10 @@ export function ActivityTray({ currentPage, onNavigate }: ActivityTrayProps) {
               targetPage: "locked",
             });
           }
+        } else if (kind === "locked:synced") {
+          if (activityStore.getSnapshot().some((x) => x.id === "live:sync_locked")) {
+            activityStore.finish("live:sync_locked");
+          }
         } else if (kind === "locked:probe_progress") {
           const p = payload as LockedQuotaProbeProgress;
           if (!p) return;

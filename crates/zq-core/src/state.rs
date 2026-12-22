@@ -253,6 +253,26 @@ pub fn dedup_key_to_standard_b64(dk: &str) -> String {
     s
 }
 
+/// Extracts and validates the 20-byte SHA-1 content hash expected by Google Photos' `swbisb` RPC
+/// from a `dedup_key`. Google appends a `:timestamp_hex` suffix to composite `dedup_key`s (for
+/// duplicate or re-uploaded items); passing that suffix verbatim causes `swbisb` to reject the
+/// entire batch with `code=3` (`INVALID_ARGUMENT`).
+pub fn dedup_key_to_sha1_b64(dk: &str) -> Option<String> {
+    use base64::Engine;
+    let base = dk.trim().split(':').next()?.trim();
+    if base.is_empty() {
+        return None;
+    }
+    let std_b64 = dedup_key_to_standard_b64(base);
+    let raw = base64::engine::general_purpose::STANDARD
+        .decode(&std_b64)
+        .ok()?;
+    if raw.len() != 20 {
+        return None;
+    }
+    Some(std_b64)
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
 pub struct LockedQuotaCacheEntry {
@@ -5095,7 +5115,9 @@ impl AppState {
                     if trimmed.is_empty() {
                         continue;
                     }
-                    let std_b64 = dedup_key_to_standard_b64(trimmed);
+                    let Some(std_b64) = dedup_key_to_sha1_b64(trimmed) else {
+                        continue;
+                    };
                     dk_to_idxs.entry(trimmed.to_string()).or_default().push(i);
                     hash_to_idxs.entry(std_b64.clone()).or_default().push(i);
                     if seen_hashes.insert(std_b64.clone()) {
@@ -9238,6 +9260,19 @@ mod tests {
 
         // Already padded standard base64 stays intact
         assert_eq!(dedup_key_to_standard_b64("AAAA"), "AAAA");
+
+        // Strict swbisb SHA-1 extractor strips composite :timestamp_hex suffixes and rejects non-SHA1 inputs
+        assert_eq!(
+            dedup_key_to_sha1_b64("nc__wOrS5Ci9RW0bI6udnXrKPFI:18b4baa697d").as_deref(),
+            Some("nc//wOrS5Ci9RW0bI6udnXrKPFI=")
+        );
+        assert_eq!(
+            dedup_key_to_sha1_b64("G5KA-eb0pA1aqzXVascdmKWc9Ro").as_deref(),
+            Some("G5KA+eb0pA1aqzXVascdmKWc9Ro=")
+        );
+        assert_eq!(dedup_key_to_sha1_b64("AAAA"), None);
+        assert_eq!(dedup_key_to_sha1_b64(""), None);
+        assert_eq!(dedup_key_to_sha1_b64("not_valid_base64!!!:123"), None);
 
         // Crash-safe SQLite pending-relock journal roundtrip & per-account isolation
         let db = Database::open_in_memory().unwrap();

@@ -18,6 +18,24 @@ use crate::uploader::{UploadEngine, UploadOptions};
 const RECLAIM_DL_UA: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
 
 fn rpc_api_err(rpcid: &str, message: String) -> ReclaimError {
+    // `AppState::rpc_with_refresh` returns an already-formatted `RpcError::Api` Display string
+    // (`RPC <id> rejected (code=Some(3)): ...`). Unwrap it instead of double-wrapping `code=None`.
+    if let Some(rest) = message.strip_prefix("RPC ") {
+        if let Some((parsed_rpcid, after_id)) = rest.split_once(" rejected (code=") {
+            if let Some((code_str, inner_msg)) = after_id.split_once("): ") {
+                let parsed_code = code_str
+                    .strip_prefix("Some(")
+                    .and_then(|s| s.strip_suffix(')'))
+                    .and_then(|s| s.parse::<i64>().ok());
+                return ReclaimError::Rpc(RpcError::Api {
+                    rpcid: parsed_rpcid.to_string(),
+                    code: parsed_code,
+                    message: inner_msg.to_string(),
+                    retryable: false,
+                });
+            }
+        }
+    }
     ReclaimError::Rpc(RpcError::Api {
         rpcid: rpcid.to_string(),
         code: None,
@@ -287,8 +305,7 @@ impl ReclaimCloudClient for LiveReclaimCloudClient {
             Err(e) => Some(e.to_string()),
         };
         let dk_trimmed = dedup_key.trim();
-        if !dk_trimmed.is_empty() {
-            let hash_b64 = crate::state::dedup_key_to_standard_b64(dk_trimmed);
+        if let Some(hash_b64) = crate::state::dedup_key_to_sha1_b64(dk_trimmed) {
             if let Ok(matches) = self
                 .state
                 .rpc_with_refresh(&self.email, move |rpc| {
@@ -583,14 +600,18 @@ impl ReclaimCloudClient for LiveReclaimCloudClient {
 
         let lookup_normal = |keys: &[String]| {
             let this = self.clone();
-            let req_hashes: Vec<String> = keys
-                .iter()
-                .map(|dk| crate::state::dedup_key_to_standard_b64(dk))
-                .collect();
-            let hash_to_dk: std::collections::HashMap<String, String> = keys
-                .iter()
-                .map(|dk| (crate::state::dedup_key_to_standard_b64(dk), dk.clone()))
-                .collect();
+            let mut req_hashes: Vec<String> = Vec::with_capacity(keys.len());
+            let mut seen_hashes = std::collections::HashSet::new();
+            let mut hash_to_dk: std::collections::HashMap<String, Vec<String>> =
+                std::collections::HashMap::new();
+            for dk in keys {
+                if let Some(h) = crate::state::dedup_key_to_sha1_b64(dk) {
+                    hash_to_dk.entry(h.clone()).or_default().push(dk.clone());
+                    if seen_hashes.insert(h.clone()) {
+                        req_hashes.push(h);
+                    }
+                }
+            }
             async move {
                 let mut found = std::collections::HashSet::new();
                 for chunk in req_hashes.chunks(100) {
@@ -611,13 +632,15 @@ impl ReclaimCloudClient for LiveReclaimCloudClient {
                             .filter(|s| !s.is_empty())
                         {
                             found.insert(dk.to_string());
-                        } else if let Some(dk) = hash_to_dk
-                            .get(&m.hash)
-                            .or_else(|| {
-                                hash_to_dk.get(&crate::state::dedup_key_to_standard_b64(&m.hash))
-                            })
-                        {
-                            found.insert(dk.clone());
+                        } else {
+                            let norm = crate::state::dedup_key_to_sha1_b64(&m.hash)
+                                .unwrap_or_else(|| crate::state::dedup_key_to_standard_b64(&m.hash));
+                            if let Some(dks) = hash_to_dk.get(&m.hash).or_else(|| hash_to_dk.get(&norm))
+                            {
+                                if dks.len() == 1 {
+                                    found.insert(dks[0].clone());
+                                }
+                            }
                         }
                     }
                 }
@@ -4765,5 +4788,22 @@ mod tests {
         .unwrap();
         assert_eq!(ok.status, "done");
         assert_eq!(cloud.relocked.lock().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn test_rpc_api_err_unwraps_formatted_rpc_error() {
+        let wrapped = rpc_api_err(
+            "swbisb",
+            "RPC swbisb rejected (code=Some(3)): Google API error 3 for swbisb".to_string(),
+        );
+        assert_eq!(
+            wrapped.to_string(),
+            "rpc error: RPC swbisb rejected (code=Some(3)): Google API error 3 for swbisb"
+        );
+        let plain = rpc_api_err("XwAOJf", "network timeout".to_string());
+        assert_eq!(
+            plain.to_string(),
+            "rpc error: RPC XwAOJf rejected (code=None): network timeout"
+        );
     }
 }
