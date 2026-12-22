@@ -92,8 +92,10 @@ export function QuotaModal({
         onClick={(e) => e.stopPropagation()}
       >
         <div className="flex items-center justify-between border-b border-zinc-800 px-5 py-4">
-          <div className="flex items-center gap-2.5 min-w-0">
-            <HardDrive className="h-5 w-5 text-emerald-400 shrink-0" />
+          <div className="flex items-center gap-3 min-w-0">
+            <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl border border-emerald-500/30 bg-emerald-500/15 text-emerald-400">
+              <HardDrive className="h-4 w-4" />
+            </div>
             <div className="min-w-0">
               <h2 className="text-sm sm:text-base font-semibold text-zinc-100 truncate">
                 {t("quota.title")}

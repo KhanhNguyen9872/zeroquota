@@ -229,7 +229,7 @@ export function TopBar({
             onClick={openBandwidthSettings}
             title={speedLimitTooltip}
             aria-label={speedLimitTooltip}
-            className="flex h-8 items-center gap-1.5 rounded-lg border border-amber-500/40 bg-amber-500/10 px-2 sm:px-2.5 text-[11px] font-medium text-amber-300 hover:bg-amber-500/20 cursor-pointer transition tabular-nums shrink-0"
+            className="flex h-8 items-center gap-1.5 rounded-lg border border-amber-500/40 bg-amber-500/10 px-2 sm:px-2.5 text-[11px] font-medium text-amber-300 hover:bg-amber-500/20 cursor-pointer transition tabular-nums shrink-0 zq-press"
           >
             <Gauge className="h-3.5 w-3.5 shrink-0 text-amber-400" />
             <span className="hidden sm:inline whitespace-nowrap">{speedLimitLabel}</span>
@@ -263,7 +263,7 @@ export function TopBar({
           onClick={handleToggleLang}
           title={t("topbar.switchLang")}
           aria-label={t("topbar.switchLang")}
-          className="hidden sm:flex h-8 items-center justify-center gap-1 rounded-lg border border-zinc-700 bg-zinc-900 px-2 text-[11px] font-semibold uppercase tracking-wide text-zinc-200 hover:bg-zinc-800 cursor-pointer"
+          className="hidden sm:flex h-8 items-center justify-center gap-1 rounded-lg border border-zinc-700 bg-zinc-900 px-2 text-[11px] font-semibold uppercase tracking-wide text-zinc-200 hover:bg-zinc-800 cursor-pointer zq-press"
         >
           <Globe className="h-3.5 w-3.5" />
           {lang === "en" ? "EN" : "VI"}
@@ -273,7 +273,7 @@ export function TopBar({
           onClick={handleToggleTheme}
           title={theme === "light" ? t("topbar.toDark") : t("topbar.toLight")}
           aria-label={theme === "light" ? t("topbar.toDark") : t("topbar.toLight")}
-          className="hidden sm:flex h-8 w-8 items-center justify-center rounded-lg border border-zinc-700 bg-zinc-900 text-zinc-200 hover:bg-zinc-800 cursor-pointer"
+          className="hidden sm:flex h-8 w-8 items-center justify-center rounded-lg border border-zinc-700 bg-zinc-900 text-zinc-200 hover:bg-zinc-800 cursor-pointer zq-press"
         >
           {theme === "light" ? <Moon className="h-3.5 w-3.5" /> : <Sun className="h-3.5 w-3.5" />}
         </button>
@@ -294,7 +294,7 @@ export function TopBar({
           onClick={onSyncLibrary}
           disabled={syncing || !activeAccount || !online}
           title={!online ? t("topbar.offlineTooltip") : t("topbar.syncTooltip")}
-          className="flex h-8 items-center gap-1.5 rounded-lg border border-zinc-700 bg-zinc-900 px-2.5 sm:px-3 text-xs font-medium text-zinc-200 hover:bg-zinc-800 disabled:opacity-50 cursor-pointer"
+          className="flex h-8 items-center gap-1.5 rounded-lg border border-zinc-700 bg-zinc-900 px-2.5 sm:px-3 text-xs font-medium text-zinc-200 hover:bg-zinc-800 disabled:opacity-50 cursor-pointer zq-press"
         >
           <RefreshCw className={`h-3.5 w-3.5 ${syncing ? "animate-spin" : ""}`} />
           <span className={syncing ? "hidden md:inline" : "hidden lg:inline"}>
@@ -305,7 +305,7 @@ export function TopBar({
           data-tour="topbar-upload"
           onClick={onQuickUpload}
           title={t("topbar.upload")}
-          className="flex h-8 items-center gap-1.5 rounded-lg bg-emerald-500 px-2.5 sm:px-3 text-xs font-semibold text-zinc-950 hover:bg-emerald-400 cursor-pointer"
+          className="flex h-8 items-center gap-1.5 rounded-lg bg-emerald-500 px-2.5 sm:px-3 text-xs font-semibold text-zinc-950 hover:bg-emerald-400 cursor-pointer zq-press"
         >
           <Upload className="h-3.5 w-3.5" />
           <span className="hidden md:inline">{t("topbar.upload")}</span>

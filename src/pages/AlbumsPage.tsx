@@ -1314,25 +1314,34 @@ export function AlbumsPage({
 
   return (
     <div className="h-full overflow-y-auto overflow-x-hidden overscroll-y-contain p-4 pb-[calc(1.25rem+env(safe-area-inset-bottom))] sm:p-6 sm:pb-8 space-y-4 sm:space-y-5">
-      <div className="space-y-3">
-        <div className="flex items-center justify-between gap-3">
-          <div className="min-w-0">
-            <h2 className="flex items-center gap-2 text-base font-semibold text-zinc-100">
-              <Folder className="h-4 w-4 text-emerald-400 shrink-0" />
-              <span className="truncate">{t("albums.title")}</span>
-            </h2>
-            <p className="text-xs text-zinc-500">
-              {t("albums.subtitle", { count: albums.length })}
-            </p>
+      <div className="rounded-2xl border border-zinc-800 bg-zinc-900/60 p-4 sm:p-5 space-y-3">
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div className="flex items-center gap-3 min-w-0">
+            <div className="flex h-9 w-9 sm:h-10 sm:w-10 shrink-0 items-center justify-center rounded-xl border border-emerald-500/30 bg-emerald-500/15 text-emerald-400">
+              <Folder className="h-4 w-4 sm:h-5 sm:w-5" />
+            </div>
+            <div className="min-w-0">
+              <div className="flex items-center gap-2">
+                <h2 className="text-sm sm:text-base font-semibold text-zinc-100 truncate">
+                  {t("albums.title")}
+                </h2>
+                <span className="rounded-md border border-zinc-800 bg-zinc-950 px-1.5 py-0.5 text-[10px] font-medium text-zinc-300 tabular-nums shrink-0">
+                  {albums.length}
+                </span>
+              </div>
+              <p className="mt-0.5 text-xs text-zinc-400 truncate">
+                {t("albums.subtitle", { count: albums.length })}
+              </p>
+            </div>
           </div>
 
           <button
             type="button"
             onClick={() => setControlsExpanded((v) => !v)}
-            className={`inline-flex shrink-0 items-center gap-1.5 rounded-lg border px-2.5 py-1.5 text-xs font-medium transition cursor-pointer ${
+            className={`inline-flex shrink-0 items-center gap-1.5 rounded-xl border px-3 py-2 text-xs font-medium transition cursor-pointer zq-press ${
               controlsExpanded || search.trim()
                 ? "border-emerald-500/40 bg-emerald-500/15 text-emerald-300"
-                : "border-zinc-800 bg-zinc-900 text-zinc-300 hover:bg-zinc-800"
+                : "border-zinc-700 bg-zinc-900 text-zinc-200 hover:bg-zinc-800"
             }`}
           >
             <SlidersHorizontal className="h-3.5 w-3.5 shrink-0" />
@@ -1346,14 +1355,14 @@ export function AlbumsPage({
         </div>
 
         <Collapsible open={controlsExpanded}>
-          <div className="flex flex-wrap items-center gap-2 pt-0.5">
+          <div className="flex flex-wrap items-center gap-2 pt-2 border-t border-zinc-800/70">
             <div className="relative min-w-0 w-full sm:w-auto sm:flex-initial">
               <Search className="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-zinc-500" />
               <input
                 value={search}
                 onChange={(e) => setSearch(e.target.value)}
                 placeholder={t("albums.searchPlaceholder")}
-                className="w-full sm:w-44 rounded-lg border border-zinc-800 bg-zinc-900 py-1.5 pl-8 pr-2.5 text-xs text-zinc-200 placeholder-zinc-500 outline-none focus:border-emerald-500/50"
+                className="w-full sm:w-48 rounded-xl border border-zinc-700 bg-zinc-950 py-2 pl-8 pr-3 text-xs text-zinc-200 placeholder-zinc-500 outline-none focus:border-emerald-500/50"
               />
             </div>
             <input
@@ -1361,12 +1370,12 @@ export function AlbumsPage({
               onChange={(e) => setNewTitle(e.target.value)}
               onKeyDown={(e) => e.key === "Enter" && handleCreate()}
               placeholder={t("albums.newNamePlaceholder")}
-              className="min-w-0 w-full sm:w-40 rounded-lg border border-zinc-800 bg-zinc-900 px-2.5 py-1.5 text-xs text-zinc-200 placeholder-zinc-500 outline-none focus:border-emerald-500/50"
+              className="min-w-0 w-full sm:w-48 rounded-xl border border-zinc-700 bg-zinc-950 px-3 py-2 text-xs text-zinc-200 placeholder-zinc-500 outline-none focus:border-emerald-500/50"
             />
             <button
               onClick={handleCreate}
               disabled={creating || !newTitle.trim()}
-              className="flex items-center gap-1.5 rounded-lg bg-emerald-500 px-3 py-1.5 text-xs font-semibold text-zinc-950 hover:bg-emerald-400 disabled:opacity-50 cursor-pointer"
+              className="flex items-center gap-1.5 rounded-xl bg-emerald-500 px-3.5 py-2 text-xs font-semibold text-zinc-950 hover:bg-emerald-400 disabled:opacity-50 cursor-pointer zq-press"
             >
               {creating ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Plus className="h-3.5 w-3.5" />}{" "}
               {t("common.create")}

@@ -113,6 +113,7 @@ export function SyncPage({
   const [albumName, setAlbumName] = useState("");
   const webUploadInputRef = useRef<HTMLInputElement>(null);
   const [busy, setBusy] = useState(false);
+  const [scanningAll, setScanningAll] = useState(false);
   const [loadingSyncData, setLoadingSyncData] = useState(true);
   const [queueAction, setQueueAction] = useState<
     null | "pausing" | "resuming" | "stopping" | "clearing"
@@ -263,7 +264,7 @@ export function SyncPage({
   const activeItem = queue.items.find((i) => i.id === queue.currentId) || null;
 
   return (
-    <div className="h-full overflow-y-auto overflow-x-hidden overscroll-y-contain p-4 pb-[calc(1.25rem+env(safe-area-inset-bottom))] sm:p-6 sm:pb-8 space-y-6">
+    <div className="h-full overflow-y-auto overflow-x-hidden overscroll-y-contain p-4 pb-[calc(1.25rem+env(safe-area-inset-bottom))] sm:p-6 sm:pb-8 space-y-4 sm:space-y-5">
       {activeReclaim && ["running", "reuploading", "await_trash_purge"].includes(activeReclaim.status) && (
         <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-sky-500/30 bg-sky-500/10 px-4 py-2.5 text-xs text-sky-200">
           <span className="flex items-center gap-2">
@@ -292,32 +293,19 @@ export function SyncPage({
       )}
 
       {/* Sync Controls Bar (mirrored in Taskbar Tray menu) */}
-      <div className="rounded-2xl border border-zinc-800 bg-zinc-950 p-4 sm:p-5">
-        <div className="flex flex-wrap items-center justify-between gap-4">
+      <div className="rounded-2xl border border-zinc-800 bg-zinc-900/60 p-4 sm:p-5">
+        <div className="flex flex-wrap items-center justify-between gap-3 sm:gap-4">
           <div className="flex items-center gap-3 min-w-0">
-            {onToggleAutoSync && (
-              <button
-                type="button"
-                role="switch"
-                aria-checked={autoSyncEnabled}
-                onClick={() => onToggleAutoSync(!autoSyncEnabled)}
-                className={`relative h-7 w-12 shrink-0 rounded-full transition-colors cursor-pointer ${
-                  autoSyncEnabled ? "bg-emerald-500" : "bg-zinc-700"
-                }`}
-              >
-                <span
-                  className={`block h-6 w-6 rounded-full bg-white shadow transition-transform ${
-                    autoSyncEnabled ? "translate-x-[22px]" : "translate-x-[2px]"
-                  }`}
-                />
-              </button>
-            )}
+            <div className="flex h-9 w-9 sm:h-10 sm:w-10 shrink-0 items-center justify-center rounded-xl border border-emerald-500/30 bg-emerald-500/15 text-emerald-400">
+              <FolderSync className="h-4 w-4 sm:h-5 sm:w-5" />
+            </div>
             <div className="min-w-0">
               <div className="flex items-center gap-2">
-                <FolderSync className="h-4 w-4 text-emerald-400 shrink-0" />
-                <h2 className="text-sm font-semibold text-zinc-100">{t("sync.controlsTitle")}</h2>
+                <h2 className="text-sm sm:text-base font-semibold text-zinc-100 truncate">
+                  {t("sync.controlsTitle")}
+                </h2>
                 <span
-                  className={`rounded-full px-2 py-0.5 text-[10px] font-semibold uppercase ${
+                  className={`rounded-full px-2 py-0.5 text-[10px] font-semibold uppercase shrink-0 ${
                     autoSyncEnabled
                       ? "bg-emerald-500/20 text-emerald-400"
                       : "bg-zinc-800 text-zinc-400"
@@ -326,23 +314,45 @@ export function SyncPage({
                   {autoSyncEnabled ? t("common.on") : t("common.off")}
                 </span>
               </div>
-              <p className="text-xs text-zinc-400 truncate">
+              <p className="mt-0.5 text-xs text-zinc-400 truncate">
                 {autoSyncEnabled ? t("sync.autoSyncDesc") : t("sync.masterOffHint")}
               </p>
             </div>
           </div>
-          <div className="flex flex-wrap items-center gap-2">
+          <div className="flex flex-wrap items-center gap-2.5 shrink-0">
+            {onToggleAutoSync && (
+              <button
+                type="button"
+                role="switch"
+                aria-checked={autoSyncEnabled}
+                aria-label={t("sync.controlsTitle")}
+                onClick={() => onToggleAutoSync(!autoSyncEnabled)}
+                className={`relative h-6 w-11 shrink-0 rounded-full transition-colors cursor-pointer ${
+                  autoSyncEnabled ? "bg-emerald-500" : "bg-zinc-700"
+                }`}
+              >
+                <span
+                  className={`block h-5 w-5 rounded-full bg-white shadow transition-transform ${
+                    autoSyncEnabled ? "translate-x-[22px]" : "translate-x-[2px]"
+                  }`}
+                />
+              </button>
+            )}
             <button
               type="button"
-              onClick={() =>
+              disabled={scanningAll}
+              onClick={() => {
+                setScanningAll(true);
                 void bridge
                   .scanAllSyncFolders()
                   .then(applyQueue)
                   .catch((e) => setError(String(e)))
-              }
-              className="flex items-center gap-1.5 rounded-xl border border-zinc-700 bg-zinc-900 px-3 py-2 text-xs font-medium text-zinc-100 hover:bg-zinc-800 cursor-pointer"
+                  .finally(() => setScanningAll(false));
+              }}
+              className="flex items-center gap-1.5 rounded-xl border border-zinc-700 bg-zinc-900 px-3 py-2 text-xs font-medium text-zinc-200 hover:bg-zinc-800 disabled:opacity-50 cursor-pointer zq-press"
             >
-              <RotateCw className="h-3.5 w-3.5 text-sky-400" /> {t("sync.scanAllNow")}
+              <RotateCw className={`h-3.5 w-3.5 text-sky-400 ${scanningAll ? "animate-spin" : ""}`} />{" "}
+              {t("sync.scanAllNow")}
             </button>
           </div>
         </div>

@@ -826,21 +826,25 @@ export function ReclaimerPage({
 
   return (
     <div className="h-full overflow-y-auto overflow-x-hidden overscroll-y-contain p-4 pb-[calc(1.25rem+env(safe-area-inset-bottom))] sm:p-6 sm:pb-8 space-y-4 sm:space-y-5">
-      <div className="rounded-2xl border border-zinc-800 bg-zinc-900/60 p-3.5 sm:p-5">
-        <div className="flex flex-wrap items-center justify-between gap-2.5 sm:gap-4">
-          <div className="min-w-0">
-            <h2 className="flex items-center gap-2 text-base sm:text-lg font-semibold text-zinc-100">
-              <Sparkles className="h-4 w-4 sm:h-5 sm:w-5 text-emerald-400 shrink-0" />
-              <span className="truncate">{t("reclaim.title")}</span>
-            </h2>
-            <p className="hidden sm:block mt-0.5 text-xs text-zinc-400">
-              {t("reclaim.subtitle")}
-            </p>
+      <div className="rounded-2xl border border-zinc-800 bg-zinc-900/60 p-4 sm:p-5">
+        <div className="flex flex-wrap items-center justify-between gap-3 sm:gap-4">
+          <div className="flex items-center gap-3 min-w-0">
+            <div className="flex h-9 w-9 sm:h-10 sm:w-10 shrink-0 items-center justify-center rounded-xl border border-emerald-500/30 bg-emerald-500/15 text-emerald-400">
+              <Sparkles className="h-4 w-4 sm:h-5 sm:w-5" />
+            </div>
+            <div className="min-w-0">
+              <h2 className="text-sm sm:text-base font-semibold text-zinc-100 truncate">
+                {t("reclaim.title")}
+              </h2>
+              <p className="hidden sm:block mt-0.5 text-xs text-zinc-400">
+                {t("reclaim.subtitle")}
+              </p>
+            </div>
           </div>
 
           <div className="flex flex-wrap items-center gap-2 sm:gap-3 shrink-0 ml-auto">
             <div className="text-right">
-              <div className="text-base sm:text-xl font-bold text-amber-300 leading-tight">{formatBytes(spaceConsumingBytes)}</div>
+              <div className="text-base sm:text-xl font-bold text-amber-300 leading-tight tabular-nums">{formatBytes(spaceConsumingBytes)}</div>
               <div className="text-[10px] sm:text-[11px] text-zinc-400">
                 {t("reclaim.itemsCount", { count: spaceConsumingCount })}
               </div>
@@ -863,12 +867,12 @@ export function ReclaimerPage({
             <button
               onClick={() => setConfirmKind("start")}
               disabled={busy || spaceConsumingCount === 0}
-              className="flex items-center gap-1.5 rounded-xl bg-emerald-500 px-3 sm:px-4 py-2 sm:py-2.5 text-xs sm:text-sm font-semibold text-zinc-950 hover:bg-emerald-400 disabled:opacity-50 cursor-pointer"
+              className="flex items-center gap-1.5 rounded-xl bg-emerald-500 px-3.5 py-2 text-xs font-semibold text-zinc-950 hover:bg-emerald-400 disabled:opacity-50 cursor-pointer zq-press"
             >
               {busy ? (
-                <Loader2 className="h-3.5 w-3.5 sm:h-4 sm:w-4 animate-spin" />
+                <Loader2 className="h-3.5 w-3.5 animate-spin" />
               ) : (
-                <Sparkles className="h-3.5 w-3.5 sm:h-4 sm:w-4" />
+                <Sparkles className="h-3.5 w-3.5" />
               )}
               {selectedStats.count > 0
                 ? t("reclaim.startSelected", { count: selectedStats.count })

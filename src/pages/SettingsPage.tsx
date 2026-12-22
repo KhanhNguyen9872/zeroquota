@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import { ArrowDown, ArrowUp, Bell, Bug, Check, Copy, FolderOpen, Gauge, Globe, HardDrive, HelpCircle, Languages, Loader2, Lock, Minus, Moon, Palette, Plus, RefreshCw, RotateCcw, Save, Shield, Smartphone, Sparkles, Sun, Trash2, UploadCloud, Wrench } from "lucide-react";
+import { ArrowDown, ArrowUp, Bell, Bug, Check, Copy, FolderOpen, Gauge, Globe, HardDrive, HelpCircle, Languages, Loader2, Lock, Minus, Moon, Palette, Plus, RefreshCw, RotateCcw, Save, Settings, Shield, Smartphone, Sparkles, Sun, Trash2, UploadCloud, Wrench } from "lucide-react";
 import { bridge, isTauri } from "../lib/bridge";
 import { copyTextToClipboard } from "../lib/clipboard";
 import { buildBlankBugReportUrl } from "../lib/errorReporter";
@@ -411,7 +411,38 @@ export function SettingsPage({
   };
 
   return (
-    <div className="h-full overflow-y-auto overflow-x-hidden overscroll-y-contain p-4 pb-[calc(1.25rem+env(safe-area-inset-bottom))] sm:p-6 sm:pb-8 space-y-6">
+    <div className="h-full overflow-y-auto overflow-x-hidden overscroll-y-contain p-4 pb-[calc(1.25rem+env(safe-area-inset-bottom))] sm:p-6 sm:pb-8 space-y-4 sm:space-y-5">
+      <div className="flex flex-wrap items-center justify-between gap-3 sm:gap-4 rounded-2xl border border-zinc-800 bg-zinc-900/60 p-4 sm:p-5">
+        <div className="flex items-center gap-3 min-w-0">
+          <div className="flex h-9 w-9 sm:h-10 sm:w-10 shrink-0 items-center justify-center rounded-xl border border-emerald-500/30 bg-emerald-500/15 text-emerald-400">
+            <Settings className="h-4 w-4 sm:h-5 sm:w-5" />
+          </div>
+          <div className="min-w-0">
+            <h2 className="text-sm sm:text-base font-semibold text-zinc-100 truncate">
+              {t("nav.settings")}
+            </h2>
+            <p className="mt-0.5 text-xs text-zinc-400">
+              {t("settings.pageSubtitle")}
+            </p>
+          </div>
+        </div>
+        {dirty && (
+          <button
+            type="button"
+            disabled={savingSettings}
+            onClick={() => void save()}
+            className="flex items-center gap-1.5 rounded-xl bg-emerald-500 px-3.5 py-2 text-xs font-semibold text-zinc-950 hover:bg-emerald-400 disabled:opacity-50 cursor-pointer zq-press shrink-0"
+          >
+            {savingSettings ? (
+              <Loader2 className="h-3.5 w-3.5 animate-spin" />
+            ) : (
+              <Save className="h-3.5 w-3.5" />
+            )}
+            {t("common.save")}
+          </button>
+        )}
+      </div>
+
       {/* Appearance & Language */}
       <div className="rounded-2xl border border-zinc-800 bg-zinc-950 p-5 space-y-4">
         <div className="flex items-center gap-2 pb-2 border-b border-zinc-800/80">

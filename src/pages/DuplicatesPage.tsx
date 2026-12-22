@@ -186,12 +186,12 @@ export function DuplicatesPage({
     <div className="flex h-full min-h-0 flex-col overflow-x-hidden">
       <div className="shrink-0 p-4 pb-3 sm:p-6 sm:pb-4 space-y-3">
         <div className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-zinc-800 bg-zinc-900/60 p-4 sm:p-5">
-          <div className="flex items-start gap-3 min-w-0">
-            <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl border border-emerald-500/30 bg-emerald-500/15 text-emerald-400">
-              <CopyCheck className="h-5 w-5" />
+          <div className="flex items-center gap-3 min-w-0">
+            <div className="flex h-9 w-9 sm:h-10 sm:w-10 shrink-0 items-center justify-center rounded-xl border border-emerald-500/30 bg-emerald-500/15 text-emerald-400">
+              <CopyCheck className="h-4 w-4 sm:h-5 sm:w-5" />
             </div>
             <div className="min-w-0">
-              <h2 className="text-base sm:text-lg font-semibold text-zinc-100 truncate">
+              <h2 className="text-sm sm:text-base font-semibold text-zinc-100 truncate">
                 {t("duplicates.title")}
               </h2>
               <p className="mt-0.5 text-xs text-zinc-400">{t("duplicates.subtitle")}</p>
@@ -203,7 +203,7 @@ export function DuplicatesPage({
               type="button"
               disabled={scanning || busy || !activeAccountEmail}
               onClick={() => void runScan()}
-              className="inline-flex items-center gap-1.5 rounded-xl border border-zinc-700 bg-zinc-900 px-3 py-2 text-xs font-medium text-zinc-200 hover:bg-zinc-800 disabled:opacity-50 cursor-pointer"
+              className="inline-flex items-center gap-1.5 rounded-xl border border-zinc-700 bg-zinc-900 px-3 py-2 text-xs font-medium text-zinc-200 hover:bg-zinc-800 disabled:opacity-50 cursor-pointer zq-press"
             >
               <RefreshCw className={`h-3.5 w-3.5 ${scanning ? "animate-spin" : ""}`} />
               {scanning ? t("duplicates.scanning") : t("duplicates.scanBtn")}
@@ -213,7 +213,7 @@ export function DuplicatesPage({
                 type="button"
                 disabled={busy}
                 onClick={selectAllExtras}
-                className="inline-flex items-center gap-1.5 rounded-xl border border-zinc-700 bg-zinc-900 px-3 py-2 text-xs font-medium text-zinc-200 hover:bg-zinc-800 disabled:opacity-50 cursor-pointer"
+                className="inline-flex items-center gap-1.5 rounded-xl border border-zinc-700 bg-zinc-900 px-3 py-2 text-xs font-medium text-zinc-200 hover:bg-zinc-800 disabled:opacity-50 cursor-pointer zq-press"
               >
                 <CheckSquare className="h-3.5 w-3.5 text-emerald-400" />
                 {t("duplicates.selectAllDupes")}
@@ -224,7 +224,7 @@ export function DuplicatesPage({
                 type="button"
                 disabled={busy}
                 onClick={() => setConfirmTrash(true)}
-                className="inline-flex items-center gap-1.5 rounded-xl bg-rose-500 px-3.5 py-2 text-xs font-semibold text-white hover:bg-rose-400 disabled:opacity-50 cursor-pointer"
+                className="inline-flex items-center gap-1.5 rounded-xl bg-rose-500 px-3.5 py-2 text-xs font-semibold text-white hover:bg-rose-400 disabled:opacity-50 cursor-pointer zq-press"
               >
                 {busy ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Trash2 className="h-3.5 w-3.5" />}
                 {t("duplicates.trashSelected", { count: selected.size })}

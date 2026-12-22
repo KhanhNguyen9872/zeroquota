@@ -806,6 +806,7 @@ const EN = {
   "accounts.confirmSwitchBtn": "Yes, Pause & Switch",
 
   // SettingsPage
+  "settings.pageSubtitle": "Configure appearance, transfer speeds, local encryption, cache, and remote WebUI.",
   "settings.appearanceTitle": "Appearance & Language",
   "settings.appearanceDesc": "Customize the interface theme and display language.",
   "settings.themeLabel": "Theme",
@@ -1934,6 +1935,7 @@ const VI: Record<TranslationKey, string> = {
   "accounts.confirmSwitchBtn": "Có, tạm dừng & đổi",
 
   // SettingsPage
+  "settings.pageSubtitle": "Cấu hình giao diện, giới hạn băng thông, mã hóa cục bộ, cache và WebUI từ xa.",
   "settings.appearanceTitle": "Giao diện & Ngôn ngữ",
   "settings.appearanceDesc": "Tùy chỉnh chế độ sáng/tối và ngôn ngữ hiển thị.",
   "settings.themeLabel": "Giao diện",
