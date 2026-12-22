@@ -236,6 +236,7 @@ export function SettingsPage({
   const [policyMaxAttempts, setPolicyMaxAttempts] = useState<number>(10);
   const [policyCooldownEvery, setPolicyCooldownEvery] = useState<number>(3);
   const [policyCooldownSecs, setPolicyCooldownSecs] = useState<number>(60);
+  const [policyWebUnlockDisabled, setPolicyWebUnlockDisabled] = useState<boolean>(false);
 
   // Support deep-link focus (e.g. clicking Speed Limit pill in Sidebar jumps to Transfers -> Bandwidth)
   useEffect(() => {
@@ -446,10 +447,14 @@ export function SettingsPage({
     if (typeof vaultStatus.cooldownSeconds === "number") {
       setPolicyCooldownSecs(vaultStatus.cooldownSeconds);
     }
+    if (typeof vaultStatus.webUnlockDisabled === "boolean") {
+      setPolicyWebUnlockDisabled(vaultStatus.webUnlockDisabled);
+    }
   }, [
     vaultStatus?.maxFailedAttempts,
     vaultStatus?.cooldownAfterAttempts,
     vaultStatus?.cooldownSeconds,
+    vaultStatus?.webUnlockDisabled,
   ]);
 
   const handleSaveVaultPolicy = async () => {
@@ -460,7 +465,8 @@ export function SettingsPage({
       const next = await bridge.updateVaultPolicy(
         policyMaxAttempts,
         policyCooldownEvery,
-        policyCooldownSecs
+        policyCooldownSecs,
+        policyWebUnlockDisabled
       );
       applyVaultUpdate(next, t("vault.policySaved"));
     } catch (e) {
@@ -1914,19 +1920,21 @@ export function SettingsPage({
                               )}
                               {t("vault.enablePasswordBtn")}
                             </button>
-                            <button
-                              type="button"
-                              disabled={vaultBusy}
-                              onClick={() => setConfirmVaultReset(true)}
-                              className="inline-flex items-center gap-1.5 rounded-lg border border-rose-500/30 bg-rose-500/10 px-3 py-2 text-xs font-medium text-rose-300 hover:bg-rose-500/20 disabled:opacity-50 cursor-pointer"
-                            >
-                              {vaultAction === "reset" ? (
-                                <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                              ) : (
-                                <Trash2 className="h-3.5 w-3.5" />
-                              )}
-                              {t("vault.resetBtn")}
-                            </button>
+                            {isTauri() && (
+                              <button
+                                type="button"
+                                disabled={vaultBusy}
+                                onClick={() => setConfirmVaultReset(true)}
+                                className="inline-flex items-center gap-1.5 rounded-lg border border-rose-500/30 bg-rose-500/10 px-3 py-2 text-xs font-medium text-rose-300 hover:bg-rose-500/20 disabled:opacity-50 cursor-pointer"
+                              >
+                                {vaultAction === "reset" ? (
+                                  <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                                ) : (
+                                  <Trash2 className="h-3.5 w-3.5" />
+                                )}
+                                {t("vault.resetBtn")}
+                              </button>
+                            )}
                           </div>
                         </div>
                       ) : (
@@ -2023,19 +2031,21 @@ export function SettingsPage({
                               )}
                               {t("vault.disablePasswordBtn")}
                             </button>
-                            <button
-                              type="button"
-                              disabled={vaultBusy}
-                              onClick={() => setConfirmVaultReset(true)}
-                              className="inline-flex items-center gap-1.5 rounded-lg border border-rose-500/30 bg-rose-500/10 px-3 py-2 text-xs font-medium text-rose-300 hover:bg-rose-500/20 disabled:opacity-50 cursor-pointer"
-                            >
-                              {vaultAction === "reset" ? (
-                                <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                              ) : (
-                                <Trash2 className="h-3.5 w-3.5" />
-                              )}
-                              {t("vault.resetBtn")}
-                            </button>
+                            {isTauri() && (
+                              <button
+                                type="button"
+                                disabled={vaultBusy}
+                                onClick={() => setConfirmVaultReset(true)}
+                                className="inline-flex items-center gap-1.5 rounded-lg border border-rose-500/30 bg-rose-500/10 px-3 py-2 text-xs font-medium text-rose-300 hover:bg-rose-500/20 disabled:opacity-50 cursor-pointer"
+                              >
+                                {vaultAction === "reset" ? (
+                                  <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                                ) : (
+                                  <Trash2 className="h-3.5 w-3.5" />
+                                )}
+                                {t("vault.resetBtn")}
+                              </button>
+                            )}
                           </div>
                         </div>
                       )}
@@ -2181,6 +2191,16 @@ export function SettingsPage({
                               {t("vault.cooldownDurationHint")}
                             </p>
                           </div>
+                        </div>
+
+                        <div className="border-t border-zinc-800/70 pt-2">
+                          <ToggleRow
+                            label={t("vault.webUnlockDisabledLabel")}
+                            hint={t("vault.webUnlockDisabledHint")}
+                            checked={policyWebUnlockDisabled}
+                            disabled={vaultBusy}
+                            onChange={(v) => setPolicyWebUnlockDisabled(v)}
+                          />
                         </div>
 
                         <div className="flex justify-end pt-1">

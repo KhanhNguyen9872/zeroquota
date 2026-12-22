@@ -2145,10 +2145,14 @@ fn update_vault_policy(
     max_failed_attempts: u32,
     cooldown_after_attempts: u32,
     cooldown_seconds: u32,
+    web_unlock_disabled: Option<bool>,
 ) -> CmdResult<zq_core::vault::VaultStatus> {
-    state
-        .inner()
-        .update_vault_policy(max_failed_attempts, cooldown_after_attempts, cooldown_seconds)
+    state.inner().update_vault_policy(
+        max_failed_attempts,
+        cooldown_after_attempts,
+        cooldown_seconds,
+        web_unlock_disabled,
+    )
 }
 
 #[tauri::command]

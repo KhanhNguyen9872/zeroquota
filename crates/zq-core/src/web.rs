@@ -157,7 +157,6 @@ async fn bearer_auth(
                 | "/api/ws"
                 | "/api/vault/status"
                 | "/api/vault/unlock"
-                | "/api/vault/reset"
         )
     {
         return (StatusCode::LOCKED, Json(ApiError { error: "vault_locked".into() })).into_response();
@@ -394,7 +393,7 @@ async fn api_vault_unlock(
     State(state): State<Arc<AppState>>,
     Json(req): Json<VaultPasswordReq>,
 ) -> impl IntoResponse {
-    match state.unlock_vault(req.password).await {
+    match state.unlock_vault_from(req.password, true).await {
         Ok(status) => Json(status).into_response(),
         Err(e) => bad_req(e).into_response(),
     }
@@ -477,6 +476,8 @@ struct VaultPolicyReq {
     max_failed_attempts: u32,
     cooldown_after_attempts: u32,
     cooldown_seconds: u32,
+    #[serde(default)]
+    web_unlock_disabled: Option<bool>,
 }
 
 async fn api_vault_update_policy(
@@ -487,17 +488,22 @@ async fn api_vault_update_policy(
         req.max_failed_attempts,
         req.cooldown_after_attempts,
         req.cooldown_seconds,
+        req.web_unlock_disabled,
     ) {
         Ok(status) => Json(status).into_response(),
         Err(e) => bad_req(e).into_response(),
     }
 }
 
-async fn api_vault_reset(State(state): State<Arc<AppState>>) -> impl IntoResponse {
-    match state.reset_vault_and_cache().await {
-        Ok(status) => Json(status).into_response(),
-        Err(e) => internal_err(e).into_response(),
-    }
+/// Remote vault reset via WebUI is intentionally forbidden to prevent remote-wipe attacks.
+async fn api_vault_reset(State(_state): State<Arc<AppState>>) -> impl IntoResponse {
+    (
+        StatusCode::FORBIDDEN,
+        Json(ApiError {
+            error: "Vault reset is only allowed directly from the Desktop app.".to_string(),
+        }),
+    )
+        .into_response()
 }
 
 async fn api_vault_discard_recovery(State(state): State<Arc<AppState>>) -> impl IntoResponse {
@@ -2504,7 +2510,7 @@ mod tests {
         let st_json: serde_json::Value = serde_json::from_slice(&st_body).unwrap();
         assert_eq!(st_json["locked"], true);
 
-        // 2. All data endpoints are blocked with 423 Locked while vault is locked
+        // 2. All data endpoints & remote vault reset are blocked while vault is locked
         for path in ["/api/photos", "/api/accounts"] {
             let blocked = app
                 .clone()
@@ -2519,6 +2525,19 @@ mod tests {
                 .unwrap();
             assert_eq!(blocked.status(), StatusCode::LOCKED, "expected 423 for {path}");
         }
+        let reset_blocked = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/api/vault/reset")
+                    .header(header::AUTHORIZATION, "Bearer lan-secret-token")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(reset_blocked.status(), StatusCode::LOCKED);
 
         // 3. Unlock via WebUI API works with valid webToken + password
         let unlock_res = app
@@ -2535,6 +2554,21 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(unlock_res.status(), StatusCode::OK);
+
+        // 4. Even when unlocked, remote /api/vault/reset from WebUI is strictly 403 Forbidden
+        let reset_forbidden = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/api/vault/reset")
+                    .header(header::AUTHORIZATION, "Bearer lan-secret-token")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(reset_forbidden.status(), StatusCode::FORBIDDEN);
 
         // 4. Data endpoints work again once unlocked
         let ok_res = app

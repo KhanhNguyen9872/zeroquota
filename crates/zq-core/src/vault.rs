@@ -54,11 +54,19 @@ struct VaultMeta {
     failed_attempts: u32,
     #[serde(default)]
     cooldown_until_ms: i64,
+    #[serde(default)]
+    web_unlock_disabled: bool,
+    #[serde(default)]
+    web_failed_attempts: u32,
+    #[serde(default)]
+    web_cooldown_until_ms: i64,
+    #[serde(default)]
+    web_unlock_blocked: bool,
 }
 
 #[derive(Debug, Clone)]
 pub enum UnlockOutcome {
-    Unlocked(VaultStatus),
+    Unlocked(Box<VaultStatus>),
     MaxAttemptsReached,
 }
 
@@ -108,6 +116,18 @@ pub struct VaultStatus {
     pub cooldown_until_ms: i64,
     #[serde(default)]
     pub cooldown_remaining_secs: u64,
+    #[serde(default)]
+    pub web_unlock_disabled: bool,
+    #[serde(default)]
+    pub web_failed_attempts: u32,
+    #[serde(default)]
+    pub web_remaining_attempts: Option<u32>,
+    #[serde(default)]
+    pub web_cooldown_until_ms: i64,
+    #[serde(default)]
+    pub web_cooldown_remaining_secs: u64,
+    #[serde(default)]
+    pub web_unlock_blocked: bool,
     #[serde(default)]
     pub auto_reset_triggered: bool,
     #[serde(default)]
@@ -203,6 +223,10 @@ impl DataVault {
                     cooldown_seconds: DEFAULT_COOLDOWN_SECONDS,
                     failed_attempts: 0,
                     cooldown_until_ms: 0,
+                    web_unlock_disabled: false,
+                    web_failed_attempts: 0,
+                    web_cooldown_until_ms: 0,
+                    web_unlock_blocked: false,
                 };
                 (fallback_meta, fallback_dek)
             });
@@ -255,6 +279,10 @@ impl DataVault {
             cooldown_seconds: DEFAULT_COOLDOWN_SECONDS,
             failed_attempts: 0,
             cooldown_until_ms: 0,
+            web_unlock_disabled: false,
+            web_failed_attempts: 0,
+            web_cooldown_until_ms: 0,
+            web_unlock_blocked: false,
         };
         Self::write_meta(vault_path, &meta)?;
         Ok((meta, dek))
@@ -511,6 +539,21 @@ impl DataVault {
         } else {
             None
         };
+        let web_limit = if guard.meta.max_failed_attempts > 0 {
+            guard.meta.max_failed_attempts
+        } else {
+            DEFAULT_MAX_FAILED_ATTEMPTS
+        };
+        let web_cooldown_remaining_secs = if is_pw && guard.meta.web_cooldown_until_ms > now {
+            ((guard.meta.web_cooldown_until_ms - now + 999) / 1000) as u64
+        } else {
+            0
+        };
+        let web_remaining_attempts = if is_pw {
+            Some(web_limit.saturating_sub(guard.meta.web_failed_attempts))
+        } else {
+            None
+        };
         VaultStatus {
             initialized: true,
             enabled: !is_disabled,
@@ -541,6 +584,16 @@ impl DataVault {
                 0
             },
             cooldown_remaining_secs,
+            web_unlock_disabled: guard.meta.web_unlock_disabled,
+            web_failed_attempts: if is_pw { guard.meta.web_failed_attempts } else { 0 },
+            web_remaining_attempts,
+            web_cooldown_until_ms: if web_cooldown_remaining_secs > 0 {
+                guard.meta.web_cooldown_until_ms
+            } else {
+                0
+            },
+            web_cooldown_remaining_secs,
+            web_unlock_blocked: is_pw && guard.meta.web_unlock_blocked,
             auto_reset_triggered: false,
             recovery: self.recovery_state(),
         }
@@ -633,6 +686,10 @@ impl DataVault {
             cooldown_seconds: guard.meta.cooldown_seconds,
             failed_attempts: 0,
             cooldown_until_ms: 0,
+            web_unlock_disabled: guard.meta.web_unlock_disabled,
+            web_failed_attempts: 0,
+            web_cooldown_until_ms: 0,
+            web_unlock_blocked: false,
         };
         Self::write_meta(&self.vault_path, &meta)?;
         guard.meta = meta;
@@ -678,6 +735,10 @@ impl DataVault {
             cooldown_seconds: guard.meta.cooldown_seconds,
             failed_attempts: 0,
             cooldown_until_ms: 0,
+            web_unlock_disabled: guard.meta.web_unlock_disabled,
+            web_failed_attempts: 0,
+            web_cooldown_until_ms: 0,
+            web_unlock_blocked: false,
         };
         Self::write_meta(&self.vault_path, &meta)?;
         guard.meta = meta;
@@ -689,6 +750,7 @@ impl DataVault {
         max_failed_attempts: u32,
         cooldown_after_attempts: u32,
         cooldown_seconds: u32,
+        web_unlock_disabled: Option<bool>,
     ) -> Result<VaultStatus, String> {
         let mut guard = self.inner.write().unwrap_or_else(|e| e.into_inner());
         if guard.meta.mode != "disabled" && guard.dek.is_none() {
@@ -705,13 +767,16 @@ impl DataVault {
             cooldown_after_attempts.clamp(1, 20)
         };
         guard.meta.cooldown_seconds = cooldown_seconds.clamp(10, 3600);
+        if let Some(disabled) = web_unlock_disabled {
+            guard.meta.web_unlock_disabled = disabled;
+        }
         Self::write_meta(&self.vault_path, &guard.meta)?;
         Ok(self.build_status(&guard))
     }
 
     pub fn unlock(&self, password: &str) -> Result<VaultStatus, String> {
         match self.unlock_checked(password)? {
-            UnlockOutcome::Unlocked(st) => Ok(st),
+            UnlockOutcome::Unlocked(st) => Ok(*st),
             UnlockOutcome::MaxAttemptsReached => {
                 Err("Maximum failed password attempts reached".to_string())
             }
@@ -719,18 +784,87 @@ impl DataVault {
     }
 
     pub fn unlock_checked(&self, password: &str) -> Result<UnlockOutcome, String> {
+        self.unlock_checked_for(password, false)
+    }
+
+    /// Unlocks the vault with separate brute-force protection for Desktop (`from_web = false`)
+    /// vs. WebUI (`from_web = true`):
+    /// - **Desktop**: tracks `failed_attempts` & `cooldown_until_ms`; reaching `max_failed_attempts`
+    ///   triggers `UnlockOutcome::MaxAttemptsReached` (auto-reset).
+    /// - **WebUI**: NEVER triggers auto-reset and NEVER increments Desktop's counter. Uses an
+    ///   isolated counter + exponential backoff cooldown (`1x, 2x, 4x...`), and blocks WebUI unlock
+    ///   entirely once the limit is reached until the owner unlocks directly on Desktop.
+    pub fn unlock_checked_for(
+        &self,
+        password: &str,
+        from_web: bool,
+    ) -> Result<UnlockOutcome, String> {
         let mut guard = self.inner.write().unwrap_or_else(|e| e.into_inner());
         if guard.meta.mode != "password" {
-            return Ok(UnlockOutcome::Unlocked(self.build_status(&guard)));
+            return Ok(UnlockOutcome::Unlocked(Box::new(self.build_status(&guard))));
         }
         let now = now_ms();
-        if guard.meta.cooldown_until_ms > now {
+        if from_web {
+            if guard.meta.web_unlock_disabled {
+                return Err("WEB_UNLOCK_DISABLED".to_string());
+            }
+            if guard.meta.web_unlock_blocked {
+                return Err("WEB_UNLOCK_BLOCKED".to_string());
+            }
+            if guard.meta.web_cooldown_until_ms > now {
+                let rem_secs = ((guard.meta.web_cooldown_until_ms - now + 999) / 1000) as u64;
+                return Err(format!("COOLDOWN:{rem_secs}"));
+            }
+        } else if guard.meta.cooldown_until_ms > now {
             let rem_secs = ((guard.meta.cooldown_until_ms - now + 999) / 1000) as u64;
             return Err(format!("COOLDOWN:{rem_secs}"));
         }
+
         let dek = match self.unwrap_password_meta(&guard.meta, password) {
             Ok(d) => d,
             Err(err) if err == "Invalid password" => {
+                if from_web {
+                    guard.meta.web_failed_attempts =
+                        guard.meta.web_failed_attempts.saturating_add(1);
+                    let web_limit = if guard.meta.max_failed_attempts > 0 {
+                        guard.meta.max_failed_attempts
+                    } else {
+                        DEFAULT_MAX_FAILED_ATTEMPTS
+                    };
+                    if guard.meta.web_failed_attempts >= web_limit {
+                        guard.meta.web_unlock_blocked = true;
+                        guard.meta.web_cooldown_until_ms = 0;
+                        let _ = Self::write_meta(&self.vault_path, &guard.meta);
+                        return Err("WEB_UNLOCK_BLOCKED".to_string());
+                    }
+                    if guard.meta.cooldown_after_attempts > 0
+                        && guard.meta.cooldown_seconds > 0
+                        && guard
+                            .meta
+                            .web_failed_attempts
+                            .is_multiple_of(guard.meta.cooldown_after_attempts)
+                    {
+                        let stage = (guard.meta.web_failed_attempts
+                            / guard.meta.cooldown_after_attempts)
+                            .saturating_sub(1)
+                            .min(4);
+                        let multiplier = 1u32 << stage;
+                        let wait_secs = guard
+                            .meta
+                            .cooldown_seconds
+                            .saturating_mul(multiplier)
+                            .min(3600);
+                        guard.meta.web_cooldown_until_ms =
+                            now.saturating_add(i64::from(wait_secs) * 1000);
+                    } else if guard.meta.web_cooldown_until_ms > 0
+                        && guard.meta.web_cooldown_until_ms <= now
+                    {
+                        guard.meta.web_cooldown_until_ms = 0;
+                    }
+                    let _ = Self::write_meta(&self.vault_path, &guard.meta);
+                    return Err("Invalid password".to_string());
+                }
+
                 guard.meta.failed_attempts = guard.meta.failed_attempts.saturating_add(1);
                 if guard.meta.max_failed_attempts > 0
                     && guard.meta.failed_attempts >= guard.meta.max_failed_attempts
@@ -755,9 +889,16 @@ impl DataVault {
             }
             Err(err) => return Err(err),
         };
-        let had_attempts = guard.meta.failed_attempts > 0 || guard.meta.cooldown_until_ms > 0;
+        let had_attempts = guard.meta.failed_attempts > 0
+            || guard.meta.cooldown_until_ms > 0
+            || guard.meta.web_failed_attempts > 0
+            || guard.meta.web_cooldown_until_ms > 0
+            || guard.meta.web_unlock_blocked;
         guard.meta.failed_attempts = 0;
         guard.meta.cooldown_until_ms = 0;
+        guard.meta.web_failed_attempts = 0;
+        guard.meta.web_cooldown_until_ms = 0;
+        guard.meta.web_unlock_blocked = false;
         // Transparently upgrade legacy v1 password-only vaults to v2 (Password + OS Keyring)
         let mut wrote_meta = false;
         if guard.meta.version < VAULT_VERSION {
@@ -792,6 +933,10 @@ impl DataVault {
                                 cooldown_seconds: guard.meta.cooldown_seconds,
                                 failed_attempts: 0,
                                 cooldown_until_ms: 0,
+                                web_unlock_disabled: guard.meta.web_unlock_disabled,
+                                web_failed_attempts: 0,
+                                web_cooldown_until_ms: 0,
+                                web_unlock_blocked: false,
                             };
                             if Self::write_meta(&self.vault_path, &upgraded).is_ok() {
                                 guard.meta = upgraded;
@@ -808,7 +953,7 @@ impl DataVault {
             let _ = Self::write_meta(&self.vault_path, &guard.meta);
         }
         guard.dek = Some(dek);
-        Ok(UnlockOutcome::Unlocked(self.build_status(&guard)))
+        Ok(UnlockOutcome::Unlocked(Box::new(self.build_status(&guard))))
     }
 
     pub fn lock(&self) -> Result<VaultStatus, String> {
@@ -872,6 +1017,10 @@ impl DataVault {
             cooldown_seconds: guard.meta.cooldown_seconds,
             failed_attempts: 0,
             cooldown_until_ms: 0,
+            web_unlock_disabled: guard.meta.web_unlock_disabled,
+            web_failed_attempts: 0,
+            web_cooldown_until_ms: 0,
+            web_unlock_blocked: false,
         };
         Self::write_meta(&self.vault_path, &meta)?;
         guard.meta = meta;
@@ -913,6 +1062,10 @@ impl DataVault {
             cooldown_seconds: guard.meta.cooldown_seconds,
             failed_attempts: 0,
             cooldown_until_ms: 0,
+            web_unlock_disabled: guard.meta.web_unlock_disabled,
+            web_failed_attempts: 0,
+            web_cooldown_until_ms: 0,
+            web_unlock_blocked: false,
         };
         Self::write_meta(&self.vault_path, &meta)?;
         guard.meta = meta;
@@ -1096,6 +1249,10 @@ mod tests {
             cooldown_seconds: DEFAULT_COOLDOWN_SECONDS,
             failed_attempts: 0,
             cooldown_until_ms: 0,
+            web_unlock_disabled: false,
+            web_failed_attempts: 0,
+            web_cooldown_until_ms: 0,
+            web_unlock_blocked: false,
         };
         DataVault::write_meta(&dir.path().join("vault.json"), &legacy_meta).unwrap();
         let ct = aead_encrypt(&rng, &dek, b"legacy payload").unwrap();
@@ -1132,14 +1289,14 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let vault = DataVault::open(dir.path().to_path_buf(), true);
         vault.enable_password("correctPass99").unwrap();
-        let pol = vault.update_policy(4, 2, 60).unwrap();
+        let pol = vault.update_policy(4, 2, 60, Some(false)).unwrap();
         assert_eq!(pol.max_failed_attempts, 4);
         assert_eq!(pol.cooldown_after_attempts, 2);
         assert_eq!(pol.cooldown_seconds, 60);
 
         vault.lock().unwrap();
         // Cannot change policy while locked
-        assert!(vault.update_policy(0, 0, 10).is_err());
+        assert!(vault.update_policy(0, 0, 10, None).is_err());
 
         // Attempt 1 fails -> remaining 3, no cooldown yet
         assert!(vault.unlock_checked("wrong111").is_err());
@@ -1179,6 +1336,56 @@ mod tests {
         match reopened.unlock_checked("wrong444").unwrap() {
             UnlockOutcome::MaxAttemptsReached => {}
             UnlockOutcome::Unlocked(_) => panic!("expected MaxAttemptsReached"),
+        }
+    }
+
+    #[test]
+    fn test_vault_webui_bruteforce_never_wipes_and_blocks_until_desktop_unlock() {
+        let dir = tempfile::tempdir().unwrap();
+        let vault = DataVault::open(dir.path().to_path_buf(), true);
+        vault.enable_password("correctPass99").unwrap();
+        vault.update_policy(4, 2, 30, Some(false)).unwrap();
+        vault.lock().unwrap();
+
+        // Wrong attempts from WebUI NEVER touch Desktop failed_attempts and NEVER trigger MaxAttemptsReached
+        assert_eq!(vault.unlock_checked_for("bad1", true).unwrap_err(), "Invalid password");
+        assert_eq!(vault.status().failed_attempts, 0);
+        assert_eq!(vault.status().web_failed_attempts, 1);
+
+        // 2nd wrong attempt from WebUI triggers 1x (30s) web cooldown
+        assert_eq!(vault.unlock_checked_for("bad2", true).unwrap_err(), "Invalid password");
+        assert!(vault.status().web_cooldown_remaining_secs >= 28);
+        assert_eq!(vault.status().cooldown_remaining_secs, 0);
+
+        // Expire web cooldown, continue to 3rd and 4th wrong attempt
+        {
+            let mut g = vault.inner.write().unwrap();
+            g.meta.web_cooldown_until_ms = 0;
+        }
+        assert_eq!(vault.unlock_checked_for("bad3", true).unwrap_err(), "Invalid password");
+        // 4th attempt hits limit=4 -> blocks WebUI unlock instead of wiping data!
+        assert_eq!(vault.unlock_checked_for("bad4", true).unwrap_err(), "WEB_UNLOCK_BLOCKED");
+        assert!(vault.status().web_unlock_blocked);
+        assert_eq!(vault.status().failed_attempts, 0);
+
+        // Persists block across reopen
+        drop(vault);
+        let reopened = DataVault::open(dir.path().to_path_buf(), true);
+        assert!(reopened.status().web_unlock_blocked);
+        assert_eq!(
+            reopened.unlock_checked_for("correctPass99", true).unwrap_err(),
+            "WEB_UNLOCK_BLOCKED"
+        );
+
+        // Owner unlocks directly on Desktop -> succeeds AND clears WebUI block!
+        let unlocked = reopened.unlock_checked_for("correctPass99", false).unwrap();
+        match unlocked {
+            UnlockOutcome::Unlocked(st) => {
+                assert!(!st.locked);
+                assert!(!st.web_unlock_blocked);
+                assert_eq!(st.web_failed_attempts, 0);
+            }
+            UnlockOutcome::MaxAttemptsReached => panic!("Desktop unlock should succeed"),
         }
     }
 }

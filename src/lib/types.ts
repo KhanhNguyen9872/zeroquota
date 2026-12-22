@@ -635,6 +635,12 @@ export interface VaultStatus {
   remainingAttempts?: number | null;
   cooldownUntilMs?: number;
   cooldownRemainingSecs?: number;
+  webUnlockDisabled?: boolean;
+  webFailedAttempts?: number;
+  webRemainingAttempts?: number | null;
+  webCooldownUntilMs?: number;
+  webCooldownRemainingSecs?: number;
+  webUnlockBlocked?: boolean;
   autoResetTriggered?: boolean;
   recovery?: VaultRecoveryState;
 }

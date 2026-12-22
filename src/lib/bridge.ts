@@ -1060,13 +1060,15 @@ export const bridge = {
   updateVaultPolicy: (
     maxFailedAttempts: number,
     cooldownAfterAttempts: number,
-    cooldownSeconds: number
+    cooldownSeconds: number,
+    webUnlockDisabled?: boolean
   ): Promise<VaultStatus> =>
     isTauri()
       ? tauriInvoke("update_vault_policy", {
           maxFailedAttempts,
           cooldownAfterAttempts,
           cooldownSeconds,
+          webUnlockDisabled: webUnlockDisabled ?? null,
         })
       : apiFetch("/api/vault/policy", {
           method: "POST",
@@ -1074,6 +1076,7 @@ export const bridge = {
             maxFailedAttempts,
             cooldownAfterAttempts,
             cooldownSeconds,
+            webUnlockDisabled,
           }),
         }),
 

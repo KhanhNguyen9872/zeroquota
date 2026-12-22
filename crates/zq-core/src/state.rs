@@ -2538,18 +2538,29 @@ impl AppState {
         }
     }
 
-    /// Unlocks the vault with `password`, unseals `zeroquota.db.enc` into memory,
-    /// recovers interrupted jobs/queue, and migrates any remaining plaintext local files.
-    /// If consecutive wrong attempts reach the configured `max_failed_attempts`, automatically
-    /// resets the vault & wipes unrecoverable encrypted local data cleanly.
+    /// Unlocks the vault with `password` from the Desktop app (`from_web = false`).
     pub async fn unlock_vault(
         self: &Arc<Self>,
         password: String,
     ) -> Result<crate::vault::VaultStatus, String> {
+        self.unlock_vault_from(password, false).await
+    }
+
+    /// Unlocks the vault with `password`, unseals `zeroquota.db.enc` into memory,
+    /// recovers interrupted jobs/queue, and migrates any remaining plaintext local files.
+    /// - When `from_web == false` (Desktop): reaching `max_failed_attempts` automatically
+    ///   resets the vault & wipes unrecoverable encrypted local data cleanly.
+    /// - When `from_web == true` (WebUI): NEVER wipes/resets local data; blocks WebUI unlock
+    ///   until the owner unlocks directly on Desktop.
+    pub async fn unlock_vault_from(
+        self: &Arc<Self>,
+        password: String,
+        from_web: bool,
+    ) -> Result<crate::vault::VaultStatus, String> {
         let st = self.clone();
         let outcome = tokio::task::spawn_blocking(
             move || -> Result<crate::vault::UnlockOutcome, String> {
-                match st.vault.unlock_checked(&password)? {
+                match st.vault.unlock_checked_for(&password, from_web)? {
                     crate::vault::UnlockOutcome::MaxAttemptsReached => {
                         Ok(crate::vault::UnlockOutcome::MaxAttemptsReached)
                     }
@@ -2589,7 +2600,7 @@ impl AppState {
                 );
                 return Ok(reset_status);
             }
-            crate::vault::UnlockOutcome::Unlocked(st_ok) => st_ok,
+            crate::vault::UnlockOutcome::Unlocked(st_ok) => *st_ok,
         };
 
         self.emit(
@@ -2621,9 +2632,19 @@ impl AppState {
         max_failed_attempts: u32,
         cooldown_after_attempts: u32,
         cooldown_seconds: u32,
+        web_unlock_disabled: Option<bool>,
     ) -> Result<crate::vault::VaultStatus, String> {
-        self.vault
-            .update_policy(max_failed_attempts, cooldown_after_attempts, cooldown_seconds)
+        let status = self.vault.update_policy(
+            max_failed_attempts,
+            cooldown_after_attempts,
+            cooldown_seconds,
+            web_unlock_disabled,
+        )?;
+        self.emit(
+            "vault:status_changed",
+            serde_json::to_value(&status).unwrap_or_default(),
+        );
+        Ok(status)
     }
 
     /// Scans encrypted local files (`gotohp.config`, `secrets.fallback.json`, and cache files)
