@@ -14,6 +14,7 @@ pub mod rpc;
 pub mod state;
 pub mod sync_engine;
 pub mod takeout;
+pub mod tunnel;
 pub mod updater;
 pub mod uploader;
 pub mod vault;

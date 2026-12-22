@@ -3,11 +3,16 @@ import { createPortal } from "react-dom";
 import { AlertTriangle, KeyRound, ShieldAlert, UploadCloud, WifiOff, X } from "lucide-react";
 import {
   bridge,
+  getApiBaseUrl,
   getWebToken,
   hydrateWebTokenFromUrl,
+  isHostedPwa,
   isTauri,
+  setApiBaseUrl,
+  setWebToken,
   subscribeWebTokenChanged,
   subscribeWebUnauthorized,
+  WebUnauthorizedError,
 } from "./lib/bridge";
 import { captureAppError } from "./lib/errorReporter";
 import { formatBytes } from "./lib/format";
@@ -51,6 +56,9 @@ const UpdateModal = lazy(() =>
 );
 const WebTokenModal = lazy(() =>
   import("./components/WebTokenModal").then((m) => ({ default: m.WebTokenModal }))
+);
+const ConnectHub = lazy(() =>
+  import("./components/ConnectHub").then((m) => ({ default: m.ConnectHub }))
 );
 const SetupWizard = lazy(() =>
   import("./components/SetupWizard").then((m) => ({ default: m.SetupWizard }))
@@ -209,6 +217,18 @@ export function App() {
   const [webTokenRequired, setWebTokenRequired] = useState(false);
   const [webTokenReason, setWebTokenReason] = useState("");
   const [hasWebToken, setHasWebToken] = useState(() => Boolean(getWebToken()));
+  const hostedPwa = isHostedPwa();
+  const [activeServerUrl, setActiveServerUrl] = useState(() => getApiBaseUrl());
+  const [showConnectHub, setShowConnectHub] = useState(() => {
+    if (!isHostedPwa()) return false;
+    const h = typeof window !== "undefined" ? window.location.hash || "" : "";
+    const q = typeof window !== "undefined" ? window.location.search || "" : "";
+    if (/^#hub\b/i.test(h) || /url=/i.test(h) || /[?&]url=/i.test(q)) return true;
+    return !getApiBaseUrl();
+  });
+  const [hubNotice, setHubNotice] = useState("");
+  const [serverEpoch, setServerEpoch] = useState(0);
+  const [remoteUnreachable, setRemoteUnreachable] = useState(false);
   const [wizardOpen, setWizardOpen] = useState(false);
   const [tourOpen, setTourOpen] = useState(false);
   const onboardingCheckedRef = useRef(false);
@@ -501,6 +521,11 @@ export function App() {
   }, []);
 
   useEffect(() => {
+    if (hostedPwa && (showConnectHub || !activeServerUrl)) {
+      dismissSplash();
+      return;
+    }
+    setRemoteUnreachable(false);
     hydrateWebTokenFromUrl();
     setHasWebToken(Boolean(getWebToken()));
     const unsubToken = subscribeWebTokenChanged(() => {
@@ -518,10 +543,16 @@ export function App() {
     bridge
       .getVaultStatus()
       .then((vs) => {
+        setRemoteUnreachable(false);
         setVaultStatus(vs);
         if (vs.locked) dismissSplash();
       })
-      .catch(() => {});
+      .catch((err) => {
+        if (hostedPwa && !(err instanceof WebUnauthorizedError)) {
+          setRemoteUnreachable(true);
+          dismissSplash();
+        }
+      });
     bridge
       .getVaultMigrationStatus()
       .then((ms) => {
@@ -777,7 +808,7 @@ export function App() {
       if (cleanupEvents) cleanupEvents();
       if (cleanupDrop) cleanupDrop();
     };
-  }, [refreshAll, showToast, dismissSplash]);
+  }, [refreshAll, showToast, dismissSplash, hostedPwa, showConnectHub, activeServerUrl, serverEpoch]);
 
   const activeAccount = accounts.find((a) => a.isActive) || null;
 
@@ -1123,6 +1154,69 @@ export function App() {
         }
       }}
     >
+      {hostedPwa && showConnectHub ? (
+        <div className="w-full flex-1 min-h-[100dvh]">
+          <Suspense fallback={null}>
+            <ConnectHub
+              activeServerUrl={activeServerUrl}
+              initialNotice={hubNotice}
+              onConnectInPlace={(dev) => {
+                setApiBaseUrl(dev.url);
+                setWebToken(dev.token);
+                setActiveServerUrl(dev.url);
+                setVaultStatus(null);
+                setRemoteUnreachable(false);
+                setHubNotice("");
+                setWebTokenModalOpen(false);
+                setWebTokenRequired(false);
+                setShowConnectHub(false);
+                setServerEpoch((n) => n + 1);
+              }}
+              onCancel={
+                activeServerUrl && !remoteUnreachable
+                  ? () => setShowConnectHub(false)
+                  : undefined
+              }
+            />
+          </Suspense>
+        </div>
+      ) : hostedPwa && remoteUnreachable && vaultStatus === null ? (
+        <div className="flex flex-1 min-h-[100dvh] items-center justify-center bg-zinc-950 p-5">
+          <div className="w-full max-w-md rounded-2xl border border-zinc-800 bg-zinc-900/70 p-6 text-center space-y-4">
+            <div className="mx-auto flex h-12 w-12 items-center justify-center rounded-2xl border border-rose-500/30 bg-rose-500/10 text-rose-400">
+              <WifiOff className="h-6 w-6" />
+            </div>
+            <div className="space-y-1.5">
+              <h2 className="text-base font-bold text-zinc-100">{t("hub.serverOfflineTitle")}</h2>
+              <p className="text-xs text-zinc-400 break-all font-mono">{activeServerUrl}</p>
+              <p className="text-xs text-zinc-400 leading-relaxed">{t("hub.serverOfflineDesc")}</p>
+            </div>
+            <div className="flex flex-col sm:flex-row gap-2 pt-1">
+              <button
+                type="button"
+                onClick={() => {
+                  setRemoteUnreachable(false);
+                  setServerEpoch((n) => n + 1);
+                }}
+                className="flex-1 rounded-xl border border-zinc-700 bg-zinc-900 px-4 py-2.5 text-xs font-semibold text-zinc-200 hover:bg-zinc-800 cursor-pointer"
+              >
+                {t("common.retry")}
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setHubNotice(t("hub.allOfflineNotice"));
+                  setShowConnectHub(true);
+                }}
+                className="flex-1 rounded-xl bg-emerald-500 px-4 py-2.5 text-xs font-semibold text-zinc-950 hover:bg-emerald-400 cursor-pointer"
+              >
+                {t("webAuth.openHub")}
+              </button>
+            </div>
+          </div>
+        </div>
+      ) : (
+      <>
       {!vaultLocked && !vaultMigrating && vaultStatus !== null && (
         <>
       <Sidebar
@@ -1176,6 +1270,14 @@ export function App() {
             setWebTokenReason("");
             setWebTokenModalOpen(true);
           }}
+          onOpenHub={
+            hostedPwa
+              ? () => {
+                  setHubNotice("");
+                  setShowConnectHub(true);
+                }
+              : undefined
+          }
           hasWebToken={hasWebToken}
           onStartTour={() => setTourOpen(true)}
           onOpenMenu={() => setMobileMenuOpen(true)}
@@ -1566,6 +1668,15 @@ export function App() {
             required={webTokenRequired}
             reason={webTokenReason}
             onClose={() => setWebTokenModalOpen(false)}
+            onOpenHub={
+              hostedPwa
+                ? () => {
+                    setWebTokenModalOpen(false);
+                    setHubNotice("");
+                    setShowConnectHub(true);
+                  }
+                : undefined
+            }
             onAuthenticated={() => {
               setWebTokenModalOpen(false);
               setWebTokenRequired(false);
@@ -1702,6 +1813,8 @@ export function App() {
           />
         )}
       </Suspense>
+      </>
+      )}
     </div>
   );
 }

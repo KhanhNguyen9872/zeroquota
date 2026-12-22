@@ -2001,7 +2001,7 @@ async fn save_settings(
     mut settings: AppSettings,
 ) -> CmdResult<AppSettings> {
     if settings.web_enabled
-        && !web::is_loopback_host(&settings.web_host)
+        && (!web::is_loopback_host(&settings.web_host) || settings.web_tunnel_enabled)
         && settings.web_token.trim().is_empty()
     {
         settings.web_token = uuid::Uuid::new_v4().simple().to_string();
@@ -2012,7 +2012,18 @@ async fn save_settings(
     let _ = zq_core::autostart::set_auto_start(settings.auto_start_enabled);
     if settings.web_enabled {
         let _ = web::start_web_server(state.inner().clone(), &settings.web_host, settings.web_port).await;
+        if settings.web_tunnel_enabled && !state.tunnel.is_active() {
+            let st_tun = state.inner().clone();
+            tokio::spawn(async move {
+                let _ = st_tun.start_tunnel().await;
+            });
+        } else if !settings.web_tunnel_enabled && state.tunnel.is_active() {
+            let _ = state.inner().stop_tunnel().await;
+        }
     } else {
+        if state.tunnel.is_active() {
+            let _ = state.inner().stop_tunnel().await;
+        }
         web::stop_web_server(&state).await;
     }
     if settings.auto_sync_enabled {
@@ -2048,6 +2059,21 @@ fn tools_status(state: State<'_, Arc<AppState>>) -> CmdResult<serde_json::Value>
         "lanIps": zq_core::web::detect_lan_ips(),
         "hostname": zq_core::web::detect_hostname(),
     }))
+}
+
+#[tauri::command]
+fn get_tunnel_status(state: State<'_, Arc<AppState>>) -> CmdResult<zq_core::tunnel::TunnelStatus> {
+    Ok(state.get_tunnel_status())
+}
+
+#[tauri::command]
+async fn start_tunnel(state: State<'_, Arc<AppState>>) -> CmdResult<zq_core::tunnel::TunnelStatus> {
+    state.inner().start_tunnel().await
+}
+
+#[tauri::command]
+async fn stop_tunnel(state: State<'_, Arc<AppState>>) -> CmdResult<zq_core::tunnel::TunnelStatus> {
+    Ok(state.inner().stop_tunnel().await)
 }
 
 #[tauri::command]
@@ -2765,6 +2791,12 @@ pub fn run() {
                     }
                     if settings.web_enabled {
                         let _ = web::start_web_server(st_sync.clone(), &settings.web_host, settings.web_port).await;
+                        if settings.web_tunnel_enabled {
+                            let st_tun = st_sync.clone();
+                            tokio::spawn(async move {
+                                let _ = st_tun.start_tunnel().await;
+                            });
+                        }
                     }
                 } else if settings.web_enabled
                     && (zq_core::web::is_loopback_host(&settings.web_host)
@@ -2906,6 +2938,9 @@ pub fn run() {
             get_settings,
             save_settings,
             tools_status,
+            get_tunnel_status,
+            start_tunnel,
+            stop_tunnel,
             get_app_metrics,
             get_vault_status,
             get_vault_migration_status,

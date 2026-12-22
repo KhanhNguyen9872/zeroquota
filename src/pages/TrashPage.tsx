@@ -443,13 +443,13 @@ export function TrashPage({
   return (
     <div className="flex h-full min-h-0 flex-col overflow-hidden">
       <div className="shrink-0 space-y-2.5 border-b border-zinc-800/80 bg-zinc-950/80 px-3 sm:px-5 py-3">
-        <div className="flex flex-wrap items-center justify-between gap-2.5">
-          <div className="flex items-center gap-2.5 min-w-0">
-            <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl border border-rose-500/30 bg-rose-500/10 text-rose-400">
+        <div className="flex items-center justify-between gap-2">
+          <div className="flex items-center gap-2 sm:gap-2.5 min-w-0">
+            <div className="flex h-8 w-8 sm:h-9 sm:w-9 shrink-0 items-center justify-center rounded-xl border border-rose-500/30 bg-rose-500/10 text-rose-400">
               <Trash2 className="h-4 w-4" />
             </div>
             <div className="min-w-0">
-              <div className="flex items-center gap-2">
+              <div className="flex items-center gap-1.5 sm:gap-2">
                 <h2 className="text-sm sm:text-base font-semibold text-zinc-100 truncate">
                   {t("trash.title")}
                 </h2>
@@ -464,29 +464,32 @@ export function TrashPage({
             </div>
           </div>
 
-          <div className="flex w-full sm:w-auto min-w-0 flex-wrap items-center gap-1.5 sm:gap-2">
+          <div className="flex shrink-0 items-center gap-1.5 sm:gap-2">
             <button
               type="button"
               onClick={() => void loadPage(null, false)}
               disabled={loading || busy}
               title={t("common.refresh")}
-              className="flex items-center gap-1.5 rounded-lg border border-zinc-700 bg-zinc-900 px-2.5 py-1.5 text-xs font-medium text-zinc-200 hover:bg-zinc-800 disabled:opacity-50 cursor-pointer zq-press"
+              aria-label={t("common.refresh")}
+              className="flex items-center justify-center gap-1.5 rounded-lg border border-zinc-700 bg-zinc-900 px-2 lg:px-2.5 py-1.5 text-xs font-medium text-zinc-200 hover:bg-zinc-800 disabled:opacity-50 cursor-pointer zq-press"
             >
               <RefreshCw className={`h-3.5 w-3.5 ${loading ? "animate-spin" : ""}`} />
-              <span className="hidden sm:inline">{t("common.refresh")}</span>
+              <span className="hidden lg:inline">{t("common.refresh")}</span>
             </button>
             <button
               type="button"
               onClick={() => setConfirmKind("empty")}
               disabled={busy || loading || items.length === 0}
-              className="flex items-center gap-1.5 rounded-lg bg-rose-500 px-2.5 sm:px-3 py-1.5 text-xs font-semibold text-white hover:bg-rose-400 disabled:opacity-50 cursor-pointer zq-press"
+              title={t("trash.emptyTrash")}
+              aria-label={t("trash.emptyTrash")}
+              className="flex items-center justify-center gap-1.5 rounded-lg bg-rose-500 px-2 md:px-3 py-1.5 text-xs font-semibold text-white hover:bg-rose-400 disabled:opacity-50 cursor-pointer zq-press"
             >
               {busyAction === "empty" ? (
                 <Loader2 className="h-3.5 w-3.5 animate-spin" />
               ) : (
                 <Trash2 className="h-3.5 w-3.5" />
               )}
-              {t("trash.emptyTrash")}
+              <span className="hidden md:inline">{t("trash.emptyTrash")}</span>
             </button>
           </div>
         </div>

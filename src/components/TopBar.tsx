@@ -27,6 +27,7 @@ interface TopBarProps {
   onQuickUpload: () => void;
   onOpenQuotaDetails: () => void;
   onOpenWebToken?: () => void;
+  onOpenHub?: () => void;
   hasWebToken?: boolean;
   onStartTour?: () => void;
   onOpenMenu: () => void;
@@ -49,6 +50,7 @@ export function TopBar({
   onQuickUpload,
   onOpenQuotaDetails,
   onOpenWebToken,
+  onOpenHub,
   hasWebToken = false,
   onStartTour,
   onOpenMenu,
@@ -257,16 +259,27 @@ export function TopBar({
             <KeyRound className="h-3.5 w-3.5" />
           </button>
         )}
-        {!isTauri() && (
-          <a
-            href={getPwaHubUrl()}
-            title={t("topbar.openHub")}
-            aria-label={t("topbar.openHub")}
-            className="hidden sm:flex h-8 w-8 items-center justify-center rounded-lg border border-zinc-700 bg-zinc-900 text-zinc-200 hover:bg-zinc-800 cursor-pointer zq-press"
-          >
-            <Router className="h-3.5 w-3.5 text-emerald-400" />
-          </a>
-        )}
+        {!isTauri() &&
+          (onOpenHub ? (
+            <button
+              type="button"
+              onClick={onOpenHub}
+              title={t("topbar.openHub")}
+              aria-label={t("topbar.openHub")}
+              className="hidden sm:flex h-8 w-8 items-center justify-center rounded-lg border border-zinc-700 bg-zinc-900 text-zinc-200 hover:bg-zinc-800 cursor-pointer zq-press"
+            >
+              <Router className="h-3.5 w-3.5 text-emerald-400" />
+            </button>
+          ) : (
+            <a
+              href={getPwaHubUrl()}
+              title={t("topbar.openHub")}
+              aria-label={t("topbar.openHub")}
+              className="hidden sm:flex h-8 w-8 items-center justify-center rounded-lg border border-zinc-700 bg-zinc-900 text-zinc-200 hover:bg-zinc-800 cursor-pointer zq-press"
+            >
+              <Router className="h-3.5 w-3.5 text-emerald-400" />
+            </a>
+          ))}
         {canFullscreen && (
           <button
             type="button"

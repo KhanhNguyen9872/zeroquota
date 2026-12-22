@@ -712,13 +712,13 @@ export function LockedFolderPage({
   return (
     <div className="flex h-full min-h-0 flex-col overflow-hidden">
       <div className="shrink-0 space-y-2.5 border-b border-zinc-800/80 bg-zinc-950/80 px-3 sm:px-5 py-3">
-        <div className="flex flex-wrap items-center justify-between gap-2.5">
-          <div className="flex items-center gap-2.5 min-w-0">
-            <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl border border-amber-500/30 bg-amber-500/10 text-amber-400">
+        <div className="flex items-center justify-between gap-2">
+          <div className="flex items-center gap-2 sm:gap-2.5 min-w-0">
+            <div className="flex h-8 w-8 sm:h-9 sm:w-9 shrink-0 items-center justify-center rounded-xl border border-amber-500/30 bg-amber-500/10 text-amber-400">
               <Lock className="h-4 w-4" />
             </div>
             <div className="min-w-0">
-              <div className="flex items-center gap-2">
+              <div className="flex items-center gap-1.5 sm:gap-2">
                 <h2 className="text-sm sm:text-base font-semibold text-zinc-100 truncate">
                   {t("locked.title")}
                 </h2>
@@ -726,7 +726,7 @@ export function LockedFolderPage({
                   {items.length.toLocaleString()}
                 </span>
                 {spaceStats.bytes > 0 && (
-                  <span className="hidden sm:inline-flex items-center gap-1 rounded-full border border-amber-500/35 bg-amber-500/15 px-2 py-0.5 text-[10px] font-semibold text-amber-300 shrink-0">
+                  <span className="hidden md:inline-flex items-center gap-1 rounded-full border border-amber-500/35 bg-amber-500/15 px-2 py-0.5 text-[10px] font-semibold text-amber-300 shrink-0">
                     <HardDrive className="h-2.5 w-2.5" />
                     {t("locked.spaceUsingSummary", { size: formatBytes(spaceStats.bytes) })}
                   </span>
@@ -748,33 +748,37 @@ export function LockedFolderPage({
             </div>
           </div>
 
-          <div className="flex w-full sm:w-auto min-w-0 flex-wrap items-center gap-1.5 sm:gap-2">
+          <div className="flex shrink-0 items-center gap-1.5 sm:gap-2">
             <button
               type="button"
               onClick={() => void syncFull(false)}
               disabled={loading || busy}
               title={t("common.refresh")}
-              className="flex items-center gap-1.5 rounded-lg border border-zinc-700 bg-zinc-900 px-2.5 py-1.5 text-xs font-medium text-zinc-200 hover:bg-zinc-800 disabled:opacity-50 cursor-pointer zq-press"
+              aria-label={t("common.refresh")}
+              className="flex items-center justify-center gap-1.5 rounded-lg border border-zinc-700 bg-zinc-900 px-2 lg:px-2.5 py-1.5 text-xs font-medium text-zinc-200 hover:bg-zinc-800 disabled:opacity-50 cursor-pointer zq-press"
             >
               <RefreshCw className={`h-3.5 w-3.5 ${loading ? "animate-spin" : ""}`} />
-              <span className="hidden sm:inline">{t("common.refresh")}</span>
+              <span className="hidden lg:inline">{t("common.refresh")}</span>
             </button>
             {items.length > 0 && spaceStats.unscannedCount > 0 && (
               <button
                 type="button"
                 disabled={busy || loading}
                 onClick={() => setConfirmKind("scan_quota")}
-                title={t("locked.scanQuotaBtn")}
-                className="flex items-center gap-1.5 rounded-lg border border-sky-500/40 bg-sky-500/15 px-2.5 py-1.5 text-xs font-medium text-sky-200 hover:bg-sky-500/25 disabled:opacity-50 cursor-pointer zq-press"
+                title={`${t("locked.scanQuotaBtn")} (${spaceStats.unscannedCount.toLocaleString()})`}
+                aria-label={`${t("locked.scanQuotaBtn")} (${spaceStats.unscannedCount.toLocaleString()})`}
+                className="flex items-center justify-center gap-1 lg:gap-1.5 rounded-lg border border-sky-500/40 bg-sky-500/15 px-2 lg:px-2.5 py-1.5 text-xs font-medium text-sky-200 hover:bg-sky-500/25 disabled:opacity-50 cursor-pointer zq-press"
               >
                 {busyAction === "scan_quota" ? (
-                  <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                  <Loader2 className="h-3.5 w-3.5 animate-spin shrink-0" />
                 ) : (
-                  <ScanSearch className="h-3.5 w-3.5" />
+                  <ScanSearch className="h-3.5 w-3.5 shrink-0" />
                 )}
-                <span>
-                  {t("locked.scanQuotaBtn")}
-                  {` (${spaceStats.unscannedCount.toLocaleString()})`}
+                <span className="hidden lg:inline">{t("locked.scanQuotaBtn")}</span>
+                <span className="tabular-nums text-[11px] lg:text-xs">
+                  <span className="hidden lg:inline">(</span>
+                  {spaceStats.unscannedCount.toLocaleString()}
+                  <span className="hidden lg:inline">)</span>
                 </span>
               </button>
             )}
@@ -786,15 +790,20 @@ export function LockedFolderPage({
                   setReclaimTargetKeys([]);
                   setConfirmKind("reclaim_all");
                 }}
-                className="flex items-center gap-1.5 rounded-lg bg-emerald-500 px-2.5 sm:px-3 py-1.5 text-xs font-semibold text-zinc-950 hover:bg-emerald-400 disabled:opacity-50 cursor-pointer zq-press"
+                title={`${t("locked.reclaimAll")} (${spaceStats.count.toLocaleString()})`}
+                aria-label={`${t("locked.reclaimAll")} (${spaceStats.count.toLocaleString()})`}
+                className="flex items-center justify-center gap-1 lg:gap-1.5 rounded-lg bg-emerald-500 px-2 lg:px-3 py-1.5 text-xs font-semibold text-zinc-950 hover:bg-emerald-400 disabled:opacity-50 cursor-pointer zq-press"
               >
                 {busyAction === "reclaim" || busyAction === "smart_reclaim" ? (
-                  <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                  <Loader2 className="h-3.5 w-3.5 animate-spin shrink-0" />
                 ) : (
-                  <Sparkles className="h-3.5 w-3.5" />
+                  <Sparkles className="h-3.5 w-3.5 shrink-0" />
                 )}
-                <span>
-                  {t("locked.reclaimAll")} ({spaceStats.count.toLocaleString()})
+                <span className="hidden lg:inline">{t("locked.reclaimAll")}</span>
+                <span className="tabular-nums text-[11px] lg:text-xs">
+                  <span className="hidden lg:inline">(</span>
+                  {spaceStats.count.toLocaleString()}
+                  <span className="hidden lg:inline">)</span>
                 </span>
               </button>
             )}

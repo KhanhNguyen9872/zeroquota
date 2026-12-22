@@ -44,6 +44,7 @@ import type {
   AppSettings,
   CacheStats,
   ToolsStatus,
+  TunnelStatus,
   UpdateCheckState,
   UpdateInfo,
   VaultStatus,
@@ -193,7 +194,12 @@ export function SettingsPage({
   const [reinstalling, setReinstalling] = useState(false);
   const [selectedLanIp, setSelectedLanIp] = useState("");
   const [qrViaHub, setQrViaHub] = useState(true);
+  const [qrPreferHttps, setQrPreferHttps] = useState(true);
   const [qrUrlCopied, setQrUrlCopied] = useState(false);
+  const [tunnelStatus, setTunnelStatus] = useState<TunnelStatus | null>(null);
+  const [tunnelBusy, setTunnelBusy] = useState(false);
+  const [tunnelErr, setTunnelErr] = useState("");
+  const [tunnelCopied, setTunnelCopied] = useState(false);
   const [updateMsg, setUpdateMsg] = useState("");
   const [tokenCopied, setTokenCopied] = useState(false);
   const [form, setForm] = useState<AppSettings | null>(settings);
@@ -238,6 +244,36 @@ export function SettingsPage({
   const [policyCooldownEvery, setPolicyCooldownEvery] = useState<number>(3);
   const [policyCooldownSecs, setPolicyCooldownSecs] = useState<number>(60);
   const [policyWebUnlockDisabled, setPolicyWebUnlockDisabled] = useState<boolean>(false);
+
+  useEffect(() => {
+    let active = true;
+    bridge
+      .getTunnelStatus()
+      .then((st) => {
+        if (active) setTunnelStatus(st);
+      })
+      .catch(() => {});
+    let unsub: (() => void) | undefined;
+    bridge
+      .subscribeEvents((kind, payload) => {
+        if (kind === "tunnel:status" && active) {
+          const st = payload as TunnelStatus;
+          if (st && typeof st.status === "string") {
+            setTunnelStatus(st);
+            if (st.error) setTunnelErr(st.error);
+            else if (st.status === "running" || st.status === "stopped") setTunnelErr("");
+          }
+        }
+      })
+      .then((fn) => {
+        if (!active) fn();
+        else unsub = fn;
+      });
+    return () => {
+      active = false;
+      if (unsub) unsub();
+    };
+  }, []);
 
   // Support deep-link focus (e.g. clicking Speed Limit pill in Sidebar jumps to Transfers -> Bandwidth)
   useEffect(() => {
@@ -1312,6 +1348,135 @@ export function SettingsPage({
                 </label>
               </div>
 
+              {/* HTTPS Quick Tunnel & Custom HTTPS URL for Fullscreen Standalone PWA */}
+              <div className="rounded-xl border border-zinc-800 bg-zinc-900/40 p-3.5 sm:p-4 space-y-3 text-xs">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="min-w-0">
+                    <div className="flex flex-wrap items-center gap-2 font-semibold text-zinc-100">
+                      <Globe className="h-4 w-4 text-emerald-400 shrink-0" />
+                      <span>{t("settings.tunnelTitle")}</span>
+                      {tunnelStatus?.status === "running" ? (
+                        <span className="inline-flex items-center gap-1 rounded-full border border-emerald-500/40 bg-emerald-500/15 px-2 py-0.5 text-[10px] font-semibold text-emerald-300">
+                          <span className="h-1.5 w-1.5 rounded-full bg-emerald-400" />
+                          {t("settings.tunnelRunning")}
+                        </span>
+                      ) : tunnelStatus?.status === "installing" ? (
+                        <span className="inline-flex items-center gap-1 rounded-full border border-sky-500/40 bg-sky-500/15 px-2 py-0.5 text-[10px] font-semibold text-sky-300">
+                          <Loader2 className="h-3 w-3 animate-spin" />
+                          {t("settings.tunnelInstalling")}
+                        </span>
+                      ) : tunnelStatus?.status === "starting" ? (
+                        <span className="inline-flex items-center gap-1 rounded-full border border-amber-500/40 bg-amber-500/15 px-2 py-0.5 text-[10px] font-semibold text-amber-300">
+                          <Loader2 className="h-3 w-3 animate-spin" />
+                          {t("settings.tunnelStarting")}
+                        </span>
+                      ) : null}
+                    </div>
+                    <p className="mt-0.5 text-[11px] text-zinc-400 leading-relaxed">
+                      {t("settings.tunnelDesc")}
+                    </p>
+                  </div>
+                  <button
+                    type="button"
+                    disabled={tunnelBusy}
+                    onClick={async () => {
+                      setTunnelErr("");
+                      setTunnelBusy(true);
+                      try {
+                        if (
+                          tunnelStatus?.status === "running" ||
+                          tunnelStatus?.status === "starting"
+                        ) {
+                          const st = await bridge.stopTunnel();
+                          setTunnelStatus(st);
+                          patchForm({ ...form, webTunnelEnabled: false });
+                        } else {
+                          const st = await bridge.startTunnel();
+                          setTunnelStatus(st);
+                          const refreshed = await bridge.getSettings().catch(() => null);
+                          if (refreshed) {
+                            setForm(refreshed);
+                            onSaved(refreshed);
+                          } else {
+                            patchForm({ ...form, webEnabled: true, webTunnelEnabled: true });
+                          }
+                        }
+                      } catch (e) {
+                        setTunnelErr(e instanceof Error ? e.message : String(e));
+                      } finally {
+                        setTunnelBusy(false);
+                      }
+                    }}
+                    className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-semibold cursor-pointer disabled:opacity-50 shrink-0 ${
+                      tunnelStatus?.status === "running" || tunnelStatus?.status === "starting"
+                        ? "border border-rose-500/40 bg-rose-500/15 text-rose-300 hover:bg-rose-500/25"
+                        : "bg-emerald-500 text-zinc-950 hover:bg-emerald-400"
+                    }`}
+                  >
+                    {tunnelBusy ? (
+                      <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                    ) : (
+                      <Globe className="h-3.5 w-3.5" />
+                    )}
+                    {tunnelStatus?.status === "running" || tunnelStatus?.status === "starting"
+                      ? t("settings.tunnelStop")
+                      : t("settings.tunnelStart")}
+                  </button>
+                </div>
+
+                {tunnelStatus?.publicUrl && (
+                  <div className="flex flex-wrap items-center gap-2 rounded-lg border border-emerald-500/30 bg-emerald-500/10 px-2.5 py-2">
+                    <code className="min-w-0 flex-1 font-mono text-[11px] text-emerald-300 break-all">
+                      {tunnelStatus.publicUrl}
+                    </code>
+                    <button
+                      type="button"
+                      onClick={async () => {
+                        const ok = await copyTextToClipboard(tunnelStatus.publicUrl || "");
+                        if (ok) {
+                          setTunnelCopied(true);
+                          window.setTimeout(() => setTunnelCopied(false), 1800);
+                        }
+                      }}
+                      className="inline-flex items-center gap-1 rounded-md border border-emerald-500/40 bg-zinc-950/70 px-2 py-1 text-[11px] font-medium text-emerald-200 hover:bg-zinc-900 cursor-pointer shrink-0"
+                    >
+                      {tunnelCopied ? (
+                        <>
+                          <Check className="h-3 w-3 text-emerald-400" />
+                          {t("settings.qrCopied")}
+                        </>
+                      ) : (
+                        <>
+                          <Copy className="h-3 w-3" />
+                          {t("common.copy")}
+                        </>
+                      )}
+                    </button>
+                  </div>
+                )}
+
+                {tunnelErr && (
+                  <InlineErrorAlert
+                    source="tunnel"
+                    message={tunnelErr}
+                    onDismiss={() => setTunnelErr("")}
+                  />
+                )}
+
+                <label className="block space-y-1.5 pt-1 border-t border-zinc-800/80">
+                  <span className="text-zinc-400">{t("settings.publicUrlLabel")}</span>
+                  <input
+                    value={form.webPublicUrl || ""}
+                    onChange={(e) => patchForm({ ...form, webPublicUrl: e.target.value })}
+                    placeholder="https://my-pc.tailnet.ts.net or https://photos.mydomain.com"
+                    className="w-full rounded-lg border border-zinc-800 bg-zinc-950 px-3 py-2 font-mono text-xs text-zinc-100 outline-none focus:border-emerald-500/50"
+                  />
+                  <span className="block text-[11px] text-zinc-500">
+                    {t("settings.publicUrlHint")}
+                  </span>
+                </label>
+              </div>
+
               {form.webEnabled &&
                 (() => {
                   const lanIps = tools?.lanIps || [];
@@ -1327,11 +1492,20 @@ export function SettingsPage({
                       : lanIps[0] || "127.0.0.1"
                     : form.webHost.trim();
                   const tok = form.webToken.trim();
-                  const directBaseUrl = `http://${activeHost}:${form.webPort || 47821}`;
-                  const directUrl = `${directBaseUrl}${tok ? `/?token=${encodeURIComponent(tok)}` : ""}`;
+                  const lanBaseUrl = `http://${activeHost}:${form.webPort || 47821}`;
+                  const customHttps = (form.webPublicUrl || "").trim().replace(/\/+$/, "");
+                  const httpsBaseUrl =
+                    tunnelStatus?.status === "running" && tunnelStatus.publicUrl
+                      ? tunnelStatus.publicUrl.replace(/\/+$/, "")
+                      : /^https:\/\//i.test(customHttps)
+                        ? customHttps
+                        : "";
+                  const usingHttps = Boolean(httpsBaseUrl) && qrPreferHttps;
+                  const activeBaseUrl = usingHttps ? httpsBaseUrl : lanBaseUrl;
+                  const directUrl = `${activeBaseUrl}${tok ? `/?token=${encodeURIComponent(tok)}` : ""}`;
                   const hostLabel = (tools?.hostname || "").trim();
                   const hubParams = new URLSearchParams();
-                  hubParams.set("url", directBaseUrl);
+                  hubParams.set("url", activeBaseUrl);
                   if (tok) hubParams.set("token", tok);
                   if (hostLabel) hubParams.set("name", hostLabel);
                   const hubUrl = `https://khanhnguyen9872.github.io/zeroquota/#connect&${hubParams.toString()}`;
@@ -1342,39 +1516,76 @@ export function SettingsPage({
                       <QrCodeSvg value={connectUrl} size={132} />
                       <div className="w-full min-w-0 flex-1 space-y-2 text-xs">
                         <div className="flex flex-wrap items-center justify-between gap-2">
-                          <div className="flex items-center gap-1.5 font-semibold text-zinc-100">
+                          <div className="flex flex-wrap items-center gap-1.5 font-semibold text-zinc-100">
                             <Smartphone className="h-4 w-4 text-emerald-400 shrink-0" />
-                            {t("settings.qrTitle")}
+                            <span>{t("settings.qrTitle")}</span>
+                            {usingHttps ? (
+                              <span className="rounded-full border border-emerald-500/40 bg-emerald-500/15 px-2 py-0.5 text-[10px] font-semibold text-emerald-300">
+                                HTTPS · Fullscreen PWA
+                              </span>
+                            ) : (
+                              <span className="rounded-full border border-sky-500/35 bg-sky-500/15 px-2 py-0.5 text-[10px] font-semibold text-sky-300">
+                                LAN HTTP
+                              </span>
+                            )}
                           </div>
-                          <div className="inline-flex rounded-lg border border-zinc-800 bg-zinc-950 p-0.5 text-[11px]">
-                            <button
-                              type="button"
-                              onClick={() => setQrViaHub(true)}
-                              className={`rounded-md px-2 py-1 font-medium cursor-pointer transition ${
-                                qrViaHub
-                                  ? "bg-emerald-500/20 text-emerald-300"
-                                  : "text-zinc-400 hover:text-zinc-200"
-                              }`}
-                            >
-                              {t("settings.qrModeHub")}
-                            </button>
-                            <button
-                              type="button"
-                              onClick={() => setQrViaHub(false)}
-                              className={`rounded-md px-2 py-1 font-medium cursor-pointer transition ${
-                                !qrViaHub
-                                  ? "bg-emerald-500/20 text-emerald-300"
-                                  : "text-zinc-400 hover:text-zinc-200"
-                              }`}
-                            >
-                              {t("settings.qrModeDirect")}
-                            </button>
+                          <div className="flex flex-wrap items-center gap-1.5">
+                            {httpsBaseUrl && (
+                              <div className="inline-flex rounded-lg border border-zinc-800 bg-zinc-950 p-0.5 text-[11px]">
+                                <button
+                                  type="button"
+                                  onClick={() => setQrPreferHttps(true)}
+                                  className={`rounded-md px-2 py-1 font-medium cursor-pointer transition ${
+                                    qrPreferHttps
+                                      ? "bg-emerald-500/20 text-emerald-300"
+                                      : "text-zinc-400 hover:text-zinc-200"
+                                  }`}
+                                >
+                                  HTTPS
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => setQrPreferHttps(false)}
+                                  className={`rounded-md px-2 py-1 font-medium cursor-pointer transition ${
+                                    !qrPreferHttps
+                                      ? "bg-sky-500/20 text-sky-300"
+                                      : "text-zinc-400 hover:text-zinc-200"
+                                  }`}
+                                >
+                                  LAN
+                                </button>
+                              </div>
+                            )}
+                            <div className="inline-flex rounded-lg border border-zinc-800 bg-zinc-950 p-0.5 text-[11px]">
+                              <button
+                                type="button"
+                                onClick={() => setQrViaHub(true)}
+                                className={`rounded-md px-2 py-1 font-medium cursor-pointer transition ${
+                                  qrViaHub
+                                    ? "bg-emerald-500/20 text-emerald-300"
+                                    : "text-zinc-400 hover:text-zinc-200"
+                                }`}
+                              >
+                                {t("settings.qrModeHub")}
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => setQrViaHub(false)}
+                                className={`rounded-md px-2 py-1 font-medium cursor-pointer transition ${
+                                  !qrViaHub
+                                    ? "bg-emerald-500/20 text-emerald-300"
+                                    : "text-zinc-400 hover:text-zinc-200"
+                                }`}
+                              >
+                                {t("settings.qrModeDirect")}
+                              </button>
+                            </div>
                           </div>
                         </div>
                         <p className="text-zinc-400">
                           {qrViaHub ? t("settings.qrHubDesc") : t("settings.qrDesc")}
                         </p>
-                        {isBindAll && lanIps.length > 1 && (
+                        {!usingHttps && isBindAll && lanIps.length > 1 && (
                           <div className="flex flex-wrap gap-1.5">
                             {lanIps.map((ip) => (
                               <button

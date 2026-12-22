@@ -31,6 +31,7 @@ import type {
   TakeoutRunRecord,
   ToolsStatus,
   TrashPageResult,
+  TunnelStatus,
   UpdateInfo,
   UploadQueueSnapshot,
   UploadSummary,
@@ -88,6 +89,7 @@ const BRIDGE_EVENT_NAMES = [
   "vault:status_changed",
   "vault:migration_progress",
   "takeout:progress",
+  "tunnel:status",
   "app:second_instance",
 ] as const;
 
@@ -142,11 +144,9 @@ function connectSharedWs(): void {
       // ignore
     }
   }
-  const proto = window.location.protocol === "https:" ? "wss" : "ws";
-  const token = getWebToken();
-  const socket = new WebSocket(
-    `${proto}://${window.location.host}/api/ws${token ? `?token=${encodeURIComponent(token)}` : ""}`
-  );
+  const wsUrl = buildWsUrl(getWebToken());
+  if (!wsUrl) return;
+  const socket = new WebSocket(wsUrl);
   socket.onopen = () => {
     wsReconnectDelayMs = 1000;
   };
@@ -219,6 +219,62 @@ export function setWebToken(token: string): void {
 
 export const DEFAULT_PWA_HUB_URL = "https://khanhnguyen9872.github.io/zeroquota/";
 const PWA_HUB_STORAGE_KEY = "zq_pwa_hub_url";
+const ACTIVE_SERVER_URL_KEY = "zq_active_server_url";
+
+export function isHostedPwa(): boolean {
+  if (isTauri() || typeof window === "undefined") return false;
+  return (
+    import.meta.env.VITE_PWA_HUB === "1" ||
+    window.location.hostname.toLowerCase().endsWith(".github.io")
+  );
+}
+
+export function getApiBaseUrl(): string {
+  if (isTauri() || !isHostedPwa()) return "";
+  try {
+    return (localStorage.getItem(ACTIVE_SERVER_URL_KEY) || "").trim().replace(/\/+$/, "");
+  } catch {
+    return "";
+  }
+}
+
+export function setApiBaseUrl(url: string): void {
+  const cleaned = url.trim().replace(/\/+$/, "");
+  try {
+    if (cleaned) {
+      localStorage.setItem(ACTIVE_SERVER_URL_KEY, cleaned);
+    } else {
+      localStorage.removeItem(ACTIVE_SERVER_URL_KEY);
+    }
+  } catch {
+    // ignore storage errors
+  }
+  if (sharedWs) {
+    try {
+      sharedWs.close();
+    } catch {
+      // ignore
+    }
+    sharedWs = null;
+  }
+  tokenChangedListeners.forEach((fn) => fn());
+}
+
+export function resolveApiUrl(path: string): string {
+  const base = getApiBaseUrl();
+  return base ? `${base}${path}` : path;
+}
+
+function buildWsUrl(token: string): string {
+  const base = getApiBaseUrl();
+  if (isHostedPwa() && !base) return "";
+  const suffix = `/api/ws${token ? `?token=${encodeURIComponent(token)}` : ""}`;
+  if (base) {
+    return `${base.replace(/^https:/i, "wss:").replace(/^http:/i, "ws:")}${suffix}`;
+  }
+  const proto = window.location.protocol === "https:" ? "wss" : "ws";
+  return `${proto}://${window.location.host}${suffix}`;
+}
 
 export function getPwaHubUrl(): string {
   try {
@@ -303,7 +359,7 @@ export async function verifyWebToken(
     headers.Authorization = `Bearer ${cleaned}`;
   }
   try {
-    const res = await fetch("/api/vault/status", { headers });
+    const res = await fetch(resolveApiUrl("/api/vault/status"), { headers });
     if (res.ok) {
       return { ok: true };
     }
@@ -323,7 +379,7 @@ async function apiFetch<T>(path: string, init?: RequestInit): Promise<T> {
   if (token) {
     headers.Authorization = `Bearer ${token}`;
   }
-  const res = await fetch(path, { ...init, headers });
+  const res = await fetch(resolveApiUrl(path), { ...init, headers });
   if (!res.ok) {
     const err = await res.json().catch(() => ({ error: res.statusText }));
     const msg = err.error || `HTTP ${res.status}`;
@@ -480,7 +536,7 @@ export const bridge = {
       form.append("files", file, file.name);
     }
     const token = getWebToken();
-    const res = await fetch("/api/upload/multipart", {
+    const res = await fetch(resolveApiUrl("/api/upload/multipart"), {
       method: "POST",
       headers: token ? { Authorization: `Bearer ${token}` } : undefined,
       body: form,
@@ -532,7 +588,7 @@ export const bridge = {
     form.append("preserveMetadata", params.preserveMetadata ? "true" : "false");
     form.append("file", params.blob, params.filename);
     const token = getWebToken();
-    const res = await fetch("/api/photos/edit/save", {
+    const res = await fetch(resolveApiUrl("/api/photos/edit/save"), {
       method: "POST",
       headers: token ? { Authorization: `Bearer ${token}` } : undefined,
       body: form,
@@ -598,7 +654,9 @@ export const bridge = {
       return `zqthumb://localhost/${encoded}?w=${width}&h=${height}&crop=${cropFlag}${fullParam}`;
     }
     const token = getWebToken();
-    return `/api/thumb/${encoded}?w=${width}&h=${height}&crop=${cropFlag}${fullParam}${token ? `&token=${encodeURIComponent(token)}` : ""}`;
+    return resolveApiUrl(
+      `/api/thumb/${encoded}?w=${width}&h=${height}&crop=${cropFlag}${fullParam}${token ? `&token=${encodeURIComponent(token)}` : ""}`
+    );
   },
 
   localMediaUrl: (filePath: string, thumb = true): string => {
@@ -611,7 +669,9 @@ export const bridge = {
         : `zqthumb://localhost/__local__?path=${encoded}&thumb=${thumbFlag}`;
     }
     const token = getWebToken();
-    return `/api/local-media?path=${encoded}&thumb=${thumbFlag}${token ? `&token=${encodeURIComponent(token)}` : ""}`;
+    return resolveApiUrl(
+      `/api/local-media?path=${encoded}&thumb=${thumbFlag}${token ? `&token=${encodeURIComponent(token)}` : ""}`
+    );
   },
 
   mediaStreamUrl: (mediaKey: string): string => {
@@ -623,13 +683,17 @@ export const bridge = {
         : `zqmedia://localhost/${encoded}`;
     }
     const token = getWebToken();
-    return `/api/media/${encoded}${token ? `?token=${encodeURIComponent(token)}` : ""}`;
+    return resolveApiUrl(
+      `/api/media/${encoded}${token ? `?token=${encodeURIComponent(token)}` : ""}`
+    );
   },
 
   originalDownloadUrl: (mediaKey: string): string => {
     const encoded = encodeURIComponent(mediaKey);
     const token = getWebToken();
-    return `/api/photos/download/${encoded}${token ? `?token=${encodeURIComponent(token)}` : ""}`;
+    return resolveApiUrl(
+      `/api/photos/download/${encoded}${token ? `?token=${encodeURIComponent(token)}` : ""}`
+    );
   },
 
   syncLibrary: (): Promise<{
@@ -1016,6 +1080,19 @@ export const bridge = {
 
   toolsStatus: (): Promise<ToolsStatus> =>
     isTauri() ? tauriInvoke("tools_status") : apiFetch("/api/tools/status"),
+
+  getTunnelStatus: (): Promise<TunnelStatus> =>
+    isTauri() ? tauriInvoke("get_tunnel_status") : apiFetch("/api/tunnel/status"),
+
+  startTunnel: (): Promise<TunnelStatus> =>
+    isTauri()
+      ? tauriInvoke("start_tunnel")
+      : apiFetch("/api/tunnel/start", { method: "POST" }),
+
+  stopTunnel: (): Promise<TunnelStatus> =>
+    isTauri()
+      ? tauriInvoke("stop_tunnel")
+      : apiFetch("/api/tunnel/stop", { method: "POST" }),
 
   setAutoSync: (enabled: boolean): Promise<AppSettings> =>
     isTauri()

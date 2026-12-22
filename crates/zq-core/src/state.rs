@@ -720,6 +720,7 @@ pub struct AppState {
     queue_running: Arc<AtomicBool>,
     queue_state: std::sync::Mutex<UploadQueueSnapshot>,
     pub web_shutdown: Mutex<Option<tokio::sync::oneshot::Sender<()>>>,
+    pub tunnel: Arc<crate::tunnel::TunnelManager>,
     session_clients: Mutex<HashMap<String, reqwest::Client>>,
     session_refresh_lock: Mutex<()>,
     thumb_semaphore: Arc<Semaphore>,
@@ -787,6 +788,7 @@ impl AppState {
         let (sync_tx, _) = broadcast::channel(128);
         let (events_tx, _) = broadcast::channel(256);
 
+        let tunnel = Arc::new(crate::tunnel::TunnelManager::new(paths.data_dir.clone()));
         let state = Arc::new(Self {
             paths,
             db,
@@ -808,6 +810,7 @@ impl AppState {
             queue_running: Arc::new(AtomicBool::new(false)),
             queue_state: std::sync::Mutex::new(initial_snap),
             web_shutdown: Mutex::new(None),
+            tunnel,
             session_clients: Mutex::new(HashMap::new()),
             session_refresh_lock: Mutex::new(()),
             thumb_semaphore: Arc::new(Semaphore::new(12)),
@@ -843,6 +846,7 @@ impl AppState {
         );
         let (sync_tx, _) = broadcast::channel(64);
         let (events_tx, _) = broadcast::channel(64);
+        let tunnel = Arc::new(crate::tunnel::TunnelManager::new(paths.data_dir.clone()));
         Arc::new(Self {
             paths,
             db,
@@ -864,6 +868,7 @@ impl AppState {
             queue_running: Arc::new(AtomicBool::new(false)),
             queue_state: std::sync::Mutex::new(UploadQueueSnapshot::default()),
             web_shutdown: Mutex::new(None),
+            tunnel,
             session_clients: Mutex::new(HashMap::new()),
             session_refresh_lock: Mutex::new(()),
             thumb_semaphore: Arc::new(Semaphore::new(12)),
@@ -984,6 +989,66 @@ impl AppState {
         }
         tracing::warn!("spawn_bg called with no active Tokio runtime handle; skipping background task");
         false
+    }
+
+    pub fn get_tunnel_status(&self) -> crate::tunnel::TunnelStatus {
+        self.tunnel.status()
+    }
+
+    pub async fn start_tunnel(self: &Arc<Self>) -> Result<crate::tunnel::TunnelStatus, String> {
+        let mut settings = self.settings();
+        let mut changed = false;
+        if !settings.web_enabled {
+            settings.web_enabled = true;
+            changed = true;
+        }
+        if settings.web_token.trim().is_empty() {
+            settings.web_token = uuid::Uuid::new_v4().simple().to_string();
+            changed = true;
+        }
+        if !settings.web_tunnel_enabled {
+            settings.web_tunnel_enabled = true;
+            changed = true;
+        }
+        if changed {
+            self.persist_settings(&settings)?;
+        }
+        if self.web_shutdown.lock().await.is_none() {
+            let _ = crate::web::start_web_server(
+                self.clone(),
+                &settings.web_host,
+                settings.web_port,
+            )
+            .await;
+        }
+        let proxy = (!settings.proxy_url.trim().is_empty())
+            .then(|| settings.proxy_url.trim().to_string());
+        let st_cb = self.clone();
+        let cb: Arc<dyn Fn(crate::tunnel::TunnelStatus) + Send + Sync> =
+            Arc::new(move |status| {
+                st_cb.emit(
+                    "tunnel:status",
+                    serde_json::to_value(&status).unwrap_or_default(),
+                );
+            });
+        self.tunnel.start(settings.web_port, proxy, cb).await
+    }
+
+    pub async fn stop_tunnel(self: &Arc<Self>) -> crate::tunnel::TunnelStatus {
+        let mut settings = self.settings();
+        if settings.web_tunnel_enabled {
+            settings.web_tunnel_enabled = false;
+            let _ = self.persist_settings(&settings);
+        }
+        let st_cb = self.clone();
+        let cb: Arc<dyn Fn(crate::tunnel::TunnelStatus) + Send + Sync> =
+            Arc::new(move |status| {
+                st_cb.emit(
+                    "tunnel:status",
+                    serde_json::to_value(&status).unwrap_or_default(),
+                );
+            });
+        self.tunnel.stop(cb).await
     }
 
     pub fn emit(&self, kind: &str, payload: serde_json::Value) {
@@ -8491,6 +8556,7 @@ mod tests {
             queue_running: Arc::new(AtomicBool::new(false)),
             queue_state: std::sync::Mutex::new(UploadQueueSnapshot::default()),
             web_shutdown: Mutex::new(None),
+            tunnel: Arc::new(crate::tunnel::TunnelManager::new(paths.data_dir.clone())),
             session_clients: Mutex::new(HashMap::new()),
             session_refresh_lock: Mutex::new(()),
             thumb_semaphore: Arc::new(Semaphore::new(4)),
@@ -8711,6 +8777,7 @@ mod tests {
             queue_running: Arc::new(AtomicBool::new(false)),
             queue_state: std::sync::Mutex::new(UploadQueueSnapshot::default()),
             web_shutdown: Mutex::new(None),
+            tunnel: Arc::new(crate::tunnel::TunnelManager::new(paths.data_dir.clone())),
             session_clients: Mutex::new(HashMap::new()),
             session_refresh_lock: Mutex::new(()),
             thumb_semaphore: Arc::new(Semaphore::new(4)),

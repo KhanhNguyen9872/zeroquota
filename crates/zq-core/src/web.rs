@@ -158,13 +158,14 @@ async fn bearer_auth(
         return next.run(req).await;
     }
     if token.is_empty() {
-        if is_loopback_host(&settings.web_host) {
+        let tunnel_active = settings.web_tunnel_enabled || state.tunnel.is_active();
+        if is_loopback_host(&settings.web_host) && !tunnel_active {
             return next.run(req).await;
         }
         return (
             StatusCode::UNAUTHORIZED,
             Json(ApiError {
-                error: "webToken is required for non-loopback WebUI access".into(),
+                error: "webToken is required for non-loopback or HTTPS Tunnel WebUI access".into(),
             }),
         )
             .into_response();
@@ -308,6 +309,9 @@ pub fn build_router(state: Arc<AppState>, dist_dir: Option<PathBuf>) -> Router {
         .route("/cache/clear", post(api_cache_clear))
         .route("/cache/dir", post(api_cache_set_dir))
         .route("/tools/status", get(api_tools_status))
+        .route("/tunnel/status", get(api_tunnel_status))
+        .route("/tunnel/start", post(api_tunnel_start))
+        .route("/tunnel/stop", post(api_tunnel_stop))
         .route("/updates/check", get(api_check_updates))
         .route("/updates/reinstall-info", get(api_get_reinstall_info))
         .route("/ws", get(api_ws));
@@ -338,7 +342,13 @@ pub fn build_router(state: Arc<AppState>, dist_dir: Option<PathBuf>) -> Router {
                 || low == "http://tauri.localhost"
         }))
         .allow_methods([Method::GET, Method::POST, Method::DELETE, Method::OPTIONS])
-        .allow_headers([header::AUTHORIZATION, header::CONTENT_TYPE, header::RANGE]);
+        .allow_headers([header::AUTHORIZATION, header::CONTENT_TYPE, header::RANGE])
+        .expose_headers([
+            header::CONTENT_RANGE,
+            header::ACCEPT_RANGES,
+            header::CONTENT_LENGTH,
+            header::CONTENT_DISPOSITION,
+        ]);
 
     let mut router = Router::new()
         .nest("/api", api)
@@ -2346,13 +2356,16 @@ async fn api_save_settings(
     Json(mut settings): Json<AppSettings>,
 ) -> impl IntoResponse {
     if settings.web_enabled
-        && !is_loopback_host(&settings.web_host)
+        && (!is_loopback_host(&settings.web_host) || settings.web_tunnel_enabled)
         && settings.web_token.trim().is_empty()
     {
         settings.web_token = uuid::Uuid::new_v4().simple().to_string();
     }
     if let Err(e) = state.persist_settings(&settings) {
         return internal_err(e).into_response();
+    }
+    if (!settings.web_enabled || !settings.web_tunnel_enabled) && state.tunnel.is_active() {
+        let _ = state.stop_tunnel().await;
     }
     let _ = crate::autostart::set_auto_start(settings.auto_start_enabled);
     if settings.auto_sync_enabled {
@@ -2387,6 +2400,21 @@ async fn api_tools_status(State(state): State<Arc<AppState>>) -> impl IntoRespon
         "lanIps": detect_lan_ips(),
         "hostname": detect_hostname(),
     }))
+}
+
+async fn api_tunnel_status(State(state): State<Arc<AppState>>) -> impl IntoResponse {
+    Json(state.get_tunnel_status())
+}
+
+async fn api_tunnel_start(State(state): State<Arc<AppState>>) -> impl IntoResponse {
+    match state.start_tunnel().await {
+        Ok(st) => Json(st).into_response(),
+        Err(e) => bad_req(e).into_response(),
+    }
+}
+
+async fn api_tunnel_stop(State(state): State<Arc<AppState>>) -> impl IntoResponse {
+    Json(state.stop_tunnel().await)
 }
 
 async fn api_check_updates(State(state): State<Arc<AppState>>) -> impl IntoResponse {

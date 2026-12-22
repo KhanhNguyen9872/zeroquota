@@ -3,6 +3,7 @@ import react from "@vitejs/plugin-react";
 import tailwindcss from "@tailwindcss/vite";
 
 export default defineConfig({
+  base: process.env.VITE_BASE_PATH || "/",
   plugins: [react(), tailwindcss()],
   clearScreen: false,
   server: {
@@ -38,6 +39,9 @@ export default defineConfig({
           }
           if (id.includes("node_modules/qrcode/")) {
             return "vendor-qr";
+          }
+          if (id.includes("node_modules/jsqr/")) {
+            return "vendor-jsqr";
           }
           return undefined;
         },
