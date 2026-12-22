@@ -398,6 +398,7 @@ export interface ToolsStatus {
   syncRunning: boolean;
   dataDir: string;
   lanIps?: string[];
+  hostname?: string;
 }
 
 export interface UpdateInfo {

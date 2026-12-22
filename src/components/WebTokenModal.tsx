@@ -6,11 +6,12 @@ import {
   EyeOff,
   KeyRound,
   Loader2,
+  Router,
   Trash2,
   X,
 } from "lucide-react";
 import logoImg from "../assets/logo.png";
-import { getWebToken, setWebToken, verifyWebToken } from "../lib/bridge";
+import { getPwaHubUrl, getWebToken, setWebToken, verifyWebToken } from "../lib/bridge";
 import { useI18n } from "../lib/i18n";
 
 interface WebTokenModalProps {
@@ -212,7 +213,7 @@ export function WebTokenModal({
         )}
 
         <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
-          <div>
+          <div className="flex flex-wrap items-center gap-2">
             {hasSavedToken && (
               <button
                 type="button"
@@ -224,6 +225,13 @@ export function WebTokenModal({
                 {t("webAuth.clearToken")}
               </button>
             )}
+            <a
+              href={getPwaHubUrl()}
+              className="flex items-center gap-1.5 rounded-xl border border-zinc-700 bg-zinc-900 px-3 py-2 text-xs font-medium text-zinc-300 hover:bg-zinc-800 hover:text-emerald-300 cursor-pointer"
+            >
+              <Router className="h-3.5 w-3.5 text-emerald-400" />
+              {t("webAuth.openHub")}
+            </a>
           </div>
           <div className="flex items-center gap-2 ml-auto">
             {!required && (

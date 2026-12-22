@@ -1,5 +1,6 @@
-import { ChevronRight, Globe, HelpCircle, KeyRound, Loader2, Menu, Monitor, Moon, RefreshCw, Sun, Trash2, Upload } from "lucide-react";
-import { isTauri } from "../lib/bridge";
+import { useEffect, useState } from "react";
+import { ChevronRight, Globe, HelpCircle, KeyRound, Loader2, Maximize2, Menu, Minimize2, Monitor, Moon, RefreshCw, Router, Sun, Trash2, Upload } from "lucide-react";
+import { getPwaHubUrl, isTauri } from "../lib/bridge";
 import { formatBytes } from "../lib/format";
 import { useI18n, type Language, type ThemeMode } from "../lib/i18n";
 import type {
@@ -55,6 +56,31 @@ export function TopBar({
   onChangeLang,
 }: TopBarProps) {
   const { lang, theme, toggleLang, toggleTheme, t } = useI18n();
+  const [isFullscreen, setIsFullscreen] = useState(false);
+  const canFullscreen =
+    !isTauri() &&
+    typeof document !== "undefined" &&
+    Boolean(document.fullscreenEnabled || document.documentElement?.requestFullscreen) &&
+    !(typeof window !== "undefined" && window.matchMedia?.("(display-mode: standalone)").matches);
+
+  useEffect(() => {
+    if (isTauri() || typeof document === "undefined") return;
+    const onFs = () => setIsFullscreen(Boolean(document.fullscreenElement));
+    document.addEventListener("fullscreenchange", onFs);
+    return () => document.removeEventListener("fullscreenchange", onFs);
+  }, []);
+
+  const handleToggleFullscreen = async () => {
+    try {
+      if (document.fullscreenElement) {
+        await document.exitFullscreen();
+      } else if (document.documentElement?.requestFullscreen) {
+        await document.documentElement.requestFullscreen();
+      }
+    } catch {
+      // Browser may reject fullscreen outside user gesture or on iOS Safari
+    }
+  };
   const hasBreakdown =
     quotaDetails &&
     quotaDetails.totalBytes > 0 &&
@@ -229,6 +255,31 @@ export function TopBar({
             }`}
           >
             <KeyRound className="h-3.5 w-3.5" />
+          </button>
+        )}
+        {!isTauri() && (
+          <a
+            href={getPwaHubUrl()}
+            title={t("topbar.openHub")}
+            aria-label={t("topbar.openHub")}
+            className="hidden sm:flex h-8 w-8 items-center justify-center rounded-lg border border-zinc-700 bg-zinc-900 text-zinc-200 hover:bg-zinc-800 cursor-pointer zq-press"
+          >
+            <Router className="h-3.5 w-3.5 text-emerald-400" />
+          </a>
+        )}
+        {canFullscreen && (
+          <button
+            type="button"
+            onClick={() => void handleToggleFullscreen()}
+            title={isFullscreen ? t("topbar.exitFullscreen") : t("topbar.fullscreen")}
+            aria-label={isFullscreen ? t("topbar.exitFullscreen") : t("topbar.fullscreen")}
+            className="flex h-8 w-8 items-center justify-center rounded-lg border border-zinc-700 bg-zinc-900 text-zinc-200 hover:bg-zinc-800 cursor-pointer zq-press"
+          >
+            {isFullscreen ? (
+              <Minimize2 className="h-3.5 w-3.5 text-emerald-400" />
+            ) : (
+              <Maximize2 className="h-3.5 w-3.5" />
+            )}
           </button>
         )}
         <button

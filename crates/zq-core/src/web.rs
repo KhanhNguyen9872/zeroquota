@@ -36,6 +36,45 @@ pub fn is_loopback_host(host: &str) -> bool {
     )
 }
 
+pub fn detect_hostname() -> String {
+    if let Ok(name) = std::env::var("COMPUTERNAME") {
+        let trimmed = name.trim();
+        if !trimmed.is_empty() {
+            return trimmed.to_string();
+        }
+    }
+    if let Ok(name) = std::env::var("HOSTNAME") {
+        let trimmed = name.trim();
+        if !trimmed.is_empty() {
+            return trimmed.to_string();
+        }
+    }
+    if let Ok(raw) = std::fs::read_to_string("/etc/hostname") {
+        let trimmed = raw.trim();
+        if !trimmed.is_empty() {
+            return trimmed.to_string();
+        }
+    }
+    "ZeroQuota".to_string()
+}
+
+async fn private_network_access_headers(req: Request, next: Next) -> Response {
+    let wants_pna = req
+        .headers()
+        .get("access-control-request-private-network")
+        .and_then(|v| v.to_str().ok())
+        .map(|v| v.eq_ignore_ascii_case("true"))
+        .unwrap_or(false);
+    let mut res = next.run(req).await;
+    if wants_pna {
+        res.headers_mut().insert(
+            axum::http::HeaderName::from_static("access-control-allow-private-network"),
+            HeaderValue::from_static("true"),
+        );
+    }
+    res
+}
+
 pub fn detect_lan_ips() -> Vec<String> {
     let mut ips: Vec<String> = Vec::new();
     for target in ["8.8.8.8:80", "1.1.1.1:80"] {
@@ -294,6 +333,7 @@ pub fn build_router(state: Arc<AppState>, dist_dir: Option<PathBuf>) -> Router {
                 || low.starts_with("http://127.0.0.1")
                 || low.starts_with("http://[::1]")
                 || low.starts_with("https://localhost")
+                || low == "https://khanhnguyen9872.github.io"
                 || low == "tauri://localhost"
                 || low == "http://tauri.localhost"
         }))
@@ -304,6 +344,7 @@ pub fn build_router(state: Arc<AppState>, dist_dir: Option<PathBuf>) -> Router {
         .nest("/api", api)
         .layer(middleware::from_fn_with_state(state.clone(), bearer_auth))
         .layer(cors)
+        .layer(middleware::from_fn(private_network_access_headers))
         .with_state(state);
 
     if let Some(dist) = dist_dir {
@@ -354,7 +395,15 @@ pub async fn stop_web_server(state: &AppState) {
 }
 
 async fn api_health() -> impl IntoResponse {
-    Json(json!({ "ok": true, "service": "zeroquota", "version": env!("CARGO_PKG_VERSION") }))
+    (
+        [(header::CACHE_CONTROL, "no-store")],
+        Json(json!({
+            "ok": true,
+            "service": "zeroquota",
+            "version": env!("CARGO_PKG_VERSION"),
+            "hostname": detect_hostname(),
+        })),
+    )
 }
 
 async fn api_network_status(State(state): State<Arc<AppState>>) -> impl IntoResponse {
@@ -2336,6 +2385,7 @@ async fn api_tools_status(State(state): State<Arc<AppState>>) -> impl IntoRespon
         "syncRunning": state.sync_manager.is_running(),
         "dataDir": state.paths.data_dir.to_string_lossy().to_string(),
         "lanIps": detect_lan_ips(),
+        "hostname": detect_hostname(),
     }))
 }
 
@@ -2428,6 +2478,37 @@ mod tests {
         let json: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
         assert_eq!(json["ok"], true);
         assert_eq!(json["service"], "zeroquota");
+        assert!(json["hostname"].as_str().is_some_and(|s| !s.is_empty()));
+
+        // Preflight from ZeroQuota Connect PWA Hub on GitHub Pages + PNA header
+        let preflight = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::OPTIONS)
+                    .uri("/api/health")
+                    .header("origin", "https://khanhnguyen9872.github.io")
+                    .header("access-control-request-method", "GET")
+                    .header("access-control-request-private-network", "true")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            preflight
+                .headers()
+                .get("access-control-allow-origin")
+                .and_then(|v| v.to_str().ok()),
+            Some("https://khanhnguyen9872.github.io")
+        );
+        assert_eq!(
+            preflight
+                .headers()
+                .get("access-control-allow-private-network")
+                .and_then(|v| v.to_str().ok()),
+            Some("true")
+        );
 
         let res = app
             .oneshot(Request::builder().uri("/api/photos").body(Body::empty()).unwrap())

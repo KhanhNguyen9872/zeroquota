@@ -192,6 +192,7 @@ export function SettingsPage({
   const [checkingUpdate, setCheckingUpdate] = useState(false);
   const [reinstalling, setReinstalling] = useState(false);
   const [selectedLanIp, setSelectedLanIp] = useState("");
+  const [qrViaHub, setQrViaHub] = useState(true);
   const [qrUrlCopied, setQrUrlCopied] = useState(false);
   const [updateMsg, setUpdateMsg] = useState("");
   const [tokenCopied, setTokenCopied] = useState(false);
@@ -1326,17 +1327,53 @@ export function SettingsPage({
                       : lanIps[0] || "127.0.0.1"
                     : form.webHost.trim();
                   const tok = form.webToken.trim();
-                  const connectUrl = `http://${activeHost}:${form.webPort || 47821}${tok ? `/?token=${encodeURIComponent(tok)}` : ""}`;
+                  const directBaseUrl = `http://${activeHost}:${form.webPort || 47821}`;
+                  const directUrl = `${directBaseUrl}${tok ? `/?token=${encodeURIComponent(tok)}` : ""}`;
+                  const hostLabel = (tools?.hostname || "").trim();
+                  const hubParams = new URLSearchParams();
+                  hubParams.set("url", directBaseUrl);
+                  if (tok) hubParams.set("token", tok);
+                  if (hostLabel) hubParams.set("name", hostLabel);
+                  const hubUrl = `https://khanhnguyen9872.github.io/zeroquota/#connect&${hubParams.toString()}`;
+                  const connectUrl = qrViaHub ? hubUrl : directUrl;
 
                   return (
                     <div className="flex flex-col sm:flex-row items-start sm:items-center gap-4 rounded-xl border border-zinc-800 bg-zinc-900/40 p-4 overflow-hidden">
                       <QrCodeSvg value={connectUrl} size={132} />
                       <div className="w-full min-w-0 flex-1 space-y-2 text-xs">
-                        <div className="flex items-center gap-1.5 font-semibold text-zinc-100">
-                          <Smartphone className="h-4 w-4 text-emerald-400 shrink-0" />
-                          {t("settings.qrTitle")}
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                          <div className="flex items-center gap-1.5 font-semibold text-zinc-100">
+                            <Smartphone className="h-4 w-4 text-emerald-400 shrink-0" />
+                            {t("settings.qrTitle")}
+                          </div>
+                          <div className="inline-flex rounded-lg border border-zinc-800 bg-zinc-950 p-0.5 text-[11px]">
+                            <button
+                              type="button"
+                              onClick={() => setQrViaHub(true)}
+                              className={`rounded-md px-2 py-1 font-medium cursor-pointer transition ${
+                                qrViaHub
+                                  ? "bg-emerald-500/20 text-emerald-300"
+                                  : "text-zinc-400 hover:text-zinc-200"
+                              }`}
+                            >
+                              {t("settings.qrModeHub")}
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => setQrViaHub(false)}
+                              className={`rounded-md px-2 py-1 font-medium cursor-pointer transition ${
+                                !qrViaHub
+                                  ? "bg-emerald-500/20 text-emerald-300"
+                                  : "text-zinc-400 hover:text-zinc-200"
+                              }`}
+                            >
+                              {t("settings.qrModeDirect")}
+                            </button>
+                          </div>
                         </div>
-                        <p className="text-zinc-400">{t("settings.qrDesc")}</p>
+                        <p className="text-zinc-400">
+                          {qrViaHub ? t("settings.qrHubDesc") : t("settings.qrDesc")}
+                        </p>
                         {isBindAll && lanIps.length > 1 && (
                           <div className="flex flex-wrap gap-1.5">
                             {lanIps.map((ip) => (

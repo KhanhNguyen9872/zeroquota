@@ -2046,6 +2046,7 @@ fn tools_status(state: State<'_, Arc<AppState>>) -> CmdResult<serde_json::Value>
         "syncRunning": state.sync_manager.is_running(),
         "dataDir": state.paths.data_dir.to_string_lossy().to_string(),
         "lanIps": zq_core::web::detect_lan_ips(),
+        "hostname": zq_core::web::detect_hostname(),
     }))
 }
 

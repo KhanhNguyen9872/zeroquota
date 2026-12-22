@@ -217,17 +217,46 @@ export function setWebToken(token: string): void {
   tokenChangedListeners.forEach((fn) => fn());
 }
 
+export const DEFAULT_PWA_HUB_URL = "https://khanhnguyen9872.github.io/zeroquota/";
+const PWA_HUB_STORAGE_KEY = "zq_pwa_hub_url";
+
+export function getPwaHubUrl(): string {
+  try {
+    const saved = localStorage.getItem(PWA_HUB_STORAGE_KEY);
+    if (saved && /^https?:\/\//i.test(saved)) return saved;
+  } catch {
+    // ignore storage errors
+  }
+  return `${DEFAULT_PWA_HUB_URL}#hub`;
+}
+
 export function hydrateWebTokenFromUrl(): boolean {
   if (isTauri() || typeof window === "undefined") return false;
   try {
     const url = new URL(window.location.href);
+    let mutated = false;
+    let foundToken = false;
+    const hub = url.searchParams.get("hub");
+    if (hub && /^https?:\/\//i.test(hub.trim())) {
+      try {
+        localStorage.setItem(PWA_HUB_STORAGE_KEY, hub.trim());
+      } catch {
+        // ignore storage errors
+      }
+      url.searchParams.delete("hub");
+      mutated = true;
+    }
     const tok = url.searchParams.get("token");
     if (tok && tok.trim()) {
       setWebToken(tok);
       url.searchParams.delete("token");
-      window.history.replaceState({}, "", `${url.pathname}${url.search}${url.hash}`);
-      return true;
+      mutated = true;
+      foundToken = true;
     }
+    if (mutated) {
+      window.history.replaceState({}, "", `${url.pathname}${url.search}${url.hash}`);
+    }
+    return foundToken;
   } catch {
     // ignore invalid URL
   }
