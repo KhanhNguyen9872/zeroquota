@@ -481,6 +481,50 @@ async fn delete_trash_permanently(
 }
 
 #[tauri::command]
+async fn restore_all_trash(state: State<'_, Arc<AppState>>) -> CmdResult<usize> {
+    let email = state.active_email()?;
+    let mut page_id: Option<String> = None;
+    let mut visited = std::collections::HashSet::<String>::new();
+    let mut all_dks: Vec<String> = Vec::new();
+    for _ in 0..200 {
+        if let Some(ref pid) = page_id {
+            if !visited.insert(pid.clone()) {
+                break;
+            }
+        }
+        let pid_req = page_id.clone();
+        let page = state
+            .rpc_with_refresh(&email, move |rpc| {
+                let p = pid_req.clone();
+                async move { rpc.get_trash_items(p.as_deref()).await }
+            })
+            .await?;
+        for it in page.items {
+            if let Some(dk) = it.dedup_key.filter(|s| !s.is_empty()) {
+                all_dks.push(dk);
+            }
+        }
+        page_id = page.next_page_id.filter(|s| !s.is_empty());
+        if page_id.is_none() {
+            break;
+        }
+    }
+    if all_dks.is_empty() {
+        return Ok(0);
+    }
+    let total = all_dks.len();
+    let dks = all_dks.clone();
+    state
+        .rpc_with_refresh(&email, move |rpc| {
+            let dks = dks.clone();
+            async move { rpc.restore_from_trash(&dks).await }
+        })
+        .await?;
+    state.update_sidebar_trash_badge(&email, 0, false).await;
+    Ok(total)
+}
+
+#[tauri::command]
 async fn empty_trash(state: State<'_, Arc<AppState>>) -> CmdResult<usize> {
     let email = state.active_email()?;
     let mut page_id: Option<String> = None;
@@ -2925,6 +2969,7 @@ pub fn run() {
             open_reauth_window,
             list_trash_items,
             restore_trash_items,
+            restore_all_trash,
             delete_trash_permanently,
             empty_trash,
             list_locked_folder_items,

@@ -92,7 +92,9 @@ export function TrashPage({
   const [loading, setLoading] = useState(true);
   const [hasLoaded, setHasLoaded] = useState(false);
   const [loadingMore, setLoadingMore] = useState(false);
-  const [busyAction, setBusyAction] = useState<null | "empty" | "restore" | "delete">(null);
+  const [busyAction, setBusyAction] = useState<
+    null | "empty" | "restore" | "restore_all" | "delete"
+  >(null);
   const busy = busyAction !== null;
   const [error, setError] = useState("");
   const [filterMode, setFilterMode] = useState<TrashFilterMode>("all");
@@ -100,7 +102,9 @@ export function TrashPage({
   const [filtersExpanded, setFiltersExpanded] = useState(() => isDesktopViewport());
   const [selectMode, setSelectMode] = useState(false);
   const [selected, setSelected] = useState<Set<string>>(new Set());
-  const [confirmKind, setConfirmKind] = useState<null | "empty" | "delete" | "restore">(null);
+  const [confirmKind, setConfirmKind] = useState<
+    null | "empty" | "delete" | "restore" | "restore_all"
+  >(null);
   const [lightboxIdx, setLightboxIdx] = useState<number | null>(null);
   const [lightboxOrigin, setLightboxOrigin] = useState<LightboxOriginRect | null>(null);
   const [menu, setMenu] = useState<ContextMenuState | null>(null);
@@ -253,6 +257,22 @@ export function TrashPage({
     try {
       const n = await bridge.deleteTrashPermanently(keys);
       onToast?.(t("trash.deletedToast", { count: n }));
+      setSelected(new Set());
+      await loadPage(null, false);
+      onChanged();
+    } catch (e) {
+      setError(e instanceof Error ? e.message : String(e));
+    } finally {
+      setBusyAction(null);
+    }
+  };
+
+  const handleRestoreAll = async () => {
+    setBusyAction("restore_all");
+    setError("");
+    try {
+      const n = await bridge.restoreAllTrash();
+      onToast?.(t("trash.restoredToast", { count: n }));
       setSelected(new Set());
       await loadPage(null, false);
       onChanged();
@@ -475,6 +495,21 @@ export function TrashPage({
             >
               <RefreshCw className={`h-3.5 w-3.5 ${loading ? "animate-spin" : ""}`} />
               <span className="hidden lg:inline">{t("common.refresh")}</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => setConfirmKind("restore_all")}
+              disabled={busy || loading || items.length === 0}
+              title={t("trash.restoreAll")}
+              aria-label={t("trash.restoreAll")}
+              className="flex items-center justify-center gap-1.5 rounded-lg border border-emerald-500/40 bg-emerald-500/15 px-2 md:px-3 py-1.5 text-xs font-semibold text-emerald-300 hover:bg-emerald-500/25 disabled:opacity-50 cursor-pointer zq-press"
+            >
+              {busyAction === "restore_all" ? (
+                <Loader2 className="h-3.5 w-3.5 animate-spin" />
+              ) : (
+                <RotateCcw className="h-3.5 w-3.5" />
+              )}
+              <span className="hidden md:inline">{t("trash.restoreAll")}</span>
             </button>
             <button
               type="button"
@@ -860,6 +895,19 @@ export function TrashPage({
         onConfirm={() => {
           setConfirmKind(null);
           void handleDeleteSelected();
+        }}
+      />
+
+      <ConfirmDialog
+        open={confirmKind === "restore_all"}
+        title={t("trash.confirmRestoreAllTitle")}
+        description={t("trash.confirmRestoreAllDesc")}
+        confirmLabel={t("trash.restoreAll")}
+        cancelLabel={t("common.no")}
+        onCancel={() => setConfirmKind(null)}
+        onConfirm={() => {
+          setConfirmKind(null);
+          void handleRestoreAll();
         }}
       />
 

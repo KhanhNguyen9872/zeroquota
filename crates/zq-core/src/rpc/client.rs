@@ -790,7 +790,9 @@ impl GooglePhotosRpcClient {
         if dedup_keys.is_empty() {
             return Ok(());
         }
-        self.call_rpc("XwAOJf", json!([null, 3, dedup_keys, 2])).await?;
+        for chunk in dedup_keys.chunks(250) {
+            self.call_rpc("XwAOJf", json!([null, 3, chunk, 2])).await?;
+        }
         Ok(())
     }
 

@@ -1334,6 +1334,17 @@ export const bridge = {
             }).then((r) => r.count)
     ),
 
+  restoreAllTrash: (): Promise<number> =>
+    trackActivity(
+      { kind: "restore_all_trash", targetPage: "trash" },
+      () =>
+        isTauri()
+          ? tauriInvoke("restore_all_trash")
+          : apiFetch<{ count: number }>("/api/trash/restore-all", { method: "POST" }).then(
+              (r) => r.count
+            )
+    ),
+
   emptyTrash: (): Promise<number> =>
     trackActivity(
       { kind: "empty_trash", targetPage: "trash" },

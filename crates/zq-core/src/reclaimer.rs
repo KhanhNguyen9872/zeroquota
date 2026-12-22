@@ -265,6 +265,75 @@ impl LiveReclaimCloudClient {
     }
 }
 
+/// Selects exact normal-library `dedup_key`s to move to Trash for a Locked Folder batch.
+/// Exact matches always win. When Google Photos renames an unlocked item's `dedup_key` with a
+/// `:timestamp_hex` suffix (e.g. `abc` -> `abc:1a29f461846`), an unmatched key whose 20-byte SHA-1
+/// prefix maps unambiguously (1:1) to a returned normal-library key is resolved to that exact key
+/// only if it newly appeared after `Pp2Xxe` unlock or `live_locked` confirms the original key is
+/// no longer inside Locked Folder.
+fn resolve_locked_trash_targets(
+    unique: &[String],
+    pre_unlock_normal: &std::collections::HashSet<String>,
+    post_unlock_normal: &std::collections::HashSet<String>,
+    live_locked: Option<&std::collections::HashSet<String>>,
+) -> Vec<String> {
+    let mut exact_matched = std::collections::HashSet::new();
+    let mut sha1_unique_count: std::collections::HashMap<String, usize> =
+        std::collections::HashMap::new();
+    for dk in unique {
+        if post_unlock_normal.contains(dk) {
+            exact_matched.insert(dk.clone());
+        }
+        if let Some(h) = crate::state::dedup_key_to_sha1_b64(dk) {
+            *sha1_unique_count.entry(h).or_insert(0) += 1;
+        }
+    }
+
+    let mut sha1_normal_candidates: std::collections::HashMap<String, Vec<String>> =
+        std::collections::HashMap::new();
+    for nk in post_unlock_normal {
+        if exact_matched.contains(nk) {
+            continue;
+        }
+        if let Some(h) = crate::state::dedup_key_to_sha1_b64(nk) {
+            sha1_normal_candidates
+                .entry(h)
+                .or_default()
+                .push(nk.clone());
+        }
+    }
+
+    let mut targets = Vec::new();
+    let mut seen_targets = std::collections::HashSet::new();
+    for dk in unique {
+        if exact_matched.contains(dk) {
+            if seen_targets.insert(dk.clone()) {
+                targets.push(dk.clone());
+            }
+            continue;
+        }
+        let Some(h) = crate::state::dedup_key_to_sha1_b64(dk) else {
+            continue;
+        };
+        if sha1_unique_count.get(&h).copied().unwrap_or(0) != 1 {
+            continue;
+        }
+        let Some(cands) = sha1_normal_candidates.get(&h) else {
+            continue;
+        };
+        if cands.len() != 1 {
+            continue;
+        }
+        let alias = &cands[0];
+        let appeared_after_unlock = !pre_unlock_normal.contains(alias);
+        let absent_from_locked = live_locked.is_some_and(|ll| !ll.contains(dk));
+        if (appeared_after_unlock || absent_from_locked) && seen_targets.insert(alias.clone()) {
+            targets.push(alias.clone());
+        }
+    }
+    targets
+}
+
 #[async_trait]
 impl ReclaimCloudClient for LiveReclaimCloudClient {
     async fn resolve_download_url_for(
@@ -648,7 +717,8 @@ impl ReclaimCloudClient for LiveReclaimCloudClient {
             }
         };
 
-        let mut in_normal = lookup_normal(&unique).await?;
+        let pre_unlock_normal = lookup_normal(&unique).await?;
+        let mut in_normal = pre_unlock_normal.clone();
         let need_unlock: Vec<String> = unique
             .iter()
             .filter(|dk| !in_normal.contains(*dk))
@@ -686,25 +756,29 @@ impl ReclaimCloudClient for LiveReclaimCloudClient {
             }
         }
 
-        let to_trash: Vec<String> = unique
-            .iter()
-            .filter(|dk| in_normal.contains(*dk))
-            .cloned()
-            .collect();
+        let mut trashed_keys = std::collections::HashSet::new();
+        let to_trash =
+            resolve_locked_trash_targets(&unique, &pre_unlock_normal, &in_normal, None);
         if !to_trash.is_empty() {
             self.move_to_trash(&to_trash).await?;
             // Confirm trashed keys actually left the normal library (never falsely trust HTTP 200).
-            let still_normal = lookup_normal(&to_trash).await?;
-            if !still_normal.is_empty() {
+            let still_normal_all = lookup_normal(&to_trash).await?;
+            let still_normal_count = to_trash
+                .iter()
+                .filter(|k| still_normal_all.contains(*k))
+                .count();
+            if still_normal_count > 0 {
                 return Err(ReclaimError::SafetyViolation(format!(
-                    "Move to Trash did not remove {} unlocked item(s) from the library; refusing to mark them trashed.",
-                    still_normal.len()
+                    "Move to Trash did not remove {still_normal_count} unlocked item(s) from the library; refusing to mark them trashed."
                 )));
             }
+            trashed_keys.extend(to_trash);
         }
 
-        // Verify none of the original locked items remained inside Locked Folder if any never showed in swbisb.
-        if to_trash.len() < unique.len() {
+        // If any original locked item was not matched by exact key or fresh post-unlock alias,
+        // inspect live Locked Folder to catch pre-existing `:timestamp_hex` renamed copies and
+        // ensure no original remained stranded inside Locked Folder.
+        if trashed_keys.len() < unique.len() {
             if let Some(live_locked) = self.list_locked_dedup_keys().await? {
                 let stranded: Vec<&String> = unique
                     .iter()
@@ -715,6 +789,28 @@ impl ReclaimCloudClient for LiveReclaimCloudClient {
                         "{} Locked Folder item(s) could not be unlocked and moved to Trash; refusing to re-upload duplicates.",
                         stranded.len()
                     )));
+                }
+                let extra_aliases: Vec<String> = resolve_locked_trash_targets(
+                    &unique,
+                    &pre_unlock_normal,
+                    &in_normal,
+                    Some(&live_locked),
+                )
+                .into_iter()
+                .filter(|k| !trashed_keys.contains(k))
+                .collect();
+                if !extra_aliases.is_empty() {
+                    self.move_to_trash(&extra_aliases).await?;
+                    let still_normal_all = lookup_normal(&extra_aliases).await?;
+                    let still_normal_count = extra_aliases
+                        .iter()
+                        .filter(|k| still_normal_all.contains(*k))
+                        .count();
+                    if still_normal_count > 0 {
+                        return Err(ReclaimError::SafetyViolation(format!(
+                            "Move to Trash did not remove {still_normal_count} renamed unlocked item(s) from the library; refusing to mark them trashed."
+                        )));
+                    }
                 }
             }
         }
@@ -4804,6 +4900,54 @@ mod tests {
         assert_eq!(
             plain.to_string(),
             "rpc error: RPC XwAOJf rejected (code=None): network timeout"
+        );
+    }
+
+    #[test]
+    fn test_resolve_locked_trash_targets_handles_composite_suffix_aliases() {
+        use std::collections::HashSet;
+        let k_exact = "7TrT1TKSn8D49nAoEytVwxL4Mcc".to_string();
+        let k_renamed = "G5KA-eb0pA1aqzXVascdmKWc9Ro".to_string();
+        let k_renamed_alias = "G5KA-eb0pA1aqzXVascdmKWc9Ro:1a29f461846".to_string();
+        let k_dup_a = "J63qFlE00m4-xuOnG3-O_-8FI5M:1a29bd0cf8c".to_string();
+        let k_dup_b = "J63qFlE00m4-xuOnG3-O_-8FI5M:1a29f15c32d".to_string();
+        let k_dup_alias = "J63qFlE00m4-xuOnG3-O_-8FI5M:99999999999".to_string();
+        let k_locked = "irMCQk2icxSh_D6F9uYCYE7uhrs".to_string();
+        let k_locked_normal_copy = "irMCQk2icxSh_D6F9uYCYE7uhrs:1a29f4644bf".to_string();
+
+        // Case A (exact) + Case B (newly appeared after unlock) + ambiguous SHA-1 skipped
+        let unique = vec![
+            k_exact.clone(),
+            k_renamed.clone(),
+            k_dup_a.clone(),
+            k_dup_b.clone(),
+            k_locked.clone(),
+        ];
+        let pre: HashSet<String> = [k_locked_normal_copy.clone()].into_iter().collect();
+        let post: HashSet<String> = [
+            k_exact.clone(),
+            k_renamed_alias.clone(),
+            k_dup_alias.clone(),
+            k_locked_normal_copy.clone(),
+        ]
+        .into_iter()
+        .collect();
+        let initial = resolve_locked_trash_targets(&unique, &pre, &post, None);
+        assert_eq!(initial, vec![k_exact.clone(), k_renamed_alias.clone()]);
+
+        // Case C: pre-existing :timestamp_hex alias is only resolved when original left Locked Folder
+        let pre_with_renamed: HashSet<String> =
+            [k_renamed_alias.clone(), k_locked_normal_copy.clone()]
+                .into_iter()
+                .collect();
+        assert_eq!(
+            resolve_locked_trash_targets(&unique, &pre_with_renamed, &post, None),
+            vec![k_exact.clone()]
+        );
+        let live_locked: HashSet<String> = [k_locked.clone()].into_iter().collect();
+        assert_eq!(
+            resolve_locked_trash_targets(&unique, &pre_with_renamed, &post, Some(&live_locked)),
+            vec![k_exact, k_renamed_alias]
         );
     }
 }

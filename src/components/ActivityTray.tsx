@@ -180,6 +180,8 @@ export function ActivityTray({ currentPage, onNavigate }: ActivityTrayProps) {
         return t("activity.kind.trash", { count });
       case "restore_trash":
         return t("activity.kind.restore_trash", { count });
+      case "restore_all_trash":
+        return t("activity.kind.restore_all_trash");
       case "delete_permanent":
         return t("activity.kind.delete_permanent", { count });
       case "empty_trash":

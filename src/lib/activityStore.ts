@@ -6,6 +6,7 @@ export type ActivityTaskKind =
   | "unlock_from_locked"
   | "trash"
   | "restore_trash"
+  | "restore_all_trash"
   | "delete_permanent"
   | "empty_trash"
   | "favorite"
