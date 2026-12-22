@@ -941,7 +941,7 @@ export function LockedFolderPage({
                 {probeStopping
                   ? t("locked.probeStopping")
                   : probeProgress.phase === "unlocking"
-                  ? t("locked.probePhaseUnlocking", { batch: probeProgress.batchSize ?? 20 })
+                  ? t("locked.probePhaseUnlocking", { batch: probeProgress.batchSize ?? 100 })
                   : probeProgress.phase === "checking"
                   ? t("locked.probePhaseChecking")
                   : probeProgress.phase === "relocking"

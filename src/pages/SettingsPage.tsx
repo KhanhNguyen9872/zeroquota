@@ -755,7 +755,7 @@ export function SettingsPage({
       <div className="grid grid-cols-1 lg:grid-cols-[248px_minmax(0,1fr)] gap-5 items-start">
         {/* Desktop left category rail */}
         <nav
-          aria-label="Settings categories"
+          aria-label={t("settings.categoriesAria")}
           className="hidden lg:flex flex-col gap-1 sticky top-0 rounded-2xl border border-zinc-800 bg-zinc-950 p-2"
         >
           {tabs.map((tab) => {
@@ -2828,9 +2828,7 @@ export function SettingsPage({
                       ? t("settings.cacheMedia").toLowerCase()
                       : clearScopeConfirm?.scope === "metadata"
                         ? t("settings.cacheMetadata").toLowerCase()
-                        : lang === "vi"
-                          ? "toàn bộ"
-                          : "all cached",
+                        : t("settings.cacheAllTarget"),
               })
         }
         confirmLabel={t("settings.confirmClearCacheBtn")}

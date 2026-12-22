@@ -879,7 +879,7 @@ export function ConnectHub({
             <button
               type="button"
               onClick={handleCycleTheme}
-              aria-label="Theme"
+              aria-label={t("hub.themeToggle")}
               className="flex h-9 w-9 items-center justify-center rounded-xl border border-zinc-800 bg-zinc-900 text-zinc-200 hover:bg-zinc-800 cursor-pointer"
             >
               {theme === "auto" ? (
@@ -1338,7 +1338,7 @@ export function ConnectHub({
                     type="text"
                     value={fieldName}
                     onChange={(e) => setFieldName(e.target.value)}
-                    placeholder="Home PC, Laptop..."
+                    placeholder={t("hub.deviceNamePlaceholder")}
                     className="w-full rounded-xl border border-zinc-800 bg-zinc-900 px-3 py-2.5 text-base sm:text-sm text-zinc-100 outline-none focus:border-emerald-500/60"
                   />
                 </div>
@@ -1362,7 +1362,7 @@ export function ConnectHub({
                       }
                       setFieldUrl(val);
                     }}
-                    placeholder="https://xxx.trycloudflare.com or http://192.168.1.10:47821"
+                    placeholder={t("hub.serverUrlPlaceholder")}
                     className="w-full rounded-xl border border-zinc-800 bg-zinc-900 px-3 py-2.5 font-mono text-base sm:text-xs text-zinc-100 outline-none focus:border-emerald-500/60"
                   />
                   <p className="text-[11px] text-zinc-500">{t("hub.urlHint")}</p>
@@ -1377,7 +1377,7 @@ export function ConnectHub({
                       spellCheck={false}
                       value={fieldToken}
                       onChange={(e) => setFieldToken(e.target.value)}
-                      placeholder="Paste web token"
+                      placeholder={t("hub.tokenPlaceholder")}
                       className="w-full rounded-xl border border-zinc-800 bg-zinc-900 py-2.5 pl-3 pr-10 font-mono text-base sm:text-xs text-zinc-100 outline-none focus:border-emerald-500/60"
                     />
                     <button
