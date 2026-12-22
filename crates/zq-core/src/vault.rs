@@ -1,6 +1,7 @@
 use base64::engine::general_purpose::STANDARD as B64;
 use base64::Engine;
 use ring::aead::{Aad, LessSafeKey, Nonce, UnboundKey, AES_256_GCM, NONCE_LEN};
+use ring::hkdf;
 use ring::pbkdf2;
 use ring::rand::{SecureRandom, SystemRandom};
 use serde::{Deserialize, Serialize};
@@ -11,10 +12,13 @@ use std::sync::RwLock;
 const SERVICE_NAME: &str = "zeroquota";
 const KEYRING_KEK_USER: &str = "vault_device_kek";
 const VAULT_MAGIC: &[u8; 6] = b"ZQENC1";
-const VAULT_VERSION: u32 = 1;
-const PBKDF2_ITERATIONS: u32 = 210_000;
+const VAULT_VERSION: u32 = 2;
+const PBKDF2_ITERATIONS: u32 = 310_000;
+pub const MIN_PASSWORD_LEN: usize = 8;
 const DEK_LEN: usize = 32;
 const SALT_LEN: usize = 16;
+const HKDF_INFO_KEK_V2: &[u8] = b"zeroquota-vault-kek-v2";
+const HKDF_INFO_BOOT_PREFS: &[u8] = b"zeroquota-boot-prefs-v2";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -66,13 +70,14 @@ struct VaultInner {
     dek: Option<[u8; DEK_LEN]>,
 }
 
-/// Persistent two-tier encryption vault for local cache & metadata.
-/// - **Basic mode (default)**: Random 256-bit DEK wrapped by a random 256-bit device KEK
+/// Persistent two-tier encryption vault for local database, config, tokens, and cache.
+/// - **Basic mode (default)**: Random 256-bit DEK wrapped by a random 256-bit device secret
 ///   stored in OS Keyring (with 0600 local fallback for headless/CI environments). Zero prompt,
 ///   persists seamlessly across app version updates.
-/// - **Enhanced Password mode**: Same DEK re-wrapped with a key derived from the user's password
-///   via PBKDF2-HMAC-SHA256 (210,000 iterations). Device KEK is removed so cache files cannot be
-///   decrypted without the password.
+/// - **Enhanced Password mode (v2 dual-factor)**: DEK is wrapped with a key derived from BOTH
+///   the user's password (min 8 chars, PBKDF2-HMAC-SHA256 310,000x) AND a fresh 256-bit device
+///   secret stored in OS Keyring combined via HKDF-SHA256. Decrypting any local data requires
+///   both the user's password and this device's OS Keyring secret.
 pub struct DataVault {
     vault_path: PathBuf,
     fallback_kek_path: PathBuf,
@@ -263,6 +268,90 @@ impl DataVault {
         Ok(kek)
     }
 
+    fn derive_dual_factor_kek(
+        password: &str,
+        device_secret: &[u8; DEK_LEN],
+        salt: &[u8],
+        iterations: u32,
+    ) -> Result<[u8; DEK_LEN], String> {
+        let mut pw_key = Self::derive_password_kek(password, salt, iterations)?;
+        let mut ikm = [0u8; DEK_LEN * 2];
+        ikm[..DEK_LEN].copy_from_slice(&pw_key);
+        ikm[DEK_LEN..].copy_from_slice(device_secret);
+        pw_key.fill(0);
+
+        let hkdf_salt = hkdf::Salt::new(hkdf::HKDF_SHA256, salt);
+        let prk = hkdf_salt.extract(&ikm);
+        ikm.fill(0);
+        let okm = prk
+            .expand(&[HKDF_INFO_KEK_V2], hkdf::HKDF_SHA256)
+            .map_err(|_| "failed deriving dual-factor key".to_string())?;
+        let mut out = [0u8; DEK_LEN];
+        okm.fill(&mut out)
+            .map_err(|_| "failed filling dual-factor key".to_string())?;
+        Ok(out)
+    }
+
+    fn derive_boot_prefs_key(device_secret: &[u8; DEK_LEN]) -> Result<[u8; DEK_LEN], String> {
+        let hkdf_salt = hkdf::Salt::new(hkdf::HKDF_SHA256, b"zeroquota-boot-prefs");
+        let prk = hkdf_salt.extract(device_secret);
+        let okm = prk
+            .expand(&[HKDF_INFO_BOOT_PREFS], hkdf::HKDF_SHA256)
+            .map_err(|_| "failed deriving boot prefs key".to_string())?;
+        let mut out = [0u8; DEK_LEN];
+        okm.fill(&mut out)
+            .map_err(|_| "failed filling boot prefs key".to_string())?;
+        Ok(out)
+    }
+
+    /// Encrypts pre-unlock UI boot preferences with an HKDF subkey of the OS Keyring device secret.
+    pub fn encrypt_boot_prefs(&self, plaintext: &[u8]) -> Result<Vec<u8>, String> {
+        let mut device_secret = Self::load_device_kek(&self.fallback_kek_path, self.use_fallback_only)
+            .ok_or_else(|| "Device encryption key unavailable".to_string())?;
+        let mut key = Self::derive_boot_prefs_key(&device_secret)?;
+        device_secret.fill(0);
+        let res = aead_encrypt(&self.rng, &key, plaintext);
+        key.fill(0);
+        res
+    }
+
+    /// Decrypts pre-unlock UI boot preferences (accepting legacy plaintext JSON for migration).
+    pub fn decrypt_boot_prefs_or_plain(&self, data: &[u8]) -> Result<Vec<u8>, String> {
+        if !data.starts_with(VAULT_MAGIC) {
+            return Ok(data.to_vec());
+        }
+        let mut device_secret = Self::load_device_kek(&self.fallback_kek_path, self.use_fallback_only)
+            .ok_or_else(|| "Device encryption key unavailable".to_string())?;
+        let mut key = Self::derive_boot_prefs_key(&device_secret)?;
+        device_secret.fill(0);
+        let res = aead_decrypt(&key, data);
+        key.fill(0);
+        res
+    }
+
+    fn unwrap_password_meta(&self, meta: &VaultMeta, password: &str) -> Result<[u8; DEK_LEN], String> {
+        let salt = B64
+            .decode(meta.salt_b64.trim())
+            .map_err(|_| "corrupt vault salt".to_string())?;
+        if meta.version >= 2 {
+            let mut device_secret = Self::load_device_kek(&self.fallback_kek_path, self.use_fallback_only)
+                .ok_or_else(|| {
+                    "Device key missing from OS Keyring. Cannot unlock on this device without resetting vault."
+                        .to_string()
+                })?;
+            let mut kek = Self::derive_dual_factor_kek(password, &device_secret, &salt, meta.iterations)?;
+            device_secret.fill(0);
+            let res = Self::unwrap_dek(&kek, &meta.wrapped_dek_b64);
+            kek.fill(0);
+            res.map_err(|_| "Invalid password".to_string())
+        } else {
+            let mut kek = Self::derive_password_kek(password, &salt, meta.iterations)?;
+            let res = Self::unwrap_dek(&kek, &meta.wrapped_dek_b64);
+            kek.fill(0);
+            res.map_err(|_| "Invalid password".to_string())
+        }
+    }
+
     fn wrap_dek(rng: &SystemRandom, kek: &[u8; DEK_LEN], dek: &[u8; DEK_LEN]) -> Result<String, String> {
         let sealed = aead_encrypt(rng, kek, dek)?;
         Ok(B64.encode(sealed))
@@ -332,11 +421,11 @@ impl DataVault {
             mode: guard.meta.mode.clone(),
             locked: guard.dek.is_none(),
             has_password: is_pw,
-            cipher: "AES-256-GCM".to_string(),
+            cipher: "Protected".to_string(),
             kdf: if is_pw {
-                format!("PBKDF2-HMAC-SHA256 ({}x)", guard.meta.iterations)
+                "Password + OS Keyring".to_string()
             } else {
-                "OS Keyring (256-bit)".to_string()
+                "OS Keyring".to_string()
             },
             created_at_ms: guard.meta.created_at_ms,
             recovery: self.recovery_state(),
@@ -365,18 +454,31 @@ impl DataVault {
     }
 
     pub fn enable_password(&self, new_password: &str) -> Result<VaultStatus, String> {
-        if new_password.chars().count() < 4 {
-            return Err("Password must be at least 4 characters".to_string());
+        if new_password.chars().count() < MIN_PASSWORD_LEN {
+            return Err(format!("Password must be at least {MIN_PASSWORD_LEN} characters"));
         }
         let mut guard = self.inner.write().unwrap_or_else(|e| e.into_inner());
         if guard.meta.mode == "password" {
             return Err("Password lock is already enabled".to_string());
         }
         let dek = guard.dek.ok_or_else(|| "Vault is locked".to_string())?;
+        // Rotate device secret in OS Keyring so any previously copied basic-mode vault.json
+        // is immediately invalidated, and bind BOTH password + OS Keyring secret into KEK.
+        let mut device_secret = [0u8; DEK_LEN];
+        self.rng
+            .fill(&mut device_secret)
+            .map_err(|_| "rng failed for device secret".to_string())?;
         let mut salt = [0u8; SALT_LEN];
-        self.rng.fill(&mut salt).map_err(|_| "rng failed for salt".to_string())?;
-        let kek = Self::derive_password_kek(new_password, &salt, PBKDF2_ITERATIONS)?;
+        self.rng
+            .fill(&mut salt)
+            .map_err(|_| "rng failed for salt".to_string())?;
+        let mut kek =
+            Self::derive_dual_factor_kek(new_password, &device_secret, &salt, PBKDF2_ITERATIONS)?;
         let wrapped = Self::wrap_dek(&self.rng, &kek, &dek)?;
+        kek.fill(0);
+        let save_res = Self::save_device_kek(&self.fallback_kek_path, self.use_fallback_only, &device_secret);
+        device_secret.fill(0);
+        save_res?;
         let meta = VaultMeta {
             version: VAULT_VERSION,
             mode: "password".to_string(),
@@ -386,7 +488,6 @@ impl DataVault {
             created_at_ms: guard.meta.created_at_ms,
         };
         Self::write_meta(&self.vault_path, &meta)?;
-        Self::delete_device_kek(&self.fallback_kek_path, self.use_fallback_only);
         guard.meta = meta;
         Ok(self.build_status(&guard))
     }
@@ -396,12 +497,46 @@ impl DataVault {
         if guard.meta.mode != "password" {
             return Ok(self.build_status(&guard));
         }
-        let salt = B64
-            .decode(guard.meta.salt_b64.trim())
-            .map_err(|_| "corrupt vault salt".to_string())?;
-        let kek = Self::derive_password_kek(password, &salt, guard.meta.iterations)?;
-        let dek = Self::unwrap_dek(&kek, &guard.meta.wrapped_dek_b64)
-            .map_err(|_| "Invalid password".to_string())?;
+        let dek = self.unwrap_password_meta(&guard.meta, password)?;
+        // Transparently upgrade legacy v1 password-only vaults to v2 (Password + OS Keyring)
+        if guard.meta.version < VAULT_VERSION {
+            let mut device_secret = [0u8; DEK_LEN];
+            let mut new_salt = [0u8; SALT_LEN];
+            if self.rng.fill(&mut device_secret).is_ok()
+                && self.rng.fill(&mut new_salt).is_ok()
+            {
+                if let Ok(mut new_kek) = Self::derive_dual_factor_kek(
+                    password,
+                    &device_secret,
+                    &new_salt,
+                    PBKDF2_ITERATIONS,
+                ) {
+                    if let Ok(wrapped) = Self::wrap_dek(&self.rng, &new_kek, &dek) {
+                        if Self::save_device_kek(
+                            &self.fallback_kek_path,
+                            self.use_fallback_only,
+                            &device_secret,
+                        )
+                        .is_ok()
+                        {
+                            let upgraded = VaultMeta {
+                                version: VAULT_VERSION,
+                                mode: "password".to_string(),
+                                salt_b64: B64.encode(new_salt),
+                                iterations: PBKDF2_ITERATIONS,
+                                wrapped_dek_b64: wrapped,
+                                created_at_ms: guard.meta.created_at_ms,
+                            };
+                            if Self::write_meta(&self.vault_path, &upgraded).is_ok() {
+                                guard.meta = upgraded;
+                            }
+                        }
+                    }
+                    new_kek.fill(0);
+                }
+            }
+            device_secret.fill(0);
+        }
         guard.dek = Some(dek);
         Ok(self.build_status(&guard))
     }
@@ -419,24 +554,42 @@ impl DataVault {
     }
 
     pub fn change_password(&self, current_password: &str, new_password: &str) -> Result<VaultStatus, String> {
-        if new_password.chars().count() < 4 {
-            return Err("New password must be at least 4 characters".to_string());
+        if new_password.chars().count() < MIN_PASSWORD_LEN {
+            return Err(format!("New password must be at least {MIN_PASSWORD_LEN} characters"));
         }
         let mut guard = self.inner.write().unwrap_or_else(|e| e.into_inner());
         if guard.meta.mode != "password" {
             return Err("Password lock is not enabled".to_string());
         }
-        let old_salt = B64
-            .decode(guard.meta.salt_b64.trim())
-            .map_err(|_| "corrupt vault salt".to_string())?;
-        let old_kek = Self::derive_password_kek(current_password, &old_salt, guard.meta.iterations)?;
-        let dek = Self::unwrap_dek(&old_kek, &guard.meta.wrapped_dek_b64)
-            .map_err(|_| "Current password is incorrect".to_string())?;
+        let dek = self
+            .unwrap_password_meta(&guard.meta, current_password)
+            .map_err(|e| {
+                if e == "Invalid password" {
+                    "Current password is incorrect".to_string()
+                } else {
+                    e
+                }
+            })?;
 
+        let mut device_secret = [0u8; DEK_LEN];
+        self.rng
+            .fill(&mut device_secret)
+            .map_err(|_| "rng failed for device secret".to_string())?;
         let mut new_salt = [0u8; SALT_LEN];
-        self.rng.fill(&mut new_salt).map_err(|_| "rng failed for salt".to_string())?;
-        let new_kek = Self::derive_password_kek(new_password, &new_salt, PBKDF2_ITERATIONS)?;
+        self.rng
+            .fill(&mut new_salt)
+            .map_err(|_| "rng failed for salt".to_string())?;
+        let mut new_kek = Self::derive_dual_factor_kek(
+            new_password,
+            &device_secret,
+            &new_salt,
+            PBKDF2_ITERATIONS,
+        )?;
         let wrapped = Self::wrap_dek(&self.rng, &new_kek, &dek)?;
+        new_kek.fill(0);
+        let save_res = Self::save_device_kek(&self.fallback_kek_path, self.use_fallback_only, &device_secret);
+        device_secret.fill(0);
+        save_res?;
         let meta = VaultMeta {
             version: VAULT_VERSION,
             mode: "password".to_string(),
@@ -456,17 +609,23 @@ impl DataVault {
         if guard.meta.mode != "password" {
             return Err("Password lock is not enabled".to_string());
         }
-        let old_salt = B64
-            .decode(guard.meta.salt_b64.trim())
-            .map_err(|_| "corrupt vault salt".to_string())?;
-        let old_kek = Self::derive_password_kek(current_password, &old_salt, guard.meta.iterations)?;
-        let dek = Self::unwrap_dek(&old_kek, &guard.meta.wrapped_dek_b64)
-            .map_err(|_| "Current password is incorrect".to_string())?;
+        let dek = self
+            .unwrap_password_meta(&guard.meta, current_password)
+            .map_err(|e| {
+                if e == "Invalid password" {
+                    "Current password is incorrect".to_string()
+                } else {
+                    e
+                }
+            })?;
 
         let mut device_kek = [0u8; DEK_LEN];
-        self.rng.fill(&mut device_kek).map_err(|_| "rng failed for KEK".to_string())?;
+        self.rng
+            .fill(&mut device_kek)
+            .map_err(|_| "rng failed for KEK".to_string())?;
         Self::save_device_kek(&self.fallback_kek_path, self.use_fallback_only, &device_kek)?;
         let wrapped = Self::wrap_dek(&self.rng, &device_kek, &dek)?;
+        device_kek.fill(0);
         let meta = VaultMeta {
             version: VAULT_VERSION,
             mode: "basic".to_string(),
@@ -567,21 +726,30 @@ mod tests {
         let vault = DataVault::open(dir.path().to_path_buf(), true);
         let ct = vault.encrypt_bytes(b"secret thumb").unwrap();
 
-        let st = vault.enable_password("1234").unwrap();
+        // Enforce minimum 8-character password
+        assert!(vault.enable_password("1234567").is_err());
+
+        let st = vault.enable_password("myStrongPass1").unwrap();
         assert_eq!(st.mode, "password");
         assert!(st.has_password);
         assert!(!st.locked);
-        assert!(!dir.path().join(".vault.kek").exists());
+        // Dual-factor v2 keeps a fresh device secret in OS Keyring / fallback file
+        assert!(dir.path().join(".vault.kek").exists());
 
         let locked = vault.lock().unwrap();
         assert!(locked.locked);
         assert!(vault.encrypt_bytes(b"x").is_err());
         assert!(vault.decrypt_or_plain(&ct).is_err());
-        assert!(vault.unlock("wrong").is_err());
+        assert!(vault.unlock("wrongPassword").is_err());
 
-        let unlocked = vault.unlock("1234").unwrap();
+        let unlocked = vault.unlock("myStrongPass1").unwrap();
         assert!(!unlocked.locked);
         assert_eq!(vault.decrypt_or_plain(&ct).unwrap(), b"secret thumb");
+
+        // Removing the OS Keyring device secret makes unlock FAIL even with the right password!
+        vault.lock().unwrap();
+        std::fs::remove_file(dir.path().join(".vault.kek")).unwrap();
+        assert!(vault.unlock("myStrongPass1").is_err());
     }
 
     #[test]
@@ -590,15 +758,16 @@ mod tests {
         let vault = DataVault::open(dir.path().to_path_buf(), true);
         let ct = vault.encrypt_bytes(b"persistent data").unwrap();
 
-        vault.enable_password("oldpass").unwrap();
-        assert!(vault.change_password("bad", "newpass").is_err());
-        vault.change_password("oldpass", "newpass").unwrap();
+        vault.enable_password("oldpass123").unwrap();
+        assert!(vault.change_password("badpass123", "newpass123").is_err());
+        assert!(vault.change_password("oldpass123", "short77").is_err());
+        vault.change_password("oldpass123", "newpass123").unwrap();
         vault.lock().unwrap();
-        assert!(vault.unlock("oldpass").is_err());
-        vault.unlock("newpass").unwrap();
+        assert!(vault.unlock("oldpass123").is_err());
+        vault.unlock("newpass123").unwrap();
         assert_eq!(vault.decrypt_or_plain(&ct).unwrap(), b"persistent data");
 
-        vault.disable_password("newpass").unwrap();
+        vault.disable_password("newpass123").unwrap();
         let reopened = DataVault::open(dir.path().to_path_buf(), true);
         assert!(!reopened.is_locked());
         assert_eq!(reopened.decrypt_or_plain(&ct).unwrap(), b"persistent data");
@@ -615,13 +784,61 @@ mod tests {
         assert!(!vault2.is_locked());
         assert_eq!(vault2.decrypt_or_plain(&ct).unwrap(), b"survives update");
 
-        vault2.enable_password("pw1234").unwrap();
+        vault2.enable_password("pw12345678").unwrap();
         drop(vault2);
 
         let vault3 = DataVault::open(dir.path().to_path_buf(), true);
         assert!(vault3.is_locked());
         assert!(vault3.status().has_password);
-        vault3.unlock("pw1234").unwrap();
+        vault3.unlock("pw12345678").unwrap();
         assert_eq!(vault3.decrypt_or_plain(&ct).unwrap(), b"survives update");
+    }
+
+    #[test]
+    fn test_vault_v1_password_auto_upgrades_to_v2_dual_factor() {
+        let dir = tempfile::tempdir().unwrap();
+        let rng = SystemRandom::new();
+        let mut dek = [0u8; DEK_LEN];
+        let mut salt = [0u8; SALT_LEN];
+        rng.fill(&mut dek).unwrap();
+        rng.fill(&mut salt).unwrap();
+        let legacy_kek = DataVault::derive_password_kek("legacy1234", &salt, 10_000).unwrap();
+        let wrapped = DataVault::wrap_dek(&rng, &legacy_kek, &dek).unwrap();
+        let legacy_meta = VaultMeta {
+            version: 1,
+            mode: "password".to_string(),
+            salt_b64: B64.encode(salt),
+            iterations: 10_000,
+            wrapped_dek_b64: wrapped,
+            created_at_ms: now_ms(),
+        };
+        DataVault::write_meta(&dir.path().join("vault.json"), &legacy_meta).unwrap();
+        let ct = aead_encrypt(&rng, &dek, b"legacy payload").unwrap();
+
+        let vault = DataVault::open(dir.path().to_path_buf(), true);
+        assert!(vault.is_locked());
+        vault.unlock("legacy1234").unwrap();
+        assert_eq!(vault.decrypt_or_plain(&ct).unwrap(), b"legacy payload");
+        // Upgraded to v2: device secret now exists and is required for future unlocks
+        assert!(dir.path().join(".vault.kek").exists());
+        let raw_meta: VaultMeta =
+            serde_json::from_str(&std::fs::read_to_string(dir.path().join("vault.json")).unwrap())
+                .unwrap();
+        assert_eq!(raw_meta.version, VAULT_VERSION);
+    }
+
+    #[test]
+    fn test_vault_boot_prefs_encrypted_at_rest() {
+        let dir = tempfile::tempdir().unwrap();
+        let vault = DataVault::open(dir.path().to_path_buf(), true);
+        vault.enable_password("strongpass8").unwrap();
+        vault.lock().unwrap();
+        let enc = vault.encrypt_boot_prefs(br#"{"theme":"dark"}"#).unwrap();
+        assert!(DataVault::is_encrypted_blob(&enc));
+        assert_ne!(enc, br#"{"theme":"dark"}"#);
+        assert_eq!(
+            vault.decrypt_boot_prefs_or_plain(&enc).unwrap(),
+            br#"{"theme":"dark"}"#
+        );
     }
 }

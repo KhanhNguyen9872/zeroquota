@@ -8,6 +8,7 @@ import type { UpdateInfo, UpdateProgress } from "../lib/types";
 
 interface UpdateModalProps {
   open: boolean;
+  mode?: "update" | "reinstall";
   update: UpdateInfo | null;
   progress: UpdateProgress | null;
   onClose: () => void;
@@ -86,6 +87,7 @@ function ChangelogView({ markdown }: { markdown: string }) {
 
 export function UpdateModal({
   open,
+  mode = "update",
   update,
   progress,
   onClose,
@@ -93,6 +95,7 @@ export function UpdateModal({
   onResetProgress,
 }: UpdateModalProps) {
   const { t } = useI18n();
+  const isReinstall = mode === "reinstall";
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
   const [doneMsg, setDoneMsg] = useState("");
@@ -175,8 +178,12 @@ export function UpdateModal({
               className="h-10 w-10 shrink-0 rounded-xl shadow-sm object-cover"
             />
             <div>
-              <h2 className="text-base font-semibold text-zinc-100">{t("update.title")}</h2>
-              <p className="text-xs text-zinc-400">{t("update.subtitle")}</p>
+              <h2 className="text-base font-semibold text-zinc-100">
+                {isReinstall ? t("update.reinstallTitle") : t("update.title")}
+              </h2>
+              <p className="text-xs text-zinc-400">
+                {isReinstall ? t("update.reinstallSubtitle") : t("update.subtitle")}
+              </p>
             </div>
           </div>
           {!isDownloading && (
@@ -192,13 +199,21 @@ export function UpdateModal({
         </div>
 
         <div className="flex flex-wrap items-center gap-2 rounded-xl border border-zinc-800 bg-zinc-900/60 px-3.5 py-2.5 text-xs">
-          <span className="rounded-md bg-zinc-800 px-2 py-0.5 font-mono text-zinc-300">
-            v{update.currentVersion}
-          </span>
-          <ArrowRight className="h-3.5 w-3.5 text-emerald-400" />
-          <span className="rounded-md bg-emerald-500/20 px-2 py-0.5 font-mono font-semibold text-emerald-400">
-            v{update.latestVersion}
-          </span>
+          {isReinstall && update.currentVersion === update.latestVersion ? (
+            <span className="rounded-md bg-emerald-500/20 px-2 py-0.5 font-mono font-semibold text-emerald-400">
+              v{update.latestVersion}
+            </span>
+          ) : (
+            <>
+              <span className="rounded-md bg-zinc-800 px-2 py-0.5 font-mono text-zinc-300">
+                v{update.currentVersion}
+              </span>
+              <ArrowRight className="h-3.5 w-3.5 text-emerald-400" />
+              <span className="rounded-md bg-emerald-500/20 px-2 py-0.5 font-mono font-semibold text-emerald-400">
+                v{update.latestVersion}
+              </span>
+            </>
+          )}
           {publishedDate && (
             <span className="ml-auto text-[11px] text-zinc-500">{publishedDate}</span>
           )}
@@ -262,14 +277,16 @@ export function UpdateModal({
 
         <div className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-zinc-800/80">
           <div className="flex items-center gap-3">
-            <button
-              type="button"
-              disabled={isDownloading}
-              onClick={() => onSkipVersion(update.tagName)}
-              className="text-[11px] text-zinc-500 hover:text-zinc-300 cursor-pointer disabled:opacity-40"
-            >
-              {t("update.skipVersion")}
-            </button>
+            {!isReinstall && (
+              <button
+                type="button"
+                disabled={isDownloading}
+                onClick={() => onSkipVersion(update.tagName)}
+                className="text-[11px] text-zinc-500 hover:text-zinc-300 cursor-pointer disabled:opacity-40"
+              >
+                {t("update.skipVersion")}
+              </button>
+            )}
             <button
               type="button"
               onClick={() => void bridge.openExternalUrl(update.releaseUrl)}
@@ -285,7 +302,7 @@ export function UpdateModal({
               onClick={onClose}
               className="rounded-xl border border-zinc-700 bg-zinc-900 px-3.5 py-2 text-xs font-medium text-zinc-200 hover:bg-zinc-800 cursor-pointer disabled:opacity-40"
             >
-              {t("update.later")}
+              {isReinstall ? t("common.cancel") : t("update.later")}
             </button>
             <button
               type="button"
@@ -299,7 +316,9 @@ export function UpdateModal({
                 <Download className="h-3.5 w-3.5" />
               )}
               {update.assetUrl && isTauri()
-                ? t("update.downloadAndInstall")
+                ? isReinstall
+                  ? t("update.reinstallNow")
+                  : t("update.downloadAndInstall")
                 : t("update.downloadOnly")}
             </button>
           </div>

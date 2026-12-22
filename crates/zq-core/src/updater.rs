@@ -249,6 +249,61 @@ pub async fn check_github_update(proxy: Option<&str>) -> Result<UpdateInfo, Stri
     })
 }
 
+/// Fetches the installer metadata for the currently installed version (`v{CURRENT_VERSION}`)
+/// so users can cleanly re-download and reinstall the app in place. Falls back to the latest
+/// GitHub release if the exact current tag is not published or lacks an asset for this platform.
+pub async fn get_reinstall_release(proxy: Option<&str>) -> Result<UpdateInfo, String> {
+    let client = build_http_client(proxy, 15)?;
+    let tag_url = format!(
+        "https://api.github.com/repos/{GITHUB_REPO}/releases/tags/v{CURRENT_VERSION}"
+    );
+    let resp = client
+        .get(&tag_url)
+        .header(reqwest::header::ACCEPT, "application/vnd.github+json")
+        .send()
+        .await
+        .map_err(|e| format!("Failed to reach GitHub: {e}"))?;
+
+    if resp.status().is_success() {
+        let release: GitHubRelease = resp
+            .json()
+            .await
+            .map_err(|e| format!("Invalid GitHub release JSON: {e}"))?;
+        let asset = pick_asset_for_platform(
+            &release.assets,
+            std::env::consts::OS,
+            std::env::consts::ARCH,
+        );
+        if asset.is_some() {
+            let ver = release
+                .tag_name
+                .trim()
+                .trim_start_matches('v')
+                .trim_start_matches('V')
+                .to_string();
+            return Ok(UpdateInfo {
+                current_version: CURRENT_VERSION.to_string(),
+                latest_version: ver,
+                has_update: false,
+                tag_name: release.tag_name.clone(),
+                release_name: release
+                    .name
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or_else(|| format!("ZeroQuota {}", release.tag_name)),
+                changelog: release.body.unwrap_or_default(),
+                published_at: release.published_at,
+                release_url: release.html_url,
+                asset_name: asset.map(|a| a.name.clone()),
+                asset_url: asset.map(|a| a.browser_download_url.clone()),
+                asset_size: asset.map(|a| a.size),
+                platform: current_platform_label(),
+            });
+        }
+    }
+
+    check_github_update(proxy).await
+}
+
 fn sanitize_asset_filename(name: &str) -> String {
     let base = Path::new(name)
         .file_name()

@@ -147,6 +147,7 @@ export function App() {
   });
   const startupUpdateCheckedRef = useRef(false);
   const [updateModalOpen, setUpdateModalOpen] = useState(false);
+  const [updateModalMode, setUpdateModalMode] = useState<"update" | "reinstall">("update");
   const [updateProgress, setUpdateProgress] = useState<UpdateProgress | null>(null);
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
   const [online, setOnline] = useState(
@@ -809,6 +810,7 @@ export function App() {
             }
           }
           if (!silent || skipped !== info.tagName) {
+            setUpdateModalMode("update");
             setUpdateProgress(null);
             setUpdateModalOpen(true);
           }
@@ -831,6 +833,19 @@ export function App() {
     },
     [showToast]
   );
+
+  const handleReinstallApp = useCallback(async (): Promise<void> => {
+    try {
+      const info = await bridge.getReinstallInfo();
+      setUpdateInfo(info);
+      setUpdateModalMode("reinstall");
+      setUpdateProgress(null);
+      setUpdateModalOpen(true);
+    } catch (e) {
+      const msg = e instanceof Error ? e.message : String(e);
+      showToast(tRef.current("update.reinstallFailed", { error: msg }));
+    }
+  }, [showToast]);
 
   // Block browser reload (F5 / Ctrl+R) and DevTools / View Source (F12 / Ctrl+Shift+I/J/C / Ctrl+U)
   // inside the Desktop Tauri app while preserving normal browser WebUI shortcuts.
@@ -1221,10 +1236,12 @@ export function App() {
                   updateInfo={updateInfo}
                   updateCheckState={updateCheckState}
                   onOpenUpdate={() => {
+                    setUpdateModalMode("update");
                     setUpdateProgress(null);
                     setUpdateModalOpen(true);
                   }}
                   onCheckUpdates={() => handleCheckForUpdates(false)}
+                  onReinstall={handleReinstallApp}
                   onStartTour={() => setTourOpen(true)}
                   onOpenWizard={() => setWizardOpen(true)}
                   vaultStatus={vaultStatus}
@@ -1349,6 +1366,7 @@ export function App() {
         {updateModalOpen && (
           <UpdateModal
             open={updateModalOpen}
+            mode={updateModalMode}
             update={updateInfo}
             progress={updateProgress}
             onClose={() => setUpdateModalOpen(false)}

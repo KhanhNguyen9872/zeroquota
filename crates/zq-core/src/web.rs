@@ -266,6 +266,7 @@ pub fn build_router(state: Arc<AppState>, dist_dir: Option<PathBuf>) -> Router {
         .route("/cache/dir", post(api_cache_set_dir))
         .route("/tools/status", get(api_tools_status))
         .route("/updates/check", get(api_check_updates))
+        .route("/updates/reinstall-info", get(api_get_reinstall_info))
         .route("/ws", get(api_ws));
 
     let settings_for_cors = state.settings();
@@ -402,7 +403,7 @@ async fn api_vault_enable_password(
     Json(req): Json<VaultPasswordReq>,
 ) -> impl IntoResponse {
     let st = state.clone();
-    match tokio::task::spawn_blocking(move || st.vault.enable_password(&req.password)).await {
+    match tokio::task::spawn_blocking(move || st.enable_vault_password(&req.password)).await {
         Ok(Ok(status)) => Json(status).into_response(),
         Ok(Err(e)) => bad_req(e).into_response(),
         Err(e) => internal_err(e.to_string()).into_response(),
@@ -415,8 +416,7 @@ async fn api_vault_change_password(
 ) -> impl IntoResponse {
     let st = state.clone();
     match tokio::task::spawn_blocking(move || {
-        st.vault
-            .change_password(&req.current_password, &req.new_password)
+        st.change_vault_password(&req.current_password, &req.new_password)
     })
     .await
     {
@@ -431,7 +431,7 @@ async fn api_vault_disable_password(
     Json(req): Json<VaultPasswordReq>,
 ) -> impl IntoResponse {
     let st = state.clone();
-    match tokio::task::spawn_blocking(move || st.vault.disable_password(&req.password)).await {
+    match tokio::task::spawn_blocking(move || st.disable_vault_password(&req.password)).await {
         Ok(Ok(status)) => Json(status).into_response(),
         Ok(Err(e)) => bad_req(e).into_response(),
         Err(e) => internal_err(e.to_string()).into_response(),
@@ -2270,6 +2270,15 @@ async fn api_check_updates(State(state): State<Arc<AppState>>) -> impl IntoRespo
     let settings = state.settings();
     let proxy = (!settings.proxy_url.trim().is_empty()).then_some(settings.proxy_url.as_str());
     match crate::updater::check_github_update(proxy).await {
+        Ok(info) => Json(info).into_response(),
+        Err(e) => bad_req(e).into_response(),
+    }
+}
+
+async fn api_get_reinstall_info(State(state): State<Arc<AppState>>) -> impl IntoResponse {
+    let settings = state.settings();
+    let proxy = (!settings.proxy_url.trim().is_empty()).then_some(settings.proxy_url.as_str());
+    match crate::updater::get_reinstall_release(proxy).await {
         Ok(info) => Json(info).into_response(),
         Err(e) => bad_req(e).into_response(),
     }

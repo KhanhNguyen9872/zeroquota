@@ -2070,7 +2070,7 @@ async fn enable_vault_password(
     password: String,
 ) -> CmdResult<zq_core::vault::VaultStatus> {
     let st = state.inner().clone();
-    tokio::task::spawn_blocking(move || st.vault.enable_password(&password))
+    tokio::task::spawn_blocking(move || st.enable_vault_password(&password))
         .await
         .map_err(|e| e.to_string())?
 }
@@ -2082,7 +2082,7 @@ async fn change_vault_password(
     new_password: String,
 ) -> CmdResult<zq_core::vault::VaultStatus> {
     let st = state.inner().clone();
-    tokio::task::spawn_blocking(move || st.vault.change_password(&current_password, &new_password))
+    tokio::task::spawn_blocking(move || st.change_vault_password(&current_password, &new_password))
         .await
         .map_err(|e| e.to_string())?
 }
@@ -2093,7 +2093,7 @@ async fn disable_vault_password(
     password: String,
 ) -> CmdResult<zq_core::vault::VaultStatus> {
     let st = state.inner().clone();
-    tokio::task::spawn_blocking(move || st.vault.disable_password(&password))
+    tokio::task::spawn_blocking(move || st.disable_vault_password(&password))
         .await
         .map_err(|e| e.to_string())?
 }
@@ -2183,6 +2183,13 @@ async fn check_for_updates(state: State<'_, Arc<AppState>>) -> CmdResult<zq_core
     let settings = state.settings();
     let proxy = (!settings.proxy_url.trim().is_empty()).then_some(settings.proxy_url.as_str());
     zq_core::updater::check_github_update(proxy).await
+}
+
+#[tauri::command]
+async fn get_reinstall_info(state: State<'_, Arc<AppState>>) -> CmdResult<zq_core::updater::UpdateInfo> {
+    let settings = state.settings();
+    let proxy = (!settings.proxy_url.trim().is_empty()).then_some(settings.proxy_url.as_str());
+    zq_core::updater::get_reinstall_release(proxy).await
 }
 
 #[tauri::command]
@@ -2834,6 +2841,7 @@ pub fn run() {
             open_data_dir,
             get_app_version,
             check_for_updates,
+            get_reinstall_info,
             download_and_install_update,
         ])
         .build(tauri::generate_context!())

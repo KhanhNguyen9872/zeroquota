@@ -1,5 +1,5 @@
 import { useState, type FormEvent } from "react";
-import { Eye, EyeOff, Loader2, Lock, Shield, Trash2 } from "lucide-react";
+import { Eye, EyeOff, Loader2, Lock, Trash2 } from "lucide-react";
 import logoImg from "../assets/logo.png";
 import { bridge } from "../lib/bridge";
 import { useI18n } from "../lib/i18n";
@@ -11,7 +11,7 @@ interface VaultLockScreenProps {
   onUnlocked: (status: VaultStatus) => void;
 }
 
-export function VaultLockScreen({ status, onUnlocked }: VaultLockScreenProps) {
+export function VaultLockScreen({ onUnlocked }: VaultLockScreenProps) {
   const { t } = useI18n();
   const [password, setPassword] = useState("");
   const [showPw, setShowPw] = useState(false);
@@ -62,10 +62,6 @@ export function VaultLockScreen({ status, onUnlocked }: VaultLockScreenProps) {
           <div>
             <h1 className="text-lg font-semibold text-zinc-100">{t("vault.lockScreenTitle")}</h1>
             <p className="mt-1 text-xs text-zinc-400">{t("vault.lockScreenDesc")}</p>
-          </div>
-          <div className="inline-flex items-center gap-1.5 rounded-full border border-emerald-500/30 bg-emerald-500/10 px-2.5 py-0.5 text-[10px] font-medium text-emerald-300">
-            <Shield className="h-3 w-3" />
-            {status.cipher}
           </div>
         </div>
 

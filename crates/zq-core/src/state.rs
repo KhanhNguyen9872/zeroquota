@@ -740,7 +740,8 @@ impl AppState {
                 initial_dl_kbps = cur_settings.download_limit_kbps;
                 initial_ul_kbps = cur_settings.upload_limit_kbps;
                 initial_proxy = cur_settings.proxy_url.clone();
-                crate::config::BootPrefs::from_settings(&cur_settings).save(&paths.boot_prefs_path);
+                crate::config::BootPrefs::from_settings(&cur_settings)
+                    .save_encrypted(&paths.boot_prefs_path, &vault);
             }
             snap
         } else {
@@ -964,7 +965,7 @@ impl AppState {
     pub fn settings(&self) -> AppSettings {
         if self.db.is_sealed() {
             let mut s = AppSettings::default();
-            if let Some(bp) = crate::config::BootPrefs::load(&self.paths.boot_prefs_path) {
+            if let Some(bp) = crate::config::BootPrefs::load_encrypted(&self.paths.boot_prefs_path, &self.vault) {
                 s.theme = bp.theme;
                 s.language = bp.language;
                 s.web_enabled = bp.web_enabled;
@@ -983,7 +984,8 @@ impl AppState {
             settings.upload_limit_kbps,
             &settings.proxy_url,
         );
-        crate::config::BootPrefs::from_settings(settings).save(&self.paths.boot_prefs_path);
+        crate::config::BootPrefs::from_settings(settings)
+            .save_encrypted(&self.paths.boot_prefs_path, &self.vault);
         let _ = self.flush_db_if_dirty(true);
         Ok(())
     }
@@ -2526,7 +2528,8 @@ impl AppState {
                     cur_settings.upload_limit_kbps,
                     &cur_settings.proxy_url,
                 );
-                crate::config::BootPrefs::from_settings(&cur_settings).save(&st.paths.boot_prefs_path);
+                crate::config::BootPrefs::from_settings(&cur_settings)
+                    .save_encrypted(&st.paths.boot_prefs_path, &st.vault);
             }
             Ok(status)
         })
@@ -2747,7 +2750,8 @@ impl AppState {
         self.reclaim_stop.store(true, Ordering::Relaxed);
         self.sync_manager.stop().await;
         if let Ok(cur_settings) = self.db.get_settings() {
-            crate::config::BootPrefs::from_settings(&cur_settings).save(&self.paths.boot_prefs_path);
+            crate::config::BootPrefs::from_settings(&cur_settings)
+                .save_encrypted(&self.paths.boot_prefs_path, &self.vault);
         }
         self.db.seal_in_memory(&self.vault)?;
         self.session_clients.lock().await.clear();
@@ -2826,6 +2830,57 @@ impl AppState {
         }
         if let Some(map) = fallback_map {
             let _ = self.secrets.restore_fallback_map(&map);
+        }
+        if let Ok(cur_settings) = self.db.get_settings() {
+            crate::config::BootPrefs::from_settings(&cur_settings)
+                .save_encrypted(&self.paths.boot_prefs_path, &self.vault);
+        }
+        Ok(status)
+    }
+
+    /// Enables dual-factor (User Password + OS Keyring) vault protection, re-encrypts
+    /// pre-unlock boot preferences under the rotated device secret, and ensures all local
+    /// cache & metadata files are encrypted.
+    pub fn enable_vault_password(
+        self: &Arc<Self>,
+        password: &str,
+    ) -> Result<crate::vault::VaultStatus, String> {
+        let status = self.vault.enable_password(password)?;
+        if let Ok(cur_settings) = self.db.get_settings() {
+            crate::config::BootPrefs::from_settings(&cur_settings)
+                .save_encrypted(&self.paths.boot_prefs_path, &self.vault);
+        }
+        let _ = self.flush_db_if_dirty(true);
+        let st_bg = self.clone();
+        self.spawn_bg(async move {
+            let _ = tokio::task::spawn_blocking(move || st_bg.migrate_all_local_data_to_encrypted()).await;
+        });
+        Ok(status)
+    }
+
+    /// Rotates the dual-factor vault password + OS Keyring device secret and re-encrypts boot prefs.
+    pub fn change_vault_password(
+        self: &Arc<Self>,
+        current_password: &str,
+        new_password: &str,
+    ) -> Result<crate::vault::VaultStatus, String> {
+        let status = self.vault.change_password(current_password, new_password)?;
+        if let Ok(cur_settings) = self.db.get_settings() {
+            crate::config::BootPrefs::from_settings(&cur_settings)
+                .save_encrypted(&self.paths.boot_prefs_path, &self.vault);
+        }
+        Ok(status)
+    }
+
+    /// Disables password lock (returns to OS Keyring basic encryption) and re-encrypts boot prefs.
+    pub fn disable_vault_password(
+        self: &Arc<Self>,
+        current_password: &str,
+    ) -> Result<crate::vault::VaultStatus, String> {
+        let status = self.vault.disable_password(current_password)?;
+        if let Ok(cur_settings) = self.db.get_settings() {
+            crate::config::BootPrefs::from_settings(&cur_settings)
+                .save_encrypted(&self.paths.boot_prefs_path, &self.vault);
         }
         Ok(status)
     }

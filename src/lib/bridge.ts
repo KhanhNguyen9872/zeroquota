@@ -1100,6 +1100,9 @@ export const bridge = {
   checkForUpdates: (): Promise<UpdateInfo> =>
     isTauri() ? tauriInvoke("check_for_updates") : apiFetch("/api/updates/check"),
 
+  getReinstallInfo: (): Promise<UpdateInfo> =>
+    isTauri() ? tauriInvoke("get_reinstall_info") : apiFetch("/api/updates/reinstall-info"),
+
   downloadAndInstallUpdate: (
     assetUrl: string,
     assetName: string

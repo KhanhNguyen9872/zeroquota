@@ -241,6 +241,25 @@ impl BootPrefs {
         serde_json::from_str(&raw).ok()
     }
 
+    pub fn load_encrypted(path: &Path, vault: &crate::vault::DataVault) -> Option<Self> {
+        let raw = std::fs::read(path).ok()?;
+        let plain = vault.decrypt_boot_prefs_or_plain(&raw).ok()?;
+        serde_json::from_slice(&plain).ok()
+    }
+
+    pub fn save_encrypted(&self, path: &Path, vault: &crate::vault::DataVault) {
+        if let Some(parent) = path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        if let Ok(body) = serde_json::to_vec(self) {
+            let payload = vault.encrypt_boot_prefs(&body).unwrap_or(body);
+            let tmp = path.with_extension("json.tmp");
+            if std::fs::write(&tmp, payload).is_ok() && std::fs::rename(&tmp, path).is_err() {
+                let _ = std::fs::remove_file(&tmp);
+            }
+        }
+    }
+
     pub fn save(&self, path: &Path) {
         if let Some(parent) = path.parent() {
             let _ = std::fs::create_dir_all(parent);
