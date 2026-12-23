@@ -374,6 +374,7 @@ export interface AppSettings {
   autoStartEnabled: boolean;
   osNotificationsEnabled?: boolean;
   lockedFolderAutoLockSecs?: number;
+  lockedFolderProtectEnabled?: boolean;
   autoCheckUpdates: boolean;
   skippedUpdateVersion?: string;
   theme: "light" | "dark" | "auto";
@@ -718,6 +719,28 @@ export interface SidebarBadgeCounts {
   trashCount: number;
   trashHasMore: boolean;
   trashSyncedAtMs: number;
+}
+
+export interface ConnectedWebClient {
+  id: string;
+  deviceName: string;
+  deviceType: "mobile" | "tablet" | "desktop" | string;
+  browser: string;
+  os: string;
+  ip: string;
+  clientMode: "pwa" | "web" | string;
+  viaTunnel: boolean;
+  connected: boolean;
+  activeSockets: number;
+  firstConnectedAt: number;
+  lastSeenAt: number;
+  requests: number;
+}
+
+export interface WebClientsSnapshot {
+  clients: ConnectedWebClient[];
+  activeCount: number;
+  serverTimeMs: number;
 }
 
 export type PageId =

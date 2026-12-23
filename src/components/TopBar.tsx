@@ -114,7 +114,7 @@ export function TopBar({
   };
 
   return (
-    <header className="flex min-h-14 sm:min-h-16 max-w-full shrink-0 flex-wrap items-center justify-between gap-x-3 gap-y-2 overflow-x-hidden border-b border-zinc-800/80 bg-zinc-950/90 px-3 sm:px-5 py-2 backdrop-blur">
+    <header className="flex min-h-14 sm:min-h-16 max-w-full shrink-0 flex-wrap items-center justify-between gap-x-3 gap-y-2 overflow-x-hidden border-b border-zinc-800/80 bg-zinc-950/90 px-3 sm:px-5 pt-[max(0.5rem,env(safe-area-inset-top))] pb-2 backdrop-blur">
       <div className="flex items-center gap-2.5 min-w-0 flex-1">
         <button
           onClick={onOpenMenu}

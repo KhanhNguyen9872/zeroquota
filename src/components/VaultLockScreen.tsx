@@ -193,7 +193,7 @@ export function VaultLockScreen({ status, onUnlocked }: VaultLockScreenProps) {
   };
 
   return (
-    <div className="fixed inset-0 z-[180] flex items-center justify-center bg-zinc-950 p-4">
+    <div className="fixed inset-0 z-[180] flex items-center justify-center bg-zinc-950 px-4 pt-[max(1rem,env(safe-area-inset-top))] pb-[max(1rem,env(safe-area-inset-bottom))]">
       <div className="w-full max-w-sm rounded-3xl border border-zinc-800 bg-zinc-900 p-6 shadow-2xl space-y-5">
         <div className="flex flex-col items-center text-center gap-2.5">
           <div className="relative">

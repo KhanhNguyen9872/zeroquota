@@ -1,9 +1,9 @@
 use axum::{
     extract::{
         ws::{Message, WebSocket, WebSocketUpgrade},
-        DefaultBodyLimit, Multipart, Path as AxumPath, Query, Request, State,
+        ConnectInfo, DefaultBodyLimit, Multipart, Path as AxumPath, Query, Request, State,
     },
-    http::{header, HeaderValue, Method, StatusCode},
+    http::{header, HeaderMap, HeaderName, HeaderValue, Method, StatusCode},
     middleware::{self, Next},
     response::{IntoResponse, Response},
     routing::{delete, get, post},
@@ -147,6 +147,180 @@ fn internal_err(msg: impl Into<String>) -> (StatusCode, Json<ApiError>) {
     (StatusCode::INTERNAL_SERVER_ERROR, Json(ApiError { error: msg.into() }))
 }
 
+fn fnv1a_hex(input: &str) -> String {
+    let mut hash: u64 = 0xcbf29ce484222325;
+    for b in input.as_bytes() {
+        hash ^= *b as u64;
+        hash = hash.wrapping_mul(0x100000001b3);
+    }
+    format!("{hash:016x}")
+}
+
+fn sanitize_client_id(raw: &str) -> Option<String> {
+    let cleaned: String = raw
+        .trim()
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
+        .take(64)
+        .collect();
+    if cleaned.len() >= 4 {
+        Some(cleaned)
+    } else {
+        None
+    }
+}
+
+fn extract_query_param<'a>(query: Option<&'a str>, key: &str) -> Option<&'a str> {
+    let prefix = format!("{key}=");
+    query?
+        .split('&')
+        .find_map(|kv| kv.strip_prefix(&prefix))
+        .filter(|v| !v.is_empty())
+}
+
+fn extract_client_ip(headers: &HeaderMap, peer_ip: Option<std::net::IpAddr>) -> (String, bool) {
+    if let Some(cf) = headers
+        .get("cf-connecting-ip")
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return (cf.to_string(), true);
+    }
+    if let Some(xff) = headers
+        .get("x-forwarded-for")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.split(',').next())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return (xff.to_string(), true);
+    }
+    let host_is_tunnel = headers
+        .get(header::HOST)
+        .and_then(|v| v.to_str().ok())
+        .map(|h| {
+            let low = h.to_ascii_lowercase();
+            low.contains(".trycloudflare.com") || low.contains(".lhr.life")
+        })
+        .unwrap_or(false);
+    if let Some(real_ip) = headers
+        .get("x-real-ip")
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return (real_ip.to_string(), host_is_tunnel);
+    }
+    let ip_str = peer_ip
+        .map(|ip| ip.to_string())
+        .unwrap_or_else(|| "unknown".to_string());
+    (ip_str, host_is_tunnel)
+}
+
+fn parse_user_agent_device(ua: &str, client_mode: &str) -> (String, String, String, String) {
+    let low = ua.to_ascii_lowercase();
+    let (os, device_type) = if low.contains("iphone") || low.contains("ipod") {
+        ("iOS", "mobile")
+    } else if low.contains("ipad") {
+        ("iPadOS", "tablet")
+    } else if low.contains("android") {
+        if low.contains("mobile") {
+            ("Android", "mobile")
+        } else {
+            ("Android", "tablet")
+        }
+    } else if low.contains("windows") {
+        ("Windows", "desktop")
+    } else if low.contains("cros") {
+        ("ChromeOS", "desktop")
+    } else if low.contains("mac os x") || low.contains("macintosh") {
+        ("macOS", "desktop")
+    } else if low.contains("linux") {
+        ("Linux", "desktop")
+    } else {
+        ("Unknown", "desktop")
+    };
+
+    let browser = if low.contains("edgios") || low.contains("edga") || low.contains("edg/") {
+        "Edge"
+    } else if low.contains("opr/") || low.contains("opera") {
+        "Opera"
+    } else if low.contains("samsungbrowser") {
+        "Samsung"
+    } else if low.contains("crios") || low.contains("chrome/") {
+        "Chrome"
+    } else if low.contains("fxios") || low.contains("firefox/") {
+        "Firefox"
+    } else if low.contains("safari/") {
+        "Safari"
+    } else {
+        "Browser"
+    };
+
+    let device_label = if low.contains("iphone") {
+        "iPhone"
+    } else if low.contains("ipad") {
+        "iPad"
+    } else if low.contains("ipod") {
+        "iPod"
+    } else {
+        os
+    };
+
+    let mode_suffix = if client_mode == "pwa" { " PWA" } else { "" };
+    let name = format!("{device_label} · {browser}{mode_suffix}");
+    (
+        name,
+        device_type.to_string(),
+        browser.to_string(),
+        os.to_string(),
+    )
+}
+
+fn record_client_from_parts(
+    state: &AppState,
+    headers: &HeaderMap,
+    query: Option<&str>,
+    peer_ip: Option<std::net::IpAddr>,
+    is_ws_open: bool,
+) -> String {
+    let ua = headers
+        .get(header::USER_AGENT)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    let mode_raw = headers
+        .get("x-zq-client-mode")
+        .and_then(|v| v.to_str().ok())
+        .or_else(|| extract_query_param(query, "mode"))
+        .unwrap_or("web");
+    let client_mode = if mode_raw.trim().eq_ignore_ascii_case("pwa") {
+        "pwa".to_string()
+    } else {
+        "web".to_string()
+    };
+    let (ip, via_tunnel) = extract_client_ip(headers, peer_ip);
+    let id = headers
+        .get("x-zq-client-id")
+        .and_then(|v| v.to_str().ok())
+        .and_then(sanitize_client_id)
+        .or_else(|| extract_query_param(query, "cid").and_then(sanitize_client_id))
+        .unwrap_or_else(|| format!("auto_{}", fnv1a_hex(&format!("{ip}|{ua}|{client_mode}"))));
+    let (device_name, device_type, browser, os) = parse_user_agent_device(ua, &client_mode);
+    state.record_web_client(
+        id.clone(),
+        device_name,
+        device_type,
+        browser,
+        os,
+        ip,
+        client_mode,
+        via_tunnel,
+        is_ws_open,
+    );
+    id
+}
+
 async fn bearer_auth(
     State(state): State<Arc<AppState>>,
     req: Request,
@@ -157,38 +331,43 @@ async fn bearer_auth(
     if !req.uri().path().starts_with("/api/") || req.uri().path() == "/api/health" {
         return next.run(req).await;
     }
+    let mut authorized = false;
     if token.is_empty() {
         let tunnel_active = settings.web_tunnel_enabled || state.tunnel.is_active();
         if is_loopback_host(&settings.web_host) && !tunnel_active {
-            return next.run(req).await;
+            authorized = true;
+        } else {
+            return (
+                StatusCode::UNAUTHORIZED,
+                Json(ApiError {
+                    error: "webToken is required for non-loopback or HTTPS Tunnel WebUI access".into(),
+                }),
+            )
+                .into_response();
         }
-        return (
-            StatusCode::UNAUTHORIZED,
-            Json(ApiError {
-                error: "webToken is required for non-loopback or HTTPS Tunnel WebUI access".into(),
-            }),
-        )
-            .into_response();
-    }
-    let auth_header = req
-        .headers()
-        .get(header::AUTHORIZATION)
-        .and_then(|v| v.to_str().ok())
-        .unwrap_or("");
-    let query_token = req
-        .uri()
-        .query()
-        .and_then(|q| q.split('&').find_map(|kv| kv.strip_prefix("token=")))
-        .unwrap_or("");
-    let authorized = if token.is_empty() {
-        is_loopback_host(&settings.web_host)
     } else {
-        auth_header == format!("Bearer {token}") || query_token == token
-    };
+        let auth_header = req
+            .headers()
+            .get(header::AUTHORIZATION)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("");
+        let query_token = req
+            .uri()
+            .query()
+            .and_then(|q| q.split('&').find_map(|kv| kv.strip_prefix("token=")))
+            .unwrap_or("");
+        if auth_header == format!("Bearer {token}") || query_token == token {
+            authorized = true;
+        }
+    }
     if !authorized {
         return (StatusCode::UNAUTHORIZED, Json(ApiError { error: "unauthorized".into() })).into_response();
     }
     let path = req.uri().path();
+    if !matches!(path, "/api/health" | "/api/web/clients" | "/api/metrics" | "/api/ws") {
+        let peer_ip = req.extensions().get::<ConnectInfo<SocketAddr>>().map(|c| c.0.ip());
+        record_client_from_parts(&state, req.headers(), req.uri().query(), peer_ip, false);
+    }
     if state.vault.is_locked()
         && !matches!(
             path,
@@ -323,6 +502,10 @@ pub fn build_router(state: Arc<AppState>, dist_dir: Option<PathBuf>) -> Router {
         .route("/tunnel/status", get(api_tunnel_status))
         .route("/tunnel/start", post(api_tunnel_start))
         .route("/tunnel/stop", post(api_tunnel_stop))
+        .route(
+            "/web/clients",
+            get(api_get_web_clients).delete(api_clear_web_clients),
+        )
         .route("/updates/check", get(api_check_updates))
         .route("/updates/reinstall-info", get(api_get_reinstall_info))
         .route("/ws", get(api_ws));
@@ -353,7 +536,13 @@ pub fn build_router(state: Arc<AppState>, dist_dir: Option<PathBuf>) -> Router {
                 || low == "http://tauri.localhost"
         }))
         .allow_methods([Method::GET, Method::POST, Method::DELETE, Method::OPTIONS])
-        .allow_headers([header::AUTHORIZATION, header::CONTENT_TYPE, header::RANGE])
+        .allow_headers([
+            header::AUTHORIZATION,
+            header::CONTENT_TYPE,
+            header::RANGE,
+            HeaderName::from_static("x-zq-client-id"),
+            HeaderName::from_static("x-zq-client-mode"),
+        ])
         .expose_headers([
             header::CONTENT_RANGE,
             header::ACCEPT_RANGES,
@@ -455,11 +644,14 @@ pub async fn start_web_server(state: Arc<AppState>, host: &str, port: u16) -> Re
     let (tx, rx) = tokio::sync::oneshot::channel::<()>();
     let logs_dir = state.paths.logs_dir.clone();
     let task = tokio::spawn(async move {
-        if let Err(e) = axum::serve(listener, router)
-            .with_graceful_shutdown(async move {
-                let _ = rx.await;
-            })
-            .await
+        if let Err(e) = axum::serve(
+            listener,
+            router.into_make_service_with_connect_info::<SocketAddr>(),
+        )
+        .with_graceful_shutdown(async move {
+            let _ = rx.await;
+        })
+        .await
         {
             tracing::error!("WebUI server error on {bound}: {e}");
             let _ = crate::diagnostics::append_error_log(
@@ -1625,7 +1817,7 @@ async fn api_unlock_locked_folder(
 ) -> impl IntoResponse {
     match state.unlock_locked_folder(&req.password, true).await {
         Ok(st) => Json(st).into_response(),
-        Err(e) => (StatusCode::UNAUTHORIZED, Json(ApiError { error: e })).into_response(),
+        Err(e) => bad_req(e).into_response(),
     }
 }
 
@@ -2626,6 +2818,9 @@ async fn api_save_settings(
     if let Err(e) = state.persist_settings(&settings) {
         return internal_err(e).into_response();
     }
+    if !prev.locked_folder_protect_enabled && settings.locked_folder_protect_enabled {
+        state.lock_locked_folder();
+    }
     let web_changed = prev.web_enabled != settings.web_enabled
         || prev.web_host.trim() != settings.web_host.trim()
         || prev.web_port != settings.web_port;
@@ -2737,11 +2932,61 @@ async fn api_get_reinstall_info(State(state): State<Arc<AppState>>) -> impl Into
     }
 }
 
-async fn api_ws(State(state): State<Arc<AppState>>, ws: WebSocketUpgrade) -> impl IntoResponse {
-    ws.on_upgrade(move |socket| handle_ws(state, socket))
+async fn api_get_web_clients(State(state): State<Arc<AppState>>) -> impl IntoResponse {
+    (
+        [(header::CACHE_CONTROL, "no-store")],
+        Json(state.get_web_clients()),
+    )
 }
 
-async fn handle_ws(state: Arc<AppState>, mut socket: WebSocket) {
+async fn api_clear_web_clients(State(state): State<Arc<AppState>>) -> impl IntoResponse {
+    Json(state.clear_inactive_web_clients())
+}
+
+struct WsClientGuard {
+    state: Arc<AppState>,
+    id: String,
+}
+
+impl Drop for WsClientGuard {
+    fn drop(&mut self) {
+        self.state.disconnect_web_client_ws(&self.id);
+    }
+}
+
+async fn api_ws(
+    State(state): State<Arc<AppState>>,
+    req: Request,
+) -> Response {
+    let (mut parts, _body) = req.into_parts();
+    let ws = match <WebSocketUpgrade as axum::extract::FromRequestParts<Arc<AppState>>>::from_request_parts(
+        &mut parts,
+        &state,
+    )
+    .await
+    {
+        Ok(w) => w,
+        Err(e) => return e.into_response(),
+    };
+    let peer_ip = parts
+        .extensions
+        .get::<ConnectInfo<SocketAddr>>()
+        .map(|c| c.0.ip());
+    let client_id = record_client_from_parts(
+        &state,
+        &parts.headers,
+        parts.uri.query(),
+        peer_ip,
+        true,
+    );
+    ws.on_upgrade(move |socket| handle_ws(state, socket, client_id))
+}
+
+async fn handle_ws(state: Arc<AppState>, mut socket: WebSocket, client_id: String) {
+    let _guard = WsClientGuard {
+        state: state.clone(),
+        id: client_id,
+    };
     let mut rx = state.events_tx.subscribe();
     let mut sync_rx = state.sync_tx.subscribe();
     loop {
@@ -3051,5 +3296,100 @@ mod tests {
         assert!(!state.is_web_server_running().await);
         let rebound = tokio::net::TcpListener::bind(bound3).await;
         assert!(rebound.is_ok(), "port should be released immediately after stop_web_server: {rebound:?}");
+    }
+
+    #[tokio::test]
+    async fn test_web_clients_tracking_and_ua_parsing() {
+        let (name, dtype, browser, os) = parse_user_agent_device(
+            "Mozilla/5.0 (iPhone; CPU iPhone OS 18_1 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.1 Mobile/15E148 Safari/604.1",
+            "pwa",
+        );
+        assert_eq!(name, "iPhone · Safari PWA");
+        assert_eq!(dtype, "mobile");
+        assert_eq!(browser, "Safari");
+        assert_eq!(os, "iOS");
+
+        let (name2, dtype2, browser2, os2) = parse_user_agent_device(
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/131.0.0.0 Safari/537.36 Edg/131.0.0.0",
+            "web",
+        );
+        assert_eq!(name2, "Windows · Edge");
+        assert_eq!(dtype2, "desktop");
+        assert_eq!(browser2, "Edge");
+        assert_eq!(os2, "Windows");
+
+        let mut hm = HeaderMap::new();
+        hm.insert("cf-connecting-ip", HeaderValue::from_static("203.0.113.9"));
+        let (ip, tunnel) = extract_client_ip(&hm, Some("127.0.0.1".parse().unwrap()));
+        assert_eq!(ip, "203.0.113.9");
+        assert!(tunnel);
+
+        let tmp = tempfile::tempdir().unwrap();
+        let state = AppState::for_tests(
+            AppPaths::from_base_dir(tmp.path()),
+            Database::open_in_memory().unwrap(),
+            Arc::new(MockUploadEngine),
+        );
+        let mut s = state.settings();
+        s.web_host = "127.0.0.1".to_string();
+        s.web_token = "tok-123".to_string();
+        state.db.save_settings(&s).unwrap();
+
+        let app = build_router(state.clone(), None);
+        let _ = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/accounts")
+                    .header(header::AUTHORIZATION, "Bearer tok-123")
+                    .header("x-zq-client-id", "iphone-abc1")
+                    .header("x-zq-client-mode", "pwa")
+                    .header(
+                        header::USER_AGENT,
+                        "Mozilla/5.0 (iPhone; CPU iPhone OS 18_1 like Mac OS X) Version/18.1 Mobile/15E148 Safari/604.1",
+                    )
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+
+        // /api/web/clients itself does not register a fake client entry
+        let list_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/web/clients")
+                    .header(header::AUTHORIZATION, "Bearer tok-123")
+                    .header("x-zq-client-id", "hub-observer")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(list_res.status(), StatusCode::OK);
+        let body = list_res.into_body().collect().await.unwrap().to_bytes();
+        let snap: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(snap["clients"].as_array().unwrap().len(), 1);
+        assert_eq!(snap["clients"][0]["id"], "iphone-abc1");
+        assert_eq!(snap["clients"][0]["deviceName"], "iPhone · Safari PWA");
+        assert_eq!(snap["clients"][0]["connected"], true);
+
+        // Clearing inactive keeps WS-connected clients, removes idle ones
+        let cleared = app
+            .oneshot(
+                Request::builder()
+                    .method(Method::DELETE)
+                    .uri("/api/web/clients")
+                    .header(header::AUTHORIZATION, "Bearer tok-123")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(cleared.status(), StatusCode::OK);
+        let cbody = cleared.into_body().collect().await.unwrap().to_bytes();
+        let csnap: serde_json::Value = serde_json::from_slice(&cbody).unwrap();
+        assert_eq!(csnap["clients"].as_array().unwrap().len(), 0);
     }
 }

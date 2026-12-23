@@ -297,7 +297,7 @@ export function Sidebar({
       <aside
         className={`fixed inset-y-0 left-0 z-50 flex h-dvh md:h-full w-64 md:static shrink-0 flex-col overflow-hidden border-r border-zinc-800/80 bg-zinc-950 ${
           rail ? "md:w-16 md:px-2" : "md:w-56 lg:w-64 px-3"
-        } py-4 pb-[calc(1rem+env(safe-area-inset-bottom))] md:pb-4 transition-[transform,width] duration-[260ms] ease-[cubic-bezier(0.22,1,0.36,1)] md:translate-x-0 ${
+        } pt-[max(1rem,env(safe-area-inset-top))] md:pt-4 pb-[calc(1rem+env(safe-area-inset-bottom))] md:pb-4 transition-[transform,width] duration-[260ms] ease-[cubic-bezier(0.22,1,0.36,1)] md:translate-x-0 ${
           mobileOpen ? "translate-x-0" : "-translate-x-full"
         }`}
       >

@@ -19,14 +19,17 @@ import {
   RefreshCw,
   Router,
   ShieldCheck,
+  Smartphone,
   Star,
   Sun,
+  Tablet,
   Trash2,
   WifiOff,
   X,
 } from "lucide-react";
 import logoImg from "../assets/logo.png";
 import { useI18n, type ThemeMode } from "../lib/i18n";
+import type { WebClientsSnapshot } from "../lib/types";
 
 export interface SavedHubDevice {
   id: string;
@@ -209,6 +212,31 @@ async function pingServerUrl(urlStr: string): Promise<PingState> {
   }
 }
 
+async function fetchServerWebClients(
+  urlStr: string,
+  token: string
+): Promise<WebClientsSnapshot | null> {
+  if (!token.trim() || isLanHttpBlockedFromHttps(urlStr)) return null;
+  const controller = new AbortController();
+  const timer = window.setTimeout(() => controller.abort(), PING_TIMEOUT_MS);
+  try {
+    const res = await fetch(`${urlStr}/api/web/clients`, {
+      method: "GET",
+      mode: "cors",
+      cache: "no-store",
+      headers: { Authorization: `Bearer ${token.trim()}` },
+      signal: controller.signal,
+    });
+    if (!res.ok) return null;
+    const data = (await res.json().catch(() => null)) as WebClientsSnapshot | null;
+    return data && Array.isArray(data.clients) ? data : null;
+  } catch {
+    return null;
+  } finally {
+    window.clearTimeout(timer);
+  }
+}
+
 function isStandaloneMode(): boolean {
   if (typeof window === "undefined") return false;
   return (
@@ -235,6 +263,8 @@ export function ConnectHub({
   devicesRef.current = devices;
 
   const [pingMap, setPingMap] = useState<Record<string, PingState>>({});
+  const [clientsMap, setClientsMap] = useState<Record<string, WebClientsSnapshot>>({});
+  const [clockTick, setClockTick] = useState(() => Date.now());
   const [autoConnect, setAutoConnect] = useState<boolean>(() => {
     try {
       return localStorage.getItem(STORAGE_AUTOCONNECT) === "1";
@@ -424,6 +454,21 @@ export function ConnectHub({
         setDevices(updated);
         devicesRef.current = updated;
       }
+    }
+    if (res.state === "live" && dev.token) {
+      void fetchServerWebClients(dev.url, dev.token).then((snap) => {
+        if (snap) {
+          setClientsMap((prev) => ({ ...prev, [dev.id]: snap }));
+          setClockTick(Date.now());
+        }
+      });
+    } else if (res.state !== "live") {
+      setClientsMap((prev) => {
+        if (!(dev.id in prev)) return prev;
+        const next = { ...prev };
+        delete next[dev.id];
+        return next;
+      });
     }
     return res;
   }, []);
@@ -797,9 +842,14 @@ export function ConnectHub({
     setTheme(next);
   };
 
+  useEffect(() => {
+    const id = window.setInterval(() => setClockTick(Date.now()), 30_000);
+    return () => window.clearInterval(id);
+  }, []);
+
   const formatRelTime = (ts: number) => {
     if (!ts) return t("hub.neverConnected");
-    const diff = Math.max(0, Math.floor((Date.now() - ts) / 1000));
+    const diff = Math.max(0, Math.floor((clockTick - ts) / 1000));
     if (diff < 60) return t("hub.justNow");
     if (diff < 3600) return `${Math.floor(diff / 60)}${t("hub.minsAgo")}`;
     if (diff < 86400) return `${Math.floor(diff / 3600)}${t("hub.hoursAgo")}`;
@@ -1143,6 +1193,62 @@ export function ConnectHub({
                       {t("hub.lanHttpNote")}
                     </p>
                   )}
+
+                  {ps.state === "live" &&
+                    clientsMap[dev.id] &&
+                    clientsMap[dev.id].clients.length > 0 && (() => {
+                      const snap = clientsMap[dev.id];
+                      const preview = snap.clients.slice(0, 4);
+                      return (
+                        <div className="rounded-xl border border-zinc-800/80 bg-zinc-950/60 px-3 py-2.5 space-y-1.5">
+                          <div className="flex items-center justify-between gap-2 text-[11px] font-semibold text-zinc-300">
+                            <span>
+                              {snap.activeCount > 0
+                                ? t("webClients.hubHeader", { count: snap.activeCount })
+                                : t("webClients.hubRecentHeader", {
+                                    count: snap.clients.length,
+                                  })}
+                            </span>
+                            <span
+                              className={`h-2 w-2 rounded-full ${
+                                snap.activeCount > 0 ? "bg-emerald-400" : "bg-zinc-500"
+                              }`}
+                            />
+                          </div>
+                          <div className="space-y-1">
+                            {preview.map((c) => {
+                              const DevIcon =
+                                c.deviceType === "mobile"
+                                  ? Smartphone
+                                  : c.deviceType === "tablet"
+                                    ? Tablet
+                                    : Monitor;
+                              return (
+                                <div
+                                  key={c.id}
+                                  className="flex items-center justify-between gap-2 text-[11px] text-zinc-400"
+                                >
+                                  <span className="flex items-center gap-1.5 min-w-0">
+                                    <DevIcon className="h-3 w-3 shrink-0 text-zinc-500" />
+                                    <span
+                                      className={`h-1.5 w-1.5 shrink-0 rounded-full ${
+                                        c.connected ? "bg-emerald-400" : "bg-zinc-600"
+                                      }`}
+                                    />
+                                    <span className="truncate text-zinc-200">
+                                      {c.deviceName}
+                                    </span>
+                                  </span>
+                                  <span className="shrink-0 tabular-nums text-[10px] text-zinc-500">
+                                    {formatRelTime(c.lastSeenAt)}
+                                  </span>
+                                </div>
+                              );
+                            })}
+                          </div>
+                        </div>
+                      );
+                    })()}
 
                   <div className="mt-auto flex flex-col sm:flex-row sm:items-center justify-between gap-2 border-t border-zinc-800/80 pt-3">
                     <div className="grid grid-cols-3 sm:flex items-center gap-1.5 w-full sm:w-auto">

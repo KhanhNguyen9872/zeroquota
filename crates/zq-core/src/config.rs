@@ -83,6 +83,10 @@ fn default_locked_folder_auto_lock_secs() -> u32 {
     DEFAULT_LOCKED_FOLDER_AUTO_LOCK_SECS
 }
 
+fn default_locked_folder_protect_enabled() -> bool {
+    true
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct AppSettings {
@@ -121,6 +125,8 @@ pub struct AppSettings {
     pub os_notifications_enabled: bool,
     #[serde(default = "default_locked_folder_auto_lock_secs")]
     pub locked_folder_auto_lock_secs: u32,
+    #[serde(default = "default_locked_folder_protect_enabled")]
+    pub locked_folder_protect_enabled: bool,
     pub auto_check_updates: bool,
     pub skipped_update_version: String,
     pub theme: String,
@@ -195,6 +201,7 @@ impl Default for AppSettings {
             auto_start_enabled: false,
             os_notifications_enabled: true,
             locked_folder_auto_lock_secs: DEFAULT_LOCKED_FOLDER_AUTO_LOCK_SECS,
+            locked_folder_protect_enabled: true,
             auto_check_updates: true,
             skipped_update_version: String::new(),
             theme: "auto".to_string(),

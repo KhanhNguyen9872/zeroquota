@@ -2145,7 +2145,11 @@ async fn save_settings(
     {
         settings.web_token = uuid::Uuid::new_v4().simple().to_string();
     }
+    let prev = state.settings();
     state.persist_settings(&settings)?;
+    if !prev.locked_folder_protect_enabled && settings.locked_folder_protect_enabled {
+        state.lock_locked_folder();
+    }
     let paused = state.queue_pause.load(Ordering::Relaxed);
     refresh_tray(&app, &settings.language, settings.auto_sync_enabled, paused);
     let _ = zq_core::autostart::set_auto_start(settings.auto_start_enabled);
@@ -2237,6 +2241,16 @@ async fn start_tunnel(state: State<'_, Arc<AppState>>) -> CmdResult<zq_core::tun
 #[tauri::command]
 async fn stop_tunnel(state: State<'_, Arc<AppState>>) -> CmdResult<zq_core::tunnel::TunnelStatus> {
     Ok(state.inner().stop_tunnel().await)
+}
+
+#[tauri::command]
+fn get_web_clients(state: State<'_, Arc<AppState>>) -> CmdResult<zq_core::state::WebClientsSnapshot> {
+    Ok(state.get_web_clients())
+}
+
+#[tauri::command]
+fn clear_web_clients(state: State<'_, Arc<AppState>>) -> CmdResult<zq_core::state::WebClientsSnapshot> {
+    Ok(state.clear_inactive_web_clients())
 }
 
 #[tauri::command]
@@ -3147,6 +3161,8 @@ pub fn run() {
             get_tunnel_status,
             start_tunnel,
             stop_tunnel,
+            get_web_clients,
+            clear_web_clients,
             get_app_metrics,
             get_vault_status,
             get_vault_migration_status,

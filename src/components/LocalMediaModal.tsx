@@ -281,7 +281,7 @@ export function LocalMediaModal({
         onContextMenu={openViewportMenu}
       >
         {/* Top Toolbar */}
-        <div className="z-10 flex items-center justify-between gap-2 px-4 py-3 border-b border-zinc-800/80 bg-zinc-950/80 backdrop-blur">
+        <div className="z-10 flex items-center justify-between gap-2 px-4 pt-[max(0.75rem,env(safe-area-inset-top))] pb-3 border-b border-zinc-800/80 bg-zinc-950/80 backdrop-blur">
           <div className="flex items-center gap-2 min-w-0">
             {item.isVideo ? (
               <Film className="h-4 w-4 shrink-0 text-sky-400" />

@@ -705,7 +705,7 @@ export function Lightbox({
         onClick={(e) => e.stopPropagation()}
       >
         {/* Row 1: Dedicated Non-Overlapping Top Header Bar */}
-        <div className="shrink-0 z-20 flex items-center justify-between gap-2 border-b border-zinc-800/80 bg-zinc-950/95 px-2.5 sm:px-4 py-2">
+        <div className="shrink-0 z-20 flex items-center justify-between gap-2 border-b border-zinc-800/80 bg-zinc-950/95 px-2.5 sm:px-4 pt-[max(0.5rem,env(safe-area-inset-top))] pb-2">
           <div className="flex items-center gap-1.5 sm:gap-2 min-w-0">
             <div className="shrink-0 rounded-lg border border-zinc-800 bg-zinc-900/90 px-2 py-1 text-[11px] font-medium text-zinc-300 tabular-nums">
               {currentIndex + 1} / {photos.length}

@@ -151,6 +151,12 @@ export function App() {
     Record<string, QuotaDetails>
   >({});
   const [settings, setSettings] = useState<AppSettings | null>(null);
+  const settingsRef = useRef<AppSettings | null>(null);
+  settingsRef.current = settings;
+  const setThemeRef = useRef(setTheme);
+  setThemeRef.current = setTheme;
+  const setLangRef = useRef(setLang);
+  setLangRef.current = setLang;
   const [tools, setTools] = useState<ToolsStatus | null>(null);
   const [spaceCount, setSpaceCount] = useState(0);
   const [spaceBytes, setSpaceBytes] = useState(0);
@@ -707,6 +713,20 @@ export function App() {
               prev ? { ...prev, syncRunning: data.running! } : prev
             );
           }
+        } else if (kind === "settings:updated") {
+          if (vaultStatusRef.current?.locked) return;
+          bridge
+            .getSettings()
+            .then((next) => {
+              setSettings(next);
+              if (next.theme === "dark" || next.theme === "light" || next.theme === "auto") {
+                setThemeRef.current(next.theme);
+              }
+              if (next.language === "en" || next.language === "vi") {
+                setLangRef.current(next.language);
+              }
+            })
+            .catch(() => {});
         } else if (kind === "library:sync_progress") {
           const p = payload as {
             phase?: string;
@@ -1063,12 +1083,11 @@ export function App() {
   const handleChangeTheme = useCallback(
     (next: ThemeMode) => {
       setTheme(next);
-      setSettings((prev) => {
-        if (!prev) return prev;
-        const updated: AppSettings = { ...prev, theme: next };
-        void bridge.saveSettings(updated).catch(() => {});
-        return updated;
-      });
+      const cur = settingsRef.current;
+      if (!cur) return;
+      const updated: AppSettings = { ...cur, theme: next };
+      setSettings(updated);
+      void bridge.saveSettings(updated).catch(() => {});
     },
     [setTheme]
   );
@@ -1076,12 +1095,11 @@ export function App() {
   const handleChangeLang = useCallback(
     (next: Language) => {
       setLang(next);
-      setSettings((prev) => {
-        if (!prev) return prev;
-        const updated: AppSettings = { ...prev, language: next };
-        void bridge.saveSettings(updated).catch(() => {});
-        return updated;
-      });
+      const cur = settingsRef.current;
+      if (!cur) return;
+      const updated: AppSettings = { ...cur, language: next };
+      setSettings(updated);
+      void bridge.saveSettings(updated).catch(() => {});
     },
     [setLang]
   );

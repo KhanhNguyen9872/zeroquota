@@ -506,6 +506,16 @@ export function LockedFolderPage({
           if (typeof ev?.remaining === "number") setPendingRelockCount(ev.remaining);
         } else if (kind === "locked:access_locked") {
           wipeMemoryAndLock();
+        } else if (kind === "settings:updated") {
+          bridge
+            .getLockedFolderAccessStatus()
+            .then((st) => {
+              setAccessStatus(st);
+              if (st.requiresPassword && !st.unlocked) {
+                wipeMemoryAndLock(st);
+              }
+            })
+            .catch(() => {});
         } else if (kind === "auth:reverified") {
           if (isGateLocked) return;
           onToast?.(t("locked.reauthSuccess"));

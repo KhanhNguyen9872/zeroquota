@@ -335,7 +335,7 @@ export function SetupWizard({
       : oauthState?.detail || t("accounts.oauthVerifyingTitle");
 
   return createPortal(
-    <div className="fixed inset-0 z-[75] flex h-dvh w-full items-center justify-center bg-black/70 p-3 sm:p-4 backdrop-blur-sm zq-animate-fade">
+    <div className="fixed inset-0 z-[75] flex h-dvh w-full items-center justify-center bg-black/70 px-3 sm:px-4 pt-[max(0.75rem,env(safe-area-inset-top))] pb-[max(0.75rem,env(safe-area-inset-bottom))] backdrop-blur-sm zq-animate-fade">
       <div
         role="dialog"
         aria-modal="true"

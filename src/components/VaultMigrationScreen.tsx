@@ -70,7 +70,7 @@ export function VaultMigrationScreen({ status }: VaultMigrationScreenProps) {
 
   return (
     <div
-      className={`fixed inset-0 z-[178] flex items-center justify-center bg-zinc-950 p-4 transition-opacity duration-[240ms] ease-out ${
+      className={`fixed inset-0 z-[178] flex items-center justify-center bg-zinc-950 px-4 pt-[max(1rem,env(safe-area-inset-top))] pb-[max(1rem,env(safe-area-inset-bottom))] transition-opacity duration-[240ms] ease-out ${
         visible ? "opacity-100" : "opacity-0 pointer-events-none"
       }`}
       role="status"

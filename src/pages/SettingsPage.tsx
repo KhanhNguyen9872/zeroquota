@@ -30,6 +30,7 @@ import {
   Smartphone,
   Sparkles,
   Sun,
+  Tablet,
   Trash2,
   UploadCloud,
   Wrench,
@@ -48,6 +49,7 @@ import type {
   UpdateCheckState,
   UpdateInfo,
   VaultStatus,
+  WebClientsSnapshot,
 } from "../lib/types";
 import { ConfirmDialog } from "../components/ConfirmDialog";
 import { InlineErrorAlert } from "../components/ErrorBanner";
@@ -202,6 +204,9 @@ export function SettingsPage({
   const [tunnelBusy, setTunnelBusy] = useState(false);
   const [tunnelErr, setTunnelErr] = useState("");
   const [tunnelCopied, setTunnelCopied] = useState(false);
+  const [webClients, setWebClients] = useState<WebClientsSnapshot | null>(null);
+  const [webClientsBusy, setWebClientsBusy] = useState(false);
+  const [clientsNowMs, setClientsNowMs] = useState(() => Date.now());
   const [updateMsg, setUpdateMsg] = useState("");
   const [tokenCopied, setTokenCopied] = useState(false);
   const [form, setForm] = useState<AppSettings | null>(settings);
@@ -264,7 +269,26 @@ export function SettingsPage({
           if (st && typeof st.status === "string") {
             setTunnelStatus(st);
             if (st.error) setTunnelErr(st.error);
-            else if (st.status === "running" || st.status === "stopped") setTunnelErr("");
+            else if (st.status === "running" || st.status === "stopped") {
+              setTunnelErr("");
+              bridge
+                .getSettings()
+                .then((refreshed) => {
+                  if (!active) return;
+                  onSaved(refreshed);
+                  setForm((prev) =>
+                    prev
+                      ? {
+                          ...prev,
+                          webEnabled: refreshed.webEnabled,
+                          webTunnelEnabled: refreshed.webTunnelEnabled,
+                          webToken: prev.webToken || refreshed.webToken,
+                        }
+                      : refreshed
+                  );
+                })
+                .catch(() => {});
+            }
           }
         }
       })
@@ -329,6 +353,44 @@ export function SettingsPage({
   useEffect(() => {
     if (vaultStatusProp) setVaultStatus(vaultStatusProp);
   }, [vaultStatusProp]);
+
+  useEffect(() => {
+    if (!isActive || activeTab !== "web") return;
+    let cancelled = false;
+    const loadClients = async () => {
+      try {
+        const snap = await bridge.getWebClients();
+        if (!cancelled) {
+          setWebClients(snap);
+          setClientsNowMs(Date.now());
+        }
+      } catch {
+        // ignore transient errors while locked or offline
+      }
+    };
+    void loadClients();
+    let unsub: (() => void) | null = null;
+    void bridge
+      .subscribeEvents((kind) => {
+        if (kind === "web:clients_updated") {
+          void loadClients();
+        }
+      })
+      .then((fn) => {
+        if (cancelled) fn();
+        else unsub = fn;
+      })
+      .catch(() => {});
+    const timer = window.setInterval(() => {
+      setClientsNowMs(Date.now());
+      void loadClients();
+    }, 15_000);
+    return () => {
+      cancelled = true;
+      if (unsub) unsub();
+      window.clearInterval(timer);
+    };
+  }, [isActive, activeTab]);
 
   useEffect(() => {
     if (!isActive) return;
@@ -539,6 +601,7 @@ export function SettingsPage({
               autoSyncEnabled: settings.autoSyncEnabled,
               autoCheckUpdates: settings.autoCheckUpdates,
               cacheDir: settings.cacheDir,
+              webTunnelEnabled: settings.webTunnelEnabled,
             }
           : settings
       );
@@ -1721,6 +1784,170 @@ export function SettingsPage({
                     </div>
                   );
                 })()}
+
+              {/* Connected WebUI Devices */}
+              <div className="rounded-xl border border-zinc-800 bg-zinc-900/40 p-3.5 sm:p-4 space-y-3 text-xs">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="min-w-0">
+                    <div className="flex flex-wrap items-center gap-2 font-semibold text-zinc-100">
+                      <Smartphone className="h-4 w-4 text-sky-400 shrink-0" />
+                      <span>{t("webClients.title")}</span>
+                      <span
+                        className={`inline-flex items-center gap-1 rounded-full border px-2 py-0.5 text-[10px] font-semibold tabular-nums ${
+                          (webClients?.activeCount ?? 0) > 0
+                            ? "border-emerald-500/40 bg-emerald-500/15 text-emerald-300"
+                            : "border-zinc-700 bg-zinc-900 text-zinc-400"
+                        }`}
+                      >
+                        <span
+                          className={`h-1.5 w-1.5 rounded-full ${
+                            (webClients?.activeCount ?? 0) > 0
+                              ? "bg-emerald-400 animate-pulse"
+                              : "bg-zinc-500"
+                          }`}
+                        />
+                        {t("webClients.onlineCount", {
+                          count: webClients?.activeCount ?? 0,
+                        })}
+                      </span>
+                    </div>
+                    <p className="mt-0.5 text-[11px] text-zinc-400 leading-relaxed">
+                      {t("webClients.desc")}
+                    </p>
+                  </div>
+                  <div className="flex items-center gap-1.5 shrink-0">
+                    {webClients &&
+                      webClients.clients.some((c) => c.activeSockets === 0) && (
+                        <button
+                          type="button"
+                          disabled={webClientsBusy}
+                          onClick={async () => {
+                            setWebClientsBusy(true);
+                            try {
+                              const next = await bridge.clearWebClients();
+                              setWebClients(next);
+                              setClientsNowMs(Date.now());
+                            } finally {
+                              setWebClientsBusy(false);
+                            }
+                          }}
+                          className="rounded-lg border border-zinc-700 bg-zinc-900 px-2.5 py-1.5 text-[11px] font-medium text-zinc-300 hover:bg-zinc-800 disabled:opacity-50 cursor-pointer"
+                        >
+                          {t("webClients.clearInactive")}
+                        </button>
+                      )}
+                    <button
+                      type="button"
+                      disabled={webClientsBusy}
+                      onClick={async () => {
+                        setWebClientsBusy(true);
+                        try {
+                          const next = await bridge.getWebClients();
+                          setWebClients(next);
+                          setClientsNowMs(Date.now());
+                        } finally {
+                          setWebClientsBusy(false);
+                        }
+                      }}
+                      className="inline-flex items-center gap-1 rounded-lg border border-zinc-700 bg-zinc-900 px-2.5 py-1.5 text-[11px] font-medium text-zinc-200 hover:bg-zinc-800 disabled:opacity-50 cursor-pointer"
+                    >
+                      <RefreshCw
+                        className={`h-3 w-3 ${webClientsBusy ? "animate-spin" : ""}`}
+                      />
+                      <span>{t("common.refresh")}</span>
+                    </button>
+                  </div>
+                </div>
+
+                {!webClients || webClients.clients.length === 0 ? (
+                  <p className="rounded-lg border border-dashed border-zinc-800 bg-zinc-950/60 px-3 py-3 text-center text-[11px] text-zinc-500">
+                    {t("webClients.empty")}
+                  </p>
+                ) : (
+                  <div className="space-y-2">
+                    {webClients.clients.map((c) => {
+                      const fmtRel = (ts: number) => {
+                        const diff = Math.max(0, Math.floor((clientsNowMs - ts) / 1000));
+                        if (diff < 60) return t("hub.justNow");
+                        if (diff < 3600) return `${Math.floor(diff / 60)}${t("hub.minsAgo")}`;
+                        if (diff < 86400) return `${Math.floor(diff / 3600)}${t("hub.hoursAgo")}`;
+                        return `${Math.floor(diff / 86400)}${t("hub.daysAgo")}`;
+                      };
+                      const Icon =
+                        c.deviceType === "mobile"
+                          ? Smartphone
+                          : c.deviceType === "tablet"
+                            ? Tablet
+                            : Monitor;
+                      return (
+                        <div
+                          key={c.id}
+                          className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-zinc-800/80 bg-zinc-950/70 px-3 py-2.5"
+                        >
+                          <div className="flex items-center gap-2.5 min-w-0">
+                            <div className="relative flex h-8 w-8 shrink-0 items-center justify-center rounded-lg border border-zinc-800 bg-zinc-900 text-zinc-300">
+                              <Icon className="h-4 w-4" />
+                              <span
+                                className={`absolute -bottom-0.5 -right-0.5 h-2.5 w-2.5 rounded-full border-2 border-zinc-950 ${
+                                  c.connected ? "bg-emerald-400" : "bg-zinc-500"
+                                }`}
+                              />
+                            </div>
+                            <div className="min-w-0">
+                              <div className="flex flex-wrap items-center gap-1.5">
+                                <span className="font-semibold text-zinc-100 truncate">
+                                  {c.deviceName}
+                                </span>
+                                {c.clientMode === "pwa" && (
+                                  <span className="rounded border border-emerald-500/35 bg-emerald-500/10 px-1.5 py-0.5 text-[9px] font-bold text-emerald-300">
+                                    PWA
+                                  </span>
+                                )}
+                                <span
+                                  className={`rounded border px-1.5 py-0.5 text-[9px] font-semibold ${
+                                    c.viaTunnel
+                                      ? "border-sky-500/35 bg-sky-500/10 text-sky-300"
+                                      : "border-zinc-700 bg-zinc-900 text-zinc-400"
+                                  }`}
+                                >
+                                  {c.viaTunnel
+                                    ? t("webClients.tunnelBadge")
+                                    : t("webClients.lanBadge")}
+                                </span>
+                              </div>
+                              <div className="mt-0.5 flex flex-wrap items-center gap-x-2 gap-y-0.5 text-[11px] text-zinc-500">
+                                <span className="font-mono">{c.ip}</span>
+                                <span>·</span>
+                                <span>
+                                  {t("webClients.connectedSince", {
+                                    time: fmtRel(c.firstConnectedAt),
+                                  })}
+                                </span>
+                              </div>
+                            </div>
+                          </div>
+                          <div className="text-right shrink-0 text-[11px]">
+                            <div
+                              className={`font-semibold ${
+                                c.connected ? "text-emerald-400" : "text-zinc-400"
+                              }`}
+                            >
+                              {c.connected
+                                ? t("webClients.online")
+                                : t("webClients.offline")}
+                            </div>
+                            <div className="text-zinc-500 tabular-nums">
+                              {t("webClients.lastSeen", {
+                                time: fmtRel(c.lastSeenAt),
+                              })}
+                            </div>
+                          </div>
+                        </div>
+                      );
+                    })}
+                  </div>
+                )}
+              </div>
             </SectionCard>
           )}
 
@@ -2541,70 +2768,121 @@ export function SettingsPage({
                           </button>
                         </div>
                       </div>
-
-                      <div className="rounded-xl border border-zinc-800/80 bg-zinc-900/50 p-3.5 space-y-2.5">
-                        <div className="flex flex-wrap items-center justify-between gap-2">
-                          <div className="min-w-0">
-                            <div className="text-xs font-semibold text-zinc-100">
-                              {t("settings.lockedAutoLockTitle")}
-                            </div>
-                            <p className="mt-0.5 text-[11px] text-zinc-400">
-                              {t("settings.lockedAutoLockDesc")}
-                            </p>
-                          </div>
-                        </div>
-                        <div className="flex flex-wrap items-center gap-2">
-                          <input
-                            type="number"
-                            min={0}
-                            max={3600}
-                            value={form.lockedFolderAutoLockSecs ?? 60}
-                            onChange={(e) => {
-                              const raw = Number(e.target.value);
-                              const n = Number.isFinite(raw)
-                                ? Math.max(0, Math.min(3600, Math.floor(raw)))
-                                : 60;
-                              patchForm({ ...form, lockedFolderAutoLockSecs: n });
-                            }}
-                            className="w-28 rounded-lg border border-zinc-800 bg-zinc-950 px-3 py-1.5 text-xs text-zinc-100 outline-none focus:border-emerald-500/50 tabular-nums"
-                          />
-                          <div className="flex flex-wrap gap-1.5">
-                            {[
-                              { s: 0, label: t("settings.lockedAutoLockInstant") },
-                              { s: 30, label: "30s" },
-                              { s: 60, label: "60s" },
-                              { s: 300, label: "5m" },
-                            ].map((opt) => (
-                              <button
-                                key={opt.s}
-                                type="button"
-                                onClick={() =>
-                                  patchForm({ ...form, lockedFolderAutoLockSecs: opt.s })
-                                }
-                                className={`rounded-md border px-2 py-1 text-[10.5px] font-medium cursor-pointer transition-colors ${
-                                  (form.lockedFolderAutoLockSecs ?? 60) === opt.s
-                                    ? "border-emerald-500/60 bg-emerald-500/15 text-emerald-300"
-                                    : "border-zinc-800 bg-zinc-950 text-zinc-400 hover:text-zinc-200"
-                                }`}
-                              >
-                                {opt.label}
-                              </button>
-                            ))}
-                          </div>
-                          {dirty && (
-                            <button
-                              type="button"
-                              onClick={() => void save()}
-                              className="ml-auto inline-flex items-center gap-1.5 rounded-lg bg-emerald-500 px-3 py-1.5 text-xs font-semibold text-zinc-950 hover:bg-emerald-400 cursor-pointer zq-press"
-                            >
-                              <Save className="h-3.5 w-3.5" />
-                              {t("settings.lockedAutoLockSave")}
-                            </button>
-                          )}
-                        </div>
-                      </div>
                     </>
                   )}
+
+                  {/* Protect Locked Folder Toggle & Auto-Lock Timeout */}
+                  {(() => {
+                    const hasPw = Boolean(vaultStatus?.hasPassword);
+                    const protectOn = hasPw && form.lockedFolderProtectEnabled !== false;
+                    return (
+                      <div
+                        className={`rounded-xl border border-zinc-800/80 bg-zinc-900/50 p-3.5 space-y-3 ${
+                          !hasPw ? "opacity-75" : ""
+                        }`}
+                      >
+                        <div className="flex items-start justify-between gap-3">
+                          <div className="min-w-0">
+                            <div className="flex flex-wrap items-center gap-2 text-xs font-semibold text-zinc-100">
+                              <Lock className="h-3.5 w-3.5 shrink-0 text-amber-400" />
+                              <span>{t("settings.lockedProtectTitle")}</span>
+                            </div>
+                            <p className="mt-0.5 text-[11px] text-zinc-400 leading-relaxed">
+                              {t("settings.lockedProtectDesc")}
+                            </p>
+                            {!hasPw && (
+                              <p className="mt-1 text-[11px] text-amber-300/90">
+                                {t("settings.lockedProtectRequiresPw")}
+                              </p>
+                            )}
+                          </div>
+                          <button
+                            type="button"
+                            disabled={!hasPw || savingSettings}
+                            onClick={() => {
+                              const nextEnabled = form.lockedFolderProtectEnabled === false;
+                              void save({ ...form, lockedFolderProtectEnabled: nextEnabled });
+                            }}
+                            aria-pressed={protectOn}
+                            aria-label={t("settings.lockedProtectTitle")}
+                            className={`relative h-6 w-11 shrink-0 rounded-full transition-colors ${
+                              !hasPw || savingSettings
+                                ? "cursor-not-allowed opacity-50"
+                                : "cursor-pointer"
+                            } ${protectOn ? "bg-emerald-500" : "bg-zinc-700"}`}
+                          >
+                            <span
+                              className={`block h-5 w-5 rounded-full bg-white shadow transition-transform ${
+                                protectOn ? "translate-x-[22px]" : "translate-x-[2px]"
+                              }`}
+                            />
+                          </button>
+                        </div>
+
+                        {protectOn && (
+                          <div className="border-t border-zinc-800/75 pt-3 space-y-2.5">
+                            <div className="min-w-0">
+                              <div className="text-xs font-semibold text-zinc-100">
+                                {t("settings.lockedAutoLockTitle")}
+                              </div>
+                              <p className="mt-0.5 text-[11px] text-zinc-400">
+                                {t("settings.lockedAutoLockDesc")}
+                              </p>
+                            </div>
+                            <div className="flex flex-wrap items-center gap-2">
+                              <input
+                                type="number"
+                                min={0}
+                                max={3600}
+                                value={form.lockedFolderAutoLockSecs ?? 60}
+                                onChange={(e) => {
+                                  const raw = Number(e.target.value);
+                                  const n = Number.isFinite(raw)
+                                    ? Math.max(0, Math.min(3600, Math.floor(raw)))
+                                    : 60;
+                                  patchForm({ ...form, lockedFolderAutoLockSecs: n });
+                                }}
+                                className="w-28 rounded-lg border border-zinc-800 bg-zinc-950 px-3 py-1.5 text-xs text-zinc-100 outline-none focus:border-emerald-500/50 tabular-nums"
+                              />
+                              <div className="flex flex-wrap gap-1.5">
+                                {[
+                                  { s: 0, label: t("settings.lockedAutoLockInstant") },
+                                  { s: 30, label: "30s" },
+                                  { s: 60, label: "60s" },
+                                  { s: 300, label: "5m" },
+                                ].map((opt) => (
+                                  <button
+                                    key={opt.s}
+                                    type="button"
+                                    onClick={() =>
+                                      patchForm({ ...form, lockedFolderAutoLockSecs: opt.s })
+                                    }
+                                    className={`rounded-md border px-2 py-1 text-[10.5px] font-medium cursor-pointer transition-colors ${
+                                      (form.lockedFolderAutoLockSecs ?? 60) === opt.s
+                                        ? "border-emerald-500/60 bg-emerald-500/15 text-emerald-300"
+                                        : "border-zinc-800 bg-zinc-950 text-zinc-400 hover:text-zinc-200"
+                                    }`}
+                                  >
+                                    {opt.label}
+                                  </button>
+                                ))}
+                              </div>
+                              {dirty && (
+                                <button
+                                  type="button"
+                                  onClick={() => void save()}
+                                  className="ml-auto inline-flex items-center gap-1.5 rounded-lg bg-emerald-500 px-3 py-1.5 text-xs font-semibold text-zinc-950 hover:bg-emerald-400 cursor-pointer zq-press"
+                                >
+                                  <Save className="h-3.5 w-3.5" />
+                                  {t("settings.lockedAutoLockSave")}
+                                </button>
+                              )}
+                            </div>
+                          </div>
+                        )}
+                      </div>
+                    );
+                  })()}
 
                   {vaultMsg && (
                     <div className="rounded-lg border border-emerald-500/30 bg-emerald-500/10 px-3 py-2 text-xs text-emerald-300">

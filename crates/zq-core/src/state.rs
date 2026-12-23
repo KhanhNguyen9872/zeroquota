@@ -862,6 +862,36 @@ pub struct WebServerHandle {
     pub task: tokio::task::JoinHandle<()>,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ConnectedWebClient {
+    pub id: String,
+    pub device_name: String,
+    pub device_type: String,
+    pub browser: String,
+    pub os: String,
+    pub ip: String,
+    pub client_mode: String,
+    pub via_tunnel: bool,
+    pub connected: bool,
+    pub active_sockets: usize,
+    pub first_connected_at: i64,
+    pub last_seen_at: i64,
+    pub requests: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WebClientsSnapshot {
+    pub clients: Vec<ConnectedWebClient>,
+    pub active_count: usize,
+    pub server_time_ms: i64,
+}
+
+const MAX_TRACKED_WEB_CLIENTS: usize = 64;
+const WEB_CLIENT_STALE_MS: i64 = 24 * 3600 * 1000;
+const WEB_CLIENT_ONLINE_WINDOW_MS: i64 = 60_000;
+
 pub struct AppState {
     pub paths: AppPaths,
     pub db: Database,
@@ -888,6 +918,8 @@ pub struct AppState {
     queue_running: Arc<AtomicBool>,
     queue_state: std::sync::Mutex<UploadQueueSnapshot>,
     pub web_server: Mutex<Option<WebServerHandle>>,
+    pub web_clients: std::sync::Mutex<HashMap<String, ConnectedWebClient>>,
+    web_clients_last_emit_ms: AtomicU64,
     pub tunnel: Arc<crate::tunnel::TunnelManager>,
     session_clients: Mutex<HashMap<String, reqwest::Client>>,
     session_refresh_lock: Mutex<()>,
@@ -993,6 +1025,8 @@ impl AppState {
             queue_running: Arc::new(AtomicBool::new(false)),
             queue_state: std::sync::Mutex::new(initial_snap),
             web_server: Mutex::new(None),
+            web_clients: std::sync::Mutex::new(HashMap::new()),
+            web_clients_last_emit_ms: AtomicU64::new(0),
             tunnel,
             session_clients: Mutex::new(HashMap::new()),
             session_refresh_lock: Mutex::new(()),
@@ -1056,6 +1090,8 @@ impl AppState {
             queue_running: Arc::new(AtomicBool::new(false)),
             queue_state: std::sync::Mutex::new(UploadQueueSnapshot::default()),
             web_server: Mutex::new(None),
+            web_clients: std::sync::Mutex::new(HashMap::new()),
+            web_clients_last_emit_ms: AtomicU64::new(0),
             tunnel,
             session_clients: Mutex::new(HashMap::new()),
             session_refresh_lock: Mutex::new(()),
@@ -1191,6 +1227,137 @@ impl AppState {
             .is_some_and(|h| !h.task.is_finished())
     }
 
+    #[allow(clippy::too_many_arguments)]
+    pub fn record_web_client(
+        &self,
+        id: String,
+        device_name: String,
+        device_type: String,
+        browser: String,
+        os: String,
+        ip: String,
+        client_mode: String,
+        via_tunnel: bool,
+        is_ws_open: bool,
+    ) {
+        let now = Database::now_ms();
+        let mut should_emit = is_ws_open;
+        if let Ok(mut map) = self.web_clients.lock() {
+            map.retain(|_, c| c.active_sockets > 0 || now.saturating_sub(c.last_seen_at) <= WEB_CLIENT_STALE_MS);
+            let is_new = !map.contains_key(&id);
+            if is_new {
+                should_emit = true;
+                if map.len() >= MAX_TRACKED_WEB_CLIENTS {
+                    if let Some(evict_key) = map
+                        .iter()
+                        .filter(|(_, c)| c.active_sockets == 0)
+                        .min_by_key(|(_, c)| c.last_seen_at)
+                        .map(|(k, _)| k.clone())
+                    {
+                        map.remove(&evict_key);
+                    }
+                }
+            }
+            let entry = map.entry(id.clone()).or_insert_with(|| ConnectedWebClient {
+                id,
+                device_name: device_name.clone(),
+                device_type: device_type.clone(),
+                browser: browser.clone(),
+                os: os.clone(),
+                ip: ip.clone(),
+                client_mode: client_mode.clone(),
+                via_tunnel,
+                connected: true,
+                active_sockets: 0,
+                first_connected_at: now,
+                last_seen_at: now,
+                requests: 0,
+            });
+            if !device_name.is_empty() {
+                entry.device_name = device_name;
+            }
+            if !device_type.is_empty() {
+                entry.device_type = device_type;
+            }
+            if !browser.is_empty() {
+                entry.browser = browser;
+            }
+            if !os.is_empty() {
+                entry.os = os;
+            }
+            if !ip.is_empty() {
+                entry.ip = ip;
+            }
+            if !client_mode.is_empty() {
+                entry.client_mode = client_mode;
+            }
+            entry.via_tunnel = via_tunnel;
+            entry.last_seen_at = now;
+            if is_ws_open {
+                entry.active_sockets = entry.active_sockets.saturating_add(1);
+            } else {
+                entry.requests = entry.requests.saturating_add(1);
+            }
+            entry.connected = true;
+        }
+        let now_u64 = now.max(0) as u64;
+        let prev_emit = self.web_clients_last_emit_ms.load(Ordering::Relaxed);
+        if should_emit || now_u64.saturating_sub(prev_emit) >= 5_000 {
+            self.web_clients_last_emit_ms.store(now_u64, Ordering::Relaxed);
+            self.emit("web:clients_updated", serde_json::json!({ "ts": now }));
+        }
+    }
+
+    pub fn disconnect_web_client_ws(&self, id: &str) {
+        let now = Database::now_ms();
+        if let Ok(mut map) = self.web_clients.lock() {
+            if let Some(entry) = map.get_mut(id) {
+                entry.active_sockets = entry.active_sockets.saturating_sub(1);
+                entry.last_seen_at = now;
+            }
+        }
+        self.web_clients_last_emit_ms
+            .store(now.max(0) as u64, Ordering::Relaxed);
+        self.emit("web:clients_updated", serde_json::json!({ "ts": now }));
+    }
+
+    pub fn get_web_clients(&self) -> WebClientsSnapshot {
+        let now = Database::now_ms();
+        let mut clients = Vec::new();
+        if let Ok(mut map) = self.web_clients.lock() {
+            map.retain(|_, c| c.active_sockets > 0 || now.saturating_sub(c.last_seen_at) <= WEB_CLIENT_STALE_MS);
+            clients.reserve(map.len());
+            for c in map.values() {
+                let mut item = c.clone();
+                item.connected = item.active_sockets > 0
+                    || now.saturating_sub(item.last_seen_at) <= WEB_CLIENT_ONLINE_WINDOW_MS;
+                clients.push(item);
+            }
+        }
+        clients.sort_by(|a, b| {
+            b.connected
+                .cmp(&a.connected)
+                .then_with(|| b.last_seen_at.cmp(&a.last_seen_at))
+        });
+        let active_count = clients.iter().filter(|c| c.connected).count();
+        WebClientsSnapshot {
+            clients,
+            active_count,
+            server_time_ms: now,
+        }
+    }
+
+    pub fn clear_inactive_web_clients(&self) -> WebClientsSnapshot {
+        if let Ok(mut map) = self.web_clients.lock() {
+            map.retain(|_, c| c.active_sockets > 0);
+        }
+        let now = Database::now_ms();
+        self.web_clients_last_emit_ms
+            .store(now.max(0) as u64, Ordering::Relaxed);
+        self.emit("web:clients_updated", serde_json::json!({ "ts": now }));
+        self.get_web_clients()
+    }
+
     pub async fn start_tunnel(self: &Arc<Self>) -> Result<crate::tunnel::TunnelStatus, String> {
         let mut settings = self.settings();
         let mut changed = false;
@@ -1299,6 +1466,7 @@ impl AppState {
         crate::config::BootPrefs::from_settings(settings)
             .save_encrypted(&self.paths.boot_prefs_path, &self.vault);
         let _ = self.flush_db_if_dirty(true);
+        self.emit("settings:updated", json!({ "ts": Database::now_ms() }));
         Ok(())
     }
 
@@ -4512,8 +4680,12 @@ impl AppState {
         self.settings().locked_folder_auto_lock_secs.min(3600)
     }
 
+    pub fn is_locked_folder_protected(&self) -> bool {
+        self.vault.status().has_password && self.settings().locked_folder_protect_enabled
+    }
+
     fn check_locked_folder_auto_lock_expiry(&self) -> Option<u64> {
-        if !self.vault.status().has_password {
+        if !self.is_locked_folder_protected() {
             return None;
         }
         let timeout_secs = self.locked_folder_auto_lock_secs();
@@ -4539,7 +4711,7 @@ impl AppState {
     }
 
     pub fn locked_folder_access_status(&self) -> LockedFolderAccessStatus {
-        let requires_password = self.vault.status().has_password;
+        let requires_password = self.is_locked_folder_protected();
         let auto_lock_secs = self.locked_folder_auto_lock_secs();
         if !requires_password {
             return LockedFolderAccessStatus {
@@ -4566,7 +4738,7 @@ impl AppState {
     }
 
     pub fn ensure_locked_folder_unlocked(&self) -> Result<(), String> {
-        if !self.vault.status().has_password {
+        if !self.is_locked_folder_protected() {
             return Ok(());
         }
         let _ = self.check_locked_folder_auto_lock_expiry();
@@ -4588,7 +4760,7 @@ impl AppState {
     }
 
     pub fn set_locked_folder_presence(&self, away: bool) -> LockedFolderAccessStatus {
-        if !self.vault.status().has_password {
+        if !self.is_locked_folder_protected() {
             return self.locked_folder_access_status();
         }
         if away {
@@ -4619,7 +4791,7 @@ impl AppState {
         password: &str,
         from_web: bool,
     ) -> Result<LockedFolderAccessStatus, String> {
-        if !self.vault.status().has_password {
+        if !self.is_locked_folder_protected() {
             return Ok(self.locked_folder_access_status());
         }
         match self.vault.unlock_checked_for(password, from_web)? {
@@ -9362,6 +9534,8 @@ mod tests {
             queue_running: Arc::new(AtomicBool::new(false)),
             queue_state: std::sync::Mutex::new(UploadQueueSnapshot::default()),
             web_server: Mutex::new(None),
+            web_clients: std::sync::Mutex::new(HashMap::new()),
+            web_clients_last_emit_ms: AtomicU64::new(0),
             tunnel: Arc::new(crate::tunnel::TunnelManager::new(paths.data_dir.clone())),
             session_clients: Mutex::new(HashMap::new()),
             session_refresh_lock: Mutex::new(()),
@@ -9601,6 +9775,8 @@ mod tests {
             queue_running: Arc::new(AtomicBool::new(false)),
             queue_state: std::sync::Mutex::new(UploadQueueSnapshot::default()),
             web_server: Mutex::new(None),
+            web_clients: std::sync::Mutex::new(HashMap::new()),
+            web_clients_last_emit_ms: AtomicU64::new(0),
             tunnel: Arc::new(crate::tunnel::TunnelManager::new(paths.data_dir.clone())),
             session_clients: Mutex::new(HashMap::new()),
             session_refresh_lock: Mutex::new(()),
@@ -9722,6 +9898,8 @@ mod tests {
             queue_running: Arc::new(AtomicBool::new(false)),
             queue_state: std::sync::Mutex::new(UploadQueueSnapshot::default()),
             web_server: Mutex::new(None),
+            web_clients: std::sync::Mutex::new(HashMap::new()),
+            web_clients_last_emit_ms: AtomicU64::new(0),
             tunnel: Arc::new(crate::tunnel::TunnelManager::new(paths.data_dir.clone())),
             session_clients: Mutex::new(HashMap::new()),
             session_refresh_lock: Mutex::new(()),
@@ -9906,6 +10084,8 @@ mod tests {
             queue_running: Arc::new(AtomicBool::new(false)),
             queue_state: std::sync::Mutex::new(UploadQueueSnapshot::default()),
             web_server: Mutex::new(None),
+            web_clients: std::sync::Mutex::new(HashMap::new()),
+            web_clients_last_emit_ms: AtomicU64::new(0),
             tunnel: Arc::new(crate::tunnel::TunnelManager::new(paths.data_dir.clone())),
             session_clients: Mutex::new(HashMap::new()),
             session_refresh_lock: Mutex::new(()),
@@ -9967,5 +10147,26 @@ mod tests {
         assert!(st.unlock_locked_folder("secretpass12", false).await.unwrap().unlocked);
         let after_away = st.set_locked_folder_presence(true);
         assert!(!after_away.unlocked);
+
+        // Turning off protect bypasses the password gate even while vault password is set.
+        st.db.save_settings(&AppSettings {
+            locked_folder_protect_enabled: false,
+            ..AppSettings::default()
+        })
+        .unwrap();
+        assert!(!st.locked_folder_access_status().requires_password);
+        assert!(st.ensure_locked_folder_unlocked().is_ok());
+
+        // Turning protect back on enforces the password gate again.
+        st.db.save_settings(&AppSettings {
+            locked_folder_protect_enabled: true,
+            ..AppSettings::default()
+        })
+        .unwrap();
+        assert!(st.locked_folder_access_status().requires_password);
+        assert_eq!(
+            st.ensure_locked_folder_unlocked().unwrap_err(),
+            LOCKED_FOLDER_PASSWORD_REQUIRED
+        );
     }
 }

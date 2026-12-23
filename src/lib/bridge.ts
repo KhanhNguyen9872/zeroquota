@@ -39,6 +39,7 @@ import type {
   UploadSummary,
   VaultMigrationStatus,
   VaultStatus,
+  WebClientsSnapshot,
 } from "./types";
 
 declare global {
@@ -77,8 +78,11 @@ const BRIDGE_EVENT_NAMES = [
   "queue:updated",
   "reclaim:updated",
   "reclaim:progress",
+  "reclaim:power_countdown",
+  "reclaim:power_updated",
   "network:status",
   "sync:state",
+  "settings:updated",
   "takeout:done",
   "update:progress",
   "locked:sync_progress",
@@ -86,12 +90,14 @@ const BRIDGE_EVENT_NAMES = [
   "locked:probe_progress",
   "locked:probe_done",
   "locked:relock_recovered",
+  "locked:access_locked",
   "batch:progress",
   "vault:recovery_required",
   "vault:status_changed",
   "vault:migration_progress",
   "takeout:progress",
   "tunnel:status",
+  "web:clients_updated",
   "app:second_instance",
 ] as const;
 
@@ -267,10 +273,42 @@ export function resolveApiUrl(path: string): string {
   return base ? `${base}${path}` : path;
 }
 
+const WEB_CLIENT_ID_KEY = "zq_web_client_id";
+
+function getWebClientId(): string {
+  try {
+    const existing = localStorage.getItem(WEB_CLIENT_ID_KEY);
+    if (existing && /^[a-zA-Z0-9_-]{4,64}$/.test(existing)) return existing;
+    const bytes = new Uint8Array(8);
+    if (typeof crypto !== "undefined" && crypto.getRandomValues) {
+      crypto.getRandomValues(bytes);
+    }
+    const id = `c_${Array.from(bytes, (b) => b.toString(16).padStart(2, "0")).join("")}`;
+    localStorage.setItem(WEB_CLIENT_ID_KEY, id);
+    return id;
+  } catch {
+    return "";
+  }
+}
+
+function getWebClientMode(): "pwa" | "web" {
+  if (typeof window === "undefined") return "web";
+  const standalone =
+    window.matchMedia?.("(display-mode: standalone)").matches ||
+    (window.navigator as Navigator & { standalone?: boolean }).standalone === true;
+  return standalone ? "pwa" : "web";
+}
+
 function buildWsUrl(token: string): string {
   const base = getApiBaseUrl();
   if (isHostedPwa() && !base) return "";
-  const suffix = `/api/ws${token ? `?token=${encodeURIComponent(token)}` : ""}`;
+  const params = new URLSearchParams();
+  if (token) params.set("token", token);
+  const cid = getWebClientId();
+  if (cid) params.set("cid", cid);
+  params.set("mode", getWebClientMode());
+  const qs = params.toString();
+  const suffix = `/api/ws${qs ? `?${qs}` : ""}`;
   if (base) {
     return `${base.replace(/^https:/i, "wss:").replace(/^http:/i, "ws:")}${suffix}`;
   }
@@ -381,6 +419,11 @@ async function apiFetch<T>(path: string, init?: RequestInit): Promise<T> {
   if (token) {
     headers.Authorization = `Bearer ${token}`;
   }
+  if (!isTauri()) {
+    const cid = getWebClientId();
+    if (cid) headers["X-ZQ-Client-Id"] = cid;
+    headers["X-ZQ-Client-Mode"] = getWebClientMode();
+  }
   const res = await fetch(resolveApiUrl(path), { ...init, headers });
   if (!res.ok) {
     const err = await res.json().catch(() => ({ error: res.statusText }));
@@ -388,7 +431,14 @@ async function apiFetch<T>(path: string, init?: RequestInit): Promise<T> {
     if (res.status === 423) {
       dispatchAppEvent("vault:locked_http", {});
     }
-    if (res.status === 401 && !isTauri()) {
+    const isPasswordEndpoint =
+      path.startsWith("/api/vault/unlock") ||
+      path.startsWith("/api/locked/unlock") ||
+      path.startsWith("/api/vault/password/") ||
+      path.startsWith("/api/vault/encryption/disable");
+    const isTokenAuthError =
+      msg === "unauthorized" || msg.toLowerCase().includes("webtoken");
+    if (res.status === 401 && !isTauri() && (!isPasswordEndpoint || isTokenAuthError)) {
       notifyWebUnauthorized(msg);
       throw new WebUnauthorizedError(msg);
     }
@@ -1113,6 +1163,14 @@ export const bridge = {
     isTauri()
       ? tauriInvoke("stop_tunnel")
       : apiFetch("/api/tunnel/stop", { method: "POST" }),
+
+  getWebClients: (): Promise<WebClientsSnapshot> =>
+    isTauri() ? tauriInvoke("get_web_clients") : apiFetch("/api/web/clients"),
+
+  clearWebClients: (): Promise<WebClientsSnapshot> =>
+    isTauri()
+      ? tauriInvoke("clear_web_clients")
+      : apiFetch("/api/web/clients", { method: "DELETE" }),
 
   setAutoSync: (enabled: boolean): Promise<AppSettings> =>
     isTauri()
