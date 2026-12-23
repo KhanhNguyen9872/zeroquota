@@ -193,6 +193,7 @@ export function SettingsPage({
   onRequestLockVault,
 }: SettingsPageProps) {
   const { lang, setLang, theme, setTheme, t } = useI18n();
+  const isDesktop = isTauri();
   const [activeTab, setActiveTab] = useState<SettingsTabId>("general");
   const [checkingUpdate, setCheckingUpdate] = useState(false);
   const [reinstalling, setReinstalling] = useState(false);
@@ -254,6 +255,13 @@ export function SettingsPage({
   const [policyWebUnlockDisabled, setPolicyWebUnlockDisabled] = useState<boolean>(false);
 
   useEffect(() => {
+    if (!isDesktop && (activeTab === "web" || activeTab === "storage" || activeTab === "security")) {
+      setActiveTab("general");
+    }
+  }, [isDesktop, activeTab]);
+
+  useEffect(() => {
+    if (!isDesktop) return;
     let active = true;
     bridge
       .getTunnelStatus()
@@ -306,6 +314,10 @@ export function SettingsPage({
   useEffect(() => {
     let timer: number | undefined;
     const focusBandwidth = () => {
+      if (!isDesktop) {
+        setActiveTab("transfers");
+        return;
+      }
       setActiveTab("transfers");
       window.requestAnimationFrame(() => {
         window.setTimeout(() => {
@@ -355,7 +367,7 @@ export function SettingsPage({
   }, [vaultStatusProp]);
 
   useEffect(() => {
-    if (!isActive || activeTab !== "web") return;
+    if (!isDesktop || !isActive || activeTab !== "web") return;
     let cancelled = false;
     const loadClients = async () => {
       try {
@@ -611,14 +623,16 @@ export function SettingsPage({
   useEffect(() => {
     if (!isActive) return;
     bridge.toolsStatus().then(setTools).catch(() => {});
-    bridge
-      .getCacheStats()
-      .then((cs) => {
-        setCacheStats(cs);
-        setCachePathInput(cs.path);
-      })
-      .catch(() => {});
-  }, [isActive]);
+    if (isDesktop) {
+      bridge
+        .getCacheStats()
+        .then((cs) => {
+          setCacheStats(cs);
+          setCachePathInput(cs.path);
+        })
+        .catch(() => {});
+    }
+  }, [isActive, isDesktop]);
 
   if (!form) return <SettingsPageSkeleton />;
 
@@ -717,31 +731,34 @@ export function SettingsPage({
     (Number(form.downloadLimitKbps) || 0) > 0 || (Number(form.uploadLimitKbps) || 0) > 0;
   const hasUpdateBadge = Boolean(updateInfo?.hasUpdate);
 
-  const tabs: {
+  const allTabs: {
     id: SettingsTabId;
     label: string;
     icon: typeof Settings;
     badge?: string;
     dotColor?: string;
+    desktopOnly?: boolean;
   }[] = [
     { id: "general", label: t("settings.tabGeneral"), icon: Palette },
     {
       id: "transfers",
       label: t("settings.tabTransfers"),
       icon: UploadCloud,
-      dotColor: hasSpeedCap ? "bg-amber-400" : undefined,
+      dotColor: isDesktop && hasSpeedCap ? "bg-amber-400" : undefined,
     },
     {
       id: "web",
       label: t("settings.tabWebAccess"),
       icon: Globe,
       dotColor: form.webEnabled ? "bg-emerald-400" : undefined,
+      desktopOnly: true,
     },
     {
       id: "storage",
       label: t("settings.tabStorage"),
       icon: HardDrive,
       badge: cacheStats && cacheStats.totalBytes > 0 ? formatBytes(cacheStats.totalBytes) : undefined,
+      desktopOnly: true,
     },
     {
       id: "security",
@@ -753,15 +770,17 @@ export function SettingsPage({
           : vaultStatus?.hasPassword
             ? "bg-amber-400"
             : "bg-emerald-400",
+      desktopOnly: true,
     },
     {
       id: "about",
       label: t("settings.tabAbout"),
       icon: Wrench,
       badge: tools?.appVersion ? `v${tools.appVersion}` : undefined,
-      dotColor: hasUpdateBadge ? "bg-emerald-400" : undefined,
+      dotColor: isDesktop && hasUpdateBadge ? "bg-emerald-400" : undefined,
     },
   ];
+  const tabs = allTabs.filter((tab) => isDesktop || !tab.desktopOnly);
 
   const pwTooShort = vaultPw1.length > 0 && vaultPw1.length < MIN_VAULT_PASSWORD_LEN;
   const pwMismatch = vaultPw2.length > 0 && vaultPw1 !== vaultPw2;
@@ -797,6 +816,13 @@ export function SettingsPage({
           </button>
         )}
       </div>
+
+      {!isDesktop && (
+        <div className="flex items-start gap-2.5 rounded-xl border border-sky-500/30 bg-sky-500/10 px-4 py-2.5 text-xs text-sky-200 leading-relaxed">
+          <Shield className="h-4 w-4 shrink-0 text-sky-400 mt-0.5" />
+          <span>{t("settings.webRestrictedBanner")}</span>
+        </div>
+      )}
 
       {saveErr && (
         <div
@@ -965,20 +991,20 @@ export function SettingsPage({
                 title={t("settings.systemTitle")}
                 description={t("settings.systemDesc")}
               >
-                <div className="divide-y divide-zinc-800/60">
-                  <ToggleRow
-                    label={t("settings.autoStart")}
-                    hint={t("settings.autoStartHint")}
-                    checked={form.autoStartEnabled}
-                    onChange={(v) => patchForm({ ...form, autoStartEnabled: v })}
-                  />
-                  <ToggleRow
-                    label={t("settings.osNotifications")}
-                    hint={t("settings.osNotificationsHint")}
-                    checked={form.osNotificationsEnabled !== false}
-                    onChange={(v) => patchForm({ ...form, osNotificationsEnabled: v })}
-                    action={
-                      isTauri() ? (
+                {isDesktop && (
+                  <div className="divide-y divide-zinc-800/60">
+                    <ToggleRow
+                      label={t("settings.autoStart")}
+                      hint={t("settings.autoStartHint")}
+                      checked={form.autoStartEnabled}
+                      onChange={(v) => patchForm({ ...form, autoStartEnabled: v })}
+                    />
+                    <ToggleRow
+                      label={t("settings.osNotifications")}
+                      hint={t("settings.osNotificationsHint")}
+                      checked={form.osNotificationsEnabled !== false}
+                      onChange={(v) => patchForm({ ...form, osNotificationsEnabled: v })}
+                      action={
                         <button
                           type="button"
                           disabled={form.osNotificationsEnabled === false}
@@ -995,11 +1021,11 @@ export function SettingsPage({
                         >
                           {t("settings.testNotification")}
                         </button>
-                      ) : undefined
-                    }
-                  />
-                </div>
-                <div className="pt-2 border-t border-zinc-800/70">
+                      }
+                    />
+                  </div>
+                )}
+                <div className={isDesktop ? "pt-2 border-t border-zinc-800/70" : ""}>
                   {(() => {
                     const { options, selectedIana, osTz } = resolveTimezoneOptions(
                       form.defaultTimezoneName,
@@ -1063,13 +1089,14 @@ export function SettingsPage({
           {/* TAB 2: TRANSFERS & NETWORK */}
           {activeTab === "transfers" && (
             <>
-              <SectionCard
-                id="settings-bandwidth"
-                icon={<Gauge className="h-4 w-4 text-emerald-400" />}
-                title={t("settings.bandwidthTitle")}
-                description={t("settings.bandwidthDesc")}
-                highlight={bandwidthHighlighted}
-              >
+              {isDesktop && (
+                <SectionCard
+                  id="settings-bandwidth"
+                  icon={<Gauge className="h-4 w-4 text-emerald-400" />}
+                  title={t("settings.bandwidthTitle")}
+                  description={t("settings.bandwidthDesc")}
+                  highlight={bandwidthHighlighted}
+                >
                 <div className="grid gap-3 sm:grid-cols-2 text-xs">
                   {(
                     [
@@ -1219,22 +1246,25 @@ export function SettingsPage({
                   })}
                 </div>
                 <p className="text-[11px] text-zinc-500">{t("settings.bandwidthHint")}</p>
-              </SectionCard>
+                </SectionCard>
+              )}
 
-              <SectionCard
-                icon={<Globe className="h-4 w-4 text-emerald-400" />}
-                title={t("settings.networkGroup")}
-              >
-                <label className="block space-y-1.5 text-xs">
-                  <span className="text-zinc-400">{t("settings.proxyUrl")}</span>
-                  <input
-                    value={form.proxyUrl}
-                    onChange={(e) => patchForm({ ...form, proxyUrl: e.target.value })}
-                    placeholder="http://127.0.0.1:7890"
-                    className="w-full rounded-lg border border-zinc-800 bg-zinc-900 px-3 py-2 text-zinc-100 outline-none focus:border-emerald-500/50"
-                  />
-                </label>
-              </SectionCard>
+              {isDesktop && (
+                <SectionCard
+                  icon={<Globe className="h-4 w-4 text-emerald-400" />}
+                  title={t("settings.networkGroup")}
+                >
+                  <label className="block space-y-1.5 text-xs">
+                    <span className="text-zinc-400">{t("settings.proxyUrl")}</span>
+                    <input
+                      value={form.proxyUrl}
+                      onChange={(e) => patchForm({ ...form, proxyUrl: e.target.value })}
+                      placeholder="http://127.0.0.1:7890"
+                      className="w-full rounded-lg border border-zinc-800 bg-zinc-900 px-3 py-2 text-zinc-100 outline-none focus:border-emerald-500/50"
+                    />
+                  </label>
+                </SectionCard>
+              )}
 
               <SectionCard
                 icon={<UploadCloud className="h-4 w-4 text-emerald-400" />}
@@ -1317,15 +1347,17 @@ export function SettingsPage({
                 danger
               >
                 <div className="divide-y divide-zinc-800/60">
-                  <ToggleRow
-                    label={t("settings.deleteFromHost")}
-                    hint={t("settings.deleteFromHostHint")}
-                    checked={form.deleteFromHost}
-                    onChange={(v) => {
-                      if (v) setConfirmDeleteHost(true);
-                      else patchForm({ ...form, deleteFromHost: false });
-                    }}
-                  />
+                  {isDesktop && (
+                    <ToggleRow
+                      label={t("settings.deleteFromHost")}
+                      hint={t("settings.deleteFromHostHint")}
+                      checked={form.deleteFromHost}
+                      onChange={(v) => {
+                        if (v) setConfirmDeleteHost(true);
+                        else patchForm({ ...form, deleteFromHost: false });
+                      }}
+                    />
+                  )}
                   <ToggleRow
                     label={t("settings.reclaimAutoEmptyTrash")}
                     hint={t("settings.reclaimAutoEmptyTrashHint")}
@@ -1341,7 +1373,7 @@ export function SettingsPage({
           )}
 
           {/* TAB 3: WEB ACCESS */}
-          {activeTab === "web" && (
+          {isDesktop && activeTab === "web" && (
             <SectionCard
               icon={<Globe className="h-4 w-4 text-emerald-400" />}
               title={t("settings.webAccess")}
@@ -1952,7 +1984,7 @@ export function SettingsPage({
           )}
 
           {/* TAB 4: STORAGE & CACHE */}
-          {activeTab === "storage" && (
+          {isDesktop && activeTab === "storage" && (
             <SectionCard
               icon={<HardDrive className="h-4 w-4 text-emerald-400" />}
               title={t("settings.cacheTitle")}
@@ -2335,7 +2367,7 @@ export function SettingsPage({
           )}
 
           {/* TAB 5: SECURITY / DATA VAULT */}
-          {activeTab === "security" && (
+          {isDesktop && activeTab === "security" && (
             <SectionCard
               icon={<Shield className="h-4 w-4 text-emerald-400" />}
               title={t("vault.sectionTitle")}
@@ -2915,16 +2947,18 @@ export function SettingsPage({
                 }
               >
                 <div className="space-y-3 text-xs">
-                  <ToggleRow
-                    label={t("settings.autoCheckUpdates")}
-                    hint={t("settings.autoCheckUpdatesHint")}
-                    checked={form.autoCheckUpdates !== false}
-                    onChange={(v) => {
-                      const updated: AppSettings = { ...form, autoCheckUpdates: v };
-                      setForm(updated);
-                      void save(updated);
-                    }}
-                  />
+                  {isDesktop && (
+                    <ToggleRow
+                      label={t("settings.autoCheckUpdates")}
+                      hint={t("settings.autoCheckUpdatesHint")}
+                      checked={form.autoCheckUpdates !== false}
+                      onChange={(v) => {
+                        const updated: AppSettings = { ...form, autoCheckUpdates: v };
+                        setForm(updated);
+                        void save(updated);
+                      }}
+                    />
+                  )}
 
                   <div className="flex flex-wrap items-center gap-2 rounded-xl border border-zinc-800/80 bg-zinc-900/45 px-3.5 py-2.5 text-zinc-400">
                     <span>
@@ -2933,7 +2967,7 @@ export function SettingsPage({
                         v{tools?.appVersion || "—"}
                       </span>
                     </span>
-                    {updateCheckState?.status === "checking" || checkingUpdate ? (
+                    {isDesktop && (updateCheckState?.status === "checking" || checkingUpdate ? (
                       <span className="inline-flex items-center gap-1 text-[11px] text-sky-400">
                         <Loader2 className="h-3 w-3 animate-spin" />
                         {t("update.checking")}
@@ -2969,8 +3003,8 @@ export function SettingsPage({
                       </span>
                     ) : updateMsg ? (
                       <span className="text-[11px] text-emerald-400">{updateMsg}</span>
-                    ) : null}
-                    {updateCheckState?.checkedAtMs && (
+                    ) : null)}
+                    {isDesktop && updateCheckState?.checkedAtMs && (
                       <span className="ml-auto text-[11px] text-zinc-500">
                         {t("update.lastChecked", {
                           time: new Date(updateCheckState.checkedAtMs).toLocaleTimeString(),
@@ -2979,7 +3013,8 @@ export function SettingsPage({
                     )}
                   </div>
 
-                  <div className="flex flex-wrap items-center gap-2 pt-1">
+                  {isDesktop && (
+                    <div className="flex flex-wrap items-center gap-2 pt-1">
                     {onCheckUpdates && (
                       <button
                         type="button"
@@ -3039,7 +3074,8 @@ export function SettingsPage({
                           : t("update.reinstallButton")}
                       </button>
                     )}
-                  </div>
+                    </div>
+                  )}
                 </div>
               </SectionCard>
 

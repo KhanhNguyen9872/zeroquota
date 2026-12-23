@@ -78,6 +78,7 @@ function reclaimItemToPhotoRecord(it: ReclaimItemRecord): PhotoRecord {
     durationMs: 0,
     isLivePhoto: false,
     isOwned: true,
+    localPath: it.localPath || null,
     sha1Hex: it.localSha1,
     dhashHex: null,
     albums: it.albumKeys || [],
@@ -926,17 +927,10 @@ export function ReclaimerPage({
   const openJobItemDetail = (it: ReclaimItemRecord, el: HTMLElement) => {
     const r = el.getBoundingClientRect();
     const origin = { left: r.left, top: r.top, width: r.width, height: r.height };
-    if (
-      it.newMediaKey ||
-      (it.mediaKey && it.state !== "skipped" && !(it.state === "failed" && it.error))
-    ) {
-      const viewable = filteredJobItems.filter(
-        (row) =>
-          Boolean(row.newMediaKey) ||
-          (Boolean(row.mediaKey) &&
-            row.state !== "skipped" &&
-            !(row.state === "failed" && row.error))
-      );
+    const viewable = filteredJobItems.filter(
+      (row) => Boolean(row.localPath) || Boolean(row.newMediaKey) || Boolean(row.mediaKey)
+    );
+    if (viewable.some((row) => row.id === it.id)) {
       const idx = viewable.findIndex((row) => row.id === it.id);
       setLightboxPhotos(viewable.map(reclaimItemToPhotoRecord));
       setLightboxOrigin(origin);

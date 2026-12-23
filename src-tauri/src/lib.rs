@@ -1101,6 +1101,26 @@ async fn download_photo_original(
 }
 
 #[tauri::command]
+async fn share_media(
+    state: State<'_, Arc<AppState>>,
+    media_key: Option<String>,
+    local_path: Option<String>,
+    filename: Option<String>,
+    provider: Option<String>,
+    expiry: Option<String>,
+) -> CmdResult<zq_core::share::ShareUploadResult> {
+    state
+        .share_media(
+            media_key.as_deref(),
+            local_path.as_deref(),
+            filename.as_deref(),
+            provider.as_deref().unwrap_or("litterbox"),
+            expiry.as_deref().unwrap_or(""),
+        )
+        .await
+}
+
+#[tauri::command]
 async fn add_to_album(
     state: State<'_, Arc<AppState>>,
     media_keys: Vec<String>,
@@ -3112,6 +3132,7 @@ pub fn run() {
             delete_album,
             remove_from_album,
             download_photo_original,
+            share_media,
             copy_image_to_clipboard,
             add_to_album,
             list_albums,

@@ -29,6 +29,7 @@ import {
   MoreVertical,
   Plus,
   Search,
+  Share2,
   SlidersHorizontal,
   Sparkles,
   Trash2,
@@ -51,6 +52,7 @@ import type { AlbumRecord, PhotoFilter, PhotoRecord } from "../lib/types";
 import { isDesktopViewport } from "../lib/viewport";
 import { CloudActionDock, type CloudDockAction } from "../components/CloudActionDock";
 import { Collapsible } from "../components/Collapsible";
+import { ShareMediaModal, type ShareMediaTarget } from "../components/ShareMediaModal";
 import { ConfirmDialog } from "../components/ConfirmDialog";
 import { ContextMenu, type ContextMenuItem, type ContextMenuState } from "../components/ContextMenu";
 import { JustifiedMediaTile } from "../components/JustifiedMediaTile";
@@ -274,6 +276,7 @@ export function AlbumsPage({
   const [creating, setCreating] = useState(false);
   const [loading, setLoading] = useState(true);
   const [menu, setMenu] = useState<ContextMenuState | null>(null);
+  const [shareTarget, setShareTarget] = useState<ShareMediaTarget | null>(null);
   const [pendingDelete, setPendingDelete] = useState<AlbumRecord | null>(null);
   const [controlsExpanded, setControlsExpanded] = useState(() => isDesktopViewport());
   const prevAccountRef = useRef(activeAccountEmail);
@@ -754,25 +757,39 @@ export function AlbumsPage({
           },
         });
       }
-      ctxItems.push({
-        id: "dl",
-        label: t("photos.downloadOriginal"),
-        icon: <Download className="h-3.5 w-3.5" />,
-        onSelect: async () => {
-          if (!isTauri()) {
-            window.open(bridge.originalDownloadUrl(p.mediaKey), "_blank", "noopener,noreferrer");
-            return;
-          }
-          const dest = await bridge.saveFile(p.filename || p.mediaKey);
-          if (!dest) return;
-          try {
-            const bytes = await bridge.downloadPhotoOriginal(p.mediaKey, dest);
-            onToast?.(t("lightbox.downloadedTo", { size: formatBytes(bytes), dest }));
-          } catch (err) {
-            onToast?.(t("photos.downloadFailed", { error: String(err) }));
-          }
+      ctxItems.push(
+        {
+          id: "share",
+          label: t("share.menuLabel"),
+          icon: <Share2 className="h-3.5 w-3.5 text-emerald-400" />,
+          onSelect: () =>
+            setShareTarget({
+              mediaKey: p.mediaKey,
+              filename: p.filename || p.mediaKey,
+              isVideo: p.isVideo,
+              sizeBytes: p.sizeBytes,
+            }),
         },
-      });
+        {
+          id: "dl",
+          label: t("photos.downloadOriginal"),
+          icon: <Download className="h-3.5 w-3.5" />,
+          onSelect: async () => {
+            if (!isTauri()) {
+              window.open(bridge.originalDownloadUrl(p.mediaKey), "_blank", "noopener,noreferrer");
+              return;
+            }
+            const dest = await bridge.saveFile(p.filename || p.mediaKey);
+            if (!dest) return;
+            try {
+              const bytes = await bridge.downloadPhotoOriginal(p.mediaKey, dest);
+              onToast?.(t("lightbox.downloadedTo", { size: formatBytes(bytes), dest }));
+            } catch (err) {
+              onToast?.(t("photos.downloadFailed", { error: String(err) }));
+            }
+          },
+        }
+      );
       if (p.takesUpSpace) {
         ctxItems.push({
           id: "reclaim",
@@ -1226,6 +1243,11 @@ export function AlbumsPage({
         )}
 
         <ContextMenu menu={menu} onClose={() => setMenu(null)} />
+        <ShareMediaModal
+          target={shareTarget}
+          onClose={() => setShareTarget(null)}
+          onToast={onToast}
+        />
         <CloudActionDock drag={activeDrag} actions={dockActions} />
 
         <ConfirmDialog

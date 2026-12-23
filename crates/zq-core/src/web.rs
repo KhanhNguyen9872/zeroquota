@@ -428,6 +428,7 @@ pub fn build_router(state: Arc<AppState>, dist_dir: Option<PathBuf>) -> Router {
         .route("/thumb/{media_key}", get(api_thumb))
         .route("/local-media", get(api_local_media))
         .route("/media/{media_key}", get(api_media_stream))
+        .route("/media/share", post(api_share_media))
         .route("/albums", get(api_list_albums))
         .route("/albums/create", post(api_create_album))
         .route("/albums/delete", post(api_delete_album))
@@ -710,13 +711,6 @@ struct VaultPasswordReq {
     password: String,
 }
 
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct VaultChangePasswordReq {
-    current_password: String,
-    new_password: String,
-}
-
 async fn api_vault_status(State(state): State<Arc<AppState>>) -> impl IntoResponse {
     Json(state.vault.status())
 }
@@ -742,111 +736,66 @@ async fn api_vault_lock(State(state): State<Arc<AppState>>) -> impl IntoResponse
     }
 }
 
-async fn api_vault_enable_password(
-    State(state): State<Arc<AppState>>,
-    Json(req): Json<VaultPasswordReq>,
-) -> impl IntoResponse {
-    let st = state.clone();
-    match tokio::task::spawn_blocking(move || st.enable_vault_password(&req.password)).await {
-        Ok(Ok(status)) => Json(status).into_response(),
-        Ok(Err(e)) => bad_req(e).into_response(),
-        Err(e) => internal_err(e.to_string()).into_response(),
-    }
-}
-
-async fn api_vault_change_password(
-    State(state): State<Arc<AppState>>,
-    Json(req): Json<VaultChangePasswordReq>,
-) -> impl IntoResponse {
-    let st = state.clone();
-    match tokio::task::spawn_blocking(move || {
-        st.change_vault_password(&req.current_password, &req.new_password)
-    })
-    .await
-    {
-        Ok(Ok(status)) => Json(status).into_response(),
-        Ok(Err(e)) => bad_req(e).into_response(),
-        Err(e) => internal_err(e.to_string()).into_response(),
-    }
-}
-
-async fn api_vault_disable_password(
-    State(state): State<Arc<AppState>>,
-    Json(req): Json<VaultPasswordReq>,
-) -> impl IntoResponse {
-    let st = state.clone();
-    match tokio::task::spawn_blocking(move || st.disable_vault_password(&req.password)).await {
-        Ok(Ok(status)) => Json(status).into_response(),
-        Ok(Err(e)) => bad_req(e).into_response(),
-        Err(e) => internal_err(e.to_string()).into_response(),
-    }
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct VaultOptionalPasswordReq {
-    #[serde(default)]
-    password: Option<String>,
-}
-
-async fn api_vault_enable_encryption(State(state): State<Arc<AppState>>) -> impl IntoResponse {
-    match state.start_enable_encryption() {
-        Ok(status) => Json(status).into_response(),
-        Err(e) => bad_req(e).into_response(),
-    }
-}
-
-async fn api_vault_disable_encryption(
-    State(state): State<Arc<AppState>>,
-    Json(req): Json<VaultOptionalPasswordReq>,
-) -> impl IntoResponse {
-    match state.start_disable_encryption(req.password.as_deref()) {
-        Ok(status) => Json(status).into_response(),
-        Err(e) => bad_req(e).into_response(),
-    }
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct VaultPolicyReq {
-    max_failed_attempts: u32,
-    cooldown_after_attempts: u32,
-    cooldown_seconds: u32,
-    #[serde(default)]
-    web_unlock_disabled: Option<bool>,
-}
-
-async fn api_vault_update_policy(
-    State(state): State<Arc<AppState>>,
-    Json(req): Json<VaultPolicyReq>,
-) -> impl IntoResponse {
-    match state.update_vault_policy(
-        req.max_failed_attempts,
-        req.cooldown_after_attempts,
-        req.cooldown_seconds,
-        req.web_unlock_disabled,
-    ) {
-        Ok(status) => Json(status).into_response(),
-        Err(e) => bad_req(e).into_response(),
-    }
-}
-
-/// Remote vault reset via WebUI is intentionally forbidden to prevent remote-wipe attacks.
-async fn api_vault_reset(State(_state): State<Arc<AppState>>) -> impl IntoResponse {
+fn desktop_only_err(action: &str) -> Response {
     (
         StatusCode::FORBIDDEN,
         Json(ApiError {
-            error: "Vault reset is only allowed directly from the Desktop app.".to_string(),
+            error: format!("{action} is only allowed directly from the Desktop app."),
         }),
     )
         .into_response()
 }
 
-async fn api_vault_discard_recovery(State(state): State<Arc<AppState>>) -> impl IntoResponse {
-    match state.discard_undecryptable_data().await {
-        Ok(res) => Json(res).into_response(),
-        Err(e) => bad_req(e).into_response(),
-    }
+fn redact_settings_for_web(mut s: AppSettings) -> AppSettings {
+    s.web_token = String::new();
+    s.proxy_url = String::new();
+    s.exiftool_path = String::new();
+    s.cache_dir = String::new();
+    s.frontend_dist_dir = String::new();
+    s
+}
+
+async fn api_vault_enable_password(
+    State(_state): State<Arc<AppState>>,
+) -> impl IntoResponse {
+    desktop_only_err("Setting a vault password")
+}
+
+async fn api_vault_change_password(
+    State(_state): State<Arc<AppState>>,
+) -> impl IntoResponse {
+    desktop_only_err("Changing the vault password")
+}
+
+async fn api_vault_disable_password(
+    State(_state): State<Arc<AppState>>,
+) -> impl IntoResponse {
+    desktop_only_err("Disabling the vault password")
+}
+
+async fn api_vault_enable_encryption(State(_state): State<Arc<AppState>>) -> impl IntoResponse {
+    desktop_only_err("Changing encryption settings")
+}
+
+async fn api_vault_disable_encryption(
+    State(_state): State<Arc<AppState>>,
+) -> impl IntoResponse {
+    desktop_only_err("Disabling encryption")
+}
+
+async fn api_vault_update_policy(
+    State(_state): State<Arc<AppState>>,
+) -> impl IntoResponse {
+    desktop_only_err("Updating vault policy")
+}
+
+/// Remote vault reset via WebUI is intentionally forbidden to prevent remote-wipe attacks.
+async fn api_vault_reset(State(_state): State<Arc<AppState>>) -> impl IntoResponse {
+    desktop_only_err("Vault reset")
+}
+
+async fn api_vault_discard_recovery(State(_state): State<Arc<AppState>>) -> impl IntoResponse {
+    desktop_only_err("Discarding recovery data")
 }
 
 async fn api_list_accounts(State(state): State<Arc<AppState>>) -> impl IntoResponse {
@@ -1109,49 +1058,45 @@ async fn api_photo_details(
     }
 }
 
-#[derive(Deserialize, Default)]
-#[serde(rename_all = "camelCase")]
-struct ClearCacheReq {
-    scope: Option<String>,
-    #[serde(alias = "account_email")]
-    account_email: Option<String>,
-}
-
-#[derive(Deserialize)]
-struct SetCacheDirReq {
-    path: String,
-    migrate: Option<bool>,
-}
-
 async fn api_cache_stats(State(state): State<Arc<AppState>>) -> impl IntoResponse {
     Json(state.cache_stats())
 }
 
-async fn api_cache_clear(
-    State(state): State<Arc<AppState>>,
-    body: Option<Json<ClearCacheReq>>,
-) -> impl IntoResponse {
-    let (scope, account_email) = match body {
-        Some(Json(r)) => (r.scope, r.account_email),
-        None => (None, None),
-    };
-    match state
-        .clear_cache(scope.as_deref(), account_email.as_deref())
-        .await
-    {
-        Ok((files, bytes, stats)) => {
-            Json(json!({ "files": files, "bytes": bytes, "stats": stats })).into_response()
-        }
-        Err(e) => internal_err(e).into_response(),
-    }
+async fn api_cache_clear(State(_state): State<Arc<AppState>>) -> impl IntoResponse {
+    desktop_only_err("Clearing host cache")
 }
 
-async fn api_cache_set_dir(
+async fn api_cache_set_dir(State(_state): State<Arc<AppState>>) -> impl IntoResponse {
+    desktop_only_err("Changing host cache directory")
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ShareMediaReq {
+    media_key: Option<String>,
+    local_path: Option<String>,
+    filename: Option<String>,
+    #[serde(default)]
+    provider: String,
+    #[serde(default)]
+    expiry: String,
+}
+
+async fn api_share_media(
     State(state): State<Arc<AppState>>,
-    Json(req): Json<SetCacheDirReq>,
+    Json(req): Json<ShareMediaReq>,
 ) -> impl IntoResponse {
-    match state.change_cache_dir(&req.path, req.migrate.unwrap_or(true)) {
-        Ok(stats) => Json(stats).into_response(),
+    match state
+        .share_media(
+            req.media_key.as_deref(),
+            req.local_path.as_deref(),
+            req.filename.as_deref(),
+            &req.provider,
+            &req.expiry,
+        )
+        .await
+    {
+        Ok(res) => Json(res).into_response(),
         Err(e) => bad_req(e).into_response(),
     }
 }
@@ -2779,7 +2724,7 @@ async fn api_takeout_import(
 }
 
 async fn api_get_settings(State(state): State<Arc<AppState>>) -> impl IntoResponse {
-    Json(state.settings())
+    Json(redact_settings_for_web(state.settings()))
 }
 
 #[derive(Deserialize)]
@@ -2799,7 +2744,7 @@ async fn api_toggle_auto_sync(
     Json(req): Json<ToggleAutoSyncReq>,
 ) -> impl IntoResponse {
     match state.set_auto_sync_enabled(req.enabled).await {
-        Ok(settings) => Json(settings).into_response(),
+        Ok(settings) => Json(redact_settings_for_web(settings)).into_response(),
         Err(e) => internal_err(e).into_response(),
     }
 }
@@ -2809,62 +2754,33 @@ async fn api_save_settings(
     Json(mut settings): Json<AppSettings>,
 ) -> impl IntoResponse {
     let prev = state.settings();
-    if settings.web_enabled
-        && (!is_loopback_host(&settings.web_host) || settings.web_tunnel_enabled)
-        && settings.web_token.trim().is_empty()
-    {
-        settings.web_token = uuid::Uuid::new_v4().simple().to_string();
-    }
+    // WebUI can only modify safe viewing/upload preferences; preserve all host, network,
+    // WebUI access, storage, update, and security fields from the host configuration.
+    settings.web_enabled = prev.web_enabled;
+    settings.web_host = prev.web_host;
+    settings.web_port = prev.web_port;
+    settings.web_token = prev.web_token;
+    settings.web_tunnel_enabled = prev.web_tunnel_enabled;
+    settings.web_tunnel_provider = prev.web_tunnel_provider;
+    settings.web_public_url = prev.web_public_url;
+    settings.auto_start_enabled = prev.auto_start_enabled;
+    settings.os_notifications_enabled = prev.os_notifications_enabled;
+    settings.proxy_url = prev.proxy_url;
+    settings.exiftool_path = prev.exiftool_path;
+    settings.download_limit_kbps = prev.download_limit_kbps;
+    settings.upload_limit_kbps = prev.upload_limit_kbps;
+    settings.delete_from_host = prev.delete_from_host;
+    settings.auto_check_updates = prev.auto_check_updates;
+    settings.skipped_update_version = prev.skipped_update_version;
+    settings.cache_dir = prev.cache_dir;
+    settings.cache_max_size_mb = prev.cache_max_size_mb;
+    settings.frontend_dist_dir = prev.frontend_dist_dir;
+    settings.locked_folder_protect_enabled = prev.locked_folder_protect_enabled;
+    settings.locked_folder_auto_lock_secs = prev.locked_folder_auto_lock_secs;
+
     if let Err(e) = state.persist_settings(&settings) {
         return internal_err(e).into_response();
     }
-    if !prev.locked_folder_protect_enabled && settings.locked_folder_protect_enabled {
-        state.lock_locked_folder();
-    }
-    let web_changed = prev.web_enabled != settings.web_enabled
-        || prev.web_host.trim() != settings.web_host.trim()
-        || prev.web_port != settings.web_port;
-    if (!settings.web_enabled || !settings.web_tunnel_enabled) && state.tunnel.is_active() {
-        let _ = state.stop_tunnel().await;
-    }
-    if web_changed {
-        let st_web = state.clone();
-        let next_enabled = settings.web_enabled;
-        let next_host = settings.web_host.clone();
-        let next_port = settings.web_port;
-        tokio::spawn(async move {
-            tokio::time::sleep(std::time::Duration::from_millis(150)).await;
-            if next_enabled {
-                if let Err(e) = start_web_server(st_web.clone(), &next_host, next_port).await {
-                    tracing::error!("Failed restarting WebUI after API settings save: {e}");
-                    let _ = crate::diagnostics::append_error_log(
-                        &st_web.paths.logs_dir,
-                        "web",
-                        &e,
-                        None,
-                        Some("phase=api_save_settings"),
-                    );
-                }
-            } else {
-                stop_web_server(&st_web).await;
-            }
-        });
-    } else if settings.web_enabled && settings.web_tunnel_enabled && !state.tunnel.is_active() {
-        let st_tun = state.clone();
-        tokio::spawn(async move {
-            if let Err(e) = st_tun.start_tunnel().await {
-                tracing::error!("Failed starting tunnel after API settings save: {e}");
-                let _ = crate::diagnostics::append_error_log(
-                    &st_tun.paths.logs_dir,
-                    "tunnel",
-                    &e,
-                    None,
-                    Some("phase=api_save_settings"),
-                );
-            }
-        });
-    }
-    let _ = crate::autostart::set_auto_start(settings.auto_start_enabled);
     if settings.auto_sync_enabled {
         let _ = state.start_auto_sync().await;
     } else {
@@ -2877,11 +2793,7 @@ async fn api_save_settings(
             "running": state.sync_manager.is_running()
         }),
     );
-    let st_prune = state.clone();
-    tokio::task::spawn_blocking(move || {
-        let _ = st_prune.prune_cache_if_needed();
-    });
-    Json(settings).into_response()
+    Json(redact_settings_for_web(settings)).into_response()
 }
 
 async fn api_tools_status(State(state): State<Arc<AppState>>) -> impl IntoResponse {
@@ -2889,12 +2801,12 @@ async fn api_tools_status(State(state): State<Arc<AppState>>) -> impl IntoRespon
     let gotohp_path = crate::uploader::detect_gotohp_binary();
     Json(json!({
         "appVersion": crate::updater::CURRENT_VERSION,
-        "exiftoolPath": et_path.map(|p| p.to_string_lossy().to_string()),
+        "exiftoolPath": et_path.map(|_| "available".to_string()),
         "exiftoolVersion": et_ver,
-        "gotohpPath": gotohp_path.map(|p| p.to_string_lossy().to_string()),
+        "gotohpPath": gotohp_path.map(|_| "available".to_string()),
         "syncRunning": state.sync_manager.is_running(),
-        "dataDir": state.paths.data_dir.to_string_lossy().to_string(),
-        "lanIps": detect_lan_ips(),
+        "dataDir": "",
+        "lanIps": Vec::<String>::new(),
         "hostname": detect_hostname(),
     }))
 }
@@ -2903,15 +2815,12 @@ async fn api_tunnel_status(State(state): State<Arc<AppState>>) -> impl IntoRespo
     Json(state.get_tunnel_status())
 }
 
-async fn api_tunnel_start(State(state): State<Arc<AppState>>) -> impl IntoResponse {
-    match state.start_tunnel().await {
-        Ok(st) => Json(st).into_response(),
-        Err(e) => bad_req(e).into_response(),
-    }
+async fn api_tunnel_start(State(_state): State<Arc<AppState>>) -> impl IntoResponse {
+    desktop_only_err("Starting the HTTPS tunnel")
 }
 
-async fn api_tunnel_stop(State(state): State<Arc<AppState>>) -> impl IntoResponse {
-    Json(state.stop_tunnel().await)
+async fn api_tunnel_stop(State(_state): State<Arc<AppState>>) -> impl IntoResponse {
+    desktop_only_err("Stopping the HTTPS tunnel")
 }
 
 async fn api_check_updates(State(state): State<Arc<AppState>>) -> impl IntoResponse {
@@ -2939,8 +2848,8 @@ async fn api_get_web_clients(State(state): State<Arc<AppState>>) -> impl IntoRes
     )
 }
 
-async fn api_clear_web_clients(State(state): State<Arc<AppState>>) -> impl IntoResponse {
-    Json(state.clear_inactive_web_clients())
+async fn api_clear_web_clients(State(_state): State<Arc<AppState>>) -> impl IntoResponse {
+    desktop_only_err("Clearing connected device history")
 }
 
 struct WsClientGuard {
@@ -3375,8 +3284,9 @@ mod tests {
         assert_eq!(snap["clients"][0]["deviceName"], "iPhone · Safari PWA");
         assert_eq!(snap["clients"][0]["connected"], true);
 
-        // Clearing inactive keeps WS-connected clients, removes idle ones
+        // Clearing inactive devices via WebUI is forbidden (Desktop only)
         let cleared = app
+            .clone()
             .oneshot(
                 Request::builder()
                     .method(Method::DELETE)
@@ -3387,9 +3297,111 @@ mod tests {
             )
             .await
             .unwrap();
-        assert_eq!(cleared.status(), StatusCode::OK);
-        let cbody = cleared.into_body().collect().await.unwrap().to_bytes();
-        let csnap: serde_json::Value = serde_json::from_slice(&cbody).unwrap();
-        assert_eq!(csnap["clients"].as_array().unwrap().len(), 0);
+        assert_eq!(cleared.status(), StatusCode::FORBIDDEN);
+        let csnap = state.clear_inactive_web_clients();
+        assert_eq!(csnap.clients.len(), 0);
+    }
+
+    #[tokio::test]
+    async fn test_webui_restricts_host_and_security_endpoints() {
+        let tmp = tempfile::tempdir().unwrap();
+        let state = AppState::for_tests(
+            AppPaths::from_base_dir(tmp.path()),
+            Database::open_in_memory().unwrap(),
+            Arc::new(MockUploadEngine),
+        );
+        let mut s = state.settings();
+        s.web_host = "0.0.0.0".to_string();
+        s.web_port = 47825;
+        s.web_token = "secret-tok".to_string();
+        s.proxy_url = "http://127.0.0.1:7890".to_string();
+        s.cache_dir = "D:\\private-cache".to_string();
+        s.exiftool_path = "C:\\tools\\exiftool.exe".to_string();
+        s.delete_from_host = false;
+        s.locked_folder_protect_enabled = true;
+        s.cache_max_size_mb = 4096;
+        state.db.save_settings(&s).unwrap();
+
+        let app = build_router(state.clone(), None);
+        for (method, path) in [
+            (Method::POST, "/api/vault/password/enable"),
+            (Method::POST, "/api/vault/password/change"),
+            (Method::POST, "/api/vault/password/disable"),
+            (Method::POST, "/api/vault/encryption/enable"),
+            (Method::POST, "/api/vault/encryption/disable"),
+            (Method::POST, "/api/vault/policy"),
+            (Method::POST, "/api/vault/reset"),
+            (Method::POST, "/api/vault/recovery/discard"),
+            (Method::POST, "/api/cache/clear"),
+            (Method::POST, "/api/cache/dir"),
+            (Method::POST, "/api/tunnel/start"),
+            (Method::POST, "/api/tunnel/stop"),
+            (Method::DELETE, "/api/web/clients"),
+        ] {
+            let res = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method(method)
+                        .uri(path)
+                        .header(header::AUTHORIZATION, "Bearer secret-tok")
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(res.status(), StatusCode::FORBIDDEN, "expected 403 for {path}");
+        }
+
+        // GET /api/settings redacts host secrets & filesystem paths
+        let get_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/settings")
+                    .header(header::AUTHORIZATION, "Bearer secret-tok")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(get_res.status(), StatusCode::OK);
+        let gb = get_res.into_body().collect().await.unwrap().to_bytes();
+        let gj: serde_json::Value = serde_json::from_slice(&gb).unwrap();
+        assert_eq!(gj["webToken"], "");
+        assert_eq!(gj["proxyUrl"], "");
+        assert_eq!(gj["cacheDir"], "");
+        assert_eq!(gj["exiftoolPath"], "");
+
+        // POST /api/settings updates allowed prefs while preserving host/security fields
+        let mut attempt = s.clone();
+        attempt.language = "vi".to_string();
+        attempt.use_quota = true;
+        attempt.web_token = "hijacked".to_string();
+        attempt.web_port = 9999;
+        attempt.delete_from_host = true;
+        attempt.locked_folder_protect_enabled = false;
+        attempt.cache_max_size_mb = 500;
+        let save_res = app
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/api/settings")
+                    .header(header::AUTHORIZATION, "Bearer secret-tok")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(serde_json::to_vec(&attempt).unwrap()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(save_res.status(), StatusCode::OK);
+        let saved = state.db.get_settings().unwrap();
+        assert_eq!(saved.language, "vi");
+        assert!(saved.use_quota);
+        assert_eq!(saved.web_token, "secret-tok");
+        assert_eq!(saved.web_port, 47825);
+        assert!(!saved.delete_from_host);
+        assert!(saved.locked_folder_protect_enabled);
+        assert_eq!(saved.cache_max_size_mb, 4096);
     }
 }

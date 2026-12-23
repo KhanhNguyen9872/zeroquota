@@ -23,6 +23,7 @@ import {
   MoreHorizontal,
   RotateCcw,
   Search,
+  Share2,
   SlidersHorizontal,
   Sparkles,
   Trash2,
@@ -44,6 +45,7 @@ import { Lightbox, type LightboxOriginRect } from "../components/Lightbox";
 import { ConfirmDialog } from "../components/ConfirmDialog";
 import { AddToAlbumModal } from "../components/AddToAlbumModal";
 import { ContextMenu, type ContextMenuState } from "../components/ContextMenu";
+import { ShareMediaModal, type ShareMediaTarget } from "../components/ShareMediaModal";
 import { CloudActionDock, type CloudDockAction } from "../components/CloudActionDock";
 import { Collapsible } from "../components/Collapsible";
 import { JustifiedMediaTile } from "../components/JustifiedMediaTile";
@@ -133,6 +135,7 @@ export function PhotosPage({
   const [loadingMore, setLoadingMore] = useState(false);
   const [containerWidth, setContainerWidth] = useState(960);
   const [menu, setMenu] = useState<ContextMenuState | null>(null);
+  const [shareTarget, setShareTarget] = useState<ShareMediaTarget | null>(null);
   const [confirmAction, setConfirmAction] = useState<{
     kind: "trash" | "reclaim" | "remove_from_album" | "lock";
     targets: PhotoRecord[];
@@ -815,6 +818,18 @@ export function PhotosPage({
           });
         }
         itemsList.push(
+          {
+            id: "share",
+            label: t("share.menuLabel"),
+            icon: <Share2 className="h-3.5 w-3.5 text-emerald-400" />,
+            onSelect: () =>
+              setShareTarget({
+                mediaKey: photo.mediaKey,
+                filename: photo.filename || photo.mediaKey,
+                isVideo: photo.isVideo,
+                sizeBytes: photo.sizeBytes,
+              }),
+          },
           {
             id: "download",
             label: t("photos.downloadOriginal"),
@@ -1611,6 +1626,12 @@ export function PhotosPage({
           onToast={onToast}
         />
       )}
+
+      <ShareMediaModal
+        target={shareTarget}
+        onClose={() => setShareTarget(null)}
+        onToast={onToast}
+      />
 
       <AddToAlbumModal
         open={albumModalKeys !== null}

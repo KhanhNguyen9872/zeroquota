@@ -7341,6 +7341,100 @@ impl AppState {
         Ok(written)
     }
 
+    pub async fn share_media(
+        &self,
+        media_key: Option<&str>,
+        local_path: Option<&str>,
+        filename_hint: Option<&str>,
+        provider_raw: &str,
+        expiry_raw: &str,
+    ) -> Result<crate::share::ShareUploadResult, String> {
+        let provider = crate::share::ShareProvider::parse(provider_raw)?;
+        let _ = provider.resolve_expiry(expiry_raw)?;
+        let max_bytes = provider.max_bytes();
+        let proxy = {
+            let s = self.settings();
+            (!s.proxy_url.trim().is_empty()).then_some(s.proxy_url)
+        };
+
+        let mut loaded: Option<(Vec<u8>, String)> = None;
+        if let Some(raw_lp) = local_path.map(str::trim).filter(|s| !s.is_empty()) {
+            let p = PathBuf::from(raw_lp);
+            if let Ok(meta) = tokio::fs::metadata(&p).await {
+                if meta.is_file() {
+                    if meta.len() > max_bytes as u64 {
+                        return Err(format!(
+                            "File is too large for {} ({:.1} MiB > {:.1} MiB limit).",
+                            provider.display_domain(),
+                            meta.len() as f64 / (1024.0 * 1024.0),
+                            max_bytes as f64 / (1024.0 * 1024.0)
+                        ));
+                    }
+                    if let Ok(bytes) = tokio::fs::read(&p).await {
+                        let name = filename_hint
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_string)
+                            .or_else(|| {
+                                p.file_name()
+                                    .and_then(|n| n.to_str())
+                                    .map(str::to_string)
+                            })
+                            .unwrap_or_else(|| "shared_media.bin".to_string());
+                        loaded = Some((bytes, name));
+                    }
+                }
+            }
+        }
+
+        let (bytes, filename) = match loaded {
+            Some(pair) => pair,
+            None => {
+                let key = media_key
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| {
+                        "No local file or cloud media key available to share.".to_string()
+                    })?;
+                let (mut resp, fetched_name) = self.fetch_original_response(key).await?;
+                if let Some(cl) = resp.content_length() {
+                    if cl > max_bytes as u64 {
+                        return Err(format!(
+                            "File is too large for {} ({:.1} MiB > {:.1} MiB limit).",
+                            provider.display_domain(),
+                            cl as f64 / (1024.0 * 1024.0),
+                            max_bytes as f64 / (1024.0 * 1024.0)
+                        ));
+                    }
+                }
+                let mut buf = Vec::new();
+                while let Some(chunk) = resp
+                    .chunk()
+                    .await
+                    .map_err(|e| format!("Failed downloading media for sharing: {e}"))?
+                {
+                    if buf.len().saturating_add(chunk.len()) > max_bytes {
+                        return Err(format!(
+                            "File exceeds {:.1} MiB limit for {}.",
+                            max_bytes as f64 / (1024.0 * 1024.0),
+                            provider.display_domain()
+                        ));
+                    }
+                    buf.extend_from_slice(&chunk);
+                }
+                let name = filename_hint
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+                    .unwrap_or(fetched_name);
+                (buf, name)
+            }
+        };
+
+        crate::share::upload_share_bytes(bytes, &filename, provider, expiry_raw, proxy.as_deref())
+            .await
+    }
+
     /// Starts (or reloads) the auto-sync filesystem watcher wired directly into the persistent
     /// upload queue so watcher events show up in Transfer Queue, respect Pause/Stop, and survive
     /// offline transitions.

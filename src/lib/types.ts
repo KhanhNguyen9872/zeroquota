@@ -108,6 +108,7 @@ export interface PhotoRecord {
   durationMs: number;
   isLivePhoto: boolean;
   isOwned: boolean;
+  localPath?: string | null;
   sha1Hex: string | null;
   dhashHex: string | null;
   albums: string[];
@@ -741,6 +742,18 @@ export interface WebClientsSnapshot {
   clients: ConnectedWebClient[];
   activeCount: number;
   serverTimeMs: number;
+}
+
+export type ShareProvider = "litterbox" | "catbox" | "tmpfiles" | "uguu";
+export type ShareExpiry = "1h" | "6h" | "12h" | "24h" | "48h" | "72h" | "never" | "default";
+
+export interface ShareUploadResult {
+  url: string;
+  provider: string;
+  providerId: ShareProvider | string;
+  expiry: string;
+  sizeBytes: number;
+  filename: string;
 }
 
 export type PageId =

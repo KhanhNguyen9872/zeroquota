@@ -11,6 +11,7 @@ pub mod metrics;
 pub mod quota_details;
 pub mod reclaimer;
 pub mod rpc;
+pub mod share;
 pub mod state;
 pub mod sync_engine;
 pub mod takeout;

@@ -19,6 +19,7 @@ import {
   RefreshCw,
   ScanSearch,
   Search,
+  Share2,
   SlidersHorizontal,
   Sparkles,
   Square,
@@ -46,6 +47,7 @@ import type {
 import { useCloudDrag } from "../lib/useCloudDrag";
 import { CloudActionDock } from "../components/CloudActionDock";
 import { Collapsible } from "../components/Collapsible";
+import { ShareMediaModal, type ShareMediaTarget } from "../components/ShareMediaModal";
 import { ConfirmDialog } from "../components/ConfirmDialog";
 import { ContextMenu, type ContextMenuItem, type ContextMenuState } from "../components/ContextMenu";
 import { InlineErrorAlert } from "../components/ErrorBanner";
@@ -143,6 +145,7 @@ export function LockedFolderPage({
   const [lightboxIdx, setLightboxIdx] = useState<number | null>(null);
   const [lightboxOrigin, setLightboxOrigin] = useState<LightboxOriginRect | null>(null);
   const [menu, setMenu] = useState<ContextMenuState | null>(null);
+  const [shareTarget, setShareTarget] = useState<ShareMediaTarget | null>(null);
   const loadedKeyRef = useRef("");
   const gridScrollRef = useRef<HTMLDivElement>(null);
   const [containerWidth, setContainerWidth] = useState(960);
@@ -875,12 +878,26 @@ export function LockedFolderPage({
           },
         });
       }
-      ctxItems.push({
-        id: "dl",
-        label: t("photos.downloadOriginal"),
-        icon: <Download className="h-3.5 w-3.5" />,
-        onSelect: () => void handleDownloadSingle(p),
-      });
+      ctxItems.push(
+        {
+          id: "share",
+          label: t("share.menuLabel"),
+          icon: <Share2 className="h-3.5 w-3.5 text-emerald-400" />,
+          onSelect: () =>
+            setShareTarget({
+              mediaKey: p.mediaKey,
+              filename: p.filename || p.mediaKey,
+              isVideo: p.isVideo,
+              sizeBytes: p.sizeBytes ?? undefined,
+            }),
+        },
+        {
+          id: "dl",
+          label: t("photos.downloadOriginal"),
+          icon: <Download className="h-3.5 w-3.5" />,
+          onSelect: () => void handleDownloadSingle(p),
+        }
+      );
       if (p.takesUpSpace === true) {
         ctxItems.push({
           id: "reclaim",
@@ -1747,6 +1764,11 @@ export function LockedFolderPage({
             void handleStartLockedReclaim(keys, false);
           }
         }}
+      />
+      <ShareMediaModal
+        target={shareTarget}
+        onClose={() => setShareTarget(null)}
+        onToast={onToast}
       />
     </div>
   );

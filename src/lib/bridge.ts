@@ -25,6 +25,9 @@ import type {
   ReclaimStagingStats,
   RichMediaDetails,
   SaveEditedPhotoResult,
+  ShareExpiry,
+  ShareProvider,
+  ShareUploadResult,
   SidebarBadgeCounts,
   StorageQuota,
   SyncFolderRecord,
@@ -828,6 +831,32 @@ export const bridge = {
           method: "POST",
           body: JSON.stringify({ name }),
         }).then((r) => r.albumKey),
+
+  shareMedia: (params: {
+    mediaKey?: string | null;
+    localPath?: string | null;
+    filename?: string | null;
+    provider: ShareProvider;
+    expiry: ShareExpiry;
+  }): Promise<ShareUploadResult> =>
+    isTauri()
+      ? tauriInvoke("share_media", {
+          mediaKey: params.mediaKey || null,
+          localPath: params.localPath || null,
+          filename: params.filename || null,
+          provider: params.provider,
+          expiry: params.expiry,
+        })
+      : apiFetch("/api/media/share", {
+          method: "POST",
+          body: JSON.stringify({
+            mediaKey: params.mediaKey || null,
+            localPath: params.localPath || null,
+            filename: params.filename || null,
+            provider: params.provider,
+            expiry: params.expiry,
+          }),
+        }),
 
   downloadPhotoOriginal: (mediaKey: string, destPath: string): Promise<number> => {
     const fileName = destPath.split(/[/\\]/).filter(Boolean).pop();

@@ -28,6 +28,7 @@ import {
   Play,
   RotateCcw,
   ScanSearch,
+  Share2,
   ShieldCheck,
   SlidersHorizontal,
   Smartphone,
@@ -49,6 +50,7 @@ import { isDesktopViewport } from "../lib/viewport";
 import { ConfirmDialog } from "./ConfirmDialog";
 import { AddToAlbumModal } from "./AddToAlbumModal";
 import { ContextMenu, type ContextMenuState } from "./ContextMenu";
+import { ShareMediaModal, type ShareMediaTarget } from "./ShareMediaModal";
 
 const PhotoEditorModal = lazy(() =>
   import("./PhotoEditorModal").then((m) => ({ default: m.PhotoEditorModal }))
@@ -110,6 +112,10 @@ export function Lightbox({
   const [previewLoaded, setPreviewLoaded] = useState(false);
   const [previewErrored, setPreviewErrored] = useState(false);
   const [fullLoaded, setFullLoaded] = useState(false);
+  const [fullErrored, setFullErrored] = useState(false);
+  const [localErrored, setLocalErrored] = useState(false);
+  const [fullRetryNonce, setFullRetryNonce] = useState(0);
+  const [shareTarget, setShareTarget] = useState<ShareMediaTarget | null>(null);
   const previewImgRef = useRef<HTMLImageElement>(null);
   const fullImgRef = useRef<HTMLImageElement>(null);
   const [playingVideo, setPlayingVideo] = useState(false);
@@ -217,6 +223,9 @@ export function Lightbox({
     setPreviewLoaded(false);
     setPreviewErrored(false);
     setFullLoaded(false);
+    setFullErrored(false);
+    setLocalErrored(false);
+    setFullRetryNonce(0);
     setPlayingVideo(false);
     setVideoLoading(false);
     setVideoError("");
@@ -377,6 +386,9 @@ export function Lightbox({
     mode,
   ]);
 
+  const hasLocalSource = Boolean(photo?.localPath && photo.localPath.trim().length > 0 && !localErrored);
+  const localUrl = photo?.localPath ? bridge.localMediaUrl(photo.localPath, false) : "";
+  const hasCloudKey = Boolean(photo?.mediaKey && photo.mediaKey.trim().length > 0);
   const previewUrl = photo
     ? getPreviewUrl
       ? getPreviewUrl(photo)
@@ -384,7 +396,9 @@ export function Lightbox({
       ? bridge.thumbProxyUrl(photo.mediaKey, 512, 512, false, false)
       : ""
     : "";
-  const photoFullUrl = photo ? bridge.thumbProxyUrl(photo.mediaKey, 2048, 2048, false, true) : "";
+  const cloudFullUrl =
+    photo && hasCloudKey ? bridge.thumbProxyUrl(photo.mediaKey, 2048, 2048, false, true) : "";
+  const photoFullUrl = hasLocalSource ? localUrl : cloudFullUrl;
 
   useLayoutEffect(() => {
     if (previewUrl && previewImgRef.current?.complete && previewImgRef.current.naturalWidth > 0) {
@@ -442,7 +456,8 @@ export function Lightbox({
   if (!photo) return null;
 
   const fullUrl = photoFullUrl;
-  const videoUrl = bridge.mediaStreamUrl(photo.mediaKey);
+  const cloudVideoUrl = hasCloudKey ? bridge.mediaStreamUrl(photo.mediaKey) : "";
+  const videoUrl = hasLocalSource ? localUrl : cloudVideoUrl;
 
   const filename = details?.filename || photo.filename || photo.mediaKey;
   const width = details?.resWidth || photo.resWidth;
@@ -600,6 +615,19 @@ export function Lightbox({
       });
     }
     itemsList.push(
+      {
+        id: "share",
+        label: t("share.menuLabel"),
+        icon: <Share2 className="h-3.5 w-3.5 text-emerald-400" />,
+        onSelect: () =>
+          setShareTarget({
+            mediaKey: hasCloudKey ? photo.mediaKey : null,
+            localPath: photo.localPath || null,
+            filename,
+            isVideo,
+            sizeBytes,
+          }),
+      },
       {
         id: "dl",
         label: t("photos.downloadOriginal"),
@@ -867,6 +895,23 @@ export function Lightbox({
               </button>
             )}
             <button
+              type="button"
+              onClick={() =>
+                setShareTarget({
+                  mediaKey: hasCloudKey ? photo.mediaKey : null,
+                  localPath: photo.localPath || null,
+                  filename,
+                  isVideo,
+                  sizeBytes,
+                })
+              }
+              className="hidden sm:flex rounded-lg border border-zinc-700 bg-zinc-900/80 p-2 text-zinc-200 hover:bg-zinc-800 cursor-pointer shrink-0 zq-press"
+              title={t("share.menuLabel")}
+              aria-label={t("share.menuLabel")}
+            >
+              <Share2 className="h-4 w-4" />
+            </button>
+            <button
               onClick={handleDownload}
               disabled={downloading}
               className="hidden sm:flex rounded-lg border border-zinc-700 bg-zinc-900/80 p-2 text-zinc-200 hover:bg-zinc-800 disabled:opacity-50 cursor-pointer shrink-0 zq-press"
@@ -964,8 +1009,16 @@ export function Lightbox({
                   onCanPlay={() => setVideoLoading(false)}
                   onPlaying={() => setVideoLoading(false)}
                   onError={() => {
+                    if (hasLocalSource && hasCloudKey) {
+                      setLocalErrored(true);
+                      setVideoLoading(true);
+                      setVideoError("");
+                      return;
+                    }
                     setVideoLoading(false);
-                    setVideoError(t("lightbox.videoError"));
+                    setVideoError(
+                      !hasCloudKey ? t("lightbox.mediaUnavailable") : t("lightbox.videoError")
+                    );
                   }}
                   className="max-h-full max-w-full w-auto h-auto rounded-lg shadow-2xl bg-black object-contain"
                 />
@@ -1062,7 +1115,7 @@ export function Lightbox({
                   }`}
                   onDoubleClick={() => (zoom > 1 ? resetZoom() : changeZoom(2.5))}
                 >
-                  {!fullLoaded && (!previewUrl || previewErrored || !previewLoaded) && (
+                  {!fullLoaded && !fullErrored && (!previewUrl || previewErrored || !previewLoaded) && (
                     <div
                       className={`absolute flex items-center justify-center rounded-lg border border-zinc-800/80 shadow-xl zq-skeleton ${
                         hasDims ? "h-64 w-64" : "h-56 w-64"
@@ -1084,24 +1137,67 @@ export function Lightbox({
                       }`}
                     />
                   )}
-                  <img
-                    ref={fullImgRef}
-                    src={fullUrl}
-                    alt={filename}
-                    draggable={false}
-                    fetchPriority="high"
-                    onLoad={() => setFullLoaded(true)}
-                    style={{
-                      transform: `translate3d(${pan.x}px, ${pan.y}px, 0) scale(${zoom})`,
-                      transition: isInteracting
-                        ? "none"
-                        : "transform 160ms cubic-bezier(0.16, 1, 0.3, 1)",
-                    }}
-                    className={`max-h-full max-w-full rounded-lg object-contain shadow-2xl transition-opacity duration-200 ${
-                      fullLoaded ? "opacity-100" : "opacity-0 pointer-events-none absolute inset-0 m-auto"
-                    }`}
-                  />
-                  {!fullLoaded && previewLoaded && !previewErrored && (
+                  {fullUrl && !fullErrored && (
+                    <img
+                      ref={fullImgRef}
+                      key={`${photo.mediaKey}-${hasLocalSource ? "local" : "cloud"}-${fullRetryNonce}`}
+                      src={
+                        fullRetryNonce > 0
+                          ? `${fullUrl}${fullUrl.includes("?") ? "&" : "?"}retry=${fullRetryNonce}`
+                          : fullUrl
+                      }
+                      alt={filename}
+                      draggable={false}
+                      fetchPriority="high"
+                      onLoad={() => {
+                        setFullLoaded(true);
+                        setFullErrored(false);
+                      }}
+                      onError={() => {
+                        if (hasLocalSource && hasCloudKey) {
+                          setLocalErrored(true);
+                          setFullLoaded(false);
+                          setFullErrored(false);
+                          return;
+                        }
+                        setFullErrored(true);
+                      }}
+                      style={{
+                        transform: `translate3d(${pan.x}px, ${pan.y}px, 0) scale(${zoom})`,
+                        transition: isInteracting
+                          ? "none"
+                          : "transform 160ms cubic-bezier(0.16, 1, 0.3, 1)",
+                      }}
+                      className={`max-h-full max-w-full rounded-lg object-contain shadow-2xl transition-opacity duration-200 ${
+                        fullLoaded ? "opacity-100" : "opacity-0 pointer-events-none absolute inset-0 m-auto"
+                      }`}
+                    />
+                  )}
+                  {(!fullUrl || fullErrored) && !fullLoaded && (!previewUrl || previewErrored || !previewLoaded) && (
+                    <div className="flex flex-col items-center justify-center gap-3 rounded-2xl border border-zinc-800 bg-zinc-900/90 px-8 py-10 text-center shadow-xl max-w-sm">
+                      <ImageIcon className="h-10 w-10 text-zinc-500" />
+                      <div className="text-xs font-medium text-zinc-200 break-all">{filename}</div>
+                      <p className="text-[11px] text-zinc-400 leading-relaxed">
+                        {t("lightbox.mediaUnavailable")}
+                      </p>
+                      {(photo.localPath || hasCloudKey) && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setLocalErrored(false);
+                            setPreviewErrored(false);
+                            setFullErrored(false);
+                            setFullLoaded(false);
+                            setFullRetryNonce((n) => n + 1);
+                          }}
+                          className="rounded-lg bg-emerald-500 px-3 py-1.5 text-xs font-semibold text-zinc-950 hover:bg-emerald-400 cursor-pointer"
+                        >
+                          {t("common.retry")}
+                        </button>
+                      )}
+                    </div>
+                  )}
+                  {!fullLoaded && !fullErrored && previewLoaded && !previewErrored && (
                     <div className="pointer-events-none absolute bottom-3 left-1/2 -translate-x-1/2 flex items-center gap-1.5 rounded-full border border-zinc-700/80 bg-zinc-900/90 px-3 py-1 text-[11px] text-zinc-100 shadow-lg backdrop-blur">
                       <Loader2 className="h-3 w-3 animate-spin text-emerald-400" />
                       {t("lightbox.loadingFull")}
@@ -1724,6 +1820,11 @@ export function Lightbox({
           />
         </Suspense>
       )}
+      <ShareMediaModal
+        target={shareTarget}
+        onClose={() => setShareTarget(null)}
+        onToast={onToast}
+      />
     </>,
     document.body
   );
