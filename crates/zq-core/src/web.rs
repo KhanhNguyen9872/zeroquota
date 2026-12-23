@@ -2133,13 +2133,12 @@ async fn api_reclaim_start_locked(
 }
 
 async fn api_reclaim_pause(State(state): State<Arc<AppState>>) -> impl IntoResponse {
-    state.reclaim_pause.store(true, Ordering::Relaxed);
+    state.interrupt_reclaim_pause();
     Json(json!({ "ok": true }))
 }
 
 async fn api_reclaim_stop(State(state): State<Arc<AppState>>) -> impl IntoResponse {
-    state.reclaim_stop.store(true, Ordering::Relaxed);
-    state.reclaim_pause.store(false, Ordering::Relaxed);
+    state.interrupt_reclaim_stop();
     Json(json!({ "ok": true }))
 }
 
@@ -2177,8 +2176,14 @@ async fn api_reclaim_finalize(
         }
         Err(e) => return bad_req(e).into_response(),
     };
+    if let Ok(Some(existing)) = state.db.get_reclaim_job(&req.job_id) {
+        if existing.status == "cancelled" {
+            return bad_req("This job was permanently cancelled and cannot be resumed.").into_response();
+        }
+    }
     state.reclaim_pause.store(false, Ordering::Relaxed);
     state.reclaim_stop.store(false, Ordering::Relaxed);
+    let mut interrupt_rx = state.reclaim_interrupt_rx();
     let cloud = LiveReclaimCloudClient::new(state.clone(), email.clone());
     let settings = state.settings();
     let concurrency = crate::config::OPTIMAL_UPLOAD_THREADS as usize;
@@ -2208,19 +2213,29 @@ async fn api_reclaim_finalize(
         }
         st_cb.emit("reclaim:progress", serde_json::to_value(&ev).unwrap_or(json!({})));
     });
-    match reclaimer::run_reclaim_finalize(
-        &state.db,
-        &cloud,
-        state.uploader.as_ref(),
-        &req.job_id,
-        req.skip_trash_check.unwrap_or(false),
-        &opts,
-        state.reclaim_pause.clone(),
-        state.reclaim_stop.clone(),
-        concurrency,
-        Some(cb),
-    )
-    .await
+    let finalize_res = tokio::select! {
+        biased;
+        _ = interrupt_rx.changed() => {
+            let is_cancel = state.reclaim_stop.load(Ordering::Relaxed);
+            return match state.finalize_interrupted_reclaim(&req.job_id, is_cancel) {
+                Ok(job) => Json(job).into_response(),
+                Err(e) => internal_err(e).into_response(),
+            };
+        }
+        r = reclaimer::run_reclaim_finalize(
+            &state.db,
+            &cloud,
+            state.uploader.as_ref(),
+            &req.job_id,
+            req.skip_trash_check.unwrap_or(false),
+            &opts,
+            state.reclaim_pause.clone(),
+            state.reclaim_stop.clone(),
+            concurrency,
+            Some(cb),
+        ) => r,
+    };
+    match finalize_res
     {
         Ok(job) => {
             let _ = state.flush_db_if_dirty(true);

@@ -71,6 +71,7 @@ interface SettingsPageProps {
   onOpenWizard?: () => void;
   vaultStatus?: VaultStatus | null;
   onVaultStatusChange?: (status: VaultStatus) => void;
+  onRequestLockVault?: () => void;
 }
 
 function ToggleRow({
@@ -187,6 +188,7 @@ export function SettingsPage({
   onOpenWizard,
   vaultStatus: vaultStatusProp,
   onVaultStatusChange,
+  onRequestLockVault,
 }: SettingsPageProps) {
   const { lang, setLang, theme, setTheme, t } = useI18n();
   const [activeTab, setActiveTab] = useState<SettingsTabId>("general");
@@ -411,6 +413,10 @@ export function SettingsPage({
   };
 
   const handleLockVaultNow = async () => {
+    if (onRequestLockVault) {
+      onRequestLockVault();
+      return;
+    }
     setVaultErr("");
     setVaultAction("lock");
     try {

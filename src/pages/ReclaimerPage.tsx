@@ -133,7 +133,7 @@ function deriveStageFromItems(items?: ReclaimItemRecord[]): number {
 function stepIndex(status: string, progressStep?: string, items?: ReclaimItemRecord[]): number {
   if (status === "done") return 5;
   if (
-    ["paused", "paused_offline", "stopped", "failed", "completed_with_errors"].includes(status)
+    ["paused", "paused_offline", "stopped", "cancelled", "failed", "completed_with_errors"].includes(status)
   ) {
     return items && items.length > 0 ? deriveStageFromItems(items) : 0;
   }
@@ -388,7 +388,7 @@ export function ReclaimerPage({
           );
           if (ev.jobId === activeJobId) {
             if (
-              ["done", "paused", "paused_offline", "stopped", "await_trash_purge", "failed", "completed_with_errors"].includes(
+              ["done", "paused", "paused_offline", "stopped", "cancelled", "await_trash_purge", "failed", "completed_with_errors"].includes(
                 ev.status
               ) &&
               ev.itemId === null
@@ -427,7 +427,7 @@ export function ReclaimerPage({
             }
             const isTerminal =
               ev.itemId === null &&
-              ["done", "paused", "paused_offline", "stopped", "await_trash_purge", "failed", "completed_with_errors"].includes(
+              ["done", "paused", "paused_offline", "stopped", "cancelled", "await_trash_purge", "failed", "completed_with_errors"].includes(
                 ev.status
               );
             scheduleItemsRefresh(ev.jobId, isTerminal);
@@ -436,7 +436,7 @@ export function ReclaimerPage({
             setError(ev.message);
           }
           if (
-            ["done", "paused", "paused_offline", "stopped", "await_trash_purge", "failed", "completed_with_errors"].includes(
+            ["done", "paused", "paused_offline", "stopped", "cancelled", "await_trash_purge", "failed", "completed_with_errors"].includes(
               ev.status
             )
           ) {
@@ -667,7 +667,7 @@ export function ReclaimerPage({
     liveProgress &&
     activeJob &&
     liveProgress.jobId === activeJob.id &&
-    (!["paused", "paused_offline", "stopped", "failed", "await_trash_purge", "done"].includes(
+    (!["paused", "paused_offline", "stopped", "cancelled", "failed", "await_trash_purge", "done"].includes(
       activeJob.status
     ) ||
       (activeJob.status === "await_trash_purge" && liveProgress.step === "checking_locked"))
@@ -1753,7 +1753,7 @@ export function ReclaimerPage({
                   {stagingStats &&
                     stagingStats.jobId === activeJob.id &&
                     stagingStats.files > 0 &&
-                    ["done", "completed_with_errors", "stopped", "paused"].includes(
+                    ["done", "completed_with_errors", "stopped", "cancelled", "paused"].includes(
                       activeJob.status
                     ) && (
                       <button
@@ -1896,6 +1896,12 @@ export function ReclaimerPage({
                 </div>
               )}
 
+              {activeJob.status === "cancelled" && (
+                <div className="rounded-xl border border-rose-500/35 bg-rose-500/10 p-3 text-xs text-rose-200">
+                  {t("reclaim.cancelledBanner")}
+                </div>
+              )}
+
               {activeJob.status === "paused_offline" && (
                 <div className="rounded-xl border border-rose-500/30 bg-rose-500/10 p-3 text-xs text-rose-200">
                   {t("reclaim.offlineBannerBefore")} <strong>{t("reclaim.resume")}</strong>{" "}
@@ -1967,7 +1973,7 @@ export function ReclaimerPage({
                             </button>
                           </>
                         )}
-                        {!isRunning && (
+                        {!isRunning && activeJob.status !== "cancelled" && (
                           <button
                             type="button"
                             onClick={() => void resume(activeJob.id)}
@@ -2102,7 +2108,12 @@ export function ReclaimerPage({
                                 onSelect: () => openJobItemDetail(it, rowEl),
                               },
                             ];
-                            if (it.state === "failed" && !isRunning && activeJob) {
+                            if (
+                              it.state === "failed" &&
+                              !isRunning &&
+                              activeJob &&
+                              activeJob.status !== "cancelled"
+                            ) {
                               menuItems.push({
                                 id: "item-retry-failed",
                                 label: t("reclaim.retryFailed"),

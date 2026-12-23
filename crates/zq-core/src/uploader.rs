@@ -488,7 +488,9 @@ impl UploadEngine for GotohpSidecarEngine {
         }
         let mut cmd = Command::new(&self.binary_path);
         cmd.args(build_upload_args(cfg_guard.path(), paths, &effective_opts));
-        cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
+        cmd.stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true);
 
         let out = no_window_tokio(&mut cmd).output().await?;
         let stdout = String::from_utf8_lossy(&out.stdout);

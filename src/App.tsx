@@ -14,6 +14,7 @@ import {
   subscribeWebUnauthorized,
   WebUnauthorizedError,
 } from "./lib/bridge";
+import { activityStore } from "./lib/activityStore";
 import { captureAppError } from "./lib/errorReporter";
 import { formatBytes } from "./lib/format";
 import { useI18n, type Language, type ThemeMode } from "./lib/i18n";
@@ -41,7 +42,8 @@ import type {
 } from "./lib/types";
 import { Sidebar, type SidebarBadges } from "./components/Sidebar";
 import { TopBar } from "./components/TopBar";
-import { ActivityTray } from "./components/ActivityTray";
+import { ActivityTray, formatActivityTaskTitle } from "./components/ActivityTray";
+import { ConfirmDialog } from "./components/ConfirmDialog";
 import { PageRouteSkeleton } from "./components/PageSkeletons";
 import { ErrorBanner } from "./components/ErrorBanner";
 import { VaultLockScreen } from "./components/VaultLockScreen";
@@ -182,6 +184,7 @@ export function App() {
   const [lockedProbing, setLockedProbing] = useState(false);
   const [batchBusy, setBatchBusy] = useState(false);
   const [uploadQueue, setUploadQueue] = useState<UploadQueueSnapshot>(EMPTY_QUEUE);
+  const [confirmLockJobs, setConfirmLockJobs] = useState<string[] | null>(null);
   const [activeReclaim, setActiveReclaim] = useState<ActiveReclaimSummary | null>(null);
   const [cachedTotal, setCachedTotal] = useState<number | null>(null);
   const [albumsList, setAlbumsList] = useState<AlbumRecord[]>([]);
@@ -293,6 +296,50 @@ export function App() {
       setToast("");
     }, 3500);
   }, []);
+
+  const executeLockVault = useCallback(() => {
+    void bridge
+      .lockVault()
+      .then((s) => setVaultStatus(s))
+      .catch((e) => showToast(String(e)));
+  }, [showToast]);
+
+  const requestLockVault = useCallback(() => {
+    const runningLabels: string[] = [];
+    const seen = new Set<string>();
+    const addLabel = (label: string) => {
+      const trimmed = label.trim();
+      if (trimmed && !seen.has(trimmed)) {
+        seen.add(trimmed);
+        runningLabels.push(trimmed);
+      }
+    };
+    if (
+      activeReclaim &&
+      ["running", "reuploading", "await_trash_purge"].includes(activeReclaim.status)
+    ) {
+      addLabel(t("activity.kind.reclaim_job"));
+    }
+    if (uploadQueue.status === "running") {
+      addLabel(t("activity.kind.upload_queue"));
+    }
+    if (syncing) {
+      addLabel(t("activity.kind.sync_library"));
+    }
+    if (lockedProbing) {
+      addLabel(t("activity.kind.probe_locked"));
+    }
+    for (const task of activityStore.getSnapshot()) {
+      if (task.status === "running") {
+        addLabel(formatActivityTaskTitle(task, t));
+      }
+    }
+    if (runningLabels.length === 0) {
+      executeLockVault();
+      return;
+    }
+    setConfirmLockJobs(runningLabels);
+  }, [activeReclaim, uploadQueue.status, syncing, lockedProbing, t, executeLockVault]);
 
   const resetAccountScopedUi = useCallback((nextEmail?: string) => {
     const normalized = (nextEmail || "").trim().toLowerCase();
@@ -1263,12 +1310,7 @@ export function App() {
         mobileOpen={mobileMenuOpen}
         onCloseMobile={() => setMobileMenuOpen(false)}
         canLockVault={Boolean(vaultStatus?.hasPassword && !vaultStatus.locked)}
-        onLockVault={() => {
-          void bridge
-            .lockVault()
-            .then((s) => setVaultStatus(s))
-            .catch((e) => showToast(String(e)));
-        }}
+        onLockVault={requestLockVault}
       />
 
       <div className="flex min-h-0 min-w-0 flex-1 flex-col">
@@ -1639,6 +1681,7 @@ export function App() {
                   onOpenWizard={() => setWizardOpen(true)}
                   vaultStatus={vaultStatus}
                   onVaultStatusChange={setVaultStatus}
+                  onRequestLockVault={requestLockVault}
                 />
               </KeepAlivePane>
             )}
@@ -1893,6 +1936,22 @@ export function App() {
       </Suspense>
       </>
       )}
+
+      <ConfirmDialog
+        open={confirmLockJobs !== null}
+        title={t("vault.confirmLockActiveTitle")}
+        description={t("vault.confirmLockActiveDesc", {
+          jobs: (confirmLockJobs ?? []).join(", "),
+        })}
+        confirmLabel={t("vault.confirmLockActiveYes")}
+        cancelLabel={t("common.no")}
+        danger
+        onCancel={() => setConfirmLockJobs(null)}
+        onConfirm={() => {
+          setConfirmLockJobs(null);
+          executeLockVault();
+        }}
+      />
     </div>
   );
 }

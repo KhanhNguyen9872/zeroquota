@@ -43,6 +43,10 @@ struct GitHubRelease {
     published_at: Option<String>,
     html_url: String,
     #[serde(default)]
+    draft: bool,
+    #[serde(default)]
+    prerelease: bool,
+    #[serde(default)]
     assets: Vec<GitHubAsset>,
 }
 
@@ -68,6 +72,113 @@ pub fn parse_semver(s: &str) -> (u64, u64, u64) {
 
 pub fn is_newer_version(current: &str, latest: &str) -> bool {
     parse_semver(latest) > parse_semver(current)
+}
+
+fn format_release_body_for_combined(tag_name: &str, body: &str) -> String {
+    let tag_lc = tag_name.trim().to_lowercase();
+    let tag_bare = tag_lc.trim_start_matches('v').to_string();
+    let mut lines: Vec<&str> = body.trim().lines().collect();
+    // Avoid duplicating the heading when the release already opens with "## What's New in vX.Y.Z".
+    if let Some(first) = lines.first().map(|l| l.trim()) {
+        let first_lc = first.to_lowercase();
+        let is_redundant_header = (first_lc.starts_with("# ") || first_lc.starts_with("## "))
+            && first_lc.contains("what's new")
+            && ((!tag_lc.is_empty() && first_lc.contains(&tag_lc))
+                || (!tag_bare.is_empty() && first_lc.contains(&tag_bare)));
+        if is_redundant_header {
+            lines.remove(0);
+            while lines.first().is_some_and(|l| l.trim().is_empty()) {
+                lines.remove(0);
+            }
+        }
+    }
+    lines
+        .into_iter()
+        .map(|line| {
+            let trimmed = line.trim_start();
+            if trimmed.starts_with("### ") {
+                format!("#### {}", trimmed.trim_start_matches("### "))
+            } else if trimmed.starts_with("## ") {
+                format!("### {}", trimmed.trim_start_matches("## "))
+            } else if trimmed.starts_with("# ") {
+                format!("### {}", trimmed.trim_start_matches("# "))
+            } else {
+                line.to_string()
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+        .trim()
+        .to_string()
+}
+
+fn build_combined_changelog(
+    releases: &[GitHubRelease],
+    current_version: &str,
+    latest_version: &str,
+) -> String {
+    let current_sv = parse_semver(current_version);
+    let latest_sv = parse_semver(latest_version);
+    if latest_sv <= current_sv {
+        return String::new();
+    }
+
+    let mut by_version: std::collections::BTreeMap<(u64, u64, u64), &GitHubRelease> =
+        std::collections::BTreeMap::new();
+    for r in releases {
+        if r.draft || r.prerelease {
+            continue;
+        }
+        let sv = parse_semver(&r.tag_name);
+        if sv <= current_sv || sv > latest_sv {
+            continue;
+        }
+        let body_non_empty = r.body.as_deref().is_some_and(|b| !b.trim().is_empty());
+        match by_version.get(&sv) {
+            None => {
+                by_version.insert(sv, r);
+            }
+            Some(existing)
+                if existing.body.as_deref().is_none_or(|b| b.trim().is_empty())
+                    && body_non_empty =>
+            {
+                by_version.insert(sv, r);
+            }
+            _ => {}
+        }
+    }
+
+    let entries: Vec<&GitHubRelease> = by_version
+        .into_values()
+        .rev()
+        .filter(|r| r.body.as_deref().is_some_and(|b| !b.trim().is_empty()))
+        .collect();
+
+    if entries.is_empty() {
+        return String::new();
+    }
+    if entries.len() == 1 {
+        return entries[0].body.as_deref().unwrap_or("").trim().to_string();
+    }
+
+    entries
+        .into_iter()
+        .map(|r| {
+            let date = r
+                .published_at
+                .as_deref()
+                .and_then(|s| s.split('T').next())
+                .filter(|d| !d.is_empty());
+            let heading = match date {
+                Some(d) => format!("## {} ({d})", r.tag_name.trim()),
+                None => format!("## {}", r.tag_name.trim()),
+            };
+            let formatted_body =
+                format_release_body_for_combined(&r.tag_name, r.body.as_deref().unwrap_or(""));
+            format!("{heading}\n\n{formatted_body}")
+        })
+        .collect::<Vec<_>>()
+        .join("\n\n---\n\n")
 }
 
 fn current_platform_label() -> String {
@@ -224,6 +335,30 @@ pub async fn check_github_update(proxy: Option<&str>) -> Result<UpdateInfo, Stri
         .trim_start_matches('V')
         .to_string();
     let has_update = is_newer_version(CURRENT_VERSION, &latest_version);
+    let mut changelog = release.body.clone().unwrap_or_default();
+    if has_update {
+        let list_url = format!("https://api.github.com/repos/{GITHUB_REPO}/releases?per_page=100");
+        if let Ok(list_resp) = client
+            .get(&list_url)
+            .header(reqwest::header::ACCEPT, "application/vnd.github+json")
+            .send()
+            .await
+        {
+            if list_resp.status().is_success() {
+                if let Ok(mut items) = list_resp.json::<Vec<GitHubRelease>>().await {
+                    let latest_sv = parse_semver(&latest_version);
+                    if !items.iter().any(|r| parse_semver(&r.tag_name) == latest_sv) {
+                        items.push(release.clone());
+                    }
+                    let combined =
+                        build_combined_changelog(&items, CURRENT_VERSION, &latest_version);
+                    if !combined.is_empty() {
+                        changelog = combined;
+                    }
+                }
+            }
+        }
+    }
     let asset = pick_asset_for_platform(
         &release.assets,
         std::env::consts::OS,
@@ -239,7 +374,7 @@ pub async fn check_github_update(proxy: Option<&str>) -> Result<UpdateInfo, Stri
             .name
             .filter(|s| !s.trim().is_empty())
             .unwrap_or_else(|| format!("ZeroQuota {}", release.tag_name)),
-        changelog: release.body.unwrap_or_default(),
+        changelog,
         published_at: release.published_at,
         release_url: release.html_url,
         asset_name: asset.map(|a| a.name.clone()),
@@ -682,5 +817,71 @@ mod tests {
             pick_asset_for_platform(&deb_rpm_only, "linux", "x86_64").map(|a| a.name.as_str()),
             Some("ZeroQuota_0.1.2_amd64.deb")
         );
+    }
+
+    fn make_release(
+        tag: &str,
+        body: &str,
+        published_at: Option<&str>,
+        draft: bool,
+        prerelease: bool,
+    ) -> GitHubRelease {
+        GitHubRelease {
+            tag_name: tag.into(),
+            name: Some(format!("ZeroQuota {tag}")),
+            body: Some(body.into()),
+            published_at: published_at.map(str::to_string),
+            html_url: format!("https://example.com/{tag}"),
+            draft,
+            prerelease,
+            assets: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn test_build_combined_changelog_multi_version() {
+        let releases = vec![
+            make_release("v0.1.21", "## What's New in v0.1.21\n- Future", Some("2026-12-23T00:00:00Z"), false, false),
+            make_release("v0.1.20-rc.1", "- Prerelease", Some("2026-12-22T01:00:00Z"), false, true),
+            make_release("v0.1.20", "## What's New in v0.1.20\n### Fixes\n- Twenty fix", Some("2026-12-22T00:00:00Z"), false, false),
+            make_release("v0.1.19", "## What's New in v0.1.19\n- Nineteen feature", Some("2026-12-21T00:00:00Z"), false, false),
+            make_release("v0.1.19", "- Draft duplicate", Some("2026-12-21T00:00:00Z"), true, false),
+            make_release("v0.1.18", "- Eighteen note", Some("2026-12-20T00:00:00Z"), false, false),
+            make_release("v0.1.17", "- Already installed", Some("2026-12-19T00:00:00Z"), false, false),
+        ];
+
+        let combined = build_combined_changelog(&releases, "0.1.17", "0.1.20");
+        assert!(combined.contains("## v0.1.20 (2026-12-22)"));
+        assert!(combined.contains("#### Fixes"));
+        assert!(combined.contains("- Twenty fix"));
+        assert!(combined.contains("## v0.1.19 (2026-12-21)"));
+        assert!(combined.contains("- Nineteen feature"));
+        assert!(combined.contains("## v0.1.18 (2026-12-20)"));
+        assert!(combined.contains("- Eighteen note"));
+        assert!(combined.contains("\n\n---\n\n"));
+        assert!(!combined.contains("What's New in v0.1.20"));
+        assert!(!combined.contains("What's New in v0.1.19"));
+        assert!(!combined.contains("Future"));
+        assert!(!combined.contains("Prerelease"));
+        assert!(!combined.contains("Draft duplicate"));
+        assert!(!combined.contains("Already installed"));
+
+        let pos_20 = combined.find("## v0.1.20").unwrap();
+        let pos_19 = combined.find("## v0.1.19").unwrap();
+        let pos_18 = combined.find("## v0.1.18").unwrap();
+        assert!(pos_20 < pos_19 && pos_19 < pos_18);
+    }
+
+    #[test]
+    fn test_build_combined_changelog_single_version_and_noop() {
+        let releases = vec![
+            make_release("v0.1.21", "## What's New in v0.1.21\n- Single note", Some("2026-12-23T00:00:00Z"), false, false),
+            make_release("v0.1.20", "- Old note", Some("2026-12-22T00:00:00Z"), false, false),
+        ];
+        assert_eq!(
+            build_combined_changelog(&releases, "0.1.20", "0.1.21"),
+            "## What's New in v0.1.21\n- Single note"
+        );
+        assert_eq!(build_combined_changelog(&releases, "0.1.21", "0.1.21"), "");
     }
 }

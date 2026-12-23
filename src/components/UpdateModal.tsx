@@ -50,6 +50,16 @@ function ChangelogView({ markdown }: { markdown: string }) {
     <div className="space-y-1.5 text-xs leading-relaxed text-zinc-300">
       {lines.map((raw, idx) => {
         const line = raw.trim();
+        if (/^-{3,}$/.test(line)) {
+          return <hr key={idx} className="my-3 border-zinc-800" />;
+        }
+        if (line.startsWith("#### ")) {
+          return (
+            <h5 key={idx} className="pt-1.5 text-[11px] font-semibold uppercase tracking-wide text-zinc-300">
+              {renderInline(line.slice(5))}
+            </h5>
+          );
+        }
         if (line.startsWith("### ")) {
           return (
             <h4 key={idx} className="pt-2 text-xs font-semibold text-zinc-100">
@@ -69,6 +79,16 @@ function ChangelogView({ markdown }: { markdown: string }) {
             <h3 key={idx} className="pt-1 text-sm font-bold text-zinc-100">
               {renderInline(line.slice(2))}
             </h3>
+          );
+        }
+        if (line.startsWith("> ")) {
+          return (
+            <p
+              key={idx}
+              className="border-l-2 border-zinc-700 pl-2.5 text-[11px] italic text-zinc-400"
+            >
+              {renderInline(line.slice(2))}
+            </p>
           );
         }
         if (line.startsWith("- ") || line.startsWith("* ") || line.startsWith("• ")) {
@@ -230,7 +250,7 @@ export function UpdateModal({
 
         <div className="space-y-2">
           <div className="text-xs font-semibold text-zinc-200">{t("update.changelog")}</div>
-          <div className="max-h-56 overflow-y-auto rounded-xl border border-zinc-800 bg-zinc-900/40 p-3.5">
+          <div className="max-h-64 overflow-y-auto rounded-xl border border-zinc-800 bg-zinc-900/40 p-3.5">
             <ChangelogView markdown={update.changelog} />
           </div>
         </div>

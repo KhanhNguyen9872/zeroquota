@@ -1243,6 +1243,57 @@ fn is_not_found_error(err: &ReclaimError) -> bool {
 /// Returns `true` when all Phase 1 items are finished and Phase 2 items remain
 /// (including items that failed during Phase 2 upload while their verified local copy
 /// still exists on disk).
+/// Safely checkpoints a job immediately after an instant Pause or permanent Stop interrupt.
+/// On Pause (`cancel_permanently = false`), in-flight item states revert to their last safe
+/// resumable checkpoint while keeping completed items untouched. On permanent Stop
+/// (`cancel_permanently = true`), the job transitions to `"cancelled"` (non-resumable) without
+/// deleting local staging files so nothing already in Trash/Phase 2 is lost.
+pub fn checkpoint_interrupted_job(
+    db: &Database,
+    job_id: &str,
+    cancel_permanently: bool,
+) -> Result<ReclaimJobRecord, ReclaimError> {
+    let job = db
+        .get_reclaim_job(job_id)?
+        .ok_or_else(|| ReclaimError::JobNotFound(job_id.to_string()))?;
+    if matches!(job.status.as_str(), "done" | "cancelled") {
+        return Ok(job);
+    }
+    if !cancel_permanently {
+        let items = db.list_reclaim_items(job_id)?;
+        for it in items {
+            let has_local_file = it.local_sha1.is_some()
+                && it
+                    .local_path
+                    .as_deref()
+                    .is_some_and(|p| Path::new(p).is_file());
+            let revert_to = match it.state.as_str() {
+                "downloading" => Some("pending"),
+                "trashing" => Some(if has_local_file { "exif_fixed" } else { "pending" }),
+                "reuploading" | "restoring" | "restoring_albums" => {
+                    Some(if has_local_file {
+                        "await_trash_purge"
+                    } else {
+                        "pending"
+                    })
+                }
+                _ => None,
+            };
+            if let Some(next_state) = revert_to {
+                db.update_reclaim_item(it.id, next_state, None, None, None, None)?;
+            }
+        }
+    }
+    let _ = db.reconcile_reclaim_job_counts(job_id);
+    let next_status = if cancel_permanently {
+        "cancelled"
+    } else {
+        "paused"
+    };
+    db.update_reclaim_job_status(job_id, next_status)?;
+    Ok(db.get_reclaim_job(job_id)?.unwrap_or(job))
+}
+
 pub fn should_resume_phase2(items: &[ReclaimItemRecord]) -> bool {
     let has_phase1 = items.iter().any(|i| {
         matches!(
@@ -5335,5 +5386,89 @@ mod tests {
             *cloud.relocked.lock().unwrap(),
             vec!["7285ER_aB6KEp55zFKo5k5KJ23M".to_string()]
         );
+    }
+
+    #[test]
+    fn test_checkpoint_interrupted_job_pause_and_cancel() {
+        let tmp = tempfile::tempdir().unwrap();
+        let file = tmp.path().join("clip.mp4");
+        std::fs::write(&file, b"\x00\x00\x00\x18ftypmp42\x00\x00\x00\x00").unwrap();
+        let sha = sha1_file_hex(&file).unwrap();
+        let db = Database::open_in_memory().unwrap();
+        db.upsert_account("a@gmail.com", Some(true), Some(true), true)
+            .unwrap();
+        let make = |mk: &str, dk: &str| PhotoRecord {
+            account_email: "a@gmail.com".into(),
+            media_key: mk.into(),
+            dedup_key: dk.into(),
+            filename: format!("{mk}.mp4"),
+            thumb_url: String::new(),
+            res_width: 100,
+            res_height: 100,
+            timestamp_ms: 1_700_000_000_000,
+            timezone_offset_ms: 0,
+            creation_timestamp_ms: 1_700_000_000_000,
+            size_bytes: 16,
+            takes_up_space: Some(true),
+            space_taken: 16,
+            is_original_quality: Some(true),
+            is_archived: false,
+            is_favorite: false,
+            is_video: true,
+            duration_ms: 1000,
+            is_live_photo: false,
+            is_owned: true,
+            sha1_hex: None,
+            dhash_hex: None,
+            albums: Vec::new(),
+        };
+        let photos = vec![
+            make("m1", "d1"),
+            make("m2", "d2"),
+            make("m3", "d3"),
+            make("m4", "d4"),
+        ];
+        let job = db
+            .create_reclaim_job_with_locked("a@gmail.com", &photos, true)
+            .unwrap();
+        let items = db.list_reclaim_items(&job.id).unwrap();
+        db.update_reclaim_item(items[0].id, "done", None, None, None, None)
+            .unwrap();
+        db.update_reclaim_item(items[1].id, "downloading", None, None, None, None)
+            .unwrap();
+        db.update_reclaim_item(
+            items[2].id,
+            "trashing",
+            Some(&file.to_string_lossy()),
+            Some(&sha),
+            None,
+            None,
+        )
+        .unwrap();
+        db.update_reclaim_item(
+            items[3].id,
+            "restoring",
+            Some(&file.to_string_lossy()),
+            Some(&sha),
+            None,
+            None,
+        )
+        .unwrap();
+
+        let paused = checkpoint_interrupted_job(&db, &job.id, false).unwrap();
+        assert_eq!(paused.status, "paused");
+        assert_eq!(paused.completed_items, 1);
+        let after_pause = db.list_reclaim_items(&job.id).unwrap();
+        assert_eq!(after_pause[0].state, "done");
+        assert_eq!(after_pause[1].state, "pending");
+        assert_eq!(after_pause[2].state, "exif_fixed");
+        assert_eq!(after_pause[3].state, "await_trash_purge");
+
+        let cancelled = checkpoint_interrupted_job(&db, &job.id, true).unwrap();
+        assert_eq!(cancelled.status, "cancelled");
+        assert_eq!(cancelled.completed_items, 1);
+        // Repeating pause on an already-cancelled job must never revive it to paused.
+        let still_cancelled = checkpoint_interrupted_job(&db, &job.id, false).unwrap();
+        assert_eq!(still_cancelled.status, "cancelled");
     }
 }

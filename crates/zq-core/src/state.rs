@@ -867,6 +867,7 @@ pub struct AppState {
     pub events_tx: broadcast::Sender<AppEvent>,
     pub reclaim_pause: Arc<AtomicBool>,
     pub reclaim_stop: Arc<AtomicBool>,
+    pub reclaim_interrupt_tx: std::sync::Mutex<tokio::sync::watch::Sender<u64>>,
     pub reclaim_running_job: std::sync::Mutex<Option<String>>,
     pub reclaim_power: std::sync::Mutex<ReclaimPowerConfig>,
     pub reclaim_power_cancel: Arc<AtomicBool>,
@@ -971,6 +972,7 @@ impl AppState {
             events_tx,
             reclaim_pause: Arc::new(AtomicBool::new(false)),
             reclaim_stop: Arc::new(AtomicBool::new(false)),
+            reclaim_interrupt_tx: std::sync::Mutex::new(tokio::sync::watch::channel(0u64).0),
             reclaim_running_job: std::sync::Mutex::new(None),
             reclaim_power: std::sync::Mutex::new(ReclaimPowerConfig::default()),
             reclaim_power_cancel: Arc::new(AtomicBool::new(false)),
@@ -1033,6 +1035,7 @@ impl AppState {
             events_tx,
             reclaim_pause: Arc::new(AtomicBool::new(false)),
             reclaim_stop: Arc::new(AtomicBool::new(false)),
+            reclaim_interrupt_tx: std::sync::Mutex::new(tokio::sync::watch::channel(0u64).0),
             reclaim_running_job: std::sync::Mutex::new(None),
             reclaim_power: std::sync::Mutex::new(ReclaimPowerConfig::default()),
             reclaim_power_cancel: Arc::new(AtomicBool::new(false)),
@@ -3094,7 +3097,16 @@ impl AppState {
     /// Flushes `zeroquota.db.enc`, wipes in-memory SQLite + RAM caches, and locks the vault.
     pub async fn lock_vault(&self) -> Result<crate::vault::VaultStatus, String> {
         self.lock_locked_folder();
-        self.reclaim_stop.store(true, Ordering::Relaxed);
+        let active_reclaim_id = self
+            .reclaim_running_job
+            .lock()
+            .ok()
+            .and_then(|g| g.clone());
+        // Locking the app pauses (never permanently cancels) an active reclaim job.
+        self.interrupt_reclaim_pause();
+        if let Some(ref jid) = active_reclaim_id {
+            let _ = crate::reclaimer::checkpoint_interrupted_job(&self.db, jid, false);
+        }
         self.sync_manager.stop().await;
         if let Ok(cur_settings) = self.db.get_settings() {
             crate::config::BootPrefs::from_settings(&cur_settings)
@@ -7786,6 +7798,73 @@ impl AppState {
         });
     }
 
+    /// Subscribes to instant Pause/Stop signals for the active Reclaimer task.
+    pub fn reclaim_interrupt_rx(&self) -> tokio::sync::watch::Receiver<u64> {
+        match self.reclaim_interrupt_tx.lock() {
+            Ok(tx) => tx.subscribe(),
+            Err(e) => e.into_inner().subscribe(),
+        }
+    }
+
+    fn signal_reclaim_interrupt(&self) {
+        let tx = match self.reclaim_interrupt_tx.lock() {
+            Ok(g) => g,
+            Err(e) => e.into_inner(),
+        };
+        let next = tx.borrow().wrapping_add(1);
+        let _ = tx.send(next);
+    }
+
+    /// Immediately interrupts any active Reclaimer job and marks intent as resumable Pause.
+    pub fn interrupt_reclaim_pause(&self) {
+        self.reclaim_pause.store(true, Ordering::Relaxed);
+        self.reclaim_stop.store(false, Ordering::Relaxed);
+        self.signal_reclaim_interrupt();
+    }
+
+    /// Immediately interrupts any active Reclaimer job and marks intent as permanent Cancel.
+    pub fn interrupt_reclaim_stop(&self) {
+        self.reclaim_stop.store(true, Ordering::Relaxed);
+        self.reclaim_pause.store(false, Ordering::Relaxed);
+        self.signal_reclaim_interrupt();
+    }
+
+    /// Persists a clean resumable (`paused`) or terminal (`cancelled`) snapshot after instant interrupt.
+    pub fn finalize_interrupted_reclaim(
+        &self,
+        job_id: &str,
+        cancel_permanently: bool,
+    ) -> Result<crate::db::ReclaimJobRecord, String> {
+        let job = crate::reclaimer::checkpoint_interrupted_job(&self.db, job_id, cancel_permanently)
+            .map_err(|e| e.to_string())?;
+        let _ = self.flush_db_if_dirty(true);
+        let status = job.status.clone();
+        self.emit(
+            "reclaim:progress",
+            json!({
+                "jobId": job_id,
+                "status": status,
+                "itemId": null,
+                "filename": null,
+                "isVideo": false,
+                "step": status,
+                "itemPercent": 0,
+                "downloadedBytes": 0,
+                "totalBytes": null,
+                "completed": job.completed_items,
+                "failed": job.failed_items,
+                "total": job.total_items,
+                "message": if cancel_permanently {
+                    "Cancelled permanently by user"
+                } else {
+                    "Paused by user"
+                },
+            }),
+        );
+        self.emit("reclaim:updated", json!({ "jobId": job_id, "status": status }));
+        Ok(job)
+    }
+
     /// Atomically reserves `reclaim_running_job` for `job_id`.
     /// Returns `Ok(Some(guard))` when acquired, `Ok(None)` if the same `job_id` is already running,
     /// or `Err` if a different job holds the lock.
@@ -7830,9 +7909,15 @@ impl AppState {
         let Some(_run_guard) = self.try_acquire_reclaim_job(&job_id)? else {
             return Ok("running".to_string());
         };
+        if let Ok(Some(existing)) = self.db.get_reclaim_job(&job_id) {
+            if existing.status == "cancelled" {
+                return Err("This job was permanently cancelled and cannot be resumed.".to_string());
+            }
+        }
 
         self.reclaim_pause.store(false, Ordering::Relaxed);
         self.reclaim_stop.store(false, Ordering::Relaxed);
+        let mut interrupt_rx = self.reclaim_interrupt_rx();
         let items = self.db.list_reclaim_items(&job_id).unwrap_or_default();
         let is_phase2 = force_phase2 || crate::reclaimer::should_resume_phase2(&items);
         // Do not flip job status to "reuploading" before Trash & Locked Folder safety checks pass.
@@ -7887,88 +7972,99 @@ impl AppState {
                     serde_json::to_value(&ev).unwrap_or(json!({})),
                 );
             });
-            let res = if is_phase2 {
-                let mut opts = settings.to_upload_options(Some(email), None);
-                opts.use_quota = false;
-                opts.saver = false;
-                opts.recursive = false;
-                opts.delete_from_host = false;
-                crate::reclaimer::run_reclaim_finalize(
-                    &st.db,
-                    &cloud,
-                    st.uploader.as_ref(),
-                    &jid,
-                    skip_trash_check,
-                    &opts,
-                    st.reclaim_pause.clone(),
-                    st.reclaim_stop.clone(),
-                    upload_concurrency,
-                    Some(cb),
-                )
-                .await
-            } else {
-                let stage_res = crate::reclaimer::run_reclaim_stage_to_trash(
-                    &st.db,
-                    &cloud,
-                    et.as_deref(),
-                    &st.paths.reclaim_staging_dir,
-                    &jid,
-                    st.reclaim_pause.clone(),
-                    st.reclaim_stop.clone(),
-                    tz,
-                    download_concurrency,
-                    Some(cb.clone()),
-                )
-                .await;
-                match stage_res {
-                    Ok(job_after)
-                        if job_after.status == "await_trash_purge"
-                            && settings.reclaim_auto_empty_trash
-                            && !st.reclaim_stop.load(Ordering::Relaxed)
-                            && !st.reclaim_pause.load(Ordering::Relaxed) =>
-                    {
-                        match crate::reclaimer::purge_job_items_from_trash(
-                            &st.db,
-                            &cloud,
-                            &jid,
-                            Some(cb.clone()),
-                        )
-                        .await
+            let work_fut = async {
+                if is_phase2 {
+                    let mut opts = settings.to_upload_options(Some(email), None);
+                    opts.use_quota = false;
+                    opts.saver = false;
+                    opts.recursive = false;
+                    opts.delete_from_host = false;
+                    crate::reclaimer::run_reclaim_finalize(
+                        &st.db,
+                        &cloud,
+                        st.uploader.as_ref(),
+                        &jid,
+                        skip_trash_check,
+                        &opts,
+                        st.reclaim_pause.clone(),
+                        st.reclaim_stop.clone(),
+                        upload_concurrency,
+                        Some(cb),
+                    )
+                    .await
+                } else {
+                    let stage_res = crate::reclaimer::run_reclaim_stage_to_trash(
+                        &st.db,
+                        &cloud,
+                        et.as_deref(),
+                        &st.paths.reclaim_staging_dir,
+                        &jid,
+                        st.reclaim_pause.clone(),
+                        st.reclaim_stop.clone(),
+                        tz,
+                        download_concurrency,
+                        Some(cb.clone()),
+                    )
+                    .await;
+                    match stage_res {
+                        Ok(job_after)
+                            if job_after.status == "await_trash_purge"
+                                && settings.reclaim_auto_empty_trash
+                                && !st.reclaim_stop.load(Ordering::Relaxed)
+                                && !st.reclaim_pause.load(Ordering::Relaxed) =>
                         {
-                            Ok(_) => {
-                                let mut opts = settings.to_upload_options(Some(email), None);
-                                opts.use_quota = false;
-                                opts.saver = false;
-                                opts.recursive = false;
-                                opts.delete_from_host = false;
-                                crate::reclaimer::run_reclaim_finalize(
-                                    &st.db,
-                                    &cloud,
-                                    st.uploader.as_ref(),
-                                    &jid,
-                                    true,
-                                    &opts,
-                                    st.reclaim_pause.clone(),
-                                    st.reclaim_stop.clone(),
-                                    upload_concurrency,
-                                    Some(cb),
-                                )
-                                .await
-                            }
-                            Err(e) => {
-                                let _ = crate::diagnostics::append_error_log(
-                                    &st.paths.logs_dir,
-                                    "reclaimer:auto_empty_trash",
-                                    &e.to_string(),
-                                    None,
-                                    Some(&format!("job_id={jid}")),
-                                );
-                                Ok(job_after)
+                            match crate::reclaimer::purge_job_items_from_trash(
+                                &st.db,
+                                &cloud,
+                                &jid,
+                                Some(cb.clone()),
+                            )
+                            .await
+                            {
+                                Ok(_) => {
+                                    let mut opts = settings.to_upload_options(Some(email), None);
+                                    opts.use_quota = false;
+                                    opts.saver = false;
+                                    opts.recursive = false;
+                                    opts.delete_from_host = false;
+                                    crate::reclaimer::run_reclaim_finalize(
+                                        &st.db,
+                                        &cloud,
+                                        st.uploader.as_ref(),
+                                        &jid,
+                                        true,
+                                        &opts,
+                                        st.reclaim_pause.clone(),
+                                        st.reclaim_stop.clone(),
+                                        upload_concurrency,
+                                        Some(cb),
+                                    )
+                                    .await
+                                }
+                                Err(e) => {
+                                    let _ = crate::diagnostics::append_error_log(
+                                        &st.paths.logs_dir,
+                                        "reclaimer:auto_empty_trash",
+                                        &e.to_string(),
+                                        None,
+                                        Some(&format!("job_id={jid}")),
+                                    );
+                                    Ok(job_after)
+                                }
                             }
                         }
+                        other => other,
                     }
-                    other => other,
                 }
+            };
+            let res = tokio::select! {
+                biased;
+                _ = interrupt_rx.changed() => {
+                    let is_cancel = st.reclaim_stop.load(Ordering::Relaxed);
+                    let _ = st.finalize_interrupted_reclaim(&jid, is_cancel);
+                    return;
+                }
+                r = work_fut => r,
             };
             match res {
                 Ok(fin_job) => {
@@ -9200,6 +9296,7 @@ mod tests {
             events_tx,
             reclaim_pause: Arc::new(AtomicBool::new(false)),
             reclaim_stop: Arc::new(AtomicBool::new(false)),
+            reclaim_interrupt_tx: std::sync::Mutex::new(tokio::sync::watch::channel(0u64).0),
             reclaim_running_job: std::sync::Mutex::new(None),
             reclaim_power: std::sync::Mutex::new(ReclaimPowerConfig::default()),
             reclaim_power_cancel: Arc::new(AtomicBool::new(false)),
@@ -9438,6 +9535,7 @@ mod tests {
             events_tx,
             reclaim_pause: Arc::new(AtomicBool::new(false)),
             reclaim_stop: Arc::new(AtomicBool::new(false)),
+            reclaim_interrupt_tx: std::sync::Mutex::new(tokio::sync::watch::channel(0u64).0),
             reclaim_running_job: std::sync::Mutex::new(None),
             reclaim_power: std::sync::Mutex::new(ReclaimPowerConfig::default()),
             reclaim_power_cancel: Arc::new(AtomicBool::new(false)),
@@ -9558,6 +9656,7 @@ mod tests {
             events_tx,
             reclaim_pause: Arc::new(AtomicBool::new(false)),
             reclaim_stop: Arc::new(AtomicBool::new(false)),
+            reclaim_interrupt_tx: std::sync::Mutex::new(tokio::sync::watch::channel(0u64).0),
             reclaim_running_job: std::sync::Mutex::new(None),
             reclaim_power: std::sync::Mutex::new(ReclaimPowerConfig::default()),
             reclaim_power_cancel: Arc::new(AtomicBool::new(false)),
@@ -9741,6 +9840,7 @@ mod tests {
             events_tx,
             reclaim_pause: Arc::new(AtomicBool::new(false)),
             reclaim_stop: Arc::new(AtomicBool::new(false)),
+            reclaim_interrupt_tx: std::sync::Mutex::new(tokio::sync::watch::channel(0u64).0),
             reclaim_running_job: std::sync::Mutex::new(None),
             reclaim_power: std::sync::Mutex::new(ReclaimPowerConfig::default()),
             reclaim_power_cancel: Arc::new(AtomicBool::new(false)),

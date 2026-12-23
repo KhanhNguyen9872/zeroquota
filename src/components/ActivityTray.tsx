@@ -3,7 +3,7 @@ import { ArrowUpRight, ChevronDown, ChevronUp, Loader2, Square } from "lucide-re
 import { activityStore, useActivityTasks, type ActivityTask } from "../lib/activityStore";
 import { bridge } from "../lib/bridge";
 import { formatBytes } from "../lib/format";
-import { useI18n } from "../lib/i18n";
+import { useI18n, type TranslationKey } from "../lib/i18n";
 import type {
   LockedQuotaProbeProgress,
   LockedSyncProgress,
@@ -22,6 +22,65 @@ function formatElapsed(startedAt: number, now: number): string {
   const m = Math.floor(sec / 60);
   const s = sec % 60;
   return `${m}m ${s}s`;
+}
+
+export function formatActivityTaskTitle(
+  task: ActivityTask,
+  t: (key: TranslationKey, vars?: Record<string, string | number>) => string
+): string {
+  const count = task.count ?? 0;
+  switch (task.kind) {
+    case "move_to_locked":
+      return t("activity.kind.move_to_locked", { count });
+    case "unlock_from_locked":
+      return t("activity.kind.unlock_from_locked", { count });
+    case "trash":
+      return t("activity.kind.trash", { count });
+    case "restore_trash":
+      return t("activity.kind.restore_trash", { count });
+    case "restore_all_trash":
+      return t("activity.kind.restore_all_trash");
+    case "delete_permanent":
+      return t("activity.kind.delete_permanent", { count });
+    case "empty_trash":
+      return t("activity.kind.empty_trash");
+    case "favorite":
+      return t("activity.kind.favorite", { count });
+    case "archive":
+      return t("activity.kind.archive", { count });
+    case "album_add":
+      return t("activity.kind.album_add", { count });
+    case "album_remove":
+      return t("activity.kind.album_remove", { count });
+    case "download":
+      return task.labelExtra
+        ? t("activity.kind.downloadNamed", { name: task.labelExtra })
+        : t("activity.kind.download");
+    case "copy_image":
+      return t("activity.kind.copy_image");
+    case "sync_library":
+      return t("activity.kind.sync_library");
+    case "sync_locked":
+      return t("activity.kind.sync_locked");
+    case "probe_locked":
+      return t("activity.kind.probe_locked");
+    case "smart_reclaim_locked":
+      return t("activity.kind.smart_reclaim_locked");
+    case "recover_relock":
+      return t("activity.kind.recover_relock");
+    case "clear_cache":
+      return t("activity.kind.clear_cache");
+    case "move_cache":
+      return t("activity.kind.move_cache");
+    case "duplicates":
+      return t("activity.kind.duplicates");
+    case "takeout":
+      return t("activity.kind.takeout");
+    case "reclaim_job":
+      return t("activity.kind.reclaim_job");
+    case "upload_queue":
+      return t("activity.kind.upload_queue");
+  }
 }
 
 export function ActivityTray({ currentPage, onNavigate }: ActivityTrayProps) {
@@ -169,61 +228,7 @@ export function ActivityTray({ currentPage, onNavigate }: ActivityTrayProps) {
 
   if (visibleRunning.length === 0) return null;
 
-  const taskTitle = (task: ActivityTask): string => {
-    const count = task.count ?? 0;
-    switch (task.kind) {
-      case "move_to_locked":
-        return t("activity.kind.move_to_locked", { count });
-      case "unlock_from_locked":
-        return t("activity.kind.unlock_from_locked", { count });
-      case "trash":
-        return t("activity.kind.trash", { count });
-      case "restore_trash":
-        return t("activity.kind.restore_trash", { count });
-      case "restore_all_trash":
-        return t("activity.kind.restore_all_trash");
-      case "delete_permanent":
-        return t("activity.kind.delete_permanent", { count });
-      case "empty_trash":
-        return t("activity.kind.empty_trash");
-      case "favorite":
-        return t("activity.kind.favorite", { count });
-      case "archive":
-        return t("activity.kind.archive", { count });
-      case "album_add":
-        return t("activity.kind.album_add", { count });
-      case "album_remove":
-        return t("activity.kind.album_remove", { count });
-      case "download":
-        return task.labelExtra
-          ? t("activity.kind.downloadNamed", { name: task.labelExtra })
-          : t("activity.kind.download");
-      case "copy_image":
-        return t("activity.kind.copy_image");
-      case "sync_library":
-        return t("activity.kind.sync_library");
-      case "sync_locked":
-        return t("activity.kind.sync_locked");
-      case "probe_locked":
-        return t("activity.kind.probe_locked");
-      case "smart_reclaim_locked":
-        return t("activity.kind.smart_reclaim_locked");
-      case "recover_relock":
-        return t("activity.kind.recover_relock");
-      case "clear_cache":
-        return t("activity.kind.clear_cache");
-      case "move_cache":
-        return t("activity.kind.move_cache");
-      case "duplicates":
-        return t("activity.kind.duplicates");
-      case "takeout":
-        return t("activity.kind.takeout");
-      case "reclaim_job":
-        return t("activity.kind.reclaim_job");
-      case "upload_queue":
-        return t("activity.kind.upload_queue");
-    }
-  };
+  const taskTitle = (task: ActivityTask): string => formatActivityTaskTitle(task, t);
 
   const handleStopTask = async (task: ActivityTask) => {
     if (task.kind === "probe_locked" || task.kind === "smart_reclaim_locked") {
