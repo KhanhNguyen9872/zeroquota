@@ -776,7 +776,7 @@ export function App() {
         } else if (kind === "reclaim:progress") {
           const ev = payload as ReclaimProgressEvent;
           if (
-            ["done", "stopped", "failed", "completed_with_errors"].includes(ev.status)
+            ["done", "stopped", "cancelled", "failed", "completed_with_errors"].includes(ev.status)
           ) {
             setActiveReclaim(null);
           } else {

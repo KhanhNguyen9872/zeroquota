@@ -476,7 +476,7 @@ export function ReclaimerPage({
       .catch(() => setStagingStats(null));
   }, [activeJob?.id, activeJob?.status, refreshSignal]);
 
-  // Prompt user Yes/No to delete local staged copies right when a restore job finishes.
+  // Notify with a non-blocking toast when a reclaim job finishes instead of auto-opening a danger modal.
   useEffect(() => {
     for (const j of jobs) {
       const prev = prevJobStatusRef.current[j.id];
@@ -487,24 +487,24 @@ export function ReclaimerPage({
         (j.status === "done" || (j.status === "completed_with_errors" && j.completedItems > 0));
       if (justFinished && !promptedCleanupJobsRef.current.has(j.id)) {
         promptedCleanupJobsRef.current.add(j.id);
+        if (j.status === "done") {
+          onToast?.(
+            t("reclaim.jobCompletedToast", {
+              done: j.completedItems,
+              total: j.totalItems,
+              size: formatBytes(j.bytesReclaimed),
+            })
+          );
+        }
         bridge
           .getReclaimStagingStats(j.id)
           .then((stats) => {
             if (j.id === activeJobId) setStagingStats(stats);
-            if (stats.files > 0) {
-              setCleanupTarget({
-                jobId: j.id,
-                completed: j.completedItems,
-                files: stats.files,
-                bytes: stats.bytes,
-              });
-              setConfirmKind("cleanup");
-            }
           })
           .catch(() => {});
       }
     }
-  }, [jobs, activeJobId]);
+  }, [jobs, activeJobId, onToast, t]);
 
   const handleCleanupStaging = async (jobId: string) => {
     setBusy(true);
@@ -1648,7 +1648,24 @@ export function ReclaimerPage({
                       >
                         <Pencil className="h-3.5 w-3.5" />
                       </button>
-                      <span className="rounded-md bg-zinc-800/90 px-1.5 py-0.5 text-[10px] font-medium text-zinc-300 shrink-0">
+                      <span
+                        className={`rounded-md px-1.5 py-0.5 text-[10px] font-medium shrink-0 ${
+                          activeJob.status === "done"
+                            ? "bg-emerald-500/20 text-emerald-300"
+                            : activeJob.status === "await_trash_purge"
+                            ? "bg-amber-500/20 text-amber-300"
+                            : activeJob.status === "running" ||
+                              activeJob.status === "reuploading" ||
+                              activeJob.status === "paused"
+                            ? "bg-sky-500/20 text-sky-300"
+                            : activeJob.status === "failed" ||
+                              activeJob.status === "cancelled" ||
+                              activeJob.status === "completed_with_errors" ||
+                              activeJob.status === "paused_offline"
+                            ? "bg-rose-500/20 text-rose-300"
+                            : "bg-zinc-800/90 text-zinc-300"
+                        }`}
+                      >
                         {tStatus(activeJob.status)}
                       </span>
                     </div>
@@ -1753,7 +1770,7 @@ export function ReclaimerPage({
                   {stagingStats &&
                     stagingStats.jobId === activeJob.id &&
                     stagingStats.files > 0 &&
-                    ["done", "completed_with_errors", "stopped", "cancelled", "paused"].includes(
+                    ["completed_with_errors", "stopped", "cancelled", "paused"].includes(
                       activeJob.status
                     ) && (
                       <button
@@ -1888,6 +1905,58 @@ export function ReclaimerPage({
                     )}
                   </div>
                 )}
+
+              {activeJob.status === "done" && (
+                <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-emerald-500/35 bg-emerald-500/10 p-3 text-xs text-emerald-200">
+                  <div className="flex items-start gap-2.5 min-w-0">
+                    <CheckCircle2 className="mt-0.5 h-4 w-4 shrink-0 text-emerald-400" />
+                    <div className="min-w-0 space-y-0.5">
+                      <div className="font-semibold text-emerald-100">
+                        {t("reclaim.completedBannerTitle", {
+                          done: activeJob.completedItems,
+                          total: activeJob.totalItems,
+                          size: formatBytes(activeJob.bytesReclaimed),
+                        })}
+                      </div>
+                      <div className="text-[11px] text-emerald-200/85">
+                        {stagingStats &&
+                        stagingStats.jobId === activeJob.id &&
+                        stagingStats.files > 0
+                          ? t("reclaim.completedBannerStagingNote", {
+                              files: stagingStats.files,
+                              size: formatBytes(stagingStats.bytes),
+                            })
+                          : t("reclaim.completedBannerCleaned")}
+                      </div>
+                    </div>
+                  </div>
+                  {stagingStats &&
+                    stagingStats.jobId === activeJob.id &&
+                    stagingStats.files > 0 && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setCleanupTarget({
+                            jobId: activeJob.id,
+                            completed: activeJob.completedItems,
+                            files: stagingStats.files,
+                            bytes: stagingStats.bytes,
+                          });
+                          setConfirmKind("cleanup");
+                        }}
+                        disabled={busy}
+                        className="flex shrink-0 items-center gap-1.5 rounded-lg border border-emerald-400/40 bg-emerald-500/15 px-3 py-1.5 text-xs font-medium text-emerald-100 hover:bg-emerald-500/25 disabled:opacity-50 cursor-pointer"
+                      >
+                        {busy ? (
+                          <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                        ) : (
+                          <Trash2 className="h-3.5 w-3.5" />
+                        )}
+                        {t("reclaim.cleanupBtn", { size: formatBytes(stagingStats.bytes) })}
+                      </button>
+                    )}
+                </div>
+              )}
 
               {activeJob.status === "paused" && (
                 <div className="rounded-xl border border-sky-500/30 bg-sky-500/10 p-3 text-xs text-sky-200">

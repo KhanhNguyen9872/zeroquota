@@ -274,6 +274,17 @@ pub trait ReclaimCloudClient: Send + Sync {
         Ok(())
     }
     async fn move_to_locked_folder(&self, dedup_keys: &[String]) -> Result<(), ReclaimError>;
+    /// Moves `dedup_keys` into Locked Folder and returns any keys rejected with `code=5 (NOT_FOUND)`.
+    /// Returns `Err` if any key hits a non-`NOT_FOUND` RPC failure so callers never silently mark
+    /// failed items as done.
+    async fn move_to_locked_folder_checked(
+        &self,
+        dedup_keys: &[String],
+    ) -> Result<Vec<String>, ReclaimError> {
+        self.move_to_locked_folder(dedup_keys)
+            .await
+            .map(|()| Vec::new())
+    }
     /// Lists all `dedup_key`s currently present in Locked Folder (`nMFwOc`), or `Ok(None)` when
     /// unsupported (e.g. non-live mocks that don't simulate Locked Folder storage).
     async fn list_locked_dedup_keys(
@@ -939,7 +950,14 @@ impl ReclaimCloudClient for LiveReclaimCloudClient {
             return out;
         }
 
-        // Fast path: 1 single swbisb RPC resolves ALL uploaded items' dedup_key + cloud timestamp!
+        // Fast path: 1 single swbisb RPC resolves uploaded items' dedup_key + cloud timestamp.
+        // Only accept matches whose media_key matches a requested upload (or when media_key is absent),
+        // so stale/ghost swbisb(3,0) entries with a different media_key fall through to VrseUb.
+        let requested_mks: std::collections::HashSet<String> = items
+            .iter()
+            .map(|(mk, _)| mk.clone())
+            .filter(|mk| !mk.is_empty())
+            .collect();
         let mut hash_to_mks: std::collections::HashMap<String, Vec<String>> =
             std::collections::HashMap::new();
         let mut hashes: Vec<String> = Vec::new();
@@ -963,19 +981,7 @@ impl ReclaimCloudClient for LiveReclaimCloudClient {
                     })
                     .await
                 {
-                    for m in matches {
-                        let Some(dk) = m.dedup_key.filter(|s| !s.is_empty()) else {
-                            continue;
-                        };
-                        if let Some(mk) = m.media_key.filter(|s| !s.is_empty()) {
-                            out.insert(mk, (dk.clone(), m.timestamp));
-                        }
-                        if let Some(mks) = hash_to_mks.get(&m.hash) {
-                            for mk in mks {
-                                out.entry(mk.clone()).or_insert_with(|| (dk.clone(), m.timestamp));
-                            }
-                        }
-                    }
+                    apply_swbisb_matches(&matches, &requested_mks, &hash_to_mks, &mut out);
                 }
             }
         }
@@ -1183,6 +1189,63 @@ impl ReclaimCloudClient for LiveReclaimCloudClient {
             .mark_locked_items_zero_quota_batch(&self.email, dedup_keys)
             .await;
         Ok(())
+    }
+
+    async fn move_to_locked_folder_checked(
+        &self,
+        dedup_keys: &[String],
+    ) -> Result<Vec<String>, ReclaimError> {
+        let dks = dedup_keys.to_vec();
+        let (_ok, not_found) = self
+            .state
+            .rpc_with_refresh(&self.email, move |rpc| {
+                let dks = dks.clone();
+                async move { rpc.move_to_locked_folder_detailed(&dks).await }
+            })
+            .await
+            .map_err(|m| rpc_api_err("StLnCe", m))?;
+        let nf_set: std::collections::HashSet<&str> =
+            not_found.iter().map(|s| s.trim()).collect();
+        let succeeded: Vec<String> = dedup_keys
+            .iter()
+            .filter(|dk| !nf_set.contains(dk.trim()))
+            .cloned()
+            .collect();
+        if !succeeded.is_empty() {
+            self.state
+                .mark_locked_items_zero_quota_batch(&self.email, &succeeded)
+                .await;
+        }
+        Ok(not_found)
+    }
+}
+
+fn apply_swbisb_matches(
+    matches: &[crate::rpc::types::RemoteMatch],
+    requested_mks: &std::collections::HashSet<String>,
+    hash_to_mks: &std::collections::HashMap<String, Vec<String>>,
+    out: &mut std::collections::HashMap<String, (String, Option<i64>)>,
+) {
+    for m in matches {
+        let Some(dk) = m.dedup_key.as_deref().filter(|s| !s.is_empty()) else {
+            continue;
+        };
+        if let Some(mk) = m.media_key.as_deref().filter(|s| !s.is_empty()) {
+            // Reject stale/ghost swbisb(3,0) matches pointing at a different media_key so the
+            // caller falls back to VrseUb using the freshly uploaded media_key.
+            if requested_mks.contains(mk) {
+                out.insert(mk.to_string(), (dk.to_string(), m.timestamp));
+            }
+            continue;
+        }
+        let norm = crate::state::dedup_key_to_sha1_b64(&m.hash)
+            .unwrap_or_else(|| crate::state::dedup_key_to_standard_b64(&m.hash));
+        if let Some(mks) = hash_to_mks.get(&m.hash).or_else(|| hash_to_mks.get(&norm)) {
+            for mk in mks {
+                out.entry(mk.clone())
+                    .or_insert_with(|| (dk.to_string(), m.timestamp));
+            }
+        }
     }
 }
 
@@ -3418,75 +3481,33 @@ pub async fn run_reclaim_finalize(
                     }
                 }
 
-                // Step 2D: Batch re-lock all locked items from this chunk in ONE StLnCe RPC!
+                // Step 2D: Batch re-lock all locked items from this chunk in ONE StLnCe RPC,
+                // never marking items `done` if Google reports NOT_FOUND or a partial RPC failure.
                 if !to_relock.is_empty() {
                     let all_dks: Vec<String> =
                         to_relock.iter().map(|(_, dk, _, _)| dk.clone()).collect();
                     let _ = db_r.add_pending_relock(&acc_email, &all_dks, "reclaim");
-                    let batch_ok = cloud.move_to_locked_folder(&all_dks).await.is_ok();
-                    if batch_ok {
-                        let _ = db_r.remove_pending_relock(&acc_email, &all_dks);
-                        for (item, _dk, new_key, display_name) in to_relock {
-                            let c = completed_r.fetch_add(1, Ordering::Relaxed) + 1;
-                            db_r.update_reclaim_item(
-                                item.id,
-                                "done",
-                                None,
-                                None,
-                                new_key.as_deref(),
-                                None,
-                            )?;
-                            if let Ok(mut g) = old_keys_r.lock() {
-                                g.push(item.media_key.clone());
-                            }
-                            emit_progress(
-                                &cb_r,
-                                ReclaimProgressEvent {
-                                    job_id: jid.clone(),
-                                    status: "reuploading".to_string(),
-                                    item_id: Some(item.id),
-                                    filename: Some(display_name.clone()),
-                                    is_video: item.is_video,
-                                    step: "done".to_string(),
-                                    item_percent: 100,
-                                    downloaded_bytes: 0,
-                                    total_bytes: None,
-                                    completed: c,
-                                    failed: failed_r.load(Ordering::Relaxed),
-                                    total,
-                                    message: format!("Completed {display_name}"),
-                                },
-                            );
-                        }
-                    } else {
-                        for (item, new_dk, new_key, display_name) in to_relock {
-                            let mut relocked = false;
-                            let mut last_relock_err = String::new();
-                            for attempt in 0..4u64 {
-                                match cloud
-                                    .move_to_locked_folder(std::slice::from_ref(&new_dk))
-                                    .await
-                                {
-                                    Ok(()) => {
-                                        relocked = true;
-                                        break;
-                                    }
-                                    Err(e) => {
-                                        last_relock_err = e.to_string();
-                                        if attempt < 3 {
-                                            tokio::time::sleep(std::time::Duration::from_millis(
-                                                1500 * (attempt + 1),
-                                            ))
-                                            .await;
-                                        }
-                                    }
+                    let mut retry_relock: Vec<PendingRelockEntry> = Vec::new();
+                    match cloud.move_to_locked_folder_checked(&all_dks).await {
+                        Ok(not_found) => {
+                            let nf_set: std::collections::HashSet<String> = not_found
+                                .into_iter()
+                                .map(|s| s.trim().to_string())
+                                .collect();
+                            let mut confirmed_dks: Vec<String> = Vec::new();
+                            let mut confirmed_entries: Vec<PendingRelockEntry> = Vec::new();
+                            for entry in to_relock {
+                                if nf_set.contains(entry.1.trim()) {
+                                    retry_relock.push(entry);
+                                } else {
+                                    confirmed_dks.push(entry.1.clone());
+                                    confirmed_entries.push(entry);
                                 }
                             }
-                            if relocked {
-                                let _ = db_r.remove_pending_relock(
-                                    &acc_email,
-                                    std::slice::from_ref(&new_dk),
-                                );
+                            if !confirmed_dks.is_empty() {
+                                let _ = db_r.remove_pending_relock(&acc_email, &confirmed_dks);
+                            }
+                            for (item, _dk, new_key, display_name) in confirmed_entries {
                                 let c = completed_r.fetch_add(1, Ordering::Relaxed) + 1;
                                 db_r.update_reclaim_item(
                                     item.id,
@@ -3517,39 +3538,114 @@ pub async fn run_reclaim_finalize(
                                         message: format!("Completed {display_name}"),
                                     },
                                 );
-                            } else {
-                                let rf = format!(
-                                    "Uploaded zero-quota, but moving back to Locked Folder failed (recorded in Locked Folder recovery banner — re-authorize and click Re-lock Pending): {}",
-                                    last_relock_err
-                                );
-                                let f = failed_r.fetch_add(1, Ordering::Relaxed) + 1;
-                                db_r.update_reclaim_item(
-                                    item.id,
-                                    "failed",
-                                    None,
-                                    None,
-                                    new_key.as_deref(),
-                                    Some(&rf),
-                                )?;
-                                emit_progress(
-                                    &cb_r,
-                                    ReclaimProgressEvent {
-                                        job_id: jid.clone(),
-                                        status: "reuploading".to_string(),
-                                        item_id: Some(item.id),
-                                        filename: Some(display_name.clone()),
-                                        is_video: item.is_video,
-                                        step: "failed".to_string(),
-                                        item_percent: 100,
-                                        downloaded_bytes: 0,
-                                        total_bytes: None,
-                                        completed: completed_r.load(Ordering::Relaxed),
-                                        failed: f,
-                                        total,
-                                        message: format!("Re-lock failed for {display_name}"),
-                                    },
-                                );
                             }
+                        }
+                        Err(_) => {
+                            retry_relock = to_relock;
+                        }
+                    }
+
+                    for (item, new_dk, new_key, display_name) in retry_relock {
+                        let mut relocked = false;
+                        let mut last_relock_err = String::new();
+                        for attempt in 0..4u64 {
+                            match cloud
+                                .move_to_locked_folder_checked(std::slice::from_ref(&new_dk))
+                                .await
+                            {
+                                Ok(nf) if nf.is_empty() => {
+                                    relocked = true;
+                                    break;
+                                }
+                                Ok(_) => {
+                                    last_relock_err =
+                                        "StLnCe returned NOT_FOUND (item was not verified in Locked Folder)"
+                                            .to_string();
+                                    if attempt < 3 {
+                                        tokio::time::sleep(std::time::Duration::from_millis(
+                                            1500 * (attempt + 1),
+                                        ))
+                                        .await;
+                                    }
+                                }
+                                Err(e) => {
+                                    last_relock_err = e.to_string();
+                                    if attempt < 3 {
+                                        tokio::time::sleep(std::time::Duration::from_millis(
+                                            1500 * (attempt + 1),
+                                        ))
+                                        .await;
+                                    }
+                                }
+                            }
+                        }
+                        if relocked {
+                            let _ = db_r.remove_pending_relock(
+                                &acc_email,
+                                std::slice::from_ref(&new_dk),
+                            );
+                            let c = completed_r.fetch_add(1, Ordering::Relaxed) + 1;
+                            db_r.update_reclaim_item(
+                                item.id,
+                                "done",
+                                None,
+                                None,
+                                new_key.as_deref(),
+                                None,
+                            )?;
+                            if let Ok(mut g) = old_keys_r.lock() {
+                                g.push(item.media_key.clone());
+                            }
+                            emit_progress(
+                                &cb_r,
+                                ReclaimProgressEvent {
+                                    job_id: jid.clone(),
+                                    status: "reuploading".to_string(),
+                                    item_id: Some(item.id),
+                                    filename: Some(display_name.clone()),
+                                    is_video: item.is_video,
+                                    step: "done".to_string(),
+                                    item_percent: 100,
+                                    downloaded_bytes: 0,
+                                    total_bytes: None,
+                                    completed: c,
+                                    failed: failed_r.load(Ordering::Relaxed),
+                                    total,
+                                    message: format!("Completed {display_name}"),
+                                },
+                            );
+                        } else {
+                            let rf = format!(
+                                "Uploaded zero-quota, but moving back to Locked Folder failed (recorded in Locked Folder recovery banner — re-authorize and click Re-lock Pending): {}",
+                                last_relock_err
+                            );
+                            let f = failed_r.fetch_add(1, Ordering::Relaxed) + 1;
+                            db_r.update_reclaim_item(
+                                item.id,
+                                "failed",
+                                None,
+                                None,
+                                new_key.as_deref(),
+                                Some(&rf),
+                            )?;
+                            emit_progress(
+                                &cb_r,
+                                ReclaimProgressEvent {
+                                    job_id: jid.clone(),
+                                    status: "reuploading".to_string(),
+                                    item_id: Some(item.id),
+                                    filename: Some(display_name.clone()),
+                                    is_video: item.is_video,
+                                    step: "failed".to_string(),
+                                    item_percent: 100,
+                                    downloaded_bytes: 0,
+                                    total_bytes: None,
+                                    completed: completed_r.load(Ordering::Relaxed),
+                                    failed: f,
+                                    total,
+                                    message: format!("Re-lock failed for {display_name}"),
+                                },
+                            );
                         }
                     }
                 }
@@ -5470,5 +5566,269 @@ mod tests {
         // Repeating pause on an already-cancelled job must never revive it to paused.
         let still_cancelled = checkpoint_interrupted_job(&db, &job.id, false).unwrap();
         assert_eq!(still_cancelled.status, "cancelled");
+    }
+
+    #[test]
+    fn test_apply_swbisb_matches_rejects_mismatched_ghost_media_key() {
+        let mut requested_mks = std::collections::HashSet::new();
+        requested_mks.insert("NEW_UPLOAD_MK".to_string());
+        requested_mks.insert("MATCHED_MK".to_string());
+        requested_mks.insert("NO_MK_UPLOAD".to_string());
+
+        let mut hash_to_mks = std::collections::HashMap::new();
+        hash_to_mks.insert("7TrT1TKSn8D49nAoEytVwxL4Mcc=".to_string(), vec!["NEW_UPLOAD_MK".to_string()]);
+        hash_to_mks.insert("AAAAAAAAAAAAAAAAAAAAAAAAAAA=".to_string(), vec!["MATCHED_MK".to_string()]);
+        hash_to_mks.insert("G5KA+eb0pA1aqzXVascdmKWc9Ro=".to_string(), vec!["NO_MK_UPLOAD".to_string()]);
+
+        let matches = vec![
+            // Stale ghost entry with a DIFFERENT media_key must NOT poison NEW_UPLOAD_MK
+            crate::rpc::types::RemoteMatch {
+                hash: "7TrT1TKSn8D49nAoEytVwxL4Mcc=".to_string(),
+                media_key: Some("GHOST_OLD_MK".to_string()),
+                dedup_key: Some("7TrT1TKSn8D49nAoEytVwxL4Mcc:1a29fc449b5".to_string()),
+                timestamp: Some(1_693_160_734_000),
+            },
+            // Exact media_key match succeeds
+            crate::rpc::types::RemoteMatch {
+                hash: "AAAAAAAAAAAAAAAAAAAAAAAAAAA=".to_string(),
+                media_key: Some("MATCHED_MK".to_string()),
+                dedup_key: Some("AAAAAAAAAAAAAAAAAAAAAAAAAAA".to_string()),
+                timestamp: Some(1_700_000_000_000),
+            },
+            // Missing media_key falls back to normalized hash match
+            crate::rpc::types::RemoteMatch {
+                hash: "G5KA-eb0pA1aqzXVascdmKWc9Ro".to_string(),
+                media_key: None,
+                dedup_key: Some("G5KA-eb0pA1aqzXVascdmKWc9Ro".to_string()),
+                timestamp: Some(1_688_992_754_000),
+            },
+        ];
+
+        let mut out = std::collections::HashMap::new();
+        apply_swbisb_matches(&matches, &requested_mks, &hash_to_mks, &mut out);
+
+        assert!(!out.contains_key("NEW_UPLOAD_MK"));
+        assert!(!out.contains_key("GHOST_OLD_MK"));
+        assert_eq!(
+            out.get("MATCHED_MK").map(|(d, _)| d.as_str()),
+            Some("AAAAAAAAAAAAAAAAAAAAAAAAAAA")
+        );
+        assert_eq!(
+            out.get("NO_MK_UPLOAD").map(|(d, _)| d.as_str()),
+            Some("G5KA-eb0pA1aqzXVascdmKWc9Ro")
+        );
+    }
+
+    #[tokio::test]
+    async fn test_relock_not_found_marks_failed_instead_of_done() {
+        struct PartialNotFoundCloud;
+        #[async_trait]
+        impl ReclaimCloudClient for PartialNotFoundCloud {
+            async fn resolve_download_url(&self, _: &str) -> Result<String, ReclaimError> {
+                Ok(String::new())
+            }
+            async fn fetch_item_metadata(
+                &self,
+                _: &str,
+            ) -> Result<(Vec<String>, Option<String>), ReclaimError> {
+                Ok((Vec::new(), None))
+            }
+            async fn download_to_with_progress(
+                &self,
+                _: &str,
+                _: &Path,
+                _: Box<dyn FnMut(u64, Option<u64>) + Send>,
+            ) -> Result<u64, ReclaimError> {
+                Ok(0)
+            }
+            async fn move_to_trash(&self, _: &[String]) -> Result<(), ReclaimError> {
+                Ok(())
+            }
+            async fn delete_permanently(&self, _: &[String]) -> Result<(), ReclaimError> {
+                Ok(())
+            }
+            async fn is_trash_empty(&self) -> Result<bool, ReclaimError> {
+                Ok(true)
+            }
+            async fn add_to_album(&self, _: &[String], _: &str) -> Result<(), ReclaimError> {
+                Ok(())
+            }
+            async fn resolve_dedup_key(&self, mk: &str) -> Result<Option<String>, ReclaimError> {
+                Ok(Some(format!("dk_{mk}")))
+            }
+            async fn set_favorite(&self, _: &str, _: bool) -> Result<(), ReclaimError> {
+                Ok(())
+            }
+            async fn set_archive(&self, _: &str, _: bool) -> Result<(), ReclaimError> {
+                Ok(())
+            }
+            async fn set_description(&self, _: &str, _: &str) -> Result<(), ReclaimError> {
+                Ok(())
+            }
+            async fn set_timestamp(&self, _: &str, _: i64, _: i64) -> Result<(), ReclaimError> {
+                Ok(())
+            }
+            async fn move_to_locked_folder(&self, _: &[String]) -> Result<(), ReclaimError> {
+                Ok(())
+            }
+            async fn move_to_locked_folder_checked(
+                &self,
+                dedup_keys: &[String],
+            ) -> Result<Vec<String>, ReclaimError> {
+                Ok(dedup_keys
+                    .iter()
+                    .filter(|d| d.as_str() == "dk_new_ghost")
+                    .cloned()
+                    .collect())
+            }
+        }
+
+        struct FixedMapUploader;
+        #[async_trait]
+        impl UploadEngine for FixedMapUploader {
+            async fn creds_add_stdin(
+                &self,
+                _: &str,
+                _: Option<&str>,
+            ) -> Result<String, crate::uploader::UploadError> {
+                Ok(String::new())
+            }
+            async fn creds_list(&self) -> Result<Vec<(String, bool)>, crate::uploader::UploadError> {
+                Ok(Vec::new())
+            }
+            async fn creds_set(&self, _: &str) -> Result<(), crate::uploader::UploadError> {
+                Ok(())
+            }
+            async fn creds_remove(&self, _: &str) -> Result<(), crate::uploader::UploadError> {
+                Ok(())
+            }
+            async fn upload_paths(
+                &self,
+                paths: &[PathBuf],
+                _: &UploadOptions,
+            ) -> Result<crate::uploader::UploadSummary, crate::uploader::UploadError> {
+                let results = paths
+                    .iter()
+                    .map(|p| {
+                        let name = p.file_name().unwrap().to_string_lossy();
+                        let mk = if name.contains("ghost") {
+                            "new_ghost"
+                        } else {
+                            "new_ok"
+                        };
+                        crate::uploader::UploadItemResult {
+                            path: p.to_string_lossy().to_string(),
+                            success: true,
+                            skipped: false,
+                            media_key: Some(mk.to_string()),
+                            error: None,
+                        }
+                    })
+                    .collect();
+                Ok(crate::uploader::UploadSummary {
+                    total: paths.len(),
+                    succeeded: paths.len(),
+                    failed: 0,
+                    skipped: 0,
+                    results,
+                })
+            }
+        }
+
+        let tmp = tempfile::tempdir().unwrap();
+        let db = Database::open(&tmp.path().join("t.db")).unwrap();
+        db.upsert_account("a@gmail.com", Some(true), Some(true), true)
+            .unwrap();
+        let f_ok = tmp.path().join("ok.mp4");
+        let f_ghost = tmp.path().join("ghost.mp4");
+        std::fs::write(&f_ok, b"\x00\x00\x00\x18ftypisom0000").unwrap();
+        std::fs::write(&f_ghost, b"\x00\x00\x00\x18ftypisom1111").unwrap();
+        let sha_ok = sha1_file_hex(&f_ok).unwrap();
+        let sha_ghost = sha1_file_hex(&f_ghost).unwrap();
+
+        let make = |mk: &str, dk: &str, name: &str| PhotoRecord {
+            account_email: "a@gmail.com".into(),
+            media_key: mk.into(),
+            dedup_key: dk.into(),
+            filename: name.into(),
+            thumb_url: String::new(),
+            res_width: 100,
+            res_height: 100,
+            timestamp_ms: 1_700_000_000_000,
+            timezone_offset_ms: 0,
+            creation_timestamp_ms: 1_700_000_000_000,
+            size_bytes: 16,
+            takes_up_space: Some(true),
+            space_taken: 16,
+            is_original_quality: Some(true),
+            is_archived: false,
+            is_favorite: false,
+            is_video: true,
+            duration_ms: 1000,
+            is_live_photo: false,
+            is_owned: true,
+            sha1_hex: None,
+            dhash_hex: None,
+            albums: Vec::new(),
+        };
+        let job = db
+            .create_reclaim_job_with_locked(
+                "a@gmail.com",
+                &[
+                    make("old_ok", "dk_old_ok", "ok.mp4"),
+                    make("old_ghost", "dk_old_ghost", "ghost.mp4"),
+                ],
+                true,
+            )
+            .unwrap();
+        let items = db.list_reclaim_items(&job.id).unwrap();
+        db.update_reclaim_item(
+            items[0].id,
+            "await_trash_purge",
+            Some(&f_ok.to_string_lossy()),
+            Some(&sha_ok),
+            None,
+            None,
+        )
+        .unwrap();
+        db.update_reclaim_item(
+            items[1].id,
+            "await_trash_purge",
+            Some(&f_ghost.to_string_lossy()),
+            Some(&sha_ghost),
+            None,
+            None,
+        )
+        .unwrap();
+
+        let cloud = PartialNotFoundCloud;
+        let uploader = FixedMapUploader;
+        let done = run_reclaim_finalize(
+            &db,
+            &cloud,
+            &uploader,
+            &job.id,
+            true,
+            &UploadOptions::default(),
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(AtomicBool::new(false)),
+            2,
+            None,
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(done.status, "completed_with_errors");
+        assert_eq!(done.completed_items, 1);
+        assert_eq!(done.failed_items, 1);
+        let after = db.list_reclaim_items(&job.id).unwrap();
+        let ok_row = after.iter().find(|i| i.filename == "ok.mp4").unwrap();
+        let ghost_row = after.iter().find(|i| i.filename == "ghost.mp4").unwrap();
+        assert_eq!(ok_row.state, "done");
+        assert_eq!(ghost_row.state, "failed");
+        assert!(ghost_row.error.as_deref().unwrap_or("").contains("NOT_FOUND"));
+        let pending = db.list_pending_relock("a@gmail.com").unwrap();
+        assert!(pending.contains(&"dk_new_ghost".to_string()));
+        assert!(!pending.contains(&"dk_new_ok".to_string()));
     }
 }

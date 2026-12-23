@@ -879,10 +879,8 @@ impl GooglePhotosRpcClient {
                     Err(e) => return Err(e),
                 }
             }
-            if total_ok == 0 && not_found.is_empty() {
-                if let Some(err) = last_err {
-                    return Err(err);
-                }
+            if let Some(err) = last_err {
+                return Err(err);
             }
         }
         Ok((total_ok, not_found))
