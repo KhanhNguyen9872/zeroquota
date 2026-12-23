@@ -3,6 +3,7 @@ import { ChevronRight, Globe, HelpCircle, KeyRound, Loader2, Maximize2, Menu, Mi
 import { getPwaHubUrl, isTauri } from "../lib/bridge";
 import { formatBytes, resolveQuotaBar } from "../lib/format";
 import { useI18n, type Language, type ThemeMode } from "../lib/i18n";
+import { QuotaProgressBar } from "./QuotaProgressBar";
 import type {
   AccountRecord,
   AppSettings,
@@ -85,10 +86,6 @@ export function TopBar({
   };
   const quotaBar = resolveQuotaBar(quota, quotaDetails);
   const hasBreakdown = quotaBar.totalBytes > 0 && quotaBar.segments.length > 0;
-  const pct =
-    quota.totalAvailable > 0
-      ? Math.min(100, (quota.totalUsed / quota.totalAvailable) * 100)
-      : 0;
   const breakdownTooltip = hasBreakdown
     ? quotaBar.segments.map((s) => `${s.name}: ${s.label}`).join(" · ")
     : t("topbar.quotaTooltip");
@@ -140,37 +137,19 @@ export function TopBar({
             )}
           </span>
           <div className="mt-1 flex items-center gap-2">
-            {hasBreakdown ? (
-              <div className="flex h-2 w-20 sm:w-28 lg:w-44 overflow-hidden rounded-full bg-zinc-800/90">
-                {quotaBar.segments.map((s) => {
-                  const w = (s.bytes / quotaBar.totalBytes) * 100;
-                  if (w <= 0) return null;
-                  return (
-                    <div
-                      key={s.code}
-                      className="h-full transition-all duration-500 ease-out"
-                      style={{
-                        width: `${Math.max(w, 1.2)}%`,
-                        backgroundColor: s.colorHex,
-                      }}
-                    />
-                  );
-                })}
-              </div>
-            ) : activeAccount && quota.totalAvailable === 0 ? (
+            {activeAccount && quotaBar.totalBytes === 0 ? (
               <div className="h-2 w-20 sm:w-28 lg:w-44 overflow-hidden rounded-full zq-skeleton" />
             ) : (
-              <div className="h-2 w-20 sm:w-28 lg:w-44 overflow-hidden rounded-full bg-zinc-800/90">
-                <div
-                  className={`h-full rounded-full transition-all duration-500 ease-out ${
-                    pct > 85 ? "bg-rose-500" : pct > 60 ? "bg-amber-400" : "bg-emerald-400"
-                  }`}
-                  style={{ width: `${pct}%` }}
-                />
-              </div>
+              <QuotaProgressBar
+                totalBytes={quotaBar.totalBytes}
+                usedBytes={quotaBar.usedBytes}
+                segments={quotaBar.segments}
+                heightClass="h-2"
+                className="w-20 sm:w-28 lg:w-44"
+              />
             )}
-            <span className="text-[10px] sm:text-[11px] text-zinc-400 whitespace-nowrap">
-              {formatBytes(quota.totalUsed)} / {formatBytes(quota.totalAvailable || 0)}
+            <span className="text-[10px] sm:text-[11px] text-zinc-400 whitespace-nowrap tabular-nums">
+              {formatBytes(quotaBar.usedBytes)} / {formatBytes(quotaBar.totalBytes)}
             </span>
           </div>
         </button>

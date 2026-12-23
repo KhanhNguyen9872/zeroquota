@@ -15,18 +15,19 @@ export interface ReconciledQuotaBar {
 
 /**
  * Reconciles cached Google One `quotaDetails` service segments against live `quota` RPC totals
- * so the colored storage bar never lags behind the `X / Y GB` label after scans or reclaims.
+ * so the colored storage bar never lags behind the `X / Y GB` label after scans or reclaims,
+ * never renders zero-byte services, and never blames Drive/Family drift on Google Photos.
  */
 export function resolveQuotaBar(
   quota: StorageQuota,
   quotaDetails: QuotaDetails | null
 ): ReconciledQuotaBar {
   const totalBytes = quota.totalAvailable || quotaDetails?.totalBytes || 0;
-  const liveUsed = quota.totalUsed;
+  const liveUsed = Math.max(0, quota.totalUsed || 0);
   if (!quotaDetails || quotaDetails.totalBytes <= 0 || quotaDetails.services.length === 0) {
     return {
       totalBytes,
-      usedBytes: liveUsed > 0 ? liveUsed : quotaDetails?.usedBytes || 0,
+      usedBytes: liveUsed > 0 ? liveUsed : Math.max(0, quotaDetails?.usedBytes || 0),
       stale: false,
       segments: [],
     };
@@ -34,65 +35,76 @@ export function resolveQuotaBar(
   const threshold = Math.max(10 * 1024 * 1024, liveUsed * 0.01);
   const stale = liveUsed > 0 && Math.abs(liveUsed - quotaDetails.usedBytes) > threshold;
   if (!stale) {
+    const clean = quotaDetails.services
+      .filter((s) => s.bytes > 0)
+      .map((s) => ({
+        code: s.code,
+        name: s.name,
+        bytes: s.bytes,
+        label: formatBytes(s.bytes),
+        colorHex: s.colorHex,
+      }));
     return {
       totalBytes,
       usedBytes: quotaDetails.usedBytes > 0 ? quotaDetails.usedBytes : liveUsed,
       stale: false,
-      segments: quotaDetails.services.map((s) => ({
-        code: s.code,
-        name: s.name,
-        bytes: s.bytes,
-        label: s.label,
-        colorHex: s.colorHex,
-      })),
+      segments: clean,
     };
   }
 
-  const hasPhotos = quotaDetails.services.some((s) => s.code === 3);
-  const nonPhotosSum = quotaDetails.services
-    .filter((s) => s.code !== 3)
-    .reduce((acc, s) => acc + Math.max(0, s.bytes), 0);
+  const photosBytes = Math.max(0, quota.usedByGphotos || 0);
+  const existingPhotos = quotaDetails.services.find((s) => s.code === 3);
+  const nonPhotos = quotaDetails.services
+    .filter((s) => s.code !== 3 && s.bytes > 0)
+    .map((s) => ({ ...s, bytes: Math.max(0, s.bytes) }));
 
-  let raw = quotaDetails.services.map((s) => {
-    if (s.code === 3) {
-      const targetPhotos =
-        quota.usedByGphotos > 0
-          ? quota.usedByGphotos
-          : Math.max(0, liveUsed - nonPhotosSum);
-      return { ...s, bytes: Math.max(0, targetPhotos) };
-    }
-    return { ...s, bytes: Math.max(0, s.bytes) };
-  });
+  const targetNonPhotos = Math.max(0, liveUsed - photosBytes);
+  const nonPhotosSum = nonPhotos.reduce((acc, s) => acc + s.bytes, 0);
 
-  if (!hasPhotos && quota.usedByGphotos > 0) {
+  let reconciledNonPhotos = nonPhotos;
+  if (nonPhotosSum > 0 && targetNonPhotos >= 0) {
+    const scale = targetNonPhotos / nonPhotosSum;
+    reconciledNonPhotos = nonPhotos
+      .map((s) => ({ ...s, bytes: Math.max(0, Math.round(s.bytes * scale)) }))
+      .filter((s) => s.bytes > 0);
+  } else if (nonPhotosSum === 0 && targetNonPhotos > 0) {
+    reconciledNonPhotos = [];
+  }
+
+  const raw: Array<{
+    code: number;
+    name: string;
+    bytes: number;
+    colorHex: string;
+  }> = [...reconciledNonPhotos];
+
+  if (photosBytes > 0) {
     raw.push({
       code: 3,
-      name: "Google Photos",
-      bytes: quota.usedByGphotos,
-      label: formatBytes(quota.usedByGphotos),
-      percent: totalBytes > 0 ? (quota.usedByGphotos / totalBytes) * 100 : 0,
-      colorHex: "#FBBC04",
-      manageUrl: null,
+      name: existingPhotos?.name || "Google Photos",
+      bytes: photosBytes,
+      colorHex: existingPhotos?.colorHex || "#FBBC04",
     });
   }
 
-  const sum = raw.reduce((acc, s) => acc + s.bytes, 0);
-  if (sum > 0 && Math.abs(sum - liveUsed) > threshold) {
-    const scale = liveUsed / sum;
-    raw = raw.map((s) => ({ ...s, bytes: Math.max(0, Math.round(s.bytes * scale)) }));
-  }
+  // Keep original service ordering (Drive, Gmail, Photos, Family, ...)
+  const order = new Map<number, number>();
+  quotaDetails.services.forEach((s, i) => order.set(s.code, i));
+  raw.sort((a, b) => (order.get(a.code) ?? 999) - (order.get(b.code) ?? 999));
 
   return {
     totalBytes,
     usedBytes: liveUsed,
     stale: true,
-    segments: raw.map((s) => ({
-      code: s.code,
-      name: s.name,
-      bytes: s.bytes,
-      label: formatBytes(s.bytes),
-      colorHex: s.colorHex,
-    })),
+    segments: raw
+      .filter((s) => s.bytes > 0)
+      .map((s) => ({
+        code: s.code,
+        name: s.name,
+        bytes: s.bytes,
+        label: formatBytes(s.bytes),
+        colorHex: s.colorHex,
+      })),
   };
 }
 

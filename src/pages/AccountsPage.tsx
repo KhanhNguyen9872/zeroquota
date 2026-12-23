@@ -34,6 +34,7 @@ import type {
 import { ConfirmDialog } from "../components/ConfirmDialog";
 import { ContextMenu, type ContextMenuState } from "../components/ContextMenu";
 import { InlineErrorAlert } from "../components/ErrorBanner";
+import { QuotaProgressBar, type QuotaBarSegment } from "../components/QuotaProgressBar";
 
 interface AccountsPageProps {
   accounts: AccountRecord[];
@@ -739,6 +740,26 @@ export function AccountsPage({
             const pct = totalBytes > 0 ? Math.min(100, (usedBytes / totalBytes) * 100) : 0;
             const hasBreakdown = quotaBar.totalBytes > 0 && quotaBar.segments.length > 0;
             const fallbackOtherBytes = Math.max(0, a.totalUsed - (a.usedByGphotos || 0));
+            const fallbackSegments: QuotaBarSegment[] = [];
+            if (fallbackOtherBytes > 0) {
+              fallbackSegments.push({
+                code: 2,
+                name: t("accounts.storageOtherLabel"),
+                bytes: fallbackOtherBytes,
+                label: formatBytes(fallbackOtherBytes),
+                colorHex: "#4285F4",
+              });
+            }
+            if ((a.usedByGphotos || 0) > 0) {
+              fallbackSegments.push({
+                code: 3,
+                name: t("accounts.storagePhotosLabel"),
+                bytes: a.usedByGphotos || 0,
+                label: formatBytes(a.usedByGphotos || 0),
+                colorHex: "#FBBC04",
+              });
+            }
+            const displaySegments = hasBreakdown ? quotaBar.segments : fallbackSegments;
             const breakdownTooltip = hasBreakdown
               ? quotaBar.segments.map((s) => `${s.name}: ${s.label}`).join(" · ")
               : t("topbar.quotaTooltip");
@@ -929,95 +950,28 @@ export function AccountsPage({
                       </span>
                     </div>
 
-                    {hasBreakdown ? (
-                      <div className="flex h-2 w-full overflow-hidden rounded-full bg-zinc-800/90">
-                        {quotaBar.segments.map((s) => {
-                          const w = (s.bytes / quotaBar.totalBytes) * 100;
-                          if (w <= 0) return null;
-                          return (
-                            <div
-                              key={s.code}
-                              className="h-full transition-all duration-500 ease-out"
-                              style={{
-                                width: `${Math.max(w, 1.2)}%`,
-                                backgroundColor: s.colorHex,
-                              }}
-                              title={`${s.name}: ${s.label}`}
-                            />
-                          );
-                        })}
-                      </div>
-                    ) : totalBytes > 0 ? (
-                      <div className="flex h-2 w-full overflow-hidden rounded-full bg-zinc-800/90">
-                        {fallbackOtherBytes > 0 && (
-                          <div
-                            className="h-full transition-all duration-500 ease-out"
-                            style={{
-                              width: `${Math.max((fallbackOtherBytes / totalBytes) * 100, 1.2)}%`,
-                              backgroundColor: "#4285F4",
-                            }}
-                            title={`${t("accounts.storageOtherLabel")}: ${formatBytes(fallbackOtherBytes)}`}
-                          />
-                        )}
-                        {(a.usedByGphotos || 0) > 0 && (
-                          <div
-                            className="h-full transition-all duration-500 ease-out"
-                            style={{
-                              width: `${Math.max(((a.usedByGphotos || 0) / totalBytes) * 100, 1.2)}%`,
-                              backgroundColor: "#FBBC04",
-                            }}
-                            title={`${t("accounts.storagePhotosLabel")}: ${formatBytes(a.usedByGphotos || 0)}`}
-                          />
-                        )}
-                      </div>
-                    ) : (
-                      <div className="h-2 w-full overflow-hidden rounded-full bg-zinc-800/90" />
-                    )}
+                    <QuotaProgressBar
+                      totalBytes={totalBytes}
+                      usedBytes={usedBytes}
+                      segments={displaySegments}
+                      heightClass="h-2"
+                    />
 
                     {/* Service Color Legend */}
-                    {hasBreakdown ? (
+                    {totalBytes > 0 && displaySegments.length > 0 ? (
                       <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-[10px] text-zinc-400">
-                        {quotaBar.segments
-                          .filter((s) => s.bytes > 0)
-                          .map((s) => (
-                            <span key={s.code} className="inline-flex items-center gap-1">
-                              <span
-                                className="h-2 w-2 rounded-full shrink-0"
-                                style={{ backgroundColor: s.colorHex }}
-                              />
-                              <span>{s.name}:</span>
-                              <span className="font-medium text-zinc-300 tabular-nums">
-                                {s.label}
-                              </span>
-                            </span>
-                          ))}
-                      </div>
-                    ) : totalBytes > 0 && usedBytes > 0 ? (
-                      <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-[10px] text-zinc-400">
-                        {fallbackOtherBytes > 0 && (
-                          <span className="inline-flex items-center gap-1">
+                        {displaySegments.map((s) => (
+                          <span key={s.code} className="inline-flex items-center gap-1">
                             <span
                               className="h-2 w-2 rounded-full shrink-0"
-                              style={{ backgroundColor: "#4285F4" }}
+                              style={{ backgroundColor: s.colorHex }}
                             />
-                            <span>{t("accounts.storageOtherLabel")}:</span>
+                            <span>{s.name}:</span>
                             <span className="font-medium text-zinc-300 tabular-nums">
-                              {formatBytes(fallbackOtherBytes)}
+                              {s.label}
                             </span>
                           </span>
-                        )}
-                        {(a.usedByGphotos || 0) > 0 && (
-                          <span className="inline-flex items-center gap-1">
-                            <span
-                              className="h-2 w-2 rounded-full shrink-0"
-                              style={{ backgroundColor: "#FBBC04" }}
-                            />
-                            <span>{t("accounts.storagePhotosLabel")}:</span>
-                            <span className="font-medium text-zinc-300 tabular-nums">
-                              {formatBytes(a.usedByGphotos || 0)}
-                            </span>
-                          </span>
-                        )}
+                        ))}
                       </div>
                     ) : null}
                   </button>

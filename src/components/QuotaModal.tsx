@@ -11,14 +11,16 @@ import {
   X,
 } from "lucide-react";
 import { bridge } from "../lib/bridge";
-import { formatBytes } from "../lib/format";
+import { formatBytes, resolveQuotaBar } from "../lib/format";
 import { useI18n } from "../lib/i18n";
-import type { QuotaDetails } from "../lib/types";
+import type { QuotaDetails, StorageQuota } from "../lib/types";
+import { QuotaProgressBar } from "./QuotaProgressBar";
 
 interface QuotaModalProps {
   open: boolean;
   accountEmail?: string;
   initialDetails?: QuotaDetails | null;
+  liveQuota?: StorageQuota | null;
   spaceConsumingCount: number;
   spaceConsumingBytes: number;
   onClose: () => void;
@@ -38,6 +40,7 @@ export function QuotaModal({
   open,
   accountEmail,
   initialDetails = null,
+  liveQuota = null,
   spaceConsumingCount,
   spaceConsumingBytes,
   onClose,
@@ -82,7 +85,28 @@ export function QuotaModal({
 
   if (!open) return null;
 
-  const total = details?.totalBytes || 0;
+  const effectiveQuota: StorageQuota = liveQuota ?? {
+    totalUsed: details?.usedBytes || 0,
+    totalAvailable: details?.totalBytes || 0,
+    usedByGphotos: details?.services.find((s) => s.code === 3)?.bytes ?? 0,
+  };
+  const quotaBar = resolveQuotaBar(effectiveQuota, details);
+  const total = quotaBar.totalBytes;
+  const remainingBytes = Math.max(0, total - quotaBar.usedBytes);
+  const reconciledByCode = new Map(quotaBar.segments.map((seg) => [seg.code, seg]));
+  const modalServices = details
+    ? details.services.map((s) => {
+        const rec = reconciledByCode.get(s.code);
+        const bytes = quotaBar.stale ? rec?.bytes ?? 0 : Math.max(0, s.bytes);
+        const percent = total > 0 ? (bytes / total) * 100 : 0;
+        return {
+          ...s,
+          bytes,
+          label: formatBytes(bytes),
+          percent,
+        };
+      })
+    : [];
 
   return (
     <div
@@ -157,32 +181,25 @@ export function QuotaModal({
               <div className="rounded-2xl border border-zinc-800 bg-zinc-900/50 p-4 space-y-3">
                 <div className="flex flex-wrap items-baseline justify-between gap-2">
                   <div>
-                    <span className="text-xl sm:text-2xl font-bold text-zinc-100">
-                      {details.usedLabel}
+                    <span className="text-xl sm:text-2xl font-bold text-zinc-100 tabular-nums">
+                      {formatBytes(quotaBar.usedBytes)}
                     </span>
                     <span className="ml-2 text-xs text-zinc-400">
-                      {t("quota.usedOf", { total: details.totalLabel })}
+                      {t("quota.usedOf", { total: formatBytes(total) })}
                     </span>
                   </div>
-                  <span className="text-xs font-medium text-emerald-400">
-                    {t("quota.free", { size: details.remainingLabel })}
+                  <span className="text-xs font-medium text-emerald-400 tabular-nums">
+                    {t("quota.free", { size: formatBytes(remainingBytes) })}
                   </span>
                 </div>
 
-                {/* Multi-segment progress bar */}
-                <div className="flex h-3 w-full overflow-hidden rounded-full bg-zinc-800">
-                  {details.services.map((s) => {
-                    const w = total > 0 ? (s.bytes / total) * 100 : 0;
-                    if (w <= 0) return null;
-                    return (
-                      <div
-                        key={s.code}
-                        style={{ width: `${Math.max(w, 0.8)}%`, backgroundColor: s.colorHex }}
-                        title={`${s.name}: ${s.label}`}
-                      />
-                    );
-                  })}
-                </div>
+                {/* Proportional multi-segment progress bar */}
+                <QuotaProgressBar
+                  totalBytes={total}
+                  usedBytes={quotaBar.usedBytes}
+                  segments={quotaBar.segments}
+                  heightClass="h-3"
+                />
 
                 {details.source === "gphotos_fallback" && (
                   <p className="text-[11px] text-amber-300/90">
@@ -193,7 +210,7 @@ export function QuotaModal({
 
               {/* Per-service breakdown */}
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                {details.services.map((s) => (
+                {modalServices.map((s) => (
                   <div
                     key={s.code}
                     className="flex items-center justify-between gap-3 rounded-xl border border-zinc-800 bg-zinc-900/40 p-3.5"
@@ -207,13 +224,17 @@ export function QuotaModal({
                         <div className="text-xs font-semibold text-zinc-100 truncate">
                           {s.name}
                         </div>
-                        <div className="text-[11px] text-zinc-500">
-                          {s.percent.toFixed(s.percent < 1 ? 2 : 1)}%
+                        <div className="text-[11px] text-zinc-500 tabular-nums">
+                          {s.bytes <= 0
+                            ? "0%"
+                            : s.percent < 0.01
+                              ? "<0.01%"
+                              : `${s.percent.toFixed(s.percent < 1 ? 2 : 1)}%`}
                         </div>
                       </div>
                     </div>
                     <div className="flex items-center gap-2 shrink-0">
-                      <span className="text-xs font-semibold text-zinc-200">{s.label}</span>
+                      <span className="text-xs font-semibold text-zinc-200 tabular-nums">{s.label}</span>
                       {s.manageUrl && (
                         <a
                           href={s.manageUrl}

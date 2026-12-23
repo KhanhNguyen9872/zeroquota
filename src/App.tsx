@@ -1932,11 +1932,24 @@ export function App() {
           const initial = targetKey
             ? quotaDetailsByAccount[targetKey] || (isTargetActive ? quotaDetails : null)
             : quotaDetails;
+          const targetAccount = targetKey
+            ? accounts.find((a) => a.email.toLowerCase() === targetKey) || null
+            : activeAccount;
+          const targetLiveQuota = isTargetActive
+            ? quota
+            : targetAccount
+              ? {
+                  totalUsed: targetAccount.totalUsed,
+                  totalAvailable: targetAccount.totalAvailable,
+                  usedByGphotos: targetAccount.usedByGphotos || 0,
+                }
+              : null;
           return (
             <QuotaModal
               open={quotaModalOpen}
               accountEmail={targetEmail}
               initialDetails={initial}
+              liveQuota={targetLiveQuota}
               spaceConsumingCount={isTargetActive ? spaceCount : 0}
               spaceConsumingBytes={isTargetActive ? spaceBytes : 0}
               onClose={() => {
