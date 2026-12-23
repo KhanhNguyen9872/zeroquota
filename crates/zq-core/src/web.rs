@@ -377,16 +377,35 @@ pub fn build_router(state: Arc<AppState>, dist_dir: Option<PathBuf>) -> Router {
     router
 }
 
-pub async fn start_web_server(state: Arc<AppState>, host: &str, port: u16) -> Result<SocketAddr, String> {
-    stop_web_server(&state).await;
-    let addr: SocketAddr = format!("{host}:{port}")
+pub fn parse_bind_addr(host: &str, port: u16) -> Result<SocketAddr, String> {
+    let trimmed = host.trim();
+    let normalized = match trimmed.to_ascii_lowercase().as_str() {
+        "" | "localhost" => "127.0.0.1",
+        "[::1]" => "::1",
+        _ => trimmed,
+    };
+    if let Ok(ip) = normalized.parse::<std::net::IpAddr>() {
+        return Ok(SocketAddr::new(ip, port));
+    }
+    format!("{normalized}:{port}")
         .parse()
-        .map_err(|e| format!("invalid web bind address {host}:{port}: {e}"))?;
-    let listener = tokio::net::TcpListener::bind(addr)
-        .await
-        .map_err(|e| format!("failed binding WebUI on {addr}: {e}"))?;
-    let bound = listener.local_addr().map_err(|e| e.to_string())?;
+        .map_err(|e| format!("invalid web bind address {host}:{port}: {e}"))
+}
 
+async fn shutdown_web_handle(mut prev: crate::state::WebServerHandle) {
+    let _ = prev.shutdown.send(());
+    if !prev.task.is_finished()
+        && tokio::time::timeout(std::time::Duration::from_secs(3), &mut prev.task)
+            .await
+            .is_err()
+    {
+        prev.task.abort();
+        let _ = prev.task.await;
+    }
+}
+
+pub async fn start_web_server(state: Arc<AppState>, host: &str, port: u16) -> Result<SocketAddr, String> {
+    let addr = parse_bind_addr(host, port)?;
     let settings = state.settings();
     let dist_dir = if !settings.frontend_dist_dir.trim().is_empty() {
         Some(PathBuf::from(settings.frontend_dist_dir))
@@ -394,24 +413,79 @@ pub async fn start_web_server(state: Arc<AppState>, host: &str, port: u16) -> Re
         crate::config::detect_frontend_dist()
     };
 
-    let router = build_router(state.clone(), dist_dir);
-    let (tx, rx) = tokio::sync::oneshot::channel::<()>();
-    *state.web_shutdown.lock().await = Some(tx);
+    let mut guard = state.web_server.lock().await;
+    if let Some(existing) = guard.as_ref() {
+        if !existing.task.is_finished() && existing.addr == addr && existing.dist_dir == dist_dir {
+            return Ok(existing.addr);
+        }
+    }
+    if let Some(prev) = guard.take() {
+        shutdown_web_handle(prev).await;
+    }
 
-    tokio::spawn(async move {
-        let _ = axum::serve(listener, router)
+    let mut last_err = None;
+    let mut listener = None;
+    for attempt in 0..6 {
+        match tokio::net::TcpListener::bind(addr).await {
+            Ok(l) => {
+                listener = Some(l);
+                break;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AddrInUse && attempt < 5 => {
+                last_err = Some(e);
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            }
+            Err(e) => {
+                last_err = Some(e);
+                break;
+            }
+        }
+    }
+    let listener = listener.ok_or_else(|| {
+        format!(
+            "failed binding WebUI on {addr}: {}",
+            last_err
+                .map(|e| e.to_string())
+                .unwrap_or_else(|| "unknown bind error".to_string())
+        )
+    })?;
+    let bound = listener.local_addr().map_err(|e| e.to_string())?;
+
+    let router = build_router(state.clone(), dist_dir.clone());
+    let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+    let logs_dir = state.paths.logs_dir.clone();
+    let task = tokio::spawn(async move {
+        if let Err(e) = axum::serve(listener, router)
             .with_graceful_shutdown(async move {
                 let _ = rx.await;
             })
-            .await;
+            .await
+        {
+            tracing::error!("WebUI server error on {bound}: {e}");
+            let _ = crate::diagnostics::append_error_log(
+                &logs_dir,
+                "web",
+                &format!("WebUI server error on {bound}: {e}"),
+                None,
+                Some("phase=serve"),
+            );
+        }
+    });
+
+    *guard = Some(crate::state::WebServerHandle {
+        addr: bound,
+        dist_dir,
+        shutdown: tx,
+        task,
     });
 
     Ok(bound)
 }
 
 pub async fn stop_web_server(state: &AppState) {
-    if let Some(tx) = state.web_shutdown.lock().await.take() {
-        let _ = tx.send(());
+    let prev = state.web_server.lock().await.take();
+    if let Some(handle) = prev {
+        shutdown_web_handle(handle).await;
     }
 }
 
@@ -2542,6 +2616,7 @@ async fn api_save_settings(
     State(state): State<Arc<AppState>>,
     Json(mut settings): Json<AppSettings>,
 ) -> impl IntoResponse {
+    let prev = state.settings();
     if settings.web_enabled
         && (!is_loopback_host(&settings.web_host) || settings.web_tunnel_enabled)
         && settings.web_token.trim().is_empty()
@@ -2551,8 +2626,48 @@ async fn api_save_settings(
     if let Err(e) = state.persist_settings(&settings) {
         return internal_err(e).into_response();
     }
+    let web_changed = prev.web_enabled != settings.web_enabled
+        || prev.web_host.trim() != settings.web_host.trim()
+        || prev.web_port != settings.web_port;
     if (!settings.web_enabled || !settings.web_tunnel_enabled) && state.tunnel.is_active() {
         let _ = state.stop_tunnel().await;
+    }
+    if web_changed {
+        let st_web = state.clone();
+        let next_enabled = settings.web_enabled;
+        let next_host = settings.web_host.clone();
+        let next_port = settings.web_port;
+        tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+            if next_enabled {
+                if let Err(e) = start_web_server(st_web.clone(), &next_host, next_port).await {
+                    tracing::error!("Failed restarting WebUI after API settings save: {e}");
+                    let _ = crate::diagnostics::append_error_log(
+                        &st_web.paths.logs_dir,
+                        "web",
+                        &e,
+                        None,
+                        Some("phase=api_save_settings"),
+                    );
+                }
+            } else {
+                stop_web_server(&st_web).await;
+            }
+        });
+    } else if settings.web_enabled && settings.web_tunnel_enabled && !state.tunnel.is_active() {
+        let st_tun = state.clone();
+        tokio::spawn(async move {
+            if let Err(e) = st_tun.start_tunnel().await {
+                tracing::error!("Failed starting tunnel after API settings save: {e}");
+                let _ = crate::diagnostics::append_error_log(
+                    &st_tun.paths.logs_dir,
+                    "tunnel",
+                    &e,
+                    None,
+                    Some("phase=api_save_settings"),
+                );
+            }
+        });
     }
     let _ = crate::autostart::set_auto_start(settings.auto_start_enabled);
     if settings.auto_sync_enabled {
@@ -2878,5 +2993,63 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(ok_res.status(), StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn test_web_server_idempotent_restart_and_clean_stop() {
+        assert_eq!(
+            parse_bind_addr("localhost", 47821).unwrap(),
+            "127.0.0.1:47821".parse().unwrap()
+        );
+        assert_eq!(
+            parse_bind_addr("", 47821).unwrap(),
+            "127.0.0.1:47821".parse().unwrap()
+        );
+        assert_eq!(
+            parse_bind_addr("[::1]", 47821).unwrap(),
+            "[::1]:47821".parse().unwrap()
+        );
+        assert_eq!(
+            parse_bind_addr("0.0.0.0", 47821).unwrap(),
+            "0.0.0.0:47821".parse().unwrap()
+        );
+        assert!(parse_bind_addr("not-an-ip", 47821).is_err());
+
+        let tmp = tempfile::tempdir().unwrap();
+        let paths = AppPaths::from_base_dir(tmp.path());
+        let state = AppState::for_tests(
+            paths,
+            Database::open_in_memory().unwrap(),
+            Arc::new(MockUploadEngine),
+        );
+        let probe = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = probe.local_addr().unwrap().port();
+        drop(probe);
+
+        let bound1 = start_web_server(state.clone(), "127.0.0.1", port).await.unwrap();
+        assert_eq!(bound1.port(), port);
+        assert!(state.is_web_server_running().await);
+
+        let client = reqwest::Client::new();
+        let health_url = format!("http://127.0.0.1:{port}/api/health");
+        assert_eq!(client.get(&health_url).send().await.unwrap().status(), StatusCode::OK);
+
+        // Simulate boot -> unlock calling start_web_server again on the same address immediately
+        let bound2 = start_web_server(state.clone(), "127.0.0.1", port).await.unwrap();
+        assert_eq!(bound2, bound1);
+        assert!(state.is_web_server_running().await);
+        assert_eq!(client.get(&health_url).send().await.unwrap().status(), StatusCode::OK);
+
+        // Force an actual stop + rebind restart (127.0.0.1 -> 0.0.0.0 on the exact same port)
+        let bound3 = start_web_server(state.clone(), "0.0.0.0", port).await.unwrap();
+        assert_eq!(bound3, format!("0.0.0.0:{port}").parse::<SocketAddr>().unwrap());
+        assert!(state.is_web_server_running().await);
+        assert_eq!(client.get(&health_url).send().await.unwrap().status(), StatusCode::OK);
+
+        // Stop must wait for the listener task to exit so immediate rebind succeeds
+        stop_web_server(&state).await;
+        assert!(!state.is_web_server_running().await);
+        let rebound = tokio::net::TcpListener::bind(bound3).await;
+        assert!(rebound.is_ok(), "port should be released immediately after stop_web_server: {rebound:?}");
     }
 }

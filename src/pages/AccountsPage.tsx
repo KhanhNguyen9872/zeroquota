@@ -87,7 +87,21 @@ export function AccountsPage({
   const [menu, setMenu] = useState<ContextMenuState | null>(null);
 
   // Load real per-account Google One multi-service breakdown (Drive/Gmail/Photos) for every card
+  // and prune removed accounts so re-adding an account always refetches fresh details.
   useEffect(() => {
+    const present = new Set(accounts.map((a) => a.email.toLowerCase()));
+    for (const k of Array.from(fetchedQuotaRef.current)) {
+      if (!present.has(k)) fetchedQuotaRef.current.delete(k);
+    }
+    setLocalQuotaDetails((prev) => {
+      let changed = false;
+      const next: Record<string, QuotaDetails> = {};
+      for (const [k, v] of Object.entries(prev)) {
+        if (present.has(k)) next[k] = v;
+        else changed = true;
+      }
+      return changed ? next : prev;
+    });
     let cancelled = false;
     for (const a of accounts) {
       const key = a.email.toLowerCase();

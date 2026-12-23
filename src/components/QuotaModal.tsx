@@ -22,7 +22,7 @@ interface QuotaModalProps {
   spaceConsumingCount: number;
   spaceConsumingBytes: number;
   onClose: () => void;
-  onLoaded?: (d: QuotaDetails) => void;
+  onLoaded?: (d: QuotaDetails, isRefresh?: boolean) => void;
   onOpenReclaimer: () => void;
 }
 
@@ -59,7 +59,7 @@ export function QuotaModal({
     try {
       const res = await bridge.getQuotaDetails(refresh, accountEmail);
       setDetails(res);
-      if (onLoaded) onLoaded(res);
+      if (onLoaded) onLoaded(res, refresh);
     } catch (e) {
       setError(String(e));
     } finally {

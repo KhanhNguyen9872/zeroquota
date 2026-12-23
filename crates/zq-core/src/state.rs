@@ -855,6 +855,13 @@ struct VaultTransitionJournal {
     started_at_ms: i64,
 }
 
+pub struct WebServerHandle {
+    pub addr: std::net::SocketAddr,
+    pub dist_dir: Option<PathBuf>,
+    pub shutdown: tokio::sync::oneshot::Sender<()>,
+    pub task: tokio::task::JoinHandle<()>,
+}
+
 pub struct AppState {
     pub paths: AppPaths,
     pub db: Database,
@@ -880,7 +887,7 @@ pub struct AppState {
     pub is_offline: Arc<AtomicBool>,
     queue_running: Arc<AtomicBool>,
     queue_state: std::sync::Mutex<UploadQueueSnapshot>,
-    pub web_shutdown: Mutex<Option<tokio::sync::oneshot::Sender<()>>>,
+    pub web_server: Mutex<Option<WebServerHandle>>,
     pub tunnel: Arc<crate::tunnel::TunnelManager>,
     session_clients: Mutex<HashMap<String, reqwest::Client>>,
     session_refresh_lock: Mutex<()>,
@@ -985,7 +992,7 @@ impl AppState {
             is_offline: Arc::new(AtomicBool::new(false)),
             queue_running: Arc::new(AtomicBool::new(false)),
             queue_state: std::sync::Mutex::new(initial_snap),
-            web_shutdown: Mutex::new(None),
+            web_server: Mutex::new(None),
             tunnel,
             session_clients: Mutex::new(HashMap::new()),
             session_refresh_lock: Mutex::new(()),
@@ -1048,7 +1055,7 @@ impl AppState {
             is_offline: Arc::new(AtomicBool::new(false)),
             queue_running: Arc::new(AtomicBool::new(false)),
             queue_state: std::sync::Mutex::new(UploadQueueSnapshot::default()),
-            web_shutdown: Mutex::new(None),
+            web_server: Mutex::new(None),
             tunnel,
             session_clients: Mutex::new(HashMap::new()),
             session_refresh_lock: Mutex::new(()),
@@ -1176,6 +1183,14 @@ impl AppState {
         self.tunnel.status()
     }
 
+    pub async fn is_web_server_running(&self) -> bool {
+        self.web_server
+            .lock()
+            .await
+            .as_ref()
+            .is_some_and(|h| !h.task.is_finished())
+    }
+
     pub async fn start_tunnel(self: &Arc<Self>) -> Result<crate::tunnel::TunnelStatus, String> {
         let mut settings = self.settings();
         let mut changed = false;
@@ -1194,13 +1209,22 @@ impl AppState {
         if changed {
             self.persist_settings(&settings)?;
         }
-        if self.web_shutdown.lock().await.is_none() {
-            let _ = crate::web::start_web_server(
-                self.clone(),
-                &settings.web_host,
-                settings.web_port,
-            )
-            .await;
+        if let Err(e) = crate::web::start_web_server(
+            self.clone(),
+            &settings.web_host,
+            settings.web_port,
+        )
+        .await
+        {
+            tracing::error!("Failed starting WebUI before tunnel: {e}");
+            let _ = crate::diagnostics::append_error_log(
+                &self.paths.logs_dir,
+                "web",
+                &e,
+                None,
+                Some("phase=start_tunnel"),
+            );
+            return Err(e);
         }
         let proxy = (!settings.proxy_url.trim().is_empty())
             .then(|| settings.proxy_url.trim().to_string());
@@ -1256,6 +1280,9 @@ impl AppState {
                 s.web_host = bp.web_host;
                 s.web_port = bp.web_port;
                 s.web_token = bp.web_token;
+                s.web_tunnel_enabled = bp.web_tunnel_enabled;
+                s.web_tunnel_provider = bp.web_tunnel_provider;
+                s.web_public_url = bp.web_public_url;
             }
             return s;
         }
@@ -2874,7 +2901,32 @@ impl AppState {
                 let _ = st_bg.start_auto_sync().await;
             }
             if cur.web_enabled {
-                let _ = crate::web::start_web_server(st_bg.clone(), &cur.web_host, cur.web_port).await;
+                if let Err(e) =
+                    crate::web::start_web_server(st_bg.clone(), &cur.web_host, cur.web_port).await
+                {
+                    tracing::error!("Failed starting WebUI after unlock: {e}");
+                    let _ = crate::diagnostics::append_error_log(
+                        &st_bg.paths.logs_dir,
+                        "web",
+                        &e,
+                        None,
+                        Some("phase=unlock"),
+                    );
+                } else if cur.web_tunnel_enabled && !st_bg.tunnel.is_active() {
+                    let st_tun = st_bg.clone();
+                    tokio::spawn(async move {
+                        if let Err(e) = st_tun.start_tunnel().await {
+                            tracing::error!("Failed starting tunnel after unlock: {e}");
+                            let _ = crate::diagnostics::append_error_log(
+                                &st_tun.paths.logs_dir,
+                                "tunnel",
+                                &e,
+                                None,
+                                Some("phase=unlock"),
+                            );
+                        }
+                    });
+                }
             }
         });
         Ok(status)
@@ -9309,7 +9361,7 @@ mod tests {
             is_offline: Arc::new(AtomicBool::new(false)),
             queue_running: Arc::new(AtomicBool::new(false)),
             queue_state: std::sync::Mutex::new(UploadQueueSnapshot::default()),
-            web_shutdown: Mutex::new(None),
+            web_server: Mutex::new(None),
             tunnel: Arc::new(crate::tunnel::TunnelManager::new(paths.data_dir.clone())),
             session_clients: Mutex::new(HashMap::new()),
             session_refresh_lock: Mutex::new(()),
@@ -9548,7 +9600,7 @@ mod tests {
             is_offline: Arc::new(AtomicBool::new(false)),
             queue_running: Arc::new(AtomicBool::new(false)),
             queue_state: std::sync::Mutex::new(UploadQueueSnapshot::default()),
-            web_shutdown: Mutex::new(None),
+            web_server: Mutex::new(None),
             tunnel: Arc::new(crate::tunnel::TunnelManager::new(paths.data_dir.clone())),
             session_clients: Mutex::new(HashMap::new()),
             session_refresh_lock: Mutex::new(()),
@@ -9669,7 +9721,7 @@ mod tests {
             is_offline: Arc::new(AtomicBool::new(false)),
             queue_running: Arc::new(AtomicBool::new(false)),
             queue_state: std::sync::Mutex::new(UploadQueueSnapshot::default()),
-            web_shutdown: Mutex::new(None),
+            web_server: Mutex::new(None),
             tunnel: Arc::new(crate::tunnel::TunnelManager::new(paths.data_dir.clone())),
             session_clients: Mutex::new(HashMap::new()),
             session_refresh_lock: Mutex::new(()),
@@ -9853,7 +9905,7 @@ mod tests {
             is_offline: Arc::new(AtomicBool::new(false)),
             queue_running: Arc::new(AtomicBool::new(false)),
             queue_state: std::sync::Mutex::new(UploadQueueSnapshot::default()),
-            web_shutdown: Mutex::new(None),
+            web_server: Mutex::new(None),
             tunnel: Arc::new(crate::tunnel::TunnelManager::new(paths.data_dir.clone())),
             session_clients: Mutex::new(HashMap::new()),
             session_refresh_lock: Mutex::new(()),

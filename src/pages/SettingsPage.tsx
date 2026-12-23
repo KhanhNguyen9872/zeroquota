@@ -223,6 +223,7 @@ export function SettingsPage({
     accountLabel?: string;
   } | null>(null);
   const [savedMsg, setSavedMsg] = useState("");
+  const [saveErr, setSaveErr] = useState("");
   const [dlUnit, setDlUnit] = useState<"mb" | "kb">("mb");
   const [ulUnit, setUlUnit] = useState<"mb" | "kb">("mb");
   const [dlDraft, setDlDraft] = useState<string | null>(null);
@@ -567,6 +568,7 @@ export function SettingsPage({
       uploadLimitKbps: Math.max(0, Math.round(Number(next.uploadLimitKbps) || 0)),
     };
     setSavingSettings(true);
+    setSaveErr("");
     try {
       const res = await bridge.saveSettings(clamped);
       setDirty(false);
@@ -582,6 +584,8 @@ export function SettingsPage({
           setCachePathInput(cs.path);
         })
         .catch(() => {});
+    } catch (e) {
+      setSaveErr(e instanceof Error ? e.message : String(e));
     } finally {
       setSavingSettings(false);
     }
@@ -730,6 +734,15 @@ export function SettingsPage({
           </button>
         )}
       </div>
+
+      {saveErr && (
+        <div
+          role="alert"
+          className="rounded-xl border border-rose-500/40 bg-rose-500/10 px-4 py-2.5 text-xs text-rose-300 break-words"
+        >
+          {saveErr}
+        </div>
+      )}
 
       {/* Mobile / Tablet horizontal category pills */}
       <div className="lg:hidden -mx-4 px-4 overflow-x-auto no-scrollbar">
@@ -1404,7 +1417,13 @@ export function SettingsPage({
                         ) {
                           const st = await bridge.stopTunnel();
                           setTunnelStatus(st);
-                          patchForm({ ...form, webTunnelEnabled: false });
+                          const refreshed = await bridge.getSettings().catch(() => null);
+                          if (refreshed) {
+                            setForm(refreshed);
+                            onSaved(refreshed);
+                          } else {
+                            patchForm({ ...form, webTunnelEnabled: false });
+                          }
                         } else {
                           if (dirty) {
                             const saved = await bridge.saveSettings(form);

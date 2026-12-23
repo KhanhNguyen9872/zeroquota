@@ -2149,12 +2149,33 @@ async fn save_settings(
     let paused = state.queue_pause.load(Ordering::Relaxed);
     refresh_tray(&app, &settings.language, settings.auto_sync_enabled, paused);
     let _ = zq_core::autostart::set_auto_start(settings.auto_start_enabled);
+    let mut web_err: Option<String> = None;
     if settings.web_enabled {
-        let _ = web::start_web_server(state.inner().clone(), &settings.web_host, settings.web_port).await;
-        if settings.web_tunnel_enabled && !state.tunnel.is_active() {
+        if let Err(e) =
+            web::start_web_server(state.inner().clone(), &settings.web_host, settings.web_port).await
+        {
+            tracing::error!("Failed starting WebUI during save_settings: {e}");
+            let _ = zq_core::diagnostics::append_error_log(
+                &state.paths.logs_dir,
+                "web",
+                &e,
+                None,
+                Some("phase=save_settings"),
+            );
+            web_err = Some(e);
+        } else if settings.web_tunnel_enabled && !state.tunnel.is_active() {
             let st_tun = state.inner().clone();
             tokio::spawn(async move {
-                let _ = st_tun.start_tunnel().await;
+                if let Err(e) = st_tun.start_tunnel().await {
+                    tracing::error!("Failed starting tunnel during save_settings: {e}");
+                    let _ = zq_core::diagnostics::append_error_log(
+                        &st_tun.paths.logs_dir,
+                        "tunnel",
+                        &e,
+                        None,
+                        Some("phase=save_settings"),
+                    );
+                }
             });
         } else if !settings.web_tunnel_enabled && state.tunnel.is_active() {
             let _ = state.inner().stop_tunnel().await;
@@ -2181,6 +2202,9 @@ async fn save_settings(
     tokio::task::spawn_blocking(move || {
         let _ = st_prune.prune_cache_if_needed();
     });
+    if let Some(e) = web_err {
+        return Err(e);
+    }
     Ok(settings)
 }
 
@@ -2929,11 +2953,34 @@ pub fn run() {
                         let _ = st_sync.start_auto_sync().await;
                     }
                     if settings.web_enabled {
-                        let _ = web::start_web_server(st_sync.clone(), &settings.web_host, settings.web_port).await;
-                        if settings.web_tunnel_enabled {
+                        if let Err(e) = web::start_web_server(
+                            st_sync.clone(),
+                            &settings.web_host,
+                            settings.web_port,
+                        )
+                        .await
+                        {
+                            tracing::error!("Failed starting WebUI on boot: {e}");
+                            let _ = zq_core::diagnostics::append_error_log(
+                                &st_sync.paths.logs_dir,
+                                "web",
+                                &e,
+                                None,
+                                Some("phase=boot"),
+                            );
+                        } else if settings.web_tunnel_enabled {
                             let st_tun = st_sync.clone();
                             tokio::spawn(async move {
-                                let _ = st_tun.start_tunnel().await;
+                                if let Err(e) = st_tun.start_tunnel().await {
+                                    tracing::error!("Failed starting tunnel on boot: {e}");
+                                    let _ = zq_core::diagnostics::append_error_log(
+                                        &st_tun.paths.logs_dir,
+                                        "tunnel",
+                                        &e,
+                                        None,
+                                        Some("phase=boot"),
+                                    );
+                                }
                             });
                         }
                     }
@@ -2943,7 +2990,19 @@ pub fn run() {
                 {
                     // Even when WebUI starts on boot while locked, bearer_auth blocks all data
                     // endpoints with 423 Locked and requires both webToken + Vault password.
-                    let _ = web::start_web_server(st_sync.clone(), &settings.web_host, settings.web_port).await;
+                    if let Err(e) =
+                        web::start_web_server(st_sync.clone(), &settings.web_host, settings.web_port)
+                            .await
+                    {
+                        tracing::error!("Failed starting WebUI on locked boot: {e}");
+                        let _ = zq_core::diagnostics::append_error_log(
+                            &st_sync.paths.logs_dir,
+                            "web",
+                            &e,
+                            None,
+                            Some("phase=boot_locked"),
+                        );
+                    }
                 }
                 let st_prune = st_sync.clone();
                 tokio::task::spawn_blocking(move || {

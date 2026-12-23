@@ -341,6 +341,43 @@ export function App() {
     setConfirmLockJobs(runningLabels);
   }, [activeReclaim, uploadQueue.status, syncing, lockedProbing, t, executeLockVault]);
 
+  const applyQuotaDetails = useCallback(
+    (details: QuotaDetails, emailHint?: string, forceUpdateTotals = false) => {
+      const k = (details.accountEmail || emailHint || "").trim().toLowerCase();
+      if (!k) return;
+      const photosBytes =
+        details.services.length > 0
+          ? details.services.find((s) => s.code === 3)?.bytes ?? 0
+          : undefined;
+      setQuotaDetailsByAccount((prev) => ({ ...prev, [k]: details }));
+      if (forceUpdateTotals && details.totalBytes > 0) {
+        setAccounts((prev) =>
+          prev.map((a) =>
+            a.email.toLowerCase() === k
+              ? {
+                  ...a,
+                  totalUsed: details.usedBytes,
+                  totalAvailable: details.totalBytes,
+                  usedByGphotos: photosBytes ?? a.usedByGphotos,
+                }
+              : a
+          )
+        );
+      }
+      if (lastActiveAccountEmailRef.current === k) {
+        setQuotaDetails(details);
+        if (forceUpdateTotals && details.totalBytes > 0) {
+          setQuota((prev) => ({
+            totalUsed: details.usedBytes,
+            totalAvailable: details.totalBytes,
+            usedByGphotos: photosBytes ?? prev.usedByGphotos,
+          }));
+        }
+      }
+    },
+    []
+  );
+
   const resetAccountScopedUi = useCallback((nextEmail?: string) => {
     const normalized = (nextEmail || "").trim().toLowerCase();
     lastActiveAccountEmailRef.current = normalized;
@@ -349,6 +386,8 @@ export function App() {
     setActiveAlbumFilter("");
     setAuthAlert(null);
     setBannerDismissed(false);
+    setQuotaModalOpen(false);
+    setQuotaModalEmail(null);
     setSpaceCount(0);
     setSpaceBytes(0);
     setCachedTotal(null);
@@ -422,6 +461,15 @@ export function App() {
           autoSyncedEmailsRef.current.delete(seen);
         }
       }
+      setQuotaDetailsByAccount((prev) => {
+        let changed = false;
+        const next: Record<string, QuotaDetails> = {};
+        for (const [k, v] of Object.entries(prev)) {
+          if (presentEmails.has(k)) next[k] = v;
+          else changed = true;
+        }
+        return changed ? next : prev;
+      });
       const activeAcc = accs.find((a) => a.isActive);
       const activeEm = activeAcc?.email || "";
       const activeKey = activeEm.toLowerCase();
@@ -433,6 +481,8 @@ export function App() {
         setMountedPages(new Set([pageRef.current]));
         setActiveAlbumFilter("");
         setAuthAlert(null);
+        setQuotaModalOpen(false);
+        setQuotaModalEmail(null);
         setQuotaDetails(null);
         remoteBadgeProbedForRef.current = "";
         remoteBadgeInFlightRef.current = "";
@@ -463,19 +513,13 @@ export function App() {
         bridge
           .getQuotaDetails(false, activeEm)
           .then((qd) => {
-            if (lastActiveAccountEmailRef.current === activeKey) {
-              setQuotaDetails(qd);
-            }
-            setQuotaDetailsByAccount((prev) => ({ ...prev, [activeKey]: qd }));
+            applyQuotaDetails(qd, activeEm, false);
             const driftThreshold = Math.max(10 * 1024 * 1024, q.totalUsed * 0.01);
             if (q.totalUsed > 0 && Math.abs(q.totalUsed - qd.usedBytes) > driftThreshold) {
               bridge
                 .getQuotaDetails(true, activeEm)
                 .then((freshQd) => {
-                  if (lastActiveAccountEmailRef.current === activeKey) {
-                    setQuotaDetails(freshQd);
-                  }
-                  setQuotaDetailsByAccount((prev) => ({ ...prev, [activeKey]: freshQd }));
+                  applyQuotaDetails(freshQd, activeEm, true);
                 })
                 .catch(() => {});
             }
@@ -554,7 +598,7 @@ export function App() {
       const wait = Math.max(0, 260 - elapsed);
       window.setTimeout(() => dismissSplash(), wait);
     }
-  }, [dismissSplash]);
+  }, [dismissSplash, applyQuotaDetails]);
 
   const handleRefreshAndBump = useCallback(() => {
     remoteBadgeProbedForRef.current = "";
@@ -1304,6 +1348,7 @@ export function App() {
         onToggleAutoSync={handleToggleAutoSync}
         updateInfo={updateInfo}
         onOpenUpdate={() => {
+          setUpdateModalMode("update");
           setUpdateProgress(null);
           setUpdateModalOpen(true);
         }}
@@ -1632,11 +1677,7 @@ export function App() {
                   liveActivity={liveActivity}
                   quotaDetailsByAccount={quotaDetailsByAccount}
                   onQuotaDetailsLoaded={(em, details) => {
-                    const k = em.toLowerCase();
-                    setQuotaDetailsByAccount((prev) => ({ ...prev, [k]: details }));
-                    if (activeAccount && activeAccount.email.toLowerCase() === k) {
-                      setQuotaDetails(details);
-                    }
+                    applyQuotaDetails(details, em, false);
                   }}
                   onOpenQuotaDetails={(em) => {
                     setQuotaModalEmail(em);
@@ -1831,14 +1872,8 @@ export function App() {
                 setQuotaModalOpen(false);
                 setQuotaModalEmail(null);
               }}
-              onLoaded={(d) => {
-                const k = (d.accountEmail || targetEmail || "").toLowerCase();
-                if (k) {
-                  setQuotaDetailsByAccount((prev) => ({ ...prev, [k]: d }));
-                }
-                if (isTargetActive) {
-                  setQuotaDetails(d);
-                }
+              onLoaded={(d, isRefresh) => {
+                applyQuotaDetails(d, targetEmail, Boolean(isRefresh));
               }}
               onOpenReclaimer={() => {
                 setQuotaModalOpen(false);
