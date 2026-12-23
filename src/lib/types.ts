@@ -540,6 +540,14 @@ export interface LockedFolderCacheSnapshot {
   fromCache: boolean;
 }
 
+export interface TrashCacheSnapshot {
+  items: CloudMediaItem[];
+  totalCount: number;
+  nextPageId: string | null;
+  syncedAtMs: number;
+  fromCache: boolean;
+}
+
 export interface LockedSyncProgress {
   phase: "pages" | "enriching" | string;
   pages: number;
@@ -761,6 +769,17 @@ export interface ShareUploadResult {
   providerId: ShareProvider | string;
   expiry: string;
   sizeBytes: number;
+  filename: string;
+}
+
+export interface ShareProgressEvent {
+  jobId: string;
+  phase: "downloading" | "uploading" | "done" | string;
+  sentBytes: number;
+  totalBytes: number;
+  percent: number;
+  speedBps: number;
+  provider: string;
   filename: string;
 }
 

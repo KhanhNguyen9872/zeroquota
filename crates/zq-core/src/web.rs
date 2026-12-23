@@ -460,6 +460,7 @@ pub fn build_router(state: Arc<AppState>, dist_dir: Option<PathBuf>) -> Router {
         .route("/albums/create", post(api_create_album))
         .route("/albums/delete", post(api_delete_album))
         .route("/trash", get(api_list_trash_items))
+        .route("/trash/cache", get(api_get_trash_cache))
         .route("/trash/restore", post(api_restore_trash_items))
         .route("/trash/restore-all", post(api_restore_all_trash))
         .route("/trash/delete", post(api_delete_trash_permanently))
@@ -1109,6 +1110,7 @@ struct ShareMediaReq {
     provider: String,
     #[serde(default)]
     expiry: String,
+    job_id: Option<String>,
 }
 
 async fn api_share_media(
@@ -1122,6 +1124,7 @@ async fn api_share_media(
             req.filename.as_deref(),
             &req.provider,
             &req.expiry,
+            req.job_id.as_deref(),
         )
         .await
     {
@@ -1598,6 +1601,13 @@ async fn api_list_trash_items(
 ) -> impl IntoResponse {
     match state.list_trash_page_enriched(q.page_id).await {
         Ok(page) => Json(page).into_response(),
+        Err(e) => internal_err(e).into_response(),
+    }
+}
+
+async fn api_get_trash_cache(State(state): State<Arc<AppState>>) -> impl IntoResponse {
+    match state.get_trash_cache().await {
+        Ok(snap) => Json(snap).into_response(),
         Err(e) => internal_err(e).into_response(),
     }
 }

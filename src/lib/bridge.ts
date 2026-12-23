@@ -35,6 +35,7 @@ import type {
   TakeoutReport,
   TakeoutRunRecord,
   ToolsStatus,
+  TrashCacheSnapshot,
   TrashPageResult,
   TunnelStatus,
   UpdateInfo,
@@ -90,6 +91,7 @@ const BRIDGE_EVENT_NAMES = [
   "update:progress",
   "locked:sync_progress",
   "locked:synced",
+  "trash:synced",
   "locked:probe_progress",
   "locked:probe_done",
   "locked:relock_recovered",
@@ -101,6 +103,7 @@ const BRIDGE_EVENT_NAMES = [
   "takeout:progress",
   "tunnel:status",
   "web:clients_updated",
+  "share:progress",
   "app:second_instance",
 ] as const;
 
@@ -796,6 +799,15 @@ export const bridge = {
     quota: StorageQuota;
     spaceConsumingCount: number;
     spaceConsumingBytes: number;
+    trashSynced?: boolean;
+    trashCount?: number;
+    trashHasMore?: boolean;
+    trashError?: string;
+    lockedSynced?: boolean;
+    lockedCount?: number;
+    lockedSpaceCount?: number;
+    lockedSpaceBytes?: number;
+    lockedError?: string;
   }> =>
     trackActivity(
       { id: "live:sync_library", kind: "sync_library", targetPage: "photos" },
@@ -877,6 +889,7 @@ export const bridge = {
     filename?: string | null;
     provider: ShareProvider;
     expiry: ShareExpiry;
+    jobId?: string;
   }): Promise<ShareUploadResult> =>
     isTauri()
       ? tauriInvoke("share_media", {
@@ -885,6 +898,7 @@ export const bridge = {
           filename: params.filename || null,
           provider: params.provider,
           expiry: params.expiry,
+          jobId: params.jobId || null,
         })
       : apiFetch("/api/media/share", {
           method: "POST",
@@ -894,6 +908,7 @@ export const bridge = {
             filename: params.filename || null,
             provider: params.provider,
             expiry: params.expiry,
+            jobId: params.jobId || null,
           }),
         }),
 
@@ -1451,6 +1466,9 @@ export const bridge = {
     isTauri()
       ? tauriInvoke("list_trash_items", { pageId: pageId || null })
       : apiFetch(`/api/trash${pageId ? `?pageId=${encodeURIComponent(pageId)}` : ""}`),
+
+  getTrashCache: (): Promise<TrashCacheSnapshot> =>
+    isTauri() ? tauriInvoke("get_trash_cache") : apiFetch("/api/trash/cache"),
 
   restoreTrashItems: (dedupKeys: string[]): Promise<number> =>
     trackActivity(

@@ -740,13 +740,38 @@ export function App() {
             setSyncLabel(tRef.current("app.enrichingItems", { count: (p.enriched || 0).toLocaleString() }));
           } else if (p?.phase === "albums") {
             setSyncLabel(tRef.current("app.syncingAlbums", { count: p.albums || 0 }));
+          } else if (p?.phase === "trash") {
+            setSyncLabel(tRef.current("app.syncingTrash"));
+          } else if (p?.phase === "locked") {
+            setSyncLabel(tRef.current("app.syncingLocked"));
           }
         } else if (kind === "library:synced") {
           const data = payload as {
             reconciledAfterReclaim?: boolean;
             spaceConsumingCount?: number;
             spaceConsumingBytes?: number;
+            trashSynced?: boolean;
+            trashCount?: number;
+            trashHasMore?: boolean;
+            lockedSynced?: boolean;
+            lockedCount?: number;
+            lockedSpaceCount?: number;
+            lockedSpaceBytes?: number;
           };
+          if (typeof data?.trashCount === "number") {
+            setTrashBadge({
+              count: data.trashCount,
+              hasMore: Boolean(data.trashHasMore),
+            });
+          }
+          if (typeof data?.lockedCount === "number") {
+            setLockedCount(data.lockedCount);
+            setLockedHasMore(false);
+            setLockedSpace({
+              count: data.lockedSpaceCount || 0,
+              bytes: data.lockedSpaceBytes || 0,
+            });
+          }
           if (typeof data?.spaceConsumingCount === "number") {
             const count = data.spaceConsumingCount;
             const bytes = data.spaceConsumingBytes || 0;
@@ -965,17 +990,45 @@ export function App() {
       const res = await bridge.syncLibrary();
       setSpaceCount(res.spaceConsumingCount || 0);
       setSpaceBytes(res.spaceConsumingBytes || 0);
+      if (typeof res.trashCount === "number") {
+        setTrashBadge({
+          count: res.trashCount,
+          hasMore: Boolean(res.trashHasMore),
+        });
+      }
+      if (typeof res.lockedCount === "number") {
+        setLockedCount(res.lockedCount);
+        setLockedHasMore(false);
+        setLockedSpace({
+          count: res.lockedSpaceCount || 0,
+          bytes: res.lockedSpaceBytes || 0,
+        });
+      }
+      const failedParts: string[] = [];
+      if (res.trashSynced === false) failedParts.push(tRef.current("nav.trash"));
+      if (res.lockedSynced === false) failedParts.push(tRef.current("nav.locked"));
+      const baseMsg =
+        (res.spaceConsumingCount || 0) > 0
+          ? tRef.current("app.syncedWithSpace", {
+              items: res.items,
+              space: res.spaceConsumingCount || 0,
+            })
+          : tRef.current("app.synced", { items: res.items });
+      const extras =
+        res.trashSynced && res.lockedSynced
+          ? tRef.current("app.syncedExtras", {
+              trash: res.trashCount ?? 0,
+              locked: res.lockedCount ?? 0,
+            })
+          : "";
+      const warn =
+        failedParts.length > 0
+          ? tRef.current("app.syncPartialWarning", { parts: failedParts.join(", ") })
+          : "";
       if ((res.spaceConsumingCount || 0) > 0) {
         setBannerDismissed(false);
-        showToast(
-          tRef.current("app.syncedWithSpace", {
-            items: res.items,
-            space: res.spaceConsumingCount || 0,
-          })
-        );
-      } else {
-        showToast(tRef.current("app.synced", { items: res.items }));
       }
+      showToast(`${baseMsg}${extras}${warn}`);
       setRefreshSignal((n) => n + 1);
       await refreshAll();
     } catch (err) {

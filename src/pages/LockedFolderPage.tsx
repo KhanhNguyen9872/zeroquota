@@ -16,7 +16,6 @@ import {
   Loader2,
   Lock,
   Maximize2,
-  RefreshCw,
   ScanSearch,
   Search,
   Share2,
@@ -496,6 +495,16 @@ export function LockedFolderPage({
         if (kind === "locked:sync_progress") {
           const ev = payload as LockedSyncProgress;
           if (ev) setSyncProgress(ev);
+        } else if (kind === "locked:synced") {
+          if (isGateLocked) return;
+          bridge
+            .getLockedFolderCache()
+            .then((snap) => {
+              setItems(snap.items);
+              setQuotaMetaAvailable(snap.quotaMetadataAvailable);
+              setPendingRelockCount(snap.pendingRelockCount ?? 0);
+            })
+            .catch(() => {});
         } else if (kind === "locked:probe_progress") {
           const ev = payload as LockedQuotaProbeProgress;
           if (ev) {
@@ -1080,17 +1089,6 @@ export function LockedFolderPage({
                 <span className="hidden lg:inline">{t("locked.gate.lockNowBtn")}</span>
               </button>
             )}
-            <button
-              type="button"
-              onClick={() => void syncFull(false)}
-              disabled={loading || busy}
-              title={t("common.refresh")}
-              aria-label={t("common.refresh")}
-              className="flex items-center justify-center gap-1.5 rounded-lg border border-zinc-700 bg-zinc-900 px-2 lg:px-2.5 py-1.5 text-xs font-medium text-zinc-200 hover:bg-zinc-800 disabled:opacity-50 cursor-pointer zq-press"
-            >
-              <RefreshCw className={`h-3.5 w-3.5 ${loading ? "animate-spin" : ""}`} />
-              <span className="hidden lg:inline">{t("common.refresh")}</span>
-            </button>
             {items.length > 0 && spaceStats.unscannedCount > 0 && (
               <button
                 type="button"

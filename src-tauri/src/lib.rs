@@ -437,6 +437,13 @@ async fn list_trash_items(
 }
 
 #[tauri::command]
+async fn get_trash_cache(
+    state: State<'_, Arc<AppState>>,
+) -> CmdResult<zq_core::state::TrashCacheSnapshot> {
+    state.get_trash_cache().await
+}
+
+#[tauri::command]
 async fn restore_trash_items(
     state: State<'_, Arc<AppState>>,
     dedup_keys: Vec<String>,
@@ -1108,14 +1115,17 @@ async fn share_media(
     filename: Option<String>,
     provider: Option<String>,
     expiry: Option<String>,
+    job_id: Option<String>,
 ) -> CmdResult<zq_core::share::ShareUploadResult> {
     state
+        .inner()
         .share_media(
             media_key.as_deref(),
             local_path.as_deref(),
             filename.as_deref(),
             provider.as_deref().unwrap_or("litterbox"),
             expiry.as_deref().unwrap_or(""),
+            job_id.as_deref(),
         )
         .await
 }
@@ -3095,6 +3105,7 @@ pub fn run() {
             open_locked_folder_window,
             open_reauth_window,
             list_trash_items,
+            get_trash_cache,
             restore_trash_items,
             restore_all_trash,
             delete_trash_permanently,

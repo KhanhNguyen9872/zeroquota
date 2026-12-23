@@ -307,6 +307,16 @@ pub struct LockedFolderCacheSnapshot {
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
+pub struct TrashCacheSnapshot {
+    pub items: Vec<crate::rpc::types::MediaItem>,
+    pub total_count: usize,
+    pub next_page_id: Option<String>,
+    pub synced_at_ms: i64,
+    pub from_cache: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
 pub struct LockedQuotaProbeResult {
     pub snapshot: LockedFolderCacheSnapshot,
     pub checked: usize,
@@ -1849,7 +1859,7 @@ impl AppState {
             || (now - last_full_effective >= FULL_RECONCILE_INTERVAL_MS)
             || (ts.last_smart_ms > 0 && now - ts.last_smart_ms < 60_000);
 
-        let payload = if run_full {
+        let mut payload = if run_full {
             let st_db = self.clone();
             let st_ev = self.clone();
             let email_cb = email.clone();
@@ -1936,6 +1946,45 @@ impl AppState {
                 "full": false,
             })
         };
+
+        // Sync Trash and Locked Folder into per-account encrypted caches (never fail whole sync
+        // if Google rejects Trash/Locked separately, e.g. RAPT challenge on Locked Folder).
+        self.emit("library:sync_progress", json!({ "phase": "trash" }));
+        match self.sync_trash_full().await {
+            Ok(snap) => {
+                if let Some(obj) = payload.as_object_mut() {
+                    obj.insert("trashSynced".to_string(), json!(true));
+                    obj.insert("trashCount".to_string(), json!(snap.total_count));
+                    obj.insert("trashHasMore".to_string(), json!(snap.next_page_id.is_some()));
+                }
+            }
+            Err(e) => {
+                tracing::warn!("Trash sync warning during Sync Library: {e}");
+                if let Some(obj) = payload.as_object_mut() {
+                    obj.insert("trashSynced".to_string(), json!(false));
+                    obj.insert("trashError".to_string(), json!(e));
+                }
+            }
+        }
+
+        self.emit("library:sync_progress", json!({ "phase": "locked" }));
+        match self.sync_locked_folder_full_internal(false).await {
+            Ok(snap) => {
+                if let Some(obj) = payload.as_object_mut() {
+                    obj.insert("lockedSynced".to_string(), json!(true));
+                    obj.insert("lockedCount".to_string(), json!(snap.total_count));
+                    obj.insert("lockedSpaceCount".to_string(), json!(snap.space_consuming_count));
+                    obj.insert("lockedSpaceBytes".to_string(), json!(snap.space_consuming_bytes));
+                }
+            }
+            Err(e) => {
+                tracing::warn!("Locked Folder sync warning during Sync Library: {e}");
+                if let Some(obj) = payload.as_object_mut() {
+                    obj.insert("lockedSynced".to_string(), json!(false));
+                    obj.insert("lockedError".to_string(), json!(e));
+                }
+            }
+        }
 
         self.emit("library:synced", payload.clone());
         Ok(payload)
@@ -4440,6 +4489,112 @@ impl AppState {
         self.metadata_cache_dir_for(email).join("locked_folder_all.json")
     }
 
+    fn trash_cache_path(&self, email: &str) -> PathBuf {
+        self.metadata_cache_dir_for(email).join("trash_all.json")
+    }
+
+    async fn save_trash_snapshot(&self, email: &str, snap: &TrashCacheSnapshot) {
+        let meta_dir = self.metadata_cache_dir_for(email);
+        let _ = tokio::fs::create_dir_all(&meta_dir).await;
+        self.ensure_account_cache_tag(email);
+        if let Ok(payload) = serde_json::to_vec(snap) {
+            if let Ok(enc) = self.vault.encrypt_bytes(&payload) {
+                let path = self.trash_cache_path(email);
+                let tmp = path.with_extension("json.tmp");
+                if tokio::fs::write(&tmp, enc).await.is_ok()
+                    && tokio::fs::rename(&tmp, &path).await.is_ok()
+                {
+                    self.note_cache_write();
+                } else {
+                    let _ = tokio::fs::remove_file(&tmp).await;
+                }
+            }
+        }
+        let has_more = snap
+            .next_page_id
+            .as_deref()
+            .is_some_and(|s| !s.is_empty());
+        self.update_sidebar_trash_badge(email, snap.total_count, has_more)
+            .await;
+    }
+
+    /// Reads the encrypted per-account Trash snapshot from disk (instant, works offline)
+    /// and hydrates `ephemeral_thumbs` so thumbnails & downloads resolve immediately.
+    pub async fn get_trash_cache(&self) -> Result<TrashCacheSnapshot, String> {
+        let email = self.active_email()?;
+        let path = self.trash_cache_path(&email);
+        if let Ok(raw) = tokio::fs::read(&path).await {
+            if let Ok(plain) = self.vault.decrypt_or_plain(&raw) {
+                if let Ok(mut snap) = serde_json::from_slice::<TrashCacheSnapshot>(&plain) {
+                    snap.total_count = snap.items.len();
+                    snap.from_cache = true;
+                    self.register_ephemeral_thumbs(&email, &snap.items).await;
+                    return Ok(snap);
+                }
+            }
+        }
+        Ok(TrashCacheSnapshot::default())
+    }
+
+    /// Fetches ALL pages of Trash + enriches metadata, persists encrypted `trash_all.json`,
+    /// updates sidebar badge counts, and emits `trash:synced` (counts only).
+    pub async fn sync_trash_full(&self) -> Result<TrashCacheSnapshot, String> {
+        let email = self.active_email()?;
+        let mut all_items: Vec<crate::rpc::types::MediaItem> = Vec::new();
+        let mut seen_keys = std::collections::HashSet::<String>::new();
+        let mut page_id: Option<String> = None;
+        let mut visited = std::collections::HashSet::<String>::new();
+        let mut remaining_next: Option<String> = None;
+
+        for _ in 0..500 {
+            if let Some(ref pid) = page_id {
+                if !visited.insert(pid.clone()) {
+                    break;
+                }
+            }
+            let pid_req = page_id.clone();
+            let page = self
+                .rpc_with_refresh(&email, move |rpc| {
+                    let p = pid_req.clone();
+                    async move { rpc.get_trash_items(p.as_deref()).await }
+                })
+                .await?;
+            for it in page.items {
+                if !it.media_key.is_empty() && seen_keys.insert(it.media_key.clone()) {
+                    all_items.push(it);
+                }
+            }
+            page_id = page.next_page_id.filter(|s| !s.is_empty());
+            if page_id.is_none() {
+                remaining_next = None;
+                break;
+            }
+            remaining_next = page_id.clone();
+        }
+
+        self.register_ephemeral_thumbs(&email, &all_items).await;
+        self.enrich_cloud_media_items(&email, &mut all_items).await;
+        let now = Database::now_ms();
+        let total_count = all_items.len();
+        let snap = TrashCacheSnapshot {
+            items: all_items,
+            total_count,
+            next_page_id: remaining_next,
+            synced_at_ms: now,
+            from_cache: false,
+        };
+        self.save_trash_snapshot(&email, &snap).await;
+        self.emit(
+            "trash:synced",
+            json!({
+                "totalCount": snap.total_count,
+                "hasMore": snap.next_page_id.is_some(),
+                "syncedAtMs": snap.synced_at_ms,
+            }),
+        );
+        Ok(snap)
+    }
+
     fn sidebar_badge_cache_path(&self, email: &str) -> PathBuf {
         self.metadata_cache_dir_for(email).join("sidebar_badges.json")
     }
@@ -4521,6 +4676,7 @@ impl AppState {
             .await
             .unwrap_or_default();
         let locked_cache_exists = self.locked_folder_cache_path(&email).exists();
+        let trash_cache_exists = self.trash_cache_path(&email).exists();
         let mut dirty = false;
 
         // One-time instant backfill from existing full locked_folder_all.json snapshot on disk
@@ -4536,12 +4692,29 @@ impl AppState {
                 }
             }
         }
+        if trash_cache_exists && badges.trash_synced_at_ms == 0 {
+            if let Ok(snap) = self.get_trash_cache().await {
+                if snap.total_count > 0 || snap.synced_at_ms > 0 {
+                    badges.trash_count = snap.total_count;
+                    badges.trash_has_more = snap.next_page_id.is_some();
+                    badges.trash_synced_at_ms = snap.synced_at_ms.max(1);
+                    dirty = true;
+                }
+            }
+        }
 
         if probe_remote {
             if let Ok(rpc) = self.rpc_client_for(&email) {
                 let need_locked_probe = !locked_cache_exists;
+                let need_trash_probe = !trash_cache_exists;
                 let (trash_res, locked_res) = tokio::join!(
-                    rpc.get_trash_items(None),
+                    async {
+                        if need_trash_probe {
+                            Some(rpc.get_trash_items(None).await)
+                        } else {
+                            None
+                        }
+                    },
                     async {
                         if need_locked_probe {
                             Some(rpc.get_locked_folder_items(None).await)
@@ -4551,7 +4724,7 @@ impl AppState {
                     }
                 );
                 let now = Database::now_ms();
-                if let Ok(tp) = trash_res {
+                if let Some(Ok(tp)) = trash_res {
                     badges.trash_count = tp.items.len();
                     badges.trash_has_more =
                         tp.next_page_id.as_deref().is_some_and(|s| !s.is_empty());
@@ -5136,7 +5309,16 @@ impl AppState {
     /// emitting live `locked:sync_progress` events and persisting the encrypted snapshot per account.
     /// Previously probed quota flags are preserved by `dedup_key` when Google omits them on `nMFwOc`.
     pub async fn sync_locked_folder_full(&self) -> Result<LockedFolderCacheSnapshot, String> {
-        self.ensure_locked_folder_unlocked()?;
+        self.sync_locked_folder_full_internal(true).await
+    }
+
+    async fn sync_locked_folder_full_internal(
+        &self,
+        check_gate: bool,
+    ) -> Result<LockedFolderCacheSnapshot, String> {
+        if check_gate {
+            self.ensure_locked_folder_unlocked()?;
+        }
         let email = self.active_email()?;
         let prev_items = self
             .get_locked_folder_cache_unchecked()
@@ -6100,6 +6282,16 @@ impl AppState {
         }
         self.register_ephemeral_thumbs(&email, &page.items).await;
         self.enrich_cloud_media_items(&email, &mut page.items).await;
+        if is_first_page {
+            let snap = TrashCacheSnapshot {
+                total_count: page.items.len(),
+                items: page.items.clone(),
+                next_page_id: page.next_page_id.clone().filter(|s| !s.is_empty()),
+                synced_at_ms: Database::now_ms(),
+                from_cache: false,
+            };
+            self.save_trash_snapshot(&email, &snap).await;
+        }
         Ok(page)
     }
 
@@ -7420,53 +7612,66 @@ impl AppState {
     }
 
     pub async fn share_media(
-        &self,
+        self: &Arc<Self>,
         media_key: Option<&str>,
         local_path: Option<&str>,
         filename_hint: Option<&str>,
         provider_raw: &str,
         expiry_raw: &str,
+        job_id: Option<&str>,
     ) -> Result<crate::share::ShareUploadResult, String> {
+        use tokio::io::AsyncWriteExt;
+
+        struct TempFileGuard(Option<PathBuf>);
+        impl Drop for TempFileGuard {
+            fn drop(&mut self) {
+                if let Some(p) = self.0.take() {
+                    let _ = std::fs::remove_file(p);
+                }
+            }
+        }
+
         let provider = crate::share::ShareProvider::parse(provider_raw)?;
         let _ = provider.resolve_expiry(expiry_raw)?;
         let max_bytes = provider.max_bytes();
+        let jid = job_id
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .unwrap_or_else(|| uuid::Uuid::new_v4().simple().to_string());
         let proxy = {
             let s = self.settings();
             (!s.proxy_url.trim().is_empty()).then_some(s.proxy_url)
         };
 
-        let mut loaded: Option<(Vec<u8>, String)> = None;
+        let mut _temp_guard = TempFileGuard(None);
+        let mut local_candidate: Option<(PathBuf, u64, String)> = None;
         if let Some(raw_lp) = local_path.map(str::trim).filter(|s| !s.is_empty()) {
             let p = PathBuf::from(raw_lp);
             if let Ok(meta) = tokio::fs::metadata(&p).await {
                 if meta.is_file() {
-                    if meta.len() > max_bytes as u64 {
+                    let size = meta.len();
+                    if size > max_bytes {
                         return Err(format!(
-                            "File is too large for {} ({:.1} MiB > {:.1} MiB limit).",
+                            "File is too large for {} ({:.1} MB > {} limit).",
                             provider.display_domain(),
-                            meta.len() as f64 / (1024.0 * 1024.0),
-                            max_bytes as f64 / (1024.0 * 1024.0)
+                            size as f64 / 1_000_000.0,
+                            crate::share::format_limit_label(max_bytes)
                         ));
                     }
-                    if let Ok(bytes) = tokio::fs::read(&p).await {
-                        let name = filename_hint
-                            .map(str::trim)
-                            .filter(|s| !s.is_empty())
-                            .map(str::to_string)
-                            .or_else(|| {
-                                p.file_name()
-                                    .and_then(|n| n.to_str())
-                                    .map(str::to_string)
-                            })
-                            .unwrap_or_else(|| "shared_media.bin".to_string());
-                        loaded = Some((bytes, name));
-                    }
+                    let name = filename_hint
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string)
+                        .or_else(|| p.file_name().and_then(|n| n.to_str()).map(str::to_string))
+                        .unwrap_or_else(|| "shared_media.bin".to_string());
+                    local_candidate = Some((p, size, name));
                 }
             }
         }
 
-        let (bytes, filename) = match loaded {
-            Some(pair) => pair,
+        let (upload_path, total_bytes, filename) = match local_candidate {
+            Some(triple) => triple,
             None => {
                 let key = media_key
                     .map(str::trim)
@@ -7475,42 +7680,107 @@ impl AppState {
                         "No local file or cloud media key available to share.".to_string()
                     })?;
                 let (mut resp, fetched_name) = self.fetch_original_response(key).await?;
-                if let Some(cl) = resp.content_length() {
-                    if cl > max_bytes as u64 {
-                        return Err(format!(
-                            "File is too large for {} ({:.1} MiB > {:.1} MiB limit).",
-                            provider.display_domain(),
-                            cl as f64 / (1024.0 * 1024.0),
-                            max_bytes as f64 / (1024.0 * 1024.0)
-                        ));
-                    }
-                }
-                let mut buf = Vec::new();
-                while let Some(chunk) = resp
-                    .chunk()
-                    .await
-                    .map_err(|e| format!("Failed downloading media for sharing: {e}"))?
-                {
-                    if buf.len().saturating_add(chunk.len()) > max_bytes {
-                        return Err(format!(
-                            "File exceeds {:.1} MiB limit for {}.",
-                            max_bytes as f64 / (1024.0 * 1024.0),
-                            provider.display_domain()
-                        ));
-                    }
-                    buf.extend_from_slice(&chunk);
-                }
                 let name = filename_hint
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
                     .map(str::to_string)
                     .unwrap_or(fetched_name);
-                (buf, name)
+                let expected = resp.content_length().unwrap_or(0);
+                if expected > max_bytes {
+                    return Err(format!(
+                        "File is too large for {} ({:.1} MB > {} limit).",
+                        provider.display_domain(),
+                        expected as f64 / 1_000_000.0,
+                        crate::share::format_limit_label(max_bytes)
+                    ));
+                }
+                let tmp_path = std::env::temp_dir()
+                    .join(format!("zq_share_{}.tmp", uuid::Uuid::new_v4().simple()));
+                let mut file = tokio::fs::File::create(&tmp_path)
+                    .await
+                    .map_err(|e| format!("Failed creating temp share file: {e}"))?;
+                _temp_guard.0 = Some(tmp_path.clone());
+
+                let started = std::time::Instant::now();
+                let mut last_emit_ms = 0u64;
+                let mut written = 0u64;
+                self.emit(
+                    "share:progress",
+                    serde_json::to_value(crate::share::ShareProgressEvent {
+                        job_id: jid.clone(),
+                        phase: "downloading".to_string(),
+                        sent_bytes: 0,
+                        total_bytes: expected,
+                        percent: 0,
+                        speed_bps: 0,
+                        provider: provider.display_domain().to_string(),
+                        filename: name.clone(),
+                    })
+                    .unwrap_or_default(),
+                );
+                while let Some(chunk) = resp
+                    .chunk()
+                    .await
+                    .map_err(|e| format!("Failed downloading media for sharing: {e}"))?
+                {
+                    let next_len = written.saturating_add(chunk.len() as u64);
+                    if next_len > max_bytes {
+                        return Err(format!(
+                            "File exceeds {} limit for {}.",
+                            crate::share::format_limit_label(max_bytes),
+                            provider.display_domain()
+                        ));
+                    }
+                    file.write_all(&chunk)
+                        .await
+                        .map_err(|e| format!("Failed writing temp share file: {e}"))?;
+                    written = next_len;
+                    let elapsed_ms = started.elapsed().as_millis() as u64;
+                    if elapsed_ms.saturating_sub(last_emit_ms) >= 100
+                        || (expected > 0 && written >= expected)
+                    {
+                        last_emit_ms = elapsed_ms;
+                        let secs = started.elapsed().as_secs_f64().max(0.001);
+                        self.emit(
+                            "share:progress",
+                            serde_json::to_value(crate::share::ShareProgressEvent {
+                                job_id: jid.clone(),
+                                phase: "downloading".to_string(),
+                                sent_bytes: written,
+                                total_bytes: expected.max(written),
+                                percent: crate::share::calc_percent(written, expected),
+                                speed_bps: (written as f64 / secs) as u64,
+                                provider: provider.display_domain().to_string(),
+                                filename: name.clone(),
+                            })
+                            .unwrap_or_default(),
+                        );
+                    }
+                }
+                file.flush()
+                    .await
+                    .map_err(|e| format!("Failed flushing temp share file: {e}"))?;
+                (tmp_path, written, name)
             }
         };
 
-        crate::share::upload_share_bytes(bytes, &filename, provider, expiry_raw, proxy.as_deref())
-            .await
+        let st_ev = self.clone();
+        crate::share::upload_share_file(
+            &upload_path,
+            total_bytes,
+            &filename,
+            provider,
+            expiry_raw,
+            proxy.as_deref(),
+            &jid,
+            move |ev| {
+                st_ev.emit(
+                    "share:progress",
+                    serde_json::to_value(&ev).unwrap_or_default(),
+                );
+            },
+        )
+        .await
     }
 
     /// Starts (or reloads) the auto-sync filesystem watcher wired directly into the persistent

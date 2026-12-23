@@ -184,13 +184,66 @@ export function TrashPage({
     [activeAccountEmail]
   );
 
+  const loadInitialOrCached = useCallback(async () => {
+    if (!activeAccountEmail) {
+      setLoading(false);
+      setHasLoaded(true);
+      return;
+    }
+    setError("");
+    setLoading(true);
+    try {
+      const cached = await bridge.getTrashCache();
+      if (cached.syncedAtMs > 0) {
+        setItems(cached.items);
+        setNextPageId(cached.nextPageId || null);
+        setSelected(new Set());
+        setLoading(false);
+        setHasLoaded(true);
+        return;
+      }
+    } catch {
+      // Cache miss — fall back to fresh fetch.
+    }
+    await loadPage(null, false);
+  }, [activeAccountEmail, loadPage]);
+
   useEffect(() => {
     if (!isActive || !activeAccountEmail) return;
     const key = `${activeAccountEmail}::${refreshSignal}`;
     if (loadedKeyRef.current === key) return;
     loadedKeyRef.current = key;
-    void loadPage(null, false);
-  }, [isActive, activeAccountEmail, refreshSignal, loadPage]);
+    void loadInitialOrCached();
+  }, [isActive, activeAccountEmail, refreshSignal, loadInitialOrCached]);
+
+  useEffect(() => {
+    if (!activeAccountEmail) return;
+    let disposed = false;
+    let cleanup: (() => void) | undefined;
+    bridge
+      .subscribeEvents((kind) => {
+        if (kind !== "trash:synced") return;
+        bridge
+          .getTrashCache()
+          .then((cached) => {
+            if (disposed || cached.syncedAtMs <= 0) return;
+            setItems(cached.items);
+            setNextPageId(cached.nextPageId || null);
+            setSelected(new Set());
+            setHasLoaded(true);
+          })
+          .catch(() => {});
+      })
+      .then((fn) => {
+        if (disposed) fn();
+        else cleanup = fn;
+      })
+      .catch(() => {});
+    return () => {
+      disposed = true;
+      if (cleanup) cleanup();
+    };
+  }, [activeAccountEmail]);
 
   // Auto-load next page if current items don't fill viewport
   useEffect(() => {

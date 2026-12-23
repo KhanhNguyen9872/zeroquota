@@ -10,6 +10,7 @@ import {
   FolderOpen,
   Image as ImageIcon,
   Info,
+  RotateCcw,
   RotateCw,
   X,
   ZoomIn,
@@ -56,8 +57,12 @@ export function LocalMediaModal({
   const [copiedPath, setCopiedPath] = useState(false);
   const [zoom, setZoom] = useState(1);
   const [pan, setPan] = useState({ x: 0, y: 0 });
+  const [rotation, setRotation] = useState(0);
+  const [stageSize, setStageSize] = useState({ width: 0, height: 0 });
+  const [mediaNatSize, setMediaNatSize] = useState({ width: 0, height: 0 });
   const [menu, setMenu] = useState<ContextMenuState | null>(null);
   const closeTimerRef = useRef<number | null>(null);
+  const normRotation = ((rotation % 360) + 360) % 360;
 
   const requestClose = useCallback(() => {
     if (closing) return;
@@ -86,6 +91,8 @@ export function LocalMediaModal({
     setCopiedPath(false);
     setZoom(1);
     setPan({ x: 0, y: 0 });
+    setRotation(0);
+    setMediaNatSize({ width: 0, height: 0 });
     setMenu(null);
     let raf1 = 0;
     let raf2 = 0;
@@ -115,6 +122,10 @@ export function LocalMediaModal({
       } else if (e.key === "0") {
         setZoom(1);
         setPan({ x: 0, y: 0 });
+        setRotation(0);
+      } else if (!e.ctrlKey && !e.metaKey && !e.altKey && e.key.toLowerCase() === "r") {
+        e.preventDefault();
+        setRotation((r) => (e.shiftKey ? r - 90 : r + 90));
       }
     };
     window.addEventListener("keydown", onKey);
@@ -145,9 +156,41 @@ export function LocalMediaModal({
     onSwipeDownClose: requestClose,
   });
 
+  useEffect(() => {
+    const el = stageRef.current;
+    if (!el) return;
+    const measure = () => {
+      const style = window.getComputedStyle(el);
+      const padX = (parseFloat(style.paddingLeft) || 0) + (parseFloat(style.paddingRight) || 0);
+      const padY = (parseFloat(style.paddingTop) || 0) + (parseFloat(style.paddingBottom) || 0);
+      setStageSize({
+        width: Math.max(0, el.clientWidth - padX),
+        height: Math.max(0, el.clientHeight - padY),
+      });
+    };
+    measure();
+    const ro = new ResizeObserver(measure);
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, [stageRef, showInfo, item?.localPath]);
+
   if (!item) return null;
 
   const fullUrl = hasLocalPath ? bridge.localMediaUrl(item.localPath!, false) : "";
+  const rotatedFitScale = (() => {
+    if (
+      Math.abs(rotation % 180) !== 90 ||
+      stageSize.width <= 0 ||
+      stageSize.height <= 0 ||
+      mediaNatSize.width <= 0 ||
+      mediaNatSize.height <= 0
+    ) {
+      return 1;
+    }
+    const s0 = Math.min(stageSize.width / mediaNatSize.width, stageSize.height / mediaNatSize.height);
+    const s90 = Math.min(stageSize.width / mediaNatSize.height, stageSize.height / mediaNatSize.width);
+    return s0 > 0 ? s90 / s0 : 1;
+  })();
 
   const computeHeroTransform = () => {
     if (!originRect || typeof window === "undefined") {
@@ -184,6 +227,27 @@ export function LocalMediaModal({
     e.preventDefault();
     e.stopPropagation();
     const itemsList = [];
+    if (hasLocalPath && !(item.isVideo ? videoFailed : imgFailed)) {
+      itemsList.push(
+        {
+          id: "rotate-left",
+          label: t("lightbox.rotateLeft"),
+          shortcut: "Shift+R",
+          icon: <RotateCcw className="h-3.5 w-3.5" />,
+          onSelect: () => setRotation((r) => r - 90),
+        },
+        {
+          id: "rotate-right",
+          label: t("lightbox.rotateRight"),
+          shortcut: "R",
+          icon: <RotateCw className="h-3.5 w-3.5" />,
+          onSelect: () => setRotation((r) => r + 90),
+        }
+      );
+      if (item.isVideo) {
+        itemsList.push({ id: "sep-rot", separator: true });
+      }
+    }
     if (!item.isVideo && hasLocalPath && !imgFailed) {
       itemsList.push(
         {
@@ -291,6 +355,38 @@ export function LocalMediaModal({
             <span className="truncate text-sm font-medium text-zinc-100">{item.filename}</span>
           </div>
           <div className="flex items-center gap-1.5 shrink-0">
+            {hasLocalPath && !(item.isVideo ? videoFailed : imgFailed) && (
+              <>
+                <button
+                  type="button"
+                  onClick={() => setRotation((r) => r - 90)}
+                  title={t("lightbox.rotateLeft")}
+                  aria-label={t("lightbox.rotateLeft")}
+                  className="rounded-lg border border-zinc-700 bg-zinc-900/80 p-2 text-zinc-200 hover:bg-zinc-800 cursor-pointer"
+                >
+                  <RotateCcw className="h-4 w-4" />
+                </button>
+                {normRotation !== 0 && (
+                  <button
+                    type="button"
+                    onClick={() => setRotation(0)}
+                    title={t("lightbox.resetRotation")}
+                    className="rounded-lg border border-emerald-500/40 bg-emerald-500/15 px-2 py-1.5 text-[11px] font-mono text-emerald-300 tabular-nums cursor-pointer"
+                  >
+                    {normRotation}°
+                  </button>
+                )}
+                <button
+                  type="button"
+                  onClick={() => setRotation((r) => r + 90)}
+                  title={t("lightbox.rotateRight")}
+                  aria-label={t("lightbox.rotateRight")}
+                  className="rounded-lg border border-zinc-700 bg-zinc-900/80 p-2 text-zinc-200 hover:bg-zinc-800 cursor-pointer"
+                >
+                  <RotateCw className="h-4 w-4" />
+                </button>
+              </>
+            )}
             {!item.isVideo && hasLocalPath && !imgFailed && (
               <>
                 <button
@@ -383,7 +479,17 @@ export function LocalMediaModal({
                 controls
                 playsInline
                 autoPlay
+                onLoadedMetadata={(e) => {
+                  const v = e.currentTarget;
+                  if (v.videoWidth > 0 && v.videoHeight > 0) {
+                    setMediaNatSize({ width: v.videoWidth, height: v.videoHeight });
+                  }
+                }}
                 onError={() => setVideoFailed(true)}
+                style={{
+                  transform: `rotate(${rotation}deg) scale(${rotatedFitScale})`,
+                  transition: "transform 200ms cubic-bezier(0.22, 1, 0.36, 1)",
+                }}
                 className="max-h-full max-w-full w-auto h-auto rounded-xl bg-black object-contain shadow-2xl"
               />
             ) : hasLocalPath && !item.isVideo && !imgFailed ? (
@@ -391,11 +497,17 @@ export function LocalMediaModal({
                 src={fullUrl}
                 alt={item.filename}
                 draggable={false}
+                onLoad={(e) => {
+                  const img = e.currentTarget;
+                  if (img.naturalWidth > 0 && img.naturalHeight > 0) {
+                    setMediaNatSize({ width: img.naturalWidth, height: img.naturalHeight });
+                  }
+                }}
                 onError={() => setImgFailed(true)}
                 style={{
-                  transform: `translate3d(${pan.x}px, ${pan.y}px, 0) scale(${zoom})`,
+                  transform: `translate3d(${pan.x}px, ${pan.y}px, 0) rotate(${rotation}deg) scale(${rotatedFitScale * zoom})`,
                   cursor: zoom > 1 ? "grab" : "zoom-in",
-                  transition: isInteracting ? "none" : "transform 140ms cubic-bezier(0.16, 1, 0.3, 1)",
+                  transition: isInteracting ? "none" : "transform 200ms cubic-bezier(0.22, 1, 0.36, 1)",
                 }}
                 className="max-h-full max-w-full rounded-xl object-contain shadow-2xl"
               />

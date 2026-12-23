@@ -27,6 +27,7 @@ import {
   Pencil,
   Play,
   RotateCcw,
+  RotateCw,
   ScanSearch,
   Share2,
   ShieldCheck,
@@ -86,6 +87,21 @@ function toDatetimeLocalValue(ms: number): string {
   const d = new Date(ms);
   const pad = (n: number) => String(n).padStart(2, "0");
   return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}T${pad(d.getHours())}:${pad(d.getMinutes())}`;
+}
+
+function computeRotatedFitScale(
+  stageW: number,
+  stageH: number,
+  natW: number,
+  natH: number,
+  rotation: number
+): number {
+  if (Math.abs(rotation % 180) !== 90 || stageW <= 0 || stageH <= 0 || natW <= 0 || natH <= 0) {
+    return 1;
+  }
+  const s0 = Math.min(stageW / natW, stageH / natH);
+  const s90 = Math.min(stageW / natH, stageH / natW);
+  return s0 > 0 ? s90 / s0 : 1;
 }
 
 export function Lightbox({
@@ -199,17 +215,30 @@ export function Lightbox({
   const [dateDraft, setDateDraft] = useState("");
   const [savingMeta, setSavingMeta] = useState(false);
 
-  // Zoom & Pan state
+  // Zoom, Pan & Rotation state
   const [zoom, setZoom] = useState(1);
   const [pan, setPan] = useState({ x: 0, y: 0 });
+  const [rotation, setRotation] = useState(0);
+  const [stageSize, setStageSize] = useState({ width: 0, height: 0 });
+  const [mediaNatSize, setMediaNatSize] = useState({ width: 0, height: 0 });
 
   const hasPrev = currentIndex > 0;
   const hasNext = currentIndex < photos.length - 1;
+  const normRotation = ((rotation % 360) + 360) % 360;
 
   const resetZoom = useCallback(() => {
     setZoom(1);
     setPan({ x: 0, y: 0 });
   }, []);
+
+  const resetView = useCallback(() => {
+    setZoom(1);
+    setPan({ x: 0, y: 0 });
+    setRotation(0);
+  }, []);
+
+  const rotateLeft = useCallback(() => setRotation((r) => r - 90), []);
+  const rotateRight = useCallback(() => setRotation((r) => r + 90), []);
 
   const changeZoom = useCallback((next: number) => {
     const clamped = Math.min(5, Math.max(1, Math.round(next * 100) / 100));
@@ -235,7 +264,8 @@ export function Lightbox({
     setEditingDate(false);
     setIsFav(photo.isFavorite);
     setIsArch(photo.isArchived);
-    resetZoom();
+    setMediaNatSize({ width: 0, height: 0 });
+    resetView();
 
     let cancelled = false;
     bridge
@@ -255,7 +285,7 @@ export function Lightbox({
     return () => {
       cancelled = true;
     };
-  }, [photo?.mediaKey, resetZoom]);
+  }, [photo?.mediaKey, resetView]);
 
   // Preload next image and warm next photo details for instant navigation.
   useEffect(() => {
@@ -357,7 +387,12 @@ export function Lightbox({
         onNavigate(currentIndex + 1);
       } else if (e.key === "+" || e.key === "=") changeZoom(zoom + 0.5);
       else if (e.key === "-") changeZoom(zoom - 0.5);
-      else if (e.key === "0") resetZoom();
+      else if (e.key === "0") resetView();
+      else if (!e.ctrlKey && !e.metaKey && !e.altKey && e.key.toLowerCase() === "r") {
+        e.preventDefault();
+        if (e.shiftKey) rotateLeft();
+        else rotateRight();
+      }
       else if (e.key.toLowerCase() === "f" && mode === "library") toggleFavorite();
       else if (e.key.toLowerCase() === "e" && mode === "library" && photo && !(details?.isVideo ?? photo.isVideo)) {
         e.preventDefault();
@@ -378,7 +413,9 @@ export function Lightbox({
     onNavigate,
     zoom,
     changeZoom,
-    resetZoom,
+    resetView,
+    rotateLeft,
+    rotateRight,
     toggleFavorite,
     handleCopyImage,
     photo,
@@ -453,6 +490,24 @@ export function Lightbox({
     onSwipeDownClose: requestClose,
   });
 
+  useEffect(() => {
+    const el = stageRef.current;
+    if (!el) return;
+    const measure = () => {
+      const style = window.getComputedStyle(el);
+      const padX = (parseFloat(style.paddingLeft) || 0) + (parseFloat(style.paddingRight) || 0);
+      const padY = (parseFloat(style.paddingTop) || 0) + (parseFloat(style.paddingBottom) || 0);
+      setStageSize({
+        width: Math.max(0, el.clientWidth - padX),
+        height: Math.max(0, el.clientHeight - padY),
+      });
+    };
+    measure();
+    const ro = new ResizeObserver(measure);
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, [stageRef, showInfo, photo?.mediaKey]);
+
   if (!photo) return null;
 
   const fullUrl = photoFullUrl;
@@ -484,6 +539,23 @@ export function Lightbox({
   const mp = width > 0 && height > 0 ? ((width * height) / 1_000_000).toFixed(1) : null;
   const hasDims = width > 0 && height > 0;
   const effectiveDedupKey = details?.dedupKey || photo.dedupKey;
+  const effNatW = mediaNatSize.width > 0 ? mediaNatSize.width : width;
+  const effNatH = mediaNatSize.height > 0 ? mediaNatSize.height : height;
+  const rotatedFitScale = computeRotatedFitScale(
+    stageSize.width,
+    stageSize.height,
+    effNatW,
+    effNatH,
+    rotation
+  );
+  const photoTransformStyle = {
+    transform: `translate3d(${pan.x}px, ${pan.y}px, 0) rotate(${rotation}deg) scale(${rotatedFitScale * zoom})`,
+    transition: isInteracting ? "none" : "transform 200ms cubic-bezier(0.22, 1, 0.36, 1)",
+  };
+  const videoTransformStyle = {
+    transform: `rotate(${rotation}deg) scale(${rotatedFitScale})`,
+    transition: "transform 200ms cubic-bezier(0.22, 1, 0.36, 1)",
+  };
 
   const handleDownload = async () => {
     if (!isTauri()) {
@@ -544,6 +616,22 @@ export function Lightbox({
 
   const openActionsMenu = (x: number, y: number) => {
     const itemsList = [];
+    itemsList.push(
+      {
+        id: "rotate-left",
+        label: t("lightbox.rotateLeft"),
+        shortcut: "Shift+R",
+        icon: <RotateCcw className="h-3.5 w-3.5" />,
+        onSelect: rotateLeft,
+      },
+      {
+        id: "rotate-right",
+        label: t("lightbox.rotateRight"),
+        shortcut: "R",
+        icon: <RotateCw className="h-3.5 w-3.5" />,
+        onSelect: rotateRight,
+      }
+    );
     if (!isVideo) {
       itemsList.push(
         {
@@ -567,12 +655,20 @@ export function Lightbox({
           label: t("lightbox.resetZoom"),
           shortcut: "0",
           icon: <Maximize2 className="h-3.5 w-3.5" />,
-          disabled: zoom <= 1,
-          onSelect: resetZoom,
-        },
-        { id: "sep-zoom", separator: true }
+          disabled: zoom <= 1 && normRotation === 0,
+          onSelect: resetView,
+        }
       );
+    } else if (normRotation !== 0) {
+      itemsList.push({
+        id: "rotate-reset",
+        label: t("lightbox.resetRotation"),
+        shortcut: "0",
+        icon: <Maximize2 className="h-3.5 w-3.5" />,
+        onSelect: resetView,
+      });
     }
+    itemsList.push({ id: "sep-zoom", separator: true });
     if (mode === "library") {
       itemsList.push(
         {
@@ -1005,6 +1101,12 @@ export function Lightbox({
                   autoPlay
                   playsInline
                   preload="metadata"
+                  onLoadedMetadata={(e) => {
+                    const v = e.currentTarget;
+                    if (v.videoWidth > 0 && v.videoHeight > 0) {
+                      setMediaNatSize({ width: v.videoWidth, height: v.videoHeight });
+                    }
+                  }}
                   onLoadedData={() => setVideoLoading(false)}
                   onCanPlay={() => setVideoLoading(false)}
                   onPlaying={() => setVideoLoading(false)}
@@ -1020,6 +1122,7 @@ export function Lightbox({
                       !hasCloudKey ? t("lightbox.mediaUnavailable") : t("lightbox.videoError")
                     );
                   }}
+                  style={videoTransformStyle}
                   className="max-h-full max-w-full w-auto h-auto rounded-lg shadow-2xl bg-black object-contain"
                 />
                 {videoLoading && !videoError && (
@@ -1073,8 +1176,17 @@ export function Lightbox({
                       src={previewUrl}
                       alt={filename}
                       draggable={false}
-                      onLoad={() => setPreviewLoaded(true)}
+                      onLoad={(e) => {
+                        setPreviewLoaded(true);
+                        const img = e.currentTarget;
+                        if (img.naturalWidth > 0 && img.naturalHeight > 0) {
+                          setMediaNatSize((prev) =>
+                            prev.width > 0 ? prev : { width: img.naturalWidth, height: img.naturalHeight }
+                          );
+                        }
+                      }}
                       onError={() => setPreviewErrored(true)}
+                      style={videoTransformStyle}
                       className={`max-h-full max-w-full rounded-xl object-contain shadow-2xl transition-opacity duration-200 ${
                         previewLoaded ? "opacity-100" : "opacity-0"
                       }`}
@@ -1130,8 +1242,17 @@ export function Lightbox({
                       src={previewUrl}
                       alt={filename}
                       draggable={false}
-                      onLoad={() => setPreviewLoaded(true)}
+                      onLoad={(e) => {
+                        setPreviewLoaded(true);
+                        const img = e.currentTarget;
+                        if (img.naturalWidth > 0 && img.naturalHeight > 0) {
+                          setMediaNatSize((prev) =>
+                            prev.width > 0 ? prev : { width: img.naturalWidth, height: img.naturalHeight }
+                          );
+                        }
+                      }}
                       onError={() => setPreviewErrored(true)}
+                      style={photoTransformStyle}
                       className={`max-h-full max-w-full rounded-lg object-contain shadow-2xl transition-opacity duration-150 ${
                         previewLoaded ? "opacity-100" : "opacity-0"
                       }`}
@@ -1149,9 +1270,13 @@ export function Lightbox({
                       alt={filename}
                       draggable={false}
                       fetchPriority="high"
-                      onLoad={() => {
+                      onLoad={(e) => {
                         setFullLoaded(true);
                         setFullErrored(false);
+                        const img = e.currentTarget;
+                        if (img.naturalWidth > 0 && img.naturalHeight > 0) {
+                          setMediaNatSize({ width: img.naturalWidth, height: img.naturalHeight });
+                        }
                       }}
                       onError={() => {
                         if (hasLocalSource && hasCloudKey) {
@@ -1162,12 +1287,7 @@ export function Lightbox({
                         }
                         setFullErrored(true);
                       }}
-                      style={{
-                        transform: `translate3d(${pan.x}px, ${pan.y}px, 0) scale(${zoom})`,
-                        transition: isInteracting
-                          ? "none"
-                          : "transform 160ms cubic-bezier(0.16, 1, 0.3, 1)",
-                      }}
+                      style={photoTransformStyle}
                       className={`max-h-full max-w-full rounded-lg object-contain shadow-2xl transition-opacity duration-200 ${
                         fullLoaded ? "opacity-100" : "opacity-0 pointer-events-none absolute inset-0 m-auto"
                       }`}
@@ -1210,84 +1330,143 @@ export function Lightbox({
         </div>
 
         {/* Row 3: Dedicated Non-Overlapping Bottom Control Bar */}
-        {(!isVideo || photos.length > 1) && (
-          <div
-            className={`${
-              isVideo ? "flex sm:hidden" : "flex"
-            } shrink-0 z-20 items-center justify-between sm:justify-center gap-2 border-t border-zinc-800/80 bg-zinc-950/95 px-3 py-2 pb-[calc(0.5rem+env(safe-area-inset-bottom))]`}
-          >
-            {photos.length > 1 ? (
+        <div className="flex shrink-0 z-20 items-center justify-between sm:justify-center gap-2 border-t border-zinc-800/80 bg-zinc-950/95 px-3 py-2 pb-[calc(0.5rem+env(safe-area-inset-bottom))]">
+          {photos.length > 1 ? (
+            <button
+              type="button"
+              disabled={!hasPrev}
+              onClick={() => {
+                setNavDir("prev");
+                onNavigate(currentIndex - 1);
+              }}
+              className="flex sm:hidden items-center justify-center rounded-full border border-zinc-700/80 bg-zinc-900 p-2 text-zinc-100 hover:bg-zinc-800 disabled:opacity-35 cursor-pointer shrink-0"
+              title={t("lightbox.prev")}
+            >
+              <ChevronLeft className="h-4 w-4" />
+            </button>
+          ) : (
+            <span className="sm:hidden w-8" />
+          )}
+
+          {!isVideo ? (
+            <div className="flex items-center gap-0.5 sm:gap-1 rounded-full border border-zinc-700/80 bg-zinc-900/90 px-2 py-1 text-xs text-zinc-200 shadow-sm">
               <button
                 type="button"
-                disabled={!hasPrev}
-                onClick={() => {
-                  setNavDir("prev");
-                  onNavigate(currentIndex - 1);
-                }}
-                className="flex sm:hidden items-center justify-center rounded-full border border-zinc-700/80 bg-zinc-900 p-2 text-zinc-100 hover:bg-zinc-800 disabled:opacity-35 cursor-pointer shrink-0"
-                title={t("lightbox.prev")}
+                onClick={() => changeZoom(zoom - 0.5)}
+                disabled={zoom <= 1}
+                className="rounded-full p-1.5 hover:bg-zinc-800 disabled:opacity-40 cursor-pointer"
+                title={`${t("lightbox.zoomOut")} (-)`}
               >
-                <ChevronLeft className="h-4 w-4" />
+                <ZoomOut className="h-3.5 w-3.5" />
               </button>
-            ) : (
-              <span className="sm:hidden w-8" />
-            )}
-
-            {!isVideo ? (
-              <div className="flex items-center gap-1 rounded-full border border-zinc-700/80 bg-zinc-900/90 px-2 py-1 text-xs text-zinc-200 shadow-sm">
-                <button
-                  onClick={() => changeZoom(zoom - 0.5)}
-                  disabled={zoom <= 1}
-                  className="rounded-full p-1.5 hover:bg-zinc-800 disabled:opacity-40 cursor-pointer"
-                  title={`${t("lightbox.zoomOut")} (-)`}
-                >
-                  <ZoomOut className="h-3.5 w-3.5" />
-                </button>
-                <span className="w-12 text-center text-[11px] font-medium tabular-nums">
-                  {Math.round(zoom * 100)}%
+              <span className="w-11 sm:w-12 text-center text-[11px] font-medium tabular-nums">
+                {Math.round(zoom * 100)}%
+              </span>
+              <button
+                type="button"
+                onClick={() => changeZoom(zoom + 0.5)}
+                disabled={zoom >= 5}
+                className="rounded-full p-1.5 hover:bg-zinc-800 disabled:opacity-40 cursor-pointer"
+                title={`${t("lightbox.zoomIn")} (+)`}
+              >
+                <ZoomIn className="h-3.5 w-3.5" />
+              </button>
+              <span className="mx-0.5 h-4 w-px bg-zinc-700/80" />
+              <button
+                type="button"
+                onClick={rotateLeft}
+                className="rounded-full p-1.5 hover:bg-zinc-800 cursor-pointer"
+                title={t("lightbox.rotateLeft")}
+                aria-label={t("lightbox.rotateLeft")}
+              >
+                <RotateCcw className="h-3.5 w-3.5" />
+              </button>
+              {normRotation !== 0 && (
+                <span className="px-1 text-[10.5px] font-mono text-emerald-300 tabular-nums">
+                  {normRotation}°
                 </span>
+              )}
+              <button
+                type="button"
+                onClick={rotateRight}
+                className="rounded-full p-1.5 hover:bg-zinc-800 cursor-pointer"
+                title={t("lightbox.rotateRight")}
+                aria-label={t("lightbox.rotateRight")}
+              >
+                <RotateCw className="h-3.5 w-3.5" />
+              </button>
+              <button
+                type="button"
+                onClick={resetView}
+                disabled={zoom <= 1 && normRotation === 0}
+                className="rounded-full px-1.5 sm:px-2 py-1 text-[11px] text-zinc-400 hover:bg-zinc-800 hover:text-zinc-100 disabled:opacity-40 cursor-pointer flex items-center gap-1"
+                title={t("lightbox.resetZoom")}
+              >
+                <Maximize2 className="h-3 w-3" />
+                <span className="hidden sm:inline">{t("lightbox.fit")}</span>
+              </button>
+            </div>
+          ) : (
+            <div className="flex items-center gap-1 rounded-full border border-zinc-700/80 bg-zinc-900/90 px-2 py-1 text-[11px] text-zinc-200 shadow-sm">
+              <button
+                type="button"
+                onClick={rotateLeft}
+                className="rounded-full p-1.5 hover:bg-zinc-800 cursor-pointer"
+                title={t("lightbox.rotateLeft")}
+                aria-label={t("lightbox.rotateLeft")}
+              >
+                <RotateCcw className="h-3.5 w-3.5" />
+              </button>
+              {normRotation !== 0 && (
+                <span className="px-1 text-[10.5px] font-mono text-emerald-300 tabular-nums">
+                  {normRotation}°
+                </span>
+              )}
+              <button
+                type="button"
+                onClick={rotateRight}
+                className="rounded-full p-1.5 hover:bg-zinc-800 cursor-pointer"
+                title={t("lightbox.rotateRight")}
+                aria-label={t("lightbox.rotateRight")}
+              >
+                <RotateCw className="h-3.5 w-3.5" />
+              </button>
+              {normRotation !== 0 && (
                 <button
-                  onClick={() => changeZoom(zoom + 0.5)}
-                  disabled={zoom >= 5}
-                  className="rounded-full p-1.5 hover:bg-zinc-800 disabled:opacity-40 cursor-pointer"
-                  title={`${t("lightbox.zoomIn")} (+)`}
+                  type="button"
+                  onClick={resetView}
+                  className="rounded-full p-1.5 text-zinc-400 hover:bg-zinc-800 hover:text-zinc-100 cursor-pointer"
+                  title={t("lightbox.resetRotation")}
+                  aria-label={t("lightbox.resetRotation")}
                 >
-                  <ZoomIn className="h-3.5 w-3.5" />
+                  <Maximize2 className="h-3 w-3" />
                 </button>
-                <button
-                  onClick={resetZoom}
-                  disabled={zoom <= 1}
-                  className="rounded-full px-2 py-1 text-[11px] text-zinc-400 hover:bg-zinc-800 hover:text-zinc-100 disabled:opacity-40 cursor-pointer flex items-center gap-1"
-                  title={t("lightbox.resetZoom")}
-                >
-                  <Maximize2 className="h-3 w-3" /> {t("lightbox.fit")}
-                </button>
-              </div>
-            ) : (
-              <div className="flex items-center gap-1.5 rounded-full border border-zinc-800 bg-zinc-900/80 px-3 py-1 text-[11px] text-zinc-300">
+              )}
+              <span className="mx-0.5 h-4 w-px bg-zinc-700/80" />
+              <div className="flex items-center gap-1.5 px-1.5 text-zinc-300 tabular-nums">
                 <Film className="h-3.5 w-3.5 text-sky-400" />
                 <span>{formatDuration(details?.durationMs || photo.durationMs)}</span>
               </div>
-            )}
+            </div>
+          )}
 
-            {photos.length > 1 ? (
-              <button
-                type="button"
-                disabled={!hasNext}
-                onClick={() => {
-                  setNavDir("next");
-                  onNavigate(currentIndex + 1);
-                }}
-                className="flex sm:hidden items-center justify-center rounded-full border border-zinc-700/80 bg-zinc-900 p-2 text-zinc-100 hover:bg-zinc-800 disabled:opacity-35 cursor-pointer shrink-0"
-                title={t("lightbox.next")}
-              >
-                <ChevronRight className="h-4 w-4" />
-              </button>
-            ) : (
-              <span className="sm:hidden w-8" />
-            )}
-          </div>
-        )}
+          {photos.length > 1 ? (
+            <button
+              type="button"
+              disabled={!hasNext}
+              onClick={() => {
+                setNavDir("next");
+                onNavigate(currentIndex + 1);
+              }}
+              className="flex sm:hidden items-center justify-center rounded-full border border-zinc-700/80 bg-zinc-900 p-2 text-zinc-100 hover:bg-zinc-800 disabled:opacity-35 cursor-pointer shrink-0"
+              title={t("lightbox.next")}
+            >
+              <ChevronRight className="h-4 w-4" />
+            </button>
+          ) : (
+            <span className="sm:hidden w-8" />
+          )}
+        </div>
       </div>
 
       {/* Rich Animated Info Panel (slides smoothly on open & close) */}

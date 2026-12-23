@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import {
   ArrowLeft,
@@ -18,7 +18,12 @@ import { bridge } from "../lib/bridge";
 import { copyTextToClipboard } from "../lib/clipboard";
 import { formatBytes } from "../lib/format";
 import { useI18n } from "../lib/i18n";
-import type { ShareExpiry, ShareProvider, ShareUploadResult } from "../lib/types";
+import type {
+  ShareExpiry,
+  ShareProgressEvent,
+  ShareProvider,
+  ShareUploadResult,
+} from "../lib/types";
 
 export interface ShareMediaTarget {
   mediaKey?: string | null;
@@ -38,7 +43,8 @@ interface ProviderConfig {
   id: ShareProvider;
   name: string;
   domain: string;
-  maxMb: number;
+  maxBytes: number;
+  limitLabel: string;
   descKey: string;
   defaultExpiry: ShareExpiry;
   expiries: { id: ShareExpiry; labelKey: string }[];
@@ -49,7 +55,8 @@ const PROVIDERS: ProviderConfig[] = [
     id: "litterbox",
     name: "Litterbox",
     domain: "litterbox.catbox.moe",
-    maxMb: 200,
+    maxBytes: 1_000_000_000,
+    limitLabel: "1 GB",
     descKey: "share.providerLitterboxDesc",
     defaultExpiry: "24h",
     expiries: [
@@ -63,7 +70,8 @@ const PROVIDERS: ProviderConfig[] = [
     id: "catbox",
     name: "Catbox",
     domain: "catbox.moe",
-    maxMb: 200,
+    maxBytes: 200 * 1024 * 1024,
+    limitLabel: "200 MiB",
     descKey: "share.providerCatboxDesc",
     defaultExpiry: "never",
     expiries: [],
@@ -72,7 +80,8 @@ const PROVIDERS: ProviderConfig[] = [
     id: "temp_sh",
     name: "temp.sh",
     domain: "temp.sh",
-    maxMb: 200,
+    maxBytes: 4_000_000_000,
+    limitLabel: "4 GB",
     descKey: "share.providerTempShDesc",
     defaultExpiry: "default",
     expiries: [],
@@ -81,7 +90,8 @@ const PROVIDERS: ProviderConfig[] = [
     id: "tmpfiles",
     name: "tmpfiles.org",
     domain: "tmpfiles.org",
-    maxMb: 100,
+    maxBytes: 100_000_000,
+    limitLabel: "100 MB",
     descKey: "share.providerTmpfilesDesc",
     defaultExpiry: "1h",
     expiries: [
@@ -95,7 +105,8 @@ const PROVIDERS: ProviderConfig[] = [
     id: "uguu",
     name: "Uguu",
     domain: "uguu.se",
-    maxMb: 100,
+    maxBytes: 100_000_000,
+    limitLabel: "100 MB",
     descKey: "share.providerUguuDesc",
     defaultExpiry: "default",
     expiries: [],
@@ -104,7 +115,8 @@ const PROVIDERS: ProviderConfig[] = [
     id: "pomf",
     name: "Pomf (lain.la)",
     domain: "pomf2.lain.la",
-    maxMb: 100,
+    maxBytes: 512_000_000,
+    limitLabel: "512 MB",
     descKey: "share.providerPomfDesc",
     defaultExpiry: "never",
     expiries: [],
@@ -113,12 +125,20 @@ const PROVIDERS: ProviderConfig[] = [
     id: "quax",
     name: "qu.ax",
     domain: "qu.ax",
-    maxMb: 100,
+    maxBytes: 256_000_000,
+    limitLabel: "256 MB",
     descKey: "share.providerQuaxDesc",
     defaultExpiry: "never",
     expiries: [],
   },
 ];
+
+function createShareJobId(): string {
+  if (typeof crypto !== "undefined" && typeof crypto.randomUUID === "function") {
+    return crypto.randomUUID().replace(/-/g, "");
+  }
+  return `share_${Date.now()}_${Math.random().toString(36).slice(2, 10)}`;
+}
 
 export function ShareMediaModal({ target, onClose, onToast }: ShareMediaModalProps) {
   const { t } = useI18n();
@@ -129,17 +149,89 @@ export function ShareMediaModal({ target, onClose, onToast }: ShareMediaModalPro
   const [error, setError] = useState("");
   const [result, setResult] = useState<ShareUploadResult | null>(null);
   const [copied, setCopied] = useState(false);
+  const [resolvedSize, setResolvedSize] = useState<number | null>(null);
+  const [checkingSize, setCheckingSize] = useState(false);
+  const [progress, setProgress] = useState<ShareProgressEvent | null>(null);
+  const activeJobIdRef = useRef<string | null>(null);
+  const unsubRef = useRef<(() => void) | null>(null);
+
+  const effectiveSize =
+    typeof target?.sizeBytes === "number" && target.sizeBytes > 0
+      ? target.sizeBytes
+      : resolvedSize;
 
   const provider = PROVIDERS.find((p) => p.id === providerId) ?? PROVIDERS[0];
   const supportsExpiry = provider.expiries.length > 0;
+  const fittingProviders =
+    effectiveSize !== null
+      ? PROVIDERS.filter((p) => effectiveSize <= p.maxBytes)
+      : PROVIDERS;
+  const noProviderFits = effectiveSize !== null && fittingProviders.length === 0;
+  const selectedTooLarge = effectiveSize !== null && effectiveSize > provider.maxBytes;
 
   useEffect(() => {
-    if (!target) return;
+    if (!target) {
+      unsubRef.current?.();
+      unsubRef.current = null;
+      activeJobIdRef.current = null;
+      return;
+    }
     setStep("provider");
     setError("");
     setResult(null);
     setCopied(false);
+    setProgress(null);
+    setResolvedSize(null);
+
+    if (typeof target.sizeBytes === "number" && target.sizeBytes > 0) {
+      setCheckingSize(false);
+      return;
+    }
+    if (!target.mediaKey) {
+      setCheckingSize(false);
+      return;
+    }
+    let cancelled = false;
+    setCheckingSize(true);
+    bridge
+      .getPhotoDetails(target.mediaKey)
+      .then((details) => {
+        if (cancelled) return;
+        if (typeof details.sizeBytes === "number" && details.sizeBytes > 0) {
+          setResolvedSize(details.sizeBytes);
+        }
+      })
+      .catch(() => {
+        // Fallback: server still enforces real provider size limits on download/upload.
+      })
+      .finally(() => {
+        if (!cancelled) setCheckingSize(false);
+      });
+    return () => {
+      cancelled = true;
+    };
   }, [target]);
+
+  useEffect(() => {
+    if (!target || effectiveSize === null) return;
+    const current = PROVIDERS.find((p) => p.id === providerId) ?? PROVIDERS[0];
+    if (effectiveSize > current.maxBytes) {
+      const firstFit = PROVIDERS.find((p) => effectiveSize <= p.maxBytes);
+      if (firstFit) {
+        setProviderId(firstFit.id);
+        setExpiry(firstFit.defaultExpiry);
+        setStep("provider");
+      }
+    }
+  }, [target, effectiveSize, providerId]);
+
+  useEffect(() => {
+    return () => {
+      unsubRef.current?.();
+      unsubRef.current = null;
+      activeJobIdRef.current = null;
+    };
+  }, []);
 
   useEffect(() => {
     if (!target) return;
@@ -153,11 +245,36 @@ export function ShareMediaModal({ target, onClose, onToast }: ShareMediaModalPro
   if (!target) return null;
 
   const uploadWith = async (chosenProvider: ProviderConfig, chosenExpiry: ShareExpiry) => {
-    if (busy) return;
+    if (busy || noProviderFits) return;
+    if (effectiveSize !== null && effectiveSize > chosenProvider.maxBytes) return;
+    const jobId = createShareJobId();
+    activeJobIdRef.current = jobId;
     setBusy(true);
     setError("");
     setResult(null);
     setCopied(false);
+    setProgress({
+      jobId,
+      phase: target.localPath ? "uploading" : "downloading",
+      sentBytes: 0,
+      totalBytes: effectiveSize ?? 0,
+      percent: 0,
+      speedBps: 0,
+      provider: chosenProvider.domain,
+      filename: target.filename,
+    });
+    let localUnsub: (() => void) | null = null;
+    try {
+      localUnsub = await bridge.subscribeEvents((kind, payload) => {
+        if (kind !== "share:progress") return;
+        const ev = payload as ShareProgressEvent;
+        if (!ev || ev.jobId !== activeJobIdRef.current) return;
+        setProgress(ev);
+      });
+      unsubRef.current = localUnsub;
+    } catch {
+      // Event stream failure shouldn't block the upload itself.
+    }
     try {
       const res = await bridge.shareMedia({
         mediaKey: target.mediaKey || null,
@@ -165,17 +282,24 @@ export function ShareMediaModal({ target, onClose, onToast }: ShareMediaModalPro
         filename: target.filename,
         provider: chosenProvider.id,
         expiry: chosenExpiry,
+        jobId,
       });
       setResult(res);
       onToast?.(t("share.createdToast"));
     } catch (e) {
       setError(e instanceof Error ? e.message : String(e));
     } finally {
+      if (localUnsub) {
+        localUnsub();
+        if (unsubRef.current === localUnsub) unsubRef.current = null;
+      }
+      if (activeJobIdRef.current === jobId) activeJobIdRef.current = null;
       setBusy(false);
     }
   };
 
   const handleSelectProvider = (p: ProviderConfig) => {
+    if (effectiveSize !== null && effectiveSize > p.maxBytes) return;
     setProviderId(p.id);
     setExpiry(p.defaultExpiry);
     setError("");
@@ -183,12 +307,12 @@ export function ShareMediaModal({ target, onClose, onToast }: ShareMediaModalPro
   };
 
   const handlePrimaryAction = () => {
+    if (noProviderFits || selectedTooLarge) return;
     if (step === "provider") {
       if (supportsExpiry) {
         setStep("expiry");
         return;
       }
-      // Provider has no custom expiry options -> upload directly with its default!
       void uploadWith(provider, provider.defaultExpiry);
       return;
     }
@@ -204,6 +328,22 @@ export function ShareMediaModal({ target, onClose, onToast }: ShareMediaModalPro
       window.setTimeout(() => setCopied(false), 1800);
     }
   };
+
+  const progressLabel = (() => {
+    const host = progress?.provider || provider.domain;
+    if (!progress || progress.phase === "downloading") {
+      return t("share.downloadingCloud");
+    }
+    if (progress.phase === "uploading" && progress.totalBytes > 0 && progress.percent >= 100) {
+      return t("share.waitingServer").replace("{host}", host);
+    }
+    return t("share.uploadingTo").replace("{host}", host);
+  })();
+
+  const indeterminate =
+    !progress ||
+    progress.totalBytes === 0 ||
+    (progress.phase === "uploading" && progress.percent >= 100);
 
   return createPortal(
     <div
@@ -254,11 +394,16 @@ export function ShareMediaModal({ target, onClose, onToast }: ShareMediaModalPro
             )}
             <div className="min-w-0 flex-1">
               <div className="truncate font-medium text-zinc-100">{target.filename}</div>
-              {typeof target.sizeBytes === "number" && target.sizeBytes > 0 && (
+              {effectiveSize !== null ? (
                 <div className="text-[11px] text-zinc-500 tabular-nums">
-                  {formatBytes(target.sizeBytes)}
+                  {formatBytes(effectiveSize)}
                 </div>
-              )}
+              ) : checkingSize ? (
+                <div className="flex items-center gap-1 text-[11px] text-zinc-500">
+                  <Loader2 className="h-3 w-3 animate-spin" />
+                  <span>{t("share.checkingSize")}</span>
+                </div>
+              ) : null}
             </div>
           </div>
 
@@ -270,21 +415,21 @@ export function ShareMediaModal({ target, onClose, onToast }: ShareMediaModalPro
               </div>
               <div className="grid grid-cols-1 gap-2 max-h-[50dvh] overflow-y-auto pr-0.5">
                 {PROVIDERS.map((p) => {
-                  const selected = p.id === providerId;
-                  const tooLarge =
-                    typeof target.sizeBytes === "number" &&
-                    target.sizeBytes > p.maxMb * 1024 * 1024;
+                  const tooLarge = effectiveSize !== null && effectiveSize > p.maxBytes;
+                  const selected = !tooLarge && p.id === providerId;
                   return (
                     <button
                       key={p.id}
                       type="button"
                       disabled={busy || tooLarge}
                       onClick={() => handleSelectProvider(p)}
-                      className={`flex items-start justify-between gap-3 rounded-xl border p-3 text-left transition-colors cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed ${
-                        selected
-                          ? "border-emerald-500/60 bg-emerald-500/12"
-                          : "border-zinc-800 bg-zinc-900/60 hover:bg-zinc-900"
-                      }`}
+                      className={`flex items-start justify-between gap-3 rounded-xl border p-3 text-left transition-colors ${
+                        tooLarge
+                          ? "border-zinc-800/70 bg-zinc-900/30 opacity-45 cursor-not-allowed"
+                          : selected
+                            ? "border-emerald-500/60 bg-emerald-500/12 cursor-pointer"
+                            : "border-zinc-800 bg-zinc-900/60 hover:bg-zinc-900 cursor-pointer"
+                      } disabled:opacity-45 disabled:cursor-not-allowed`}
                     >
                       <div className="min-w-0 space-y-0.5">
                         <div className="flex flex-wrap items-center gap-1.5">
@@ -292,8 +437,14 @@ export function ShareMediaModal({ target, onClose, onToast }: ShareMediaModalPro
                           <span className="font-mono text-[10px] text-zinc-500">
                             {p.domain}
                           </span>
-                          <span className="rounded border border-zinc-700 bg-zinc-950 px-1.5 py-0.5 text-[9.5px] font-medium text-zinc-400">
-                            ≤ {p.maxMb} MiB
+                          <span
+                            className={`rounded border px-1.5 py-0.5 text-[9.5px] font-medium tabular-nums ${
+                              tooLarge
+                                ? "border-rose-500/35 bg-rose-500/10 text-rose-300"
+                                : "border-zinc-700 bg-zinc-950 text-zinc-400"
+                            }`}
+                          >
+                            ≤ {p.limitLabel}
                           </span>
                         </div>
                         <p className="text-[11px] text-zinc-400">
@@ -302,19 +453,28 @@ export function ShareMediaModal({ target, onClose, onToast }: ShareMediaModalPro
                       </div>
                       <span
                         className={`shrink-0 rounded-full border px-2 py-0.5 text-[10px] font-semibold ${
-                          p.expiries.length > 0
-                            ? "border-sky-500/35 bg-sky-500/10 text-sky-300"
-                            : "border-zinc-700 bg-zinc-950 text-zinc-400"
+                          tooLarge
+                            ? "border-rose-500/35 bg-rose-500/10 text-rose-300"
+                            : p.expiries.length > 0
+                              ? "border-sky-500/35 bg-sky-500/10 text-sky-300"
+                              : "border-zinc-700 bg-zinc-950 text-zinc-400"
                         }`}
                       >
-                        {p.expiries.length > 0
-                          ? t("share.customExpiryBadge")
-                          : t("share.directBadge")}
+                        {tooLarge
+                          ? t("share.overLimitBadge")
+                          : p.expiries.length > 0
+                            ? t("share.customExpiryBadge")
+                            : t("share.directBadge")}
                       </span>
                     </button>
                   );
                 })}
               </div>
+              {noProviderFits && (
+                <div className="rounded-xl border border-rose-500/35 bg-rose-500/10 px-3 py-2 text-[11px] text-rose-300">
+                  {t("share.noProviderFits")}
+                </div>
+              )}
             </div>
           ) : (
             <div className="space-y-2">
@@ -347,6 +507,48 @@ export function ShareMediaModal({ target, onClose, onToast }: ShareMediaModalPro
                     </button>
                   );
                 })}
+              </div>
+            </div>
+          )}
+
+          {busy && (
+            <div className="space-y-2 rounded-xl border border-sky-500/30 bg-sky-500/10 p-3">
+              <div className="flex items-center justify-between gap-2 text-[11px]">
+                <span className="flex items-center gap-1.5 font-medium text-sky-200 truncate">
+                  <Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin text-sky-400" />
+                  <span className="truncate">{progressLabel}</span>
+                </span>
+                {progress && progress.totalBytes > 0 && (
+                  <span className="shrink-0 font-mono font-semibold text-sky-200 tabular-nums">
+                    {progress.percent}%
+                  </span>
+                )}
+              </div>
+              <div className="h-1.5 w-full overflow-hidden rounded-full bg-zinc-900/90">
+                <div
+                  className={`h-full rounded-full bg-sky-400 transition-[width] duration-150 ${
+                    indeterminate ? "animate-pulse" : ""
+                  }`}
+                  style={{
+                    width:
+                      progress && progress.totalBytes > 0
+                        ? `${Math.max(2, Math.min(100, progress.percent))}%`
+                        : "100%",
+                  }}
+                />
+              </div>
+              <div className="flex items-center justify-between gap-2 text-[10.5px] font-mono text-zinc-300 tabular-nums">
+                <span>
+                  {progress ? formatBytes(progress.sentBytes) : "0 B"}
+                  {progress && progress.totalBytes > 0
+                    ? ` / ${formatBytes(progress.totalBytes)}`
+                    : ""}
+                </span>
+                <span>
+                  {progress && progress.speedBps > 0
+                    ? `${formatBytes(progress.speedBps)}/s`
+                    : ""}
+                </span>
               </div>
             </div>
           )}
@@ -423,9 +625,9 @@ export function ShareMediaModal({ target, onClose, onToast }: ShareMediaModalPro
             )}
             <button
               type="button"
-              disabled={busy}
+              disabled={busy || noProviderFits || selectedTooLarge}
               onClick={handlePrimaryAction}
-              className="inline-flex items-center gap-1.5 rounded-xl bg-emerald-500 px-4 py-2 text-xs font-semibold text-zinc-950 hover:bg-emerald-400 disabled:opacity-50 cursor-pointer zq-press"
+              className="inline-flex items-center gap-1.5 rounded-xl bg-emerald-500 px-4 py-2 text-xs font-semibold text-zinc-950 hover:bg-emerald-400 disabled:opacity-50 disabled:cursor-not-allowed cursor-pointer zq-press"
             >
               {busy ? (
                 <Loader2 className="h-3.5 w-3.5 animate-spin" />
