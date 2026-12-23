@@ -18,6 +18,7 @@ import {
   Settings,
   Sparkles,
   Trash2,
+  Unplug,
   Users,
   X,
 } from "lucide-react";
@@ -63,6 +64,7 @@ interface SidebarProps {
   onCloseMobile: () => void;
   canLockVault?: boolean;
   onLockVault?: () => void;
+  onDisconnectServer?: () => void;
 }
 
 const NAV_ITEMS: Array<{ id: PageId; labelKey: TranslationKey; icon: typeof Images }> = [
@@ -103,6 +105,7 @@ export function Sidebar({
   onCloseMobile,
   canLockVault,
   onLockVault,
+  onDisconnectServer,
 }: SidebarProps) {
   const { t } = useI18n();
   const [collapsed, setCollapsed] = useState<boolean>(() => {
@@ -564,9 +567,21 @@ export function Sidebar({
                 type="button"
                 onClick={onLockVault}
                 title={t("sidebar.lockApp")}
+                aria-label={t("sidebar.lockApp")}
                 className="flex h-9 w-9 items-center justify-center rounded-xl border border-zinc-800 bg-zinc-900 text-amber-400 hover:bg-zinc-800 cursor-pointer zq-press"
               >
                 <Lock className="h-4 w-4" />
+              </button>
+            )}
+            {onDisconnectServer && (
+              <button
+                type="button"
+                onClick={onDisconnectServer}
+                title={t("sidebar.disconnect")}
+                aria-label={t("sidebar.disconnect")}
+                className="flex h-9 w-9 items-center justify-center rounded-xl border border-rose-500/30 bg-rose-500/10 text-rose-400 hover:bg-rose-500/20 cursor-pointer zq-press"
+              >
+                <Unplug className="h-4 w-4" />
               </button>
             )}
             {updateInfo?.hasUpdate && onOpenUpdate && (
@@ -680,15 +695,31 @@ export function Sidebar({
               </div>
             </button>
           )}
-          {canLockVault && onLockVault && (
-            <button
-              type="button"
-              onClick={onLockVault}
-              className="mt-1 flex w-full items-center justify-center gap-1.5 rounded-lg border border-amber-500/30 bg-amber-500/10 px-2 py-1.5 text-[11px] font-medium text-amber-300 hover:bg-amber-500/20 transition cursor-pointer zq-press"
-            >
-              <Lock className="h-3 w-3" />
-              {t("sidebar.lockApp")}
-            </button>
+          {((canLockVault && onLockVault) || onDisconnectServer) && (
+            <div className="mt-1 flex items-center gap-1.5">
+              {canLockVault && onLockVault && (
+                <button
+                  type="button"
+                  onClick={onLockVault}
+                  className="flex min-w-0 flex-1 items-center justify-center gap-1.5 rounded-lg border border-amber-500/30 bg-amber-500/10 px-2 py-1.5 text-[11px] font-medium text-amber-300 hover:bg-amber-500/20 transition cursor-pointer zq-press"
+                  title={t("sidebar.lockApp")}
+                >
+                  <Lock className="h-3 w-3 shrink-0" />
+                  <span className="truncate">{t("sidebar.lockApp")}</span>
+                </button>
+              )}
+              {onDisconnectServer && (
+                <button
+                  type="button"
+                  onClick={onDisconnectServer}
+                  className="flex min-w-0 flex-1 items-center justify-center gap-1.5 rounded-lg border border-rose-500/30 bg-rose-500/10 px-2 py-1.5 text-[11px] font-medium text-rose-300 hover:bg-rose-500/20 transition cursor-pointer zq-press"
+                  title={t("sidebar.disconnect")}
+                >
+                  <Unplug className="h-3 w-3 shrink-0" />
+                  <span className="truncate">{t("sidebar.disconnect")}</span>
+                </button>
+              )}
+            </div>
           )}
           {updateInfo?.hasUpdate && onOpenUpdate && (
             <button

@@ -237,6 +237,7 @@ export function App() {
     if (/^#hub\b/i.test(h) || /url=/i.test(h) || /[?&]url=/i.test(q)) return true;
     return !getApiBaseUrl();
   });
+  const [skipHubAutoConnect, setSkipHubAutoConnect] = useState(false);
   const [hubNotice, setHubNotice] = useState("");
   const [serverEpoch, setServerEpoch] = useState(0);
   const [remoteUnreachable, setRemoteUnreachable] = useState(false);
@@ -1045,9 +1046,12 @@ export function App() {
     }
   }, [refreshAll, showToast]);
 
-  // Auto-run Sync Library once when an active account has a web session but no local cached metadata yet
+  // Auto-run Sync Library once only on Desktop when an active account has never synced yet.
+  // WebUI/Connect sessions read cached state from the host and never trigger hidden syncs.
   useEffect(() => {
+    if (!isTauri()) return;
     if (!activeAccount || !activeAccount.hasWebSession || !online) return;
+    if (activeAccount.lastSyncedAt && activeAccount.lastSyncedAt > 0) return;
     if (cachedTotal !== 0) return;
     if (syncingRef.current) return;
     const key = activeAccount.email.toLowerCase();
@@ -1056,6 +1060,25 @@ export function App() {
     showToast(tRef.current("app.autoSyncingFor", { email: activeAccount.email }));
     void handleSyncLibrary();
   }, [activeAccount, online, cachedTotal, handleSyncLibrary, showToast]);
+
+  const handleDisconnectServer = useCallback(() => {
+    if (!hostedPwa) return;
+    setMobileMenuOpen(false);
+    setApiBaseUrl("");
+    setWebToken("");
+    setActiveServerUrl("");
+    setAccounts([]);
+    setVaultStatus(null);
+    setRemoteUnreachable(false);
+    setWebTokenModalOpen(false);
+    setWebTokenRequired(false);
+    setWebTokenReason("");
+    setHubNotice("");
+    resetAccountScopedUi("");
+    setSkipHubAutoConnect(true);
+    setShowConnectHub(true);
+    setServerEpoch((n) => n + 1);
+  }, [hostedPwa, resetAccountScopedUi]);
 
   const activeAlbumKeyRef = useRef<string | null>(activeAlbumFilter);
   activeAlbumKeyRef.current = activeAlbumFilter;
@@ -1346,6 +1369,7 @@ export function App() {
             <ConnectHub
               activeServerUrl={activeServerUrl}
               initialNotice={hubNotice}
+              skipAutoConnect={skipHubAutoConnect}
               onConnectInPlace={(dev) => {
                 setApiBaseUrl(dev.url);
                 setWebToken(dev.token);
@@ -1353,6 +1377,7 @@ export function App() {
                 setVaultStatus(null);
                 setRemoteUnreachable(false);
                 setHubNotice("");
+                setSkipHubAutoConnect(false);
                 setWebTokenModalOpen(false);
                 setWebTokenRequired(false);
                 setShowConnectHub(false);
@@ -1427,6 +1452,7 @@ export function App() {
         onCloseMobile={() => setMobileMenuOpen(false)}
         canLockVault={Boolean(vaultStatus?.hasPassword && !vaultStatus.locked)}
         onLockVault={requestLockVault}
+        onDisconnectServer={hostedPwa ? handleDisconnectServer : undefined}
       />
 
       <div className="flex min-h-0 min-w-0 flex-1 flex-col">

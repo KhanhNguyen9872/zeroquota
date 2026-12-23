@@ -97,6 +97,7 @@ const EN = {
   "sidebar.speedLimitTooltip": "Speed limit active — Download: {dl} · Upload: {ul}. Click to adjust in Settings.",
   "sidebar.speedNoLimit": "No limit",
   "sidebar.lockApp": "Lock App",
+  "sidebar.disconnect": "Disconnect",
 
   // Vault / Encryption & App Lock
   "vault.lockScreenTitle": "ZeroQuota is Locked",
@@ -1549,6 +1550,7 @@ const VI: Record<TranslationKey, string> = {
   "sidebar.speedLimitTooltip": "Đang bật giới hạn tốc độ — Tải xuống: {dl} · Tải lên: {ul}. Bấm để chỉnh trong Cài đặt.",
   "sidebar.speedNoLimit": "Không giới hạn",
   "sidebar.lockApp": "Khóa ứng dụng",
+  "sidebar.disconnect": "Ngắt kết nối",
 
   // Vault / Encryption & App Lock
   "vault.lockScreenTitle": "ZeroQuota đang bị khóa",

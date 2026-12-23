@@ -1678,12 +1678,15 @@ impl AppState {
         };
 
         let cached_count = self.db.count_media_for_account(&email).unwrap_or(0);
-        let is_empty_full = cached_count == 0 && allow_full_if_empty;
         let last_full_effective = if ts.last_full_ms > 0 {
             ts.last_full_ms
         } else {
             acc.last_synced_at.unwrap_or(0)
         };
+        let is_empty_full = cached_count == 0
+            && allow_full_if_empty
+            && (last_full_effective == 0
+                || now - last_full_effective >= FULL_RECONCILE_INTERVAL_MS);
         let needs_periodic_full =
             cached_count > 0 && (now - last_full_effective >= FULL_RECONCILE_INTERVAL_MS);
         let should_refresh_albums =
@@ -1848,16 +1851,14 @@ impl AppState {
             .flatten()
             .and_then(|a| a.last_synced_at)
             .unwrap_or(0);
-        let cached_count = self.db.count_media_for_account(&email).unwrap_or(0);
         let last_full_effective = if ts.last_full_ms > 0 {
             ts.last_full_ms
         } else {
             last_synced_at
         };
         let run_full = force_full
-            || cached_count == 0
-            || (now - last_full_effective >= FULL_RECONCILE_INTERVAL_MS)
-            || (ts.last_smart_ms > 0 && now - ts.last_smart_ms < 60_000);
+            || last_full_effective == 0
+            || (now - last_full_effective >= FULL_RECONCILE_INTERVAL_MS);
 
         let mut payload = if run_full {
             let st_db = self.clone();

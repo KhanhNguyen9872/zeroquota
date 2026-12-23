@@ -58,6 +58,7 @@ interface BeforeInstallPromptEvent extends Event {
 interface ConnectHubProps {
   activeServerUrl?: string;
   initialNotice?: string;
+  skipAutoConnect?: boolean;
   onConnectInPlace: (device: SavedHubDevice) => void;
   onCancel?: () => void;
 }
@@ -254,6 +255,7 @@ function isIosSafari(): boolean {
 export function ConnectHub({
   activeServerUrl,
   initialNotice,
+  skipAutoConnect = false,
   onConnectInPlace,
   onCancel,
 }: ConnectHubProps) {
@@ -521,7 +523,7 @@ export function ConnectHub({
 
       if (!devicesRef.current.length) return;
       const results = await pingAll();
-      if (stayRequested || onCancel || !autoConnect) return;
+      if (stayRequested || onCancel || skipAutoConnect || !autoConnect) return;
 
       const sorted = [...devicesRef.current].sort((a, b) => {
         if (Boolean(b.isDefault) !== Boolean(a.isDefault)) return b.isDefault ? 1 : -1;
