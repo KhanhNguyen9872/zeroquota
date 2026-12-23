@@ -901,6 +901,16 @@ pub struct AppState {
     runtime_handle: std::sync::RwLock<Option<tokio::runtime::Handle>>,
 }
 
+pub struct ReclaimJobRunGuard(Arc<AppState>);
+
+impl Drop for ReclaimJobRunGuard {
+    fn drop(&mut self) {
+        if let Ok(mut g) = self.0.reclaim_running_job.lock() {
+            *g = None;
+        }
+    }
+}
+
 impl AppState {
     pub fn init_default() -> Result<Arc<Self>, Box<dyn std::error::Error + Send + Sync>> {
         let paths = AppPaths::default_os();
@@ -7776,6 +7786,27 @@ impl AppState {
         });
     }
 
+    /// Atomically reserves `reclaim_running_job` for `job_id`.
+    /// Returns `Ok(Some(guard))` when acquired, `Ok(None)` if the same `job_id` is already running,
+    /// or `Err` if a different job holds the lock.
+    pub fn try_acquire_reclaim_job(
+        self: &Arc<Self>,
+        job_id: &str,
+    ) -> Result<Option<ReclaimJobRunGuard>, String> {
+        let mut guard = self
+            .reclaim_running_job
+            .lock()
+            .map_err(|_| "reclaim lock poisoned".to_string())?;
+        if let Some(ref running_id) = *guard {
+            if running_id == job_id {
+                return Ok(None);
+            }
+            return Err(format!("Another reclaim job ({running_id}) is already running."));
+        }
+        *guard = Some(job_id.to_string());
+        Ok(Some(ReclaimJobRunGuard(self.clone())))
+    }
+
     pub fn spawn_reclaim_job(
         self: &Arc<Self>,
         job_id: String,
@@ -7796,19 +7827,9 @@ impl AppState {
         {
             return Err(format!("No web session saved for {email}. Sign in via Google first."));
         }
-        {
-            let mut guard = self
-                .reclaim_running_job
-                .lock()
-                .map_err(|_| "reclaim lock poisoned".to_string())?;
-            if let Some(ref running_id) = *guard {
-                if running_id == &job_id {
-                    return Ok("running".to_string());
-                }
-                return Err(format!("Another reclaim job ({running_id}) is already running."));
-            }
-            *guard = Some(job_id.clone());
-        }
+        let Some(_run_guard) = self.try_acquire_reclaim_job(&job_id)? else {
+            return Ok("running".to_string());
+        };
 
         self.reclaim_pause.store(false, Ordering::Relaxed);
         self.reclaim_stop.store(false, Ordering::Relaxed);
@@ -7833,17 +7854,8 @@ impl AppState {
         let st = self.clone();
         let jid = job_id.clone();
 
-        struct ReclaimRunGuard(Arc<AppState>);
-        impl Drop for ReclaimRunGuard {
-            fn drop(&mut self) {
-                if let Ok(mut g) = self.0.reclaim_running_job.lock() {
-                    *g = None;
-                }
-            }
-        }
-
         self.spawn_bg(async move {
-            let _run_guard = ReclaimRunGuard(st.clone());
+            let _run_guard = _run_guard;
             let email_for_reconcile = email.clone();
             let cloud = crate::reclaimer::LiveReclaimCloudClient::new(st.clone(), email.clone());
             let et = st.exiftool_path();

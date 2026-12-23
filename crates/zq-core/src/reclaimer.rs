@@ -2648,6 +2648,30 @@ pub async fn run_reclaim_finalize(
             .filter(|i| i.is_locked && i.state == "await_trash_purge" && !i.dedup_key.is_empty())
             .collect();
         if !locked_waiting.is_empty() {
+            let total_before = all_before.len() as i64;
+            let completed_before = all_before.iter().filter(|i| i.state == "done").count() as i64;
+            let failed_before = all_before.iter().filter(|i| i.state == "failed").count() as i64;
+            emit_progress(
+                &on_progress,
+                ReclaimProgressEvent {
+                    job_id: job_id.to_string(),
+                    status: "await_trash_purge".to_string(),
+                    item_id: None,
+                    filename: None,
+                    is_video: false,
+                    step: "checking_locked".to_string(),
+                    item_percent: 0,
+                    downloaded_bytes: 0,
+                    total_bytes: None,
+                    completed: completed_before,
+                    failed: failed_before,
+                    total: total_before,
+                    message: format!(
+                        "Checking Locked Folder ({} item(s)) before re-upload...",
+                        locked_waiting.len()
+                    ),
+                },
+            );
             if let Some(live_locked) = cloud.list_locked_dedup_keys().await? {
                 let still_locked_ids: Vec<i64> = locked_waiting
                     .iter()

@@ -534,7 +534,10 @@ export function ReclaimerPage({
 
   useEffect(() => {
     if (!activeJob || activeJob.status !== "await_trash_purge") return;
+    let inFlight = false;
     const timer = setInterval(async () => {
+      if (inFlight) return;
+      inFlight = true;
       try {
         const updated = await bridge.finalizeReclaim(activeJob.id, false);
         if (updated.status !== "await_trash_purge") {
@@ -544,6 +547,8 @@ export function ReclaimerPage({
         }
       } catch {
         // Ignore transient poll error
+      } finally {
+        inFlight = false;
       }
     }, 5000);
     return () => clearInterval(timer);
@@ -662,9 +667,10 @@ export function ReclaimerPage({
     liveProgress &&
     activeJob &&
     liveProgress.jobId === activeJob.id &&
-    !["paused", "paused_offline", "stopped", "failed", "await_trash_purge", "done"].includes(
+    (!["paused", "paused_offline", "stopped", "failed", "await_trash_purge", "done"].includes(
       activeJob.status
-    )
+    ) ||
+      (activeJob.status === "await_trash_purge" && liveProgress.step === "checking_locked"))
       ? liveProgress
       : null;
   const activeIdx = activeJob
@@ -1897,12 +1903,18 @@ export function ReclaimerPage({
                 </div>
               )}
 
-              {activeJob.status === "await_trash_purge" && (
-                <div className="rounded-xl border border-amber-500/30 bg-amber-500/10 p-3 text-xs text-amber-200">
-                  {t("reclaim.trashBannerBefore")} <strong>{t("reclaim.emptyTrash")}</strong>{" "}
-                  {t("reclaim.trashBannerAfter")}
-                </div>
-              )}
+              {activeJob.status === "await_trash_purge" &&
+                (currentProgress?.step === "checking_locked" ? (
+                  <div className="flex items-center gap-2 rounded-xl border border-sky-500/35 bg-sky-500/10 p-3 text-xs text-sky-200">
+                    <Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin text-sky-400" />
+                    <span>{currentProgress.message || t("reclaim.checkingLockedBanner")}</span>
+                  </div>
+                ) : (
+                  <div className="rounded-xl border border-amber-500/30 bg-amber-500/10 p-3 text-xs text-amber-200">
+                    {t("reclaim.trashBannerBefore")} <strong>{t("reclaim.emptyTrash")}</strong>{" "}
+                    {t("reclaim.trashBannerAfter")}
+                  </div>
+                ))}
 
               {(() => {
                 const failedItemCount = Math.max(

@@ -1527,6 +1527,13 @@ async fn finalize_reclaim(
     if state.secrets.load_web_session(&email).map_err(|e| e.to_string())?.is_none() {
         return Err(format!("No web session saved for {email}. Sign in via Google first."));
     }
+    let Some(_run_guard) = state.inner().try_acquire_reclaim_job(&job_id)? else {
+        return state
+            .db
+            .get_reclaim_job(&job_id)
+            .map_err(|e| e.to_string())?
+            .ok_or_else(|| format!("job not found: {job_id}"));
+    };
     state.reclaim_pause.store(false, Ordering::Relaxed);
     state.reclaim_stop.store(false, Ordering::Relaxed);
     let cloud = LiveReclaimCloudClient::new(state.inner().clone(), email.clone());

@@ -2166,6 +2166,17 @@ async fn api_reclaim_finalize(
         Ok(None) => return bad_req(format!("No web session saved for {email}. Sign in via Google first.")).into_response(),
         Err(e) => return bad_req(e.to_string()).into_response(),
     }
+    let _run_guard = match state.try_acquire_reclaim_job(&req.job_id) {
+        Ok(Some(g)) => g,
+        Ok(None) => {
+            return match state.db.get_reclaim_job(&req.job_id) {
+                Ok(Some(job)) => Json(job).into_response(),
+                Ok(None) => bad_req(format!("job not found: {}", req.job_id)).into_response(),
+                Err(e) => internal_err(e.to_string()).into_response(),
+            };
+        }
+        Err(e) => return bad_req(e).into_response(),
+    };
     state.reclaim_pause.store(false, Ordering::Relaxed);
     state.reclaim_stop.store(false, Ordering::Relaxed);
     let cloud = LiveReclaimCloudClient::new(state.clone(), email.clone());
