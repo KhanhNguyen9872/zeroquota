@@ -196,12 +196,13 @@ jobs:
 
   release:
     needs: build
-    if: startsWith(github.ref, 'refs/tags/v')
+    if: always() && startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
     permissions:
       contents: write
     steps:
       - name: Download all build artifacts
+        continue-on-error: true
         uses: actions/download-artifact@v4
         with:
           path: release-artifacts
@@ -210,13 +211,19 @@ jobs:
       - name: Flatten release assets
         run: |
           mkdir -p release-files
-          find release-artifacts -type f \( -name '*.exe' -o -name '*.msi' -o -name '*.zip' -o -name '*.AppImage' -o -name '*.deb' -o -name '*.rpm' -o -name '*.dmg' \) -exec cp {} release-files/ \;
+          if [ -d release-artifacts ]; then
+            find release-artifacts -type f \( -name '*.exe' -o -name '*.msi' -o -name '*.zip' -o -name '*.AppImage' -o -name '*.deb' -o -name '*.rpm' -o -name '*.dmg' \) -exec cp {} release-files/ \;
+          fi
           ls -lh release-files
 
       - name: Publish GitHub Release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
+          if [ -z "$(ls -A release-files 2>/dev/null)" ]; then
+            echo "No release assets were produced; skipping publish."
+            exit 0
+          fi
           TAG="${GITHUB_REF_NAME}"
           REPO="${GITHUB_REPOSITORY}"
           if gh release view "$TAG" --repo "$REPO" >/dev/null 2>&1; then

@@ -252,6 +252,11 @@ function isIosSafari(): boolean {
   return /iphone|ipad|ipod/i.test(ua) && /safari/i.test(ua) && !/crios|fxios|edgios/i.test(ua);
 }
 
+function isAndroidDevice(): boolean {
+  if (typeof navigator === "undefined") return false;
+  return /android/i.test(navigator.userAgent || "");
+}
+
 export function ConnectHub({
   activeServerUrl,
   initialNotice,
@@ -291,8 +296,13 @@ export function ConnectHub({
   const redirectIntervalRef = useRef<number | null>(null);
 
   // Install PWA & Fullscreen
-  const [deferredInstall, setDeferredInstall] = useState<BeforeInstallPromptEvent | null>(null);
-  const [iosGuideOpen, setIosGuideOpen] = useState(false);
+  const [deferredInstall, setDeferredInstall] = useState<BeforeInstallPromptEvent | null>(() => {
+    if (typeof window === "undefined") return null;
+    const saved = (window as Window & { __zqDeferredInstallPrompt?: BeforeInstallPromptEvent | null })
+      .__zqDeferredInstallPrompt;
+    return saved ?? null;
+  });
+  const [installGuideKind, setInstallGuideKind] = useState<null | "ios" | "android">(null);
   const [isFullscreen, setIsFullscreen] = useState(false);
 
   // Add / Edit modal
@@ -560,23 +570,37 @@ export function ConnectHub({
 
   // PWA install & fullscreen listeners
   useEffect(() => {
+    const win = window as Window & {
+      __zqDeferredInstallPrompt?: BeforeInstallPromptEvent | null;
+    };
+    const syncSavedPrompt = () => {
+      if (win.__zqDeferredInstallPrompt) {
+        setDeferredInstall(win.__zqDeferredInstallPrompt);
+      }
+    };
+    syncSavedPrompt();
     const onPrompt = (e: Event) => {
       e.preventDefault();
+      win.__zqDeferredInstallPrompt = e as BeforeInstallPromptEvent;
       setDeferredInstall(e as BeforeInstallPromptEvent);
     };
     const onInstalled = () => {
+      win.__zqDeferredInstallPrompt = null;
       setDeferredInstall(null);
+      setInstallGuideKind(null);
       showToastMsg(t("hub.installDone"));
     };
     const onFs = () => setIsFullscreen(Boolean(document.fullscreenElement));
     const onNet = () => setOnline(navigator.onLine);
     window.addEventListener("beforeinstallprompt", onPrompt);
+    window.addEventListener("zq:pwa-install-available", syncSavedPrompt);
     window.addEventListener("appinstalled", onInstalled);
     document.addEventListener("fullscreenchange", onFs);
     window.addEventListener("online", onNet);
     window.addEventListener("offline", onNet);
     return () => {
       window.removeEventListener("beforeinstallprompt", onPrompt);
+      window.removeEventListener("zq:pwa-install-available", syncSavedPrompt);
       window.removeEventListener("appinstalled", onInstalled);
       document.removeEventListener("fullscreenchange", onFs);
       window.removeEventListener("online", onNet);
@@ -806,23 +830,31 @@ export function ConnectHub({
       } else if (document.documentElement?.requestFullscreen) {
         await document.documentElement.requestFullscreen();
       } else if (isIosSafari()) {
-        setIosGuideOpen(true);
+        setInstallGuideKind("ios");
       }
     } catch {
-      if (isIosSafari()) setIosGuideOpen(true);
+      if (isIosSafari()) setInstallGuideKind("ios");
+      else if (isAndroidDevice()) setInstallGuideKind("android");
     }
   };
 
   const handleInstallClick = async () => {
-    if (deferredInstall) {
-      await deferredInstall.prompt();
-      const choice = await deferredInstall.userChoice;
+    const win = window as Window & {
+      __zqDeferredInstallPrompt?: BeforeInstallPromptEvent | null;
+    };
+    const promptEv = deferredInstall || win.__zqDeferredInstallPrompt || null;
+    if (promptEv) {
+      await promptEv.prompt();
+      const choice = await promptEv.userChoice;
       if (choice.outcome === "accepted") {
         showToastMsg(t("hub.installDone"));
       }
+      win.__zqDeferredInstallPrompt = null;
       setDeferredInstall(null);
     } else if (isIosSafari()) {
-      setIosGuideOpen(true);
+      setInstallGuideKind("ios");
+    } else if (isAndroidDevice()) {
+      setInstallGuideKind("android");
     }
   };
 
@@ -833,7 +865,8 @@ export function ConnectHub({
     });
   }, [devices]);
 
-  const showInstallBtn = !isStandaloneMode() && (Boolean(deferredInstall) || isIosSafari());
+  const showInstallBtn =
+    !isStandaloneMode() && (Boolean(deferredInstall) || isIosSafari() || isAndroidDevice());
   const canFullscreen =
     !isStandaloneMode() &&
     typeof document !== "undefined" &&
@@ -1544,32 +1577,46 @@ export function ConnectHub({
         </div>
       )}
 
-      {/* iOS Safari Add to Home Screen Modal */}
-      {iosGuideOpen && (
+      {/* iOS / Android Manual Install Guide Modal */}
+      {installGuideKind && (
         <div
           className="fixed inset-0 z-50 flex items-end sm:items-center justify-center bg-black/75 backdrop-blur-sm sm:p-4"
-          onClick={() => setIosGuideOpen(false)}
+          onClick={() => setInstallGuideKind(null)}
         >
           <div
             className="w-full sm:max-w-md rounded-t-3xl sm:rounded-2xl border border-zinc-800 bg-zinc-950 p-5 space-y-3 pb-[max(1.25rem,env(safe-area-inset-bottom))]"
             onClick={(e) => e.stopPropagation()}
           >
             <div className="flex items-center justify-between">
-              <h2 className="text-sm font-bold text-zinc-100">{t("hub.iosTitle")}</h2>
+              <h2 className="text-sm font-bold text-zinc-100">
+                {installGuideKind === "android" ? t("hub.androidTitle") : t("hub.iosTitle")}
+              </h2>
               <button
                 type="button"
-                onClick={() => setIosGuideOpen(false)}
+                onClick={() => setInstallGuideKind(null)}
                 className="rounded-lg p-1 text-zinc-400 hover:text-zinc-100 cursor-pointer"
               >
                 <X className="h-4 w-4" />
               </button>
             </div>
             <ol className="list-decimal pl-5 space-y-2 text-xs sm:text-sm text-zinc-300 leading-relaxed">
-              <li>{t("hub.iosStep1")}</li>
-              <li>{t("hub.iosStep2")}</li>
-              <li>{t("hub.iosStep3")}</li>
+              {installGuideKind === "android" ? (
+                <>
+                  <li>{t("hub.androidStep1")}</li>
+                  <li>{t("hub.androidStep2")}</li>
+                  <li>{t("hub.androidStep3")}</li>
+                </>
+              ) : (
+                <>
+                  <li>{t("hub.iosStep1")}</li>
+                  <li>{t("hub.iosStep2")}</li>
+                  <li>{t("hub.iosStep3")}</li>
+                </>
+              )}
             </ol>
-            <p className="text-xs text-zinc-500">{t("hub.iosHint")}</p>
+            <p className="text-xs text-zinc-500">
+              {installGuideKind === "android" ? t("hub.androidHint") : t("hub.iosHint")}
+            </p>
           </div>
         </div>
       )}

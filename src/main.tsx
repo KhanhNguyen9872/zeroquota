@@ -9,6 +9,18 @@ import "./index.css";
 
 installGlobalErrorHandlers();
 
+if (typeof window !== "undefined" && !("__TAURI_INTERNALS__" in window) && isHostedPwa()) {
+  const win = window as Window & { __zqDeferredInstallPrompt?: Event | null };
+  window.addEventListener("beforeinstallprompt", (e) => {
+    e.preventDefault();
+    win.__zqDeferredInstallPrompt = e;
+    window.dispatchEvent(new Event("zq:pwa-install-available"));
+  });
+  window.addEventListener("appinstalled", () => {
+    win.__zqDeferredInstallPrompt = null;
+  });
+}
+
 ReactDOM.createRoot(document.getElementById("root")!).render(
   <React.StrictMode>
     <I18nProvider>

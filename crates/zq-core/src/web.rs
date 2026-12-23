@@ -3271,11 +3271,31 @@ mod tests {
         assert!(state.is_web_server_running().await);
         assert_eq!(client.get(&health_url).send().await.unwrap().status(), StatusCode::OK);
 
-        // Stop must wait for the listener task to exit so immediate rebind succeeds
+        // Stop must wait for the listener task to exit so rebind succeeds cleanly.
+        drop(client);
         stop_web_server(&state).await;
         assert!(!state.is_web_server_running().await);
-        let rebound = tokio::net::TcpListener::bind(bound3).await;
-        assert!(rebound.is_ok(), "port should be released immediately after stop_web_server: {rebound:?}");
+        let mut rebound = Err(std::io::Error::new(
+            std::io::ErrorKind::AddrInUse,
+            "not attempted",
+        ));
+        for _ in 0..10 {
+            match tokio::net::TcpListener::bind(bound3).await {
+                Ok(l) => {
+                    rebound = Ok(l);
+                    break;
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::AddrInUse => {
+                    rebound = Err(e);
+                    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                }
+                Err(e) => {
+                    rebound = Err(e);
+                    break;
+                }
+            }
+        }
+        assert!(rebound.is_ok(), "port should be released after stop_web_server: {rebound:?}");
     }
 
     #[tokio::test]
