@@ -2274,6 +2274,22 @@ fn clear_web_clients(state: State<'_, Arc<AppState>>) -> CmdResult<zq_core::stat
 }
 
 #[tauri::command]
+fn disconnect_web_client(
+    state: State<'_, Arc<AppState>>,
+    id: String,
+) -> CmdResult<zq_core::state::WebClientsSnapshot> {
+    Ok(state.kick_web_client(&id))
+}
+
+#[tauri::command]
+fn unblock_web_client(
+    state: State<'_, Arc<AppState>>,
+    id: String,
+) -> CmdResult<zq_core::state::WebClientsSnapshot> {
+    Ok(state.unblock_web_client(&id))
+}
+
+#[tauri::command]
 async fn get_app_metrics(
     state: State<'_, Arc<AppState>>,
 ) -> CmdResult<zq_core::metrics::AppResourceMetrics> {
@@ -3184,6 +3200,8 @@ pub fn run() {
             stop_tunnel,
             get_web_clients,
             clear_web_clients,
+            disconnect_web_client,
+            unblock_web_client,
             get_app_metrics,
             get_vault_status,
             get_vault_migration_status,

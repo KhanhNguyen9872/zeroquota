@@ -201,7 +201,11 @@ fn extract_client_ip(headers: &HeaderMap, peer_ip: Option<std::net::IpAddr>) -> 
         .and_then(|v| v.to_str().ok())
         .map(|h| {
             let low = h.to_ascii_lowercase();
-            low.contains(".trycloudflare.com") || low.contains(".lhr.life")
+            low.contains(".trycloudflare.com")
+                || low.contains(".lhr.life")
+                || low.contains(".pinggy.link")
+                || low.contains(".serveo.net")
+                || low.contains(".serveousercontent.com")
         })
         .unwrap_or(false);
     if let Some(real_ip) = headers
@@ -278,17 +282,16 @@ fn parse_user_agent_device(ua: &str, client_mode: &str) -> (String, String, Stri
     )
 }
 
-fn record_client_from_parts(
-    state: &AppState,
+fn resolve_client_identity(
     headers: &HeaderMap,
     query: Option<&str>,
     peer_ip: Option<std::net::IpAddr>,
-    is_ws_open: bool,
-) -> String {
+) -> (String, String, bool, String, String) {
     let ua = headers
         .get(header::USER_AGENT)
         .and_then(|v| v.to_str().ok())
-        .unwrap_or("");
+        .unwrap_or("")
+        .to_string();
     let mode_raw = headers
         .get("x-zq-client-mode")
         .and_then(|v| v.to_str().ok())
@@ -306,7 +309,18 @@ fn record_client_from_parts(
         .and_then(sanitize_client_id)
         .or_else(|| extract_query_param(query, "cid").and_then(sanitize_client_id))
         .unwrap_or_else(|| format!("auto_{}", fnv1a_hex(&format!("{ip}|{ua}|{client_mode}"))));
-    let (device_name, device_type, browser, os) = parse_user_agent_device(ua, &client_mode);
+    (id, ip, via_tunnel, client_mode, ua)
+}
+
+fn record_client_from_parts(
+    state: &AppState,
+    headers: &HeaderMap,
+    query: Option<&str>,
+    peer_ip: Option<std::net::IpAddr>,
+    is_ws_open: bool,
+) -> String {
+    let (id, ip, via_tunnel, client_mode, ua) = resolve_client_identity(headers, query, peer_ip);
+    let (device_name, device_type, browser, os) = parse_user_agent_device(&ua, &client_mode);
     state.record_web_client(
         id.clone(),
         device_name,
@@ -364,8 +378,21 @@ async fn bearer_auth(
         return (StatusCode::UNAUTHORIZED, Json(ApiError { error: "unauthorized".into() })).into_response();
     }
     let path = req.uri().path();
+    let peer_ip = req.extensions().get::<ConnectInfo<SocketAddr>>().map(|c| c.0.ip());
+    if path != "/api/web/clients" {
+        let (cid, _, _, _, _) =
+            resolve_client_identity(req.headers(), req.uri().query(), peer_ip);
+        if state.is_web_client_blocked(&cid) {
+            return (
+                StatusCode::UNAUTHORIZED,
+                Json(ApiError {
+                    error: "session_disconnected".into(),
+                }),
+            )
+                .into_response();
+        }
+    }
     if !matches!(path, "/api/health" | "/api/web/clients" | "/api/metrics" | "/api/ws") {
-        let peer_ip = req.extensions().get::<ConnectInfo<SocketAddr>>().map(|c| c.0.ip());
         record_client_from_parts(&state, req.headers(), req.uri().query(), peer_ip, false);
     }
     if state.vault.is_locked()
@@ -507,6 +534,8 @@ pub fn build_router(state: Arc<AppState>, dist_dir: Option<PathBuf>) -> Router {
             "/web/clients",
             get(api_get_web_clients).delete(api_clear_web_clients),
         )
+        .route("/web/clients/disconnect", post(api_disconnect_web_client))
+        .route("/web/clients/unblock", post(api_unblock_web_client))
         .route("/updates/check", get(api_check_updates))
         .route("/updates/reinstall-info", get(api_get_reinstall_info))
         .route("/ws", get(api_ws));
@@ -2852,6 +2881,14 @@ async fn api_clear_web_clients(State(_state): State<Arc<AppState>>) -> impl Into
     desktop_only_err("Clearing connected device history")
 }
 
+async fn api_disconnect_web_client(State(_state): State<Arc<AppState>>) -> impl IntoResponse {
+    desktop_only_err("Disconnecting WebUI clients")
+}
+
+async fn api_unblock_web_client(State(_state): State<Arc<AppState>>) -> impl IntoResponse {
+    desktop_only_err("Unblocking WebUI clients")
+}
+
 struct WsClientGuard {
     state: Arc<AppState>,
     id: String,
@@ -2881,6 +2918,17 @@ async fn api_ws(
         .extensions
         .get::<ConnectInfo<SocketAddr>>()
         .map(|c| c.0.ip());
+    let (cid, _, _, _, _) =
+        resolve_client_identity(&parts.headers, parts.uri.query(), peer_ip);
+    if state.is_web_client_blocked(&cid) {
+        return (
+            StatusCode::UNAUTHORIZED,
+            Json(ApiError {
+                error: "session_disconnected".into(),
+            }),
+        )
+            .into_response();
+    }
     let client_id = record_client_from_parts(
         &state,
         &parts.headers,
@@ -2894,12 +2942,25 @@ async fn api_ws(
 async fn handle_ws(state: Arc<AppState>, mut socket: WebSocket, client_id: String) {
     let _guard = WsClientGuard {
         state: state.clone(),
-        id: client_id,
+        id: client_id.clone(),
     };
     let mut rx = state.events_tx.subscribe();
     let mut sync_rx = state.sync_tx.subscribe();
+    let mut kick_rx = state.web_client_kick_tx.subscribe();
     loop {
         tokio::select! {
+            Ok(kicked_id) = kick_rx.recv() => {
+                if kicked_id == client_id {
+                    let msg = json!({
+                        "kind": "web:session_disconnected",
+                        "payload": { "reason": "session_disconnected" }
+                    })
+                    .to_string();
+                    let _ = socket.send(Message::Text(msg.into())).await;
+                    let _ = socket.send(Message::Close(None)).await;
+                    break;
+                }
+            }
             Ok(ev) = rx.recv() => {
                 // Never forward sensitive library/account/transfer events while vault is locked.
                 if state.vault.is_locked()
@@ -3283,6 +3344,48 @@ mod tests {
         assert_eq!(snap["clients"][0]["id"], "iphone-abc1");
         assert_eq!(snap["clients"][0]["deviceName"], "iPhone · Safari PWA");
         assert_eq!(snap["clients"][0]["connected"], true);
+
+        // Kick disconnects and blocks the client until explicitly unblocked on Desktop
+        let kicked = state.kick_web_client("iphone-abc1");
+        assert!(kicked.clients.iter().any(|c| c.id == "iphone-abc1" && c.blocked && !c.connected));
+        let blocked_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/accounts")
+                    .header(header::AUTHORIZATION, "Bearer tok-123")
+                    .header("x-zq-client-id", "iphone-abc1")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(blocked_res.status(), StatusCode::UNAUTHORIZED);
+        let bb = blocked_res.into_body().collect().await.unwrap().to_bytes();
+        let bj: serde_json::Value = serde_json::from_slice(&bb).unwrap();
+        assert_eq!(bj["error"], "session_disconnected");
+
+        // Clearing inactive via Desktop keeps blocked clients so they stay kicked
+        let after_clear = state.clear_inactive_web_clients();
+        assert_eq!(after_clear.clients.len(), 1);
+        assert!(after_clear.clients[0].blocked);
+
+        // Unblocking allows the client again
+        let unblocked = state.unblock_web_client("iphone-abc1");
+        assert!(!unblocked.clients[0].blocked);
+        let ok_again = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/accounts")
+                    .header(header::AUTHORIZATION, "Bearer tok-123")
+                    .header("x-zq-client-id", "iphone-abc1")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(ok_again.status(), StatusCode::OK);
 
         // Clearing inactive devices via WebUI is forbidden (Desktop only)
         let cleared = app

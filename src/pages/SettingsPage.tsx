@@ -1474,7 +1474,15 @@ export function SettingsPage({
                           <span className="h-1.5 w-1.5 rounded-full bg-emerald-400" />
                           {t("settings.tunnelRunning")}
                           {tunnelStatus.provider
-                            ? ` · ${tunnelStatus.provider === "localhost_run" ? "localhost.run" : "Cloudflare"}`
+                            ? ` · ${
+                                tunnelStatus.provider === "localhost_run"
+                                  ? "localhost.run"
+                                  : tunnelStatus.provider === "pinggy"
+                                    ? "Pinggy"
+                                    : tunnelStatus.provider === "serveo"
+                                      ? "Serveo"
+                                      : "Cloudflare"
+                              }`
                             : ""}
                         </span>
                       ) : tunnelStatus?.status === "installing" ? (
@@ -1565,11 +1573,13 @@ export function SettingsPage({
 
                 <div className="flex flex-wrap items-center gap-2">
                   <span className="text-[11px] text-zinc-400">{t("settings.tunnelProvider")}:</span>
-                  <div className="inline-flex rounded-lg border border-zinc-800 bg-zinc-950 p-0.5 text-[11px]">
+                  <div className="inline-flex flex-wrap rounded-lg border border-zinc-800 bg-zinc-950 p-0.5 text-[11px] gap-0.5">
                     {(
                       [
                         { id: "auto", label: t("settings.tunnelProviderAuto") },
                         { id: "localhost_run", label: "localhost.run" },
+                        { id: "pinggy", label: "Pinggy" },
+                        { id: "serveo", label: "Serveo" },
                         { id: "cloudflare", label: "Cloudflare" },
                       ] as const
                     ).map((opt) => {
@@ -1849,7 +1859,7 @@ export function SettingsPage({
                   </div>
                   <div className="flex items-center gap-1.5 shrink-0">
                     {webClients &&
-                      webClients.clients.some((c) => c.activeSockets === 0) && (
+                      webClients.clients.some((c) => c.activeSockets === 0 && !c.blocked) && (
                         <button
                           type="button"
                           disabled={webClientsBusy}
@@ -1921,7 +1931,11 @@ export function SettingsPage({
                               <Icon className="h-4 w-4" />
                               <span
                                 className={`absolute -bottom-0.5 -right-0.5 h-2.5 w-2.5 rounded-full border-2 border-zinc-950 ${
-                                  c.connected ? "bg-emerald-400" : "bg-zinc-500"
+                                  c.blocked
+                                    ? "bg-rose-500"
+                                    : c.connected
+                                      ? "bg-emerald-400"
+                                      : "bg-zinc-500"
                                 }`}
                               />
                             </div>
@@ -1946,9 +1960,19 @@ export function SettingsPage({
                                     ? t("webClients.tunnelBadge")
                                     : t("webClients.lanBadge")}
                                 </span>
+                                {c.blocked && (
+                                  <span className="rounded border border-rose-500/40 bg-rose-500/15 px-1.5 py-0.5 text-[9px] font-bold text-rose-300">
+                                    {t("webClients.blocked")}
+                                  </span>
+                                )}
                               </div>
                               <div className="mt-0.5 flex flex-wrap items-center gap-x-2 gap-y-0.5 text-[11px] text-zinc-500">
-                                <span className="font-mono">{c.ip}</span>
+                                <span className="font-mono">
+                                  {c.viaTunnel &&
+                                  (c.ip === "127.0.0.1" || c.ip === "::1" || c.ip === "unknown")
+                                    ? t("webClients.remoteViaTunnel")
+                                    : c.ip}
+                                </span>
                                 <span>·</span>
                                 <span>
                                   {t("webClients.connectedSince", {
@@ -1958,21 +1982,66 @@ export function SettingsPage({
                               </div>
                             </div>
                           </div>
-                          <div className="text-right shrink-0 text-[11px]">
-                            <div
-                              className={`font-semibold ${
-                                c.connected ? "text-emerald-400" : "text-zinc-400"
-                              }`}
-                            >
-                              {c.connected
-                                ? t("webClients.online")
-                                : t("webClients.offline")}
+                          <div className="flex items-center gap-2.5 shrink-0">
+                            <div className="text-right text-[11px]">
+                              <div
+                                className={`font-semibold ${
+                                  c.blocked
+                                    ? "text-rose-400"
+                                    : c.connected
+                                      ? "text-emerald-400"
+                                      : "text-zinc-400"
+                                }`}
+                              >
+                                {c.blocked
+                                  ? t("webClients.blocked")
+                                  : c.connected
+                                    ? t("webClients.online")
+                                    : t("webClients.offline")}
+                              </div>
+                              <div className="text-zinc-500 tabular-nums">
+                                {t("webClients.lastSeen", {
+                                  time: fmtRel(c.lastSeenAt),
+                                })}
+                              </div>
                             </div>
-                            <div className="text-zinc-500 tabular-nums">
-                              {t("webClients.lastSeen", {
-                                time: fmtRel(c.lastSeenAt),
-                              })}
-                            </div>
+                            {c.blocked ? (
+                              <button
+                                type="button"
+                                disabled={webClientsBusy}
+                                onClick={async () => {
+                                  setWebClientsBusy(true);
+                                  try {
+                                    const next = await bridge.unblockWebClient(c.id);
+                                    setWebClients(next);
+                                    setClientsNowMs(Date.now());
+                                  } finally {
+                                    setWebClientsBusy(false);
+                                  }
+                                }}
+                                className="rounded-lg border border-emerald-500/40 bg-emerald-500/15 px-2.5 py-1.5 text-[11px] font-semibold text-emerald-300 hover:bg-emerald-500/25 disabled:opacity-50 cursor-pointer"
+                              >
+                                {t("webClients.unblock")}
+                              </button>
+                            ) : (
+                              <button
+                                type="button"
+                                disabled={webClientsBusy}
+                                onClick={async () => {
+                                  setWebClientsBusy(true);
+                                  try {
+                                    const next = await bridge.disconnectWebClient(c.id);
+                                    setWebClients(next);
+                                    setClientsNowMs(Date.now());
+                                  } finally {
+                                    setWebClientsBusy(false);
+                                  }
+                                }}
+                                className="rounded-lg border border-rose-500/40 bg-rose-500/10 px-2.5 py-1.5 text-[11px] font-semibold text-rose-300 hover:bg-rose-500/20 disabled:opacity-50 cursor-pointer"
+                              >
+                                {t("webClients.disconnect")}
+                              </button>
+                            )}
                           </div>
                         </div>
                       );

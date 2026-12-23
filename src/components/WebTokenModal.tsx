@@ -95,7 +95,11 @@ export function WebTokenModal({
     try {
       const res = await verifyWebToken(candidate);
       if (!res.ok) {
-        setError(res.error && res.error !== "unauthorized" ? res.error : t("webAuth.invalidToken"));
+        if (res.error === "session_disconnected") {
+          setError(t("webAuth.disconnectedByHost"));
+        } else {
+          setError(res.error && res.error !== "unauthorized" ? res.error : t("webAuth.invalidToken"));
+        }
         return;
       }
       setWebToken(candidate);
@@ -153,9 +157,32 @@ export function WebTokenModal({
         </div>
 
         {reason && !error && (
-          <div className="flex items-center gap-2 rounded-xl border border-amber-500/30 bg-amber-500/10 px-3 py-2 text-xs text-amber-200">
-            <AlertTriangle className="h-3.5 w-3.5 shrink-0 text-amber-400" />
-            <span className="break-words">{t("webAuth.invalidToken")}</span>
+          <div
+            className={`flex items-start gap-2 rounded-xl border px-3 py-2.5 text-xs ${
+              reason === "session_disconnected"
+                ? "border-rose-500/40 bg-rose-500/15 text-rose-200"
+                : "border-amber-500/30 bg-amber-500/10 text-amber-200"
+            }`}
+          >
+            <AlertTriangle
+              className={`h-3.5 w-3.5 shrink-0 mt-0.5 ${
+                reason === "session_disconnected" ? "text-rose-400" : "text-amber-400"
+              }`}
+            />
+            <div className="min-w-0 space-y-0.5">
+              {reason === "session_disconnected" ? (
+                <>
+                  <div className="font-semibold text-rose-200">
+                    {t("webAuth.disconnectedTitle")}
+                  </div>
+                  <p className="text-[11px] leading-relaxed text-rose-200/90">
+                    {t("webAuth.disconnectedByHost")}
+                  </p>
+                </>
+              ) : (
+                <span className="break-words">{t("webAuth.invalidToken")}</span>
+              )}
+            </div>
           </div>
         )}
 

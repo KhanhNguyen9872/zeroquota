@@ -50,6 +50,17 @@ pub fn parse_localhost_run_url(line: &str) -> Option<String> {
     re.find(line).map(|m| m.as_str().to_string())
 }
 
+pub fn parse_pinggy_url(line: &str) -> Option<String> {
+    let re = regex::Regex::new(r"https://[a-zA-Z0-9.-]+\.(?:a\.free\.)?pinggy\.link").ok()?;
+    re.find(line).map(|m| m.as_str().to_string())
+}
+
+pub fn parse_serveo_url(line: &str) -> Option<String> {
+    let re = regex::Regex::new(r"https://[a-zA-Z0-9.-]+\.(?:serveo\.net|serveousercontent\.com)")
+        .ok()?;
+    re.find(line).map(|m| m.as_str().to_string())
+}
+
 fn bin_filename() -> &'static str {
     if cfg!(windows) {
         "cloudflared.exe"
@@ -371,16 +382,66 @@ impl TunnelManager {
 
         let order: Vec<&str> = match provider_pref.trim().to_ascii_lowercase().as_str() {
             "localhost_run" | "lhr" | "ssh" => vec!["localhost_run"],
+            "pinggy" | "pinggy.io" => vec!["pinggy"],
+            "serveo" | "serveo.net" => vec!["serveo"],
             "cloudflare" | "cloudflared" => vec!["cloudflare"],
-            _ => vec!["localhost_run", "cloudflare"],
+            _ => vec!["localhost_run", "pinggy", "serveo", "cloudflare"],
         };
 
         let mut errors: Vec<String> = Vec::new();
         for provider in order {
             let res = match provider {
                 "localhost_run" => {
-                    self.start_localhost_run(local_port, proxy.clone(), on_status.clone())
-                        .await
+                    self.start_ssh_provider(
+                        "localhost_run",
+                        "localhost.run",
+                        vec![
+                            "-R".to_string(),
+                            format!("80:127.0.0.1:{local_port}"),
+                            "nokey@localhost.run".to_string(),
+                            "--".to_string(),
+                            "--output=json".to_string(),
+                        ],
+                        parse_localhost_run_url,
+                        local_port,
+                        proxy.clone(),
+                        on_status.clone(),
+                    )
+                    .await
+                }
+                "pinggy" => {
+                    self.start_ssh_provider(
+                        "pinggy",
+                        "Pinggy",
+                        vec![
+                            "-p".to_string(),
+                            "443".to_string(),
+                            "-R".to_string(),
+                            format!("0:127.0.0.1:{local_port}"),
+                            "free.pinggy.io".to_string(),
+                        ],
+                        parse_pinggy_url,
+                        local_port,
+                        proxy.clone(),
+                        on_status.clone(),
+                    )
+                    .await
+                }
+                "serveo" => {
+                    self.start_ssh_provider(
+                        "serveo",
+                        "Serveo",
+                        vec![
+                            "-R".to_string(),
+                            format!("80:127.0.0.1:{local_port}"),
+                            "serveo.net".to_string(),
+                        ],
+                        parse_serveo_url,
+                        local_port,
+                        proxy.clone(),
+                        on_status.clone(),
+                    )
+                    .await
                 }
                 _ => {
                     self.start_cloudflare(local_port, proxy.clone(), on_status.clone())
@@ -410,8 +471,13 @@ impl TunnelManager {
         Err(msg)
     }
 
-    async fn start_localhost_run(
+    #[allow(clippy::too_many_arguments)]
+    async fn start_ssh_provider(
         &self,
+        provider_id: &'static str,
+        display_name: &'static str,
+        extra_args: Vec<String>,
+        url_parser: fn(&str) -> Option<String>,
         local_port: u16,
         proxy: Option<String>,
         on_status: Arc<dyn Fn(TunnelStatus) + Send + Sync>,
@@ -425,7 +491,7 @@ impl TunnelManager {
         self.set_status(
             TunnelStatus {
                 status: "starting".to_string(),
-                provider: Some("localhost_run".to_string()),
+                provider: Some(provider_id.to_string()),
                 public_url: None,
                 error: None,
                 installed: true,
@@ -449,12 +515,8 @@ impl TunnelManager {
             "ServerAliveInterval=30",
             "-o",
             "ServerAliveCountMax=3",
-            "-R",
-            &format!("80:127.0.0.1:{local_port}"),
-            "nokey@localhost.run",
-            "--",
-            "--output=json",
         ])
+        .args(&extra_args)
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
@@ -468,7 +530,7 @@ impl TunnelManager {
 
         let mut child = cmd
             .spawn()
-            .map_err(|e| format!("Failed starting ssh tunnel: {e}"))?;
+            .map_err(|e| format!("Failed starting {display_name} ssh tunnel: {e}"))?;
 
         let (url_tx, url_rx) = oneshot::channel::<String>();
         let url_tx = Arc::new(Mutex::new(Some(url_tx)));
@@ -483,7 +545,7 @@ impl TunnelManager {
             tokio::spawn(async move {
                 let mut lines = BufReader::new(stdout).lines();
                 while let Ok(Some(line)) = lines.next_line().await {
-                    if let Some(found) = parse_localhost_run_url(&line) {
+                    if let Some(found) = url_parser(&line) {
                         let first = utx.lock().await.take();
                         if let Some(tx) = first {
                             let _ = tx.send(found);
@@ -503,7 +565,7 @@ impl TunnelManager {
             tokio::spawn(async move {
                 let mut lines = BufReader::new(stderr).lines();
                 while let Ok(Some(line)) = lines.next_line().await {
-                    if let Some(found) = parse_localhost_run_url(&line) {
+                    if let Some(found) = url_parser(&line) {
                         if let Some(tx) = utx.lock().await.take() {
                             let _ = tx.send(found);
                         }
@@ -520,9 +582,9 @@ impl TunnelManager {
                 let _ = child.kill().await;
                 let hint = last_err_line.lock().await.clone();
                 return Err(if hint.is_empty() {
-                    "Timed out waiting for localhost.run HTTPS URL".to_string()
+                    format!("Timed out waiting for {display_name} HTTPS URL")
                 } else {
-                    format!("localhost.run failed: {hint}")
+                    format!("{display_name} failed: {hint}")
                 });
             }
         };
@@ -530,7 +592,7 @@ impl TunnelManager {
         self.set_status(
             TunnelStatus {
                 status: "verifying".to_string(),
-                provider: Some("localhost_run".to_string()),
+                provider: Some(provider_id.to_string()),
                 public_url: Some(public_url.clone()),
                 error: None,
                 installed: true,
@@ -552,7 +614,7 @@ impl TunnelManager {
 
         let running_status = TunnelStatus {
             status: "running".to_string(),
-            provider: Some("localhost_run".to_string()),
+            provider: Some(provider_id.to_string()),
             public_url: Some(public_url),
             error: None,
             installed: true,
@@ -571,12 +633,12 @@ impl TunnelManager {
                 exit = child.wait() => {
                     let msg = match exit {
                         Ok(code) if code.success() => None,
-                        Ok(code) => Some(format!("localhost.run SSH tunnel disconnected ({code})")),
+                        Ok(code) => Some(format!("{display_name} SSH tunnel disconnected ({code})")),
                         Err(e) => Some(format!("SSH tunnel monitor error: {e}")),
                     };
                     let next = TunnelStatus {
                         status: if msg.is_some() { "error".to_string() } else { "stopped".to_string() },
-                        provider: Some("localhost_run".to_string()),
+                        provider: Some(provider_id.to_string()),
                         public_url: None,
                         error: msg,
                         installed: true,
@@ -791,6 +853,25 @@ mod tests {
             Some("https://abc123.lhr.life")
         );
         assert_eq!(parse_localhost_run_url("unrelated output"), None);
+    }
+
+    #[test]
+    fn test_parse_pinggy_and_serveo_urls() {
+        assert_eq!(
+            parse_pinggy_url("https://rnxyz-1-2-3-4.a.free.pinggy.link").as_deref(),
+            Some("https://rnxyz-1-2-3-4.a.free.pinggy.link")
+        );
+        assert_eq!(parse_pinggy_url("http://nope.example"), None);
+        assert_eq!(
+            parse_serveo_url("Forwarding HTTP traffic from https://abc123.serveousercontent.com")
+                .as_deref(),
+            Some("https://abc123.serveousercontent.com")
+        );
+        assert_eq!(
+            parse_serveo_url("Forwarding HTTP traffic from https://demo.serveo.net").as_deref(),
+            Some("https://demo.serveo.net")
+        );
+        assert_eq!(parse_serveo_url("nothing here"), None);
     }
 
     #[test]

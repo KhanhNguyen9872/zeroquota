@@ -3,8 +3,11 @@
 //! Supported providers (all free, no API key required):
 //! - `litterbox` (`litterbox.catbox.moe`): configurable expiry `1h`, `12h`, `24h`, `72h`.
 //! - `catbox` (`catbox.moe`): permanent (no expiry parameter), max 200 MiB.
+//! - `temp_sh` (`temp.sh`): temporary host (service default ~3 days, no expiry parameter).
 //! - `tmpfiles` (`tmpfiles.org`): configurable expiry `1h`, `6h`, `24h`, `48h`, max 100 MiB.
 //! - `uguu` (`uguu.se`): temporary host with server-default expiry (no expiry parameter).
+//! - `pomf` (`pomf2.lain.la`): permanent/indefinite Pomf host (no expiry parameter).
+//! - `quax` (`qu.ax`): permanent/indefinite Pomf host (no expiry parameter).
 
 use reqwest::multipart::{Form, Part};
 use serde::{Deserialize, Serialize};
@@ -12,20 +15,25 @@ use std::time::Duration;
 
 pub const LITTERBOX_API_URL: &str = "https://litterbox.catbox.moe/resources/internals/api.php";
 pub const CATBOX_API_URL: &str = "https://catbox.moe/user/api.php";
+pub const TEMP_SH_API_URL: &str = "https://temp.sh/upload";
 pub const TMPFILES_API_URL: &str = "https://tmpfiles.org/api/v1/upload";
 pub const UGUU_API_URL: &str = "https://uguu.se/upload";
+pub const POMF_API_URL: &str = "https://pomf2.lain.la/upload.php";
+pub const QUAX_API_URL: &str = "https://qu.ax/upload.php";
 
-/// Global safe in-memory read ceiling (largest supported provider cap here).
+/// Global safe in-memory read ceiling.
 pub const MAX_SHARE_UPLOAD_BYTES: usize = 200 * 1024 * 1024;
-const TMPFILES_MAX_BYTES: usize = 100 * 1024 * 1024;
-const UGUU_MAX_BYTES: usize = 100 * 1024 * 1024;
+const SMALL_HOST_MAX_BYTES: usize = 100 * 1024 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ShareProvider {
     Litterbox,
     Catbox,
+    TempSh,
     Tmpfiles,
     Uguu,
+    Pomf,
+    Quax,
 }
 
 impl ShareProvider {
@@ -33,10 +41,13 @@ impl ShareProvider {
         match raw.trim().to_ascii_lowercase().as_str() {
             "" | "litterbox" | "litterbox.catbox.moe" => Ok(Self::Litterbox),
             "catbox" | "catbox.moe" => Ok(Self::Catbox),
+            "temp_sh" | "tempsh" | "temp.sh" => Ok(Self::TempSh),
             "tmpfiles" | "tmpfiles.org" => Ok(Self::Tmpfiles),
             "uguu" | "uguu.se" => Ok(Self::Uguu),
+            "pomf" | "pomf2.lain.la" => Ok(Self::Pomf),
+            "quax" | "qu.ax" => Ok(Self::Quax),
             other => Err(format!(
-                "Unsupported share provider '{other}'. Supported: litterbox, catbox, tmpfiles, uguu."
+                "Unsupported share provider '{other}'. Supported: litterbox, catbox, temp_sh, tmpfiles, uguu, pomf, quax."
             )),
         }
     }
@@ -45,8 +56,11 @@ impl ShareProvider {
         match self {
             Self::Litterbox => "litterbox",
             Self::Catbox => "catbox",
+            Self::TempSh => "temp_sh",
             Self::Tmpfiles => "tmpfiles",
             Self::Uguu => "uguu",
+            Self::Pomf => "pomf",
+            Self::Quax => "quax",
         }
     }
 
@@ -54,16 +68,18 @@ impl ShareProvider {
         match self {
             Self::Litterbox => "litterbox.catbox.moe",
             Self::Catbox => "catbox.moe",
+            Self::TempSh => "temp.sh",
             Self::Tmpfiles => "tmpfiles.org",
             Self::Uguu => "uguu.se",
+            Self::Pomf => "pomf2.lain.la",
+            Self::Quax => "qu.ax",
         }
     }
 
     pub fn max_bytes(self) -> usize {
         match self {
-            Self::Litterbox | Self::Catbox => MAX_SHARE_UPLOAD_BYTES,
-            Self::Tmpfiles => TMPFILES_MAX_BYTES,
-            Self::Uguu => UGUU_MAX_BYTES,
+            Self::Litterbox | Self::Catbox | Self::TempSh => MAX_SHARE_UPLOAD_BYTES,
+            Self::Tmpfiles | Self::Uguu | Self::Pomf | Self::Quax => SMALL_HOST_MAX_BYTES,
         }
     }
 
@@ -88,7 +104,8 @@ impl ShareProvider {
                     "Invalid tmpfiles.org expiry '{other}'. Supported: 1h, 6h, 24h, 48h."
                 )),
             },
-            Self::Catbox => Ok("never"),
+            Self::Catbox | Self::Pomf | Self::Quax => Ok("never"),
+            Self::TempSh => Ok("3d"),
             Self::Uguu => Ok("default"),
         }
     }
@@ -153,16 +170,16 @@ pub fn parse_tmpfiles_response(body: &str) -> Result<String, String> {
     validate_returned_share_url(&normalized)
 }
 
-pub fn parse_uguu_response(body: &str) -> Result<String, String> {
+pub fn parse_pomf_response(provider_label: &str, body: &str) -> Result<String, String> {
     let val: serde_json::Value = serde_json::from_str(body)
-        .map_err(|_| format!("uguu.se returned invalid JSON: {}", truncate_chars(body.trim(), 120)))?;
+        .map_err(|_| format!("{provider_label} returned invalid JSON: {}", truncate_chars(body.trim(), 120)))?;
     let raw_url = val
         .get("files")
         .and_then(|f| f.as_array())
         .and_then(|arr| arr.first())
         .and_then(|item| item.get("url"))
         .and_then(|u| u.as_str())
-        .ok_or_else(|| format!("uguu.se response missing URL: {}", truncate_chars(body.trim(), 120)))?;
+        .ok_or_else(|| format!("{provider_label} response missing URL: {}", truncate_chars(body.trim(), 120)))?;
     validate_returned_share_url(raw_url)
 }
 
@@ -218,6 +235,7 @@ pub async fn upload_share_bytes(
                 .text("reqtype", "fileupload")
                 .part("fileToUpload", part),
         ),
+        ShareProvider::TempSh => (TEMP_SH_API_URL, Form::new().part("file", part)),
         ShareProvider::Tmpfiles => (
             TMPFILES_API_URL,
             Form::new()
@@ -225,6 +243,8 @@ pub async fn upload_share_bytes(
                 .part("file", part),
         ),
         ShareProvider::Uguu => (UGUU_API_URL, Form::new().part("files[]", part)),
+        ShareProvider::Pomf => (POMF_API_URL, Form::new().part("files[]", part)),
+        ShareProvider::Quax => (QUAX_API_URL, Form::new().part("files[]", part)),
     };
 
     let resp = client
@@ -248,9 +268,13 @@ pub async fn upload_share_bytes(
     }
 
     let url = match provider {
-        ShareProvider::Litterbox | ShareProvider::Catbox => validate_returned_share_url(&body)?,
+        ShareProvider::Litterbox | ShareProvider::Catbox | ShareProvider::TempSh => {
+            validate_returned_share_url(&body)?
+        }
         ShareProvider::Tmpfiles => parse_tmpfiles_response(&body)?,
-        ShareProvider::Uguu => parse_uguu_response(&body)?,
+        ShareProvider::Uguu | ShareProvider::Pomf | ShareProvider::Quax => {
+            parse_pomf_response(provider.display_domain(), &body)?
+        }
     };
 
     Ok(ShareUploadResult {
@@ -271,8 +295,12 @@ mod tests {
     fn test_share_providers_expiry_and_parsers() {
         assert_eq!(ShareProvider::parse("litterbox").unwrap(), ShareProvider::Litterbox);
         assert_eq!(ShareProvider::parse("catbox").unwrap(), ShareProvider::Catbox);
+        assert_eq!(ShareProvider::parse("temp.sh").unwrap(), ShareProvider::TempSh);
+        assert_eq!(ShareProvider::parse("temp_sh").unwrap(), ShareProvider::TempSh);
         assert_eq!(ShareProvider::parse("tmpfiles").unwrap(), ShareProvider::Tmpfiles);
         assert_eq!(ShareProvider::parse("uguu").unwrap(), ShareProvider::Uguu);
+        assert_eq!(ShareProvider::parse("pomf").unwrap(), ShareProvider::Pomf);
+        assert_eq!(ShareProvider::parse("qu.ax").unwrap(), ShareProvider::Quax);
         assert_eq!(ShareProvider::parse("").unwrap(), ShareProvider::Litterbox);
         assert!(ShareProvider::parse("unknown-host").is_err());
 
@@ -286,6 +314,9 @@ mod tests {
         assert!(ShareProvider::Tmpfiles.resolve_expiry("72h").is_err());
 
         assert_eq!(ShareProvider::Catbox.resolve_expiry("1h").unwrap(), "never");
+        assert_eq!(ShareProvider::Pomf.resolve_expiry("1h").unwrap(), "never");
+        assert_eq!(ShareProvider::Quax.resolve_expiry("1h").unwrap(), "never");
+        assert_eq!(ShareProvider::TempSh.resolve_expiry("1h").unwrap(), "3d");
         assert_eq!(ShareProvider::Uguu.resolve_expiry("24h").unwrap(), "default");
 
         assert_eq!(
@@ -293,14 +324,23 @@ mod tests {
             "https://litter.catbox.moe/abc123.jpg"
         );
         assert_eq!(
+            validate_returned_share_url("https://temp.sh/abcde/photo.jpg").unwrap(),
+            "https://temp.sh/abcde/photo.jpg"
+        );
+        assert_eq!(
             parse_tmpfiles_response(r#"{"status":"success","data":{"url":"http://tmpfiles.org/123/a.png"}}"#)
                 .unwrap(),
             "https://tmpfiles.org/123/a.png"
         );
         assert_eq!(
-            parse_uguu_response(r#"{"success":true,"files":[{"name":"a.png","url":"https://a.uguu.se/xyz.png"}]}"#)
+            parse_pomf_response("uguu.se", r#"{"success":true,"files":[{"name":"a.png","url":"https://a.uguu.se/xyz.png"}]}"#)
                 .unwrap(),
             "https://a.uguu.se/xyz.png"
+        );
+        assert_eq!(
+            parse_pomf_response("pomf2.lain.la", r#"{"success":true,"files":[{"url":"https://pomf2.lain.la/f/test.png"}]}"#)
+                .unwrap(),
+            "https://pomf2.lain.la/f/test.png"
         );
         assert!(validate_returned_share_url("<html>error</html>").is_err());
         assert!(validate_returned_share_url("http://insecure.example/a.jpg").is_err());

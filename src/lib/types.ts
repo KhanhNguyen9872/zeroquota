@@ -736,6 +736,7 @@ export interface ConnectedWebClient {
   firstConnectedAt: number;
   lastSeenAt: number;
   requests: number;
+  blocked?: boolean;
 }
 
 export interface WebClientsSnapshot {
@@ -744,7 +745,14 @@ export interface WebClientsSnapshot {
   serverTimeMs: number;
 }
 
-export type ShareProvider = "litterbox" | "catbox" | "tmpfiles" | "uguu";
+export type ShareProvider =
+  | "litterbox"
+  | "catbox"
+  | "temp_sh"
+  | "tmpfiles"
+  | "uguu"
+  | "pomf"
+  | "quax";
 export type ShareExpiry = "1h" | "6h" | "12h" | "24h" | "48h" | "72h" | "never" | "default";
 
 export interface ShareUploadResult {

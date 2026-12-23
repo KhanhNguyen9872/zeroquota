@@ -878,6 +878,8 @@ pub struct ConnectedWebClient {
     pub first_connected_at: i64,
     pub last_seen_at: i64,
     pub requests: u64,
+    #[serde(default)]
+    pub blocked: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -919,6 +921,7 @@ pub struct AppState {
     queue_state: std::sync::Mutex<UploadQueueSnapshot>,
     pub web_server: Mutex<Option<WebServerHandle>>,
     pub web_clients: std::sync::Mutex<HashMap<String, ConnectedWebClient>>,
+    pub web_client_kick_tx: broadcast::Sender<String>,
     web_clients_last_emit_ms: AtomicU64,
     pub tunnel: Arc<crate::tunnel::TunnelManager>,
     session_clients: Mutex<HashMap<String, reqwest::Client>>,
@@ -1026,6 +1029,7 @@ impl AppState {
             queue_state: std::sync::Mutex::new(initial_snap),
             web_server: Mutex::new(None),
             web_clients: std::sync::Mutex::new(HashMap::new()),
+            web_client_kick_tx: broadcast::channel(64).0,
             web_clients_last_emit_ms: AtomicU64::new(0),
             tunnel,
             session_clients: Mutex::new(HashMap::new()),
@@ -1091,6 +1095,7 @@ impl AppState {
             queue_state: std::sync::Mutex::new(UploadQueueSnapshot::default()),
             web_server: Mutex::new(None),
             web_clients: std::sync::Mutex::new(HashMap::new()),
+            web_client_kick_tx: broadcast::channel(64).0,
             web_clients_last_emit_ms: AtomicU64::new(0),
             tunnel,
             session_clients: Mutex::new(HashMap::new()),
@@ -1227,6 +1232,63 @@ impl AppState {
             .is_some_and(|h| !h.task.is_finished())
     }
 
+    pub fn is_web_client_blocked(&self, id: &str) -> bool {
+        self.web_clients
+            .lock()
+            .ok()
+            .and_then(|map| map.get(id).map(|c| c.blocked))
+            .unwrap_or(false)
+    }
+
+    pub fn kick_web_client(&self, id: &str) -> WebClientsSnapshot {
+        let now = Database::now_ms();
+        if let Ok(mut map) = self.web_clients.lock() {
+            if let Some(entry) = map.get_mut(id) {
+                entry.blocked = true;
+                entry.active_sockets = 0;
+                entry.connected = false;
+            } else {
+                map.insert(
+                    id.to_string(),
+                    ConnectedWebClient {
+                        id: id.to_string(),
+                        device_name: "WebUI Client".to_string(),
+                        device_type: "desktop".to_string(),
+                        browser: "Browser".to_string(),
+                        os: "Unknown".to_string(),
+                        ip: "unknown".to_string(),
+                        client_mode: "web".to_string(),
+                        via_tunnel: false,
+                        connected: false,
+                        active_sockets: 0,
+                        first_connected_at: now,
+                        last_seen_at: now,
+                        requests: 0,
+                        blocked: true,
+                    },
+                );
+            }
+        }
+        let _ = self.web_client_kick_tx.send(id.to_string());
+        self.web_clients_last_emit_ms
+            .store(now.max(0) as u64, Ordering::Relaxed);
+        self.emit("web:clients_updated", serde_json::json!({ "ts": now }));
+        self.get_web_clients()
+    }
+
+    pub fn unblock_web_client(&self, id: &str) -> WebClientsSnapshot {
+        let now = Database::now_ms();
+        if let Ok(mut map) = self.web_clients.lock() {
+            if let Some(entry) = map.get_mut(id) {
+                entry.blocked = false;
+            }
+        }
+        self.web_clients_last_emit_ms
+            .store(now.max(0) as u64, Ordering::Relaxed);
+        self.emit("web:clients_updated", serde_json::json!({ "ts": now }));
+        self.get_web_clients()
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn record_web_client(
         &self,
@@ -1243,14 +1305,21 @@ impl AppState {
         let now = Database::now_ms();
         let mut should_emit = is_ws_open;
         if let Ok(mut map) = self.web_clients.lock() {
-            map.retain(|_, c| c.active_sockets > 0 || now.saturating_sub(c.last_seen_at) <= WEB_CLIENT_STALE_MS);
+            map.retain(|_, c| {
+                c.blocked
+                    || c.active_sockets > 0
+                    || now.saturating_sub(c.last_seen_at) <= WEB_CLIENT_STALE_MS
+            });
+            if map.get(&id).is_some_and(|c| c.blocked) {
+                return;
+            }
             let is_new = !map.contains_key(&id);
             if is_new {
                 should_emit = true;
                 if map.len() >= MAX_TRACKED_WEB_CLIENTS {
                     if let Some(evict_key) = map
                         .iter()
-                        .filter(|(_, c)| c.active_sockets == 0)
+                        .filter(|(_, c)| !c.blocked && c.active_sockets == 0)
                         .min_by_key(|(_, c)| c.last_seen_at)
                         .map(|(k, _)| k.clone())
                     {
@@ -1272,6 +1341,7 @@ impl AppState {
                 first_connected_at: now,
                 last_seen_at: now,
                 requests: 0,
+                blocked: false,
             });
             if !device_name.is_empty() {
                 entry.device_name = device_name;
@@ -1313,7 +1383,9 @@ impl AppState {
         if let Ok(mut map) = self.web_clients.lock() {
             if let Some(entry) = map.get_mut(id) {
                 entry.active_sockets = entry.active_sockets.saturating_sub(1);
-                entry.last_seen_at = now;
+                if !entry.blocked {
+                    entry.last_seen_at = now;
+                }
             }
         }
         self.web_clients_last_emit_ms
@@ -1325,18 +1397,24 @@ impl AppState {
         let now = Database::now_ms();
         let mut clients = Vec::new();
         if let Ok(mut map) = self.web_clients.lock() {
-            map.retain(|_, c| c.active_sockets > 0 || now.saturating_sub(c.last_seen_at) <= WEB_CLIENT_STALE_MS);
+            map.retain(|_, c| {
+                c.blocked
+                    || c.active_sockets > 0
+                    || now.saturating_sub(c.last_seen_at) <= WEB_CLIENT_STALE_MS
+            });
             clients.reserve(map.len());
             for c in map.values() {
                 let mut item = c.clone();
-                item.connected = item.active_sockets > 0
-                    || now.saturating_sub(item.last_seen_at) <= WEB_CLIENT_ONLINE_WINDOW_MS;
+                item.connected = !item.blocked
+                    && (item.active_sockets > 0
+                        || now.saturating_sub(item.last_seen_at) <= WEB_CLIENT_ONLINE_WINDOW_MS);
                 clients.push(item);
             }
         }
         clients.sort_by(|a, b| {
             b.connected
                 .cmp(&a.connected)
+                .then_with(|| a.blocked.cmp(&b.blocked))
                 .then_with(|| b.last_seen_at.cmp(&a.last_seen_at))
         });
         let active_count = clients.iter().filter(|c| c.connected).count();
@@ -1349,7 +1427,7 @@ impl AppState {
 
     pub fn clear_inactive_web_clients(&self) -> WebClientsSnapshot {
         if let Ok(mut map) = self.web_clients.lock() {
-            map.retain(|_, c| c.active_sockets > 0);
+            map.retain(|_, c| c.blocked || c.active_sockets > 0);
         }
         let now = Database::now_ms();
         self.web_clients_last_emit_ms
@@ -9629,6 +9707,7 @@ mod tests {
             queue_state: std::sync::Mutex::new(UploadQueueSnapshot::default()),
             web_server: Mutex::new(None),
             web_clients: std::sync::Mutex::new(HashMap::new()),
+            web_client_kick_tx: broadcast::channel(64).0,
             web_clients_last_emit_ms: AtomicU64::new(0),
             tunnel: Arc::new(crate::tunnel::TunnelManager::new(paths.data_dir.clone())),
             session_clients: Mutex::new(HashMap::new()),
@@ -9870,6 +9949,7 @@ mod tests {
             queue_state: std::sync::Mutex::new(UploadQueueSnapshot::default()),
             web_server: Mutex::new(None),
             web_clients: std::sync::Mutex::new(HashMap::new()),
+            web_client_kick_tx: broadcast::channel(64).0,
             web_clients_last_emit_ms: AtomicU64::new(0),
             tunnel: Arc::new(crate::tunnel::TunnelManager::new(paths.data_dir.clone())),
             session_clients: Mutex::new(HashMap::new()),
@@ -9993,6 +10073,7 @@ mod tests {
             queue_state: std::sync::Mutex::new(UploadQueueSnapshot::default()),
             web_server: Mutex::new(None),
             web_clients: std::sync::Mutex::new(HashMap::new()),
+            web_client_kick_tx: broadcast::channel(64).0,
             web_clients_last_emit_ms: AtomicU64::new(0),
             tunnel: Arc::new(crate::tunnel::TunnelManager::new(paths.data_dir.clone())),
             session_clients: Mutex::new(HashMap::new()),
@@ -10179,6 +10260,7 @@ mod tests {
             queue_state: std::sync::Mutex::new(UploadQueueSnapshot::default()),
             web_server: Mutex::new(None),
             web_clients: std::sync::Mutex::new(HashMap::new()),
+            web_client_kick_tx: broadcast::channel(64).0,
             web_clients_last_emit_ms: AtomicU64::new(0),
             tunnel: Arc::new(crate::tunnel::TunnelManager::new(paths.data_dir.clone())),
             session_clients: Mutex::new(HashMap::new()),

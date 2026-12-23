@@ -111,6 +111,7 @@ let sharedWs: WebSocket | null = null;
 let wsTokenSubscribed = false;
 let wsReconnectTimer: number | null = null;
 let wsReconnectDelayMs = 1000;
+let wsBlocked = false;
 
 function dispatchAppEvent(kind: string, payload: unknown): void {
   eventSubscribers.forEach((fn) => {
@@ -155,6 +156,7 @@ function connectSharedWs(): void {
       // ignore
     }
   }
+  if (wsBlocked) return;
   const wsUrl = buildWsUrl(getWebToken());
   if (!wsUrl) return;
   const socket = new WebSocket(wsUrl);
@@ -164,6 +166,22 @@ function connectSharedWs(): void {
   socket.onmessage = (ev) => {
     try {
       const msg = JSON.parse(ev.data) as { kind: string; payload: unknown };
+      if (msg.kind === "web:session_disconnected") {
+        wsBlocked = true;
+        if (wsReconnectTimer !== null) {
+          window.clearTimeout(wsReconnectTimer);
+          wsReconnectTimer = null;
+        }
+        sharedWs = null;
+        socket.onclose = null;
+        try {
+          socket.close();
+        } catch {
+          // ignore
+        }
+        notifyWebUnauthorized("session_disconnected");
+        return;
+      }
       dispatchAppEvent(msg.kind, msg.payload);
     } catch {
       // ignore malformed frames
@@ -172,7 +190,7 @@ function connectSharedWs(): void {
   socket.onclose = () => {
     if (sharedWs !== socket) return;
     sharedWs = null;
-    if (eventSubscribers.size === 0) return;
+    if (wsBlocked || eventSubscribers.size === 0) return;
     const delay = wsReconnectDelayMs;
     wsReconnectDelayMs = Math.min(15_000, wsReconnectDelayMs * 2);
     wsReconnectTimer = window.setTimeout(() => {
@@ -216,6 +234,7 @@ export function getWebToken(): string {
 
 export function setWebToken(token: string): void {
   const cleaned = token.trim();
+  wsBlocked = false;
   try {
     if (cleaned) {
       localStorage.setItem("zq_web_token", cleaned);
@@ -251,6 +270,7 @@ export function getApiBaseUrl(): string {
 
 export function setApiBaseUrl(url: string): void {
   const cleaned = url.trim().replace(/\/+$/, "");
+  wsBlocked = false;
   try {
     if (cleaned) {
       localStorage.setItem(ACTIVE_SERVER_URL_KEY, cleaned);
@@ -440,7 +460,26 @@ async function apiFetch<T>(path: string, init?: RequestInit): Promise<T> {
       path.startsWith("/api/vault/password/") ||
       path.startsWith("/api/vault/encryption/disable");
     const isTokenAuthError =
-      msg === "unauthorized" || msg.toLowerCase().includes("webtoken");
+      msg === "unauthorized" ||
+      msg === "session_disconnected" ||
+      msg.toLowerCase().includes("webtoken");
+    if (msg === "session_disconnected" && !isTauri()) {
+      wsBlocked = true;
+      if (wsReconnectTimer !== null) {
+        window.clearTimeout(wsReconnectTimer);
+        wsReconnectTimer = null;
+      }
+      if (sharedWs) {
+        const prev = sharedWs;
+        sharedWs = null;
+        prev.onclose = null;
+        try {
+          prev.close();
+        } catch {
+          // ignore
+        }
+      }
+    }
     if (res.status === 401 && !isTauri() && (!isPasswordEndpoint || isTokenAuthError)) {
       notifyWebUnauthorized(msg);
       throw new WebUnauthorizedError(msg);
@@ -1200,6 +1239,22 @@ export const bridge = {
     isTauri()
       ? tauriInvoke("clear_web_clients")
       : apiFetch("/api/web/clients", { method: "DELETE" }),
+
+  disconnectWebClient: (id: string): Promise<WebClientsSnapshot> =>
+    isTauri()
+      ? tauriInvoke("disconnect_web_client", { id })
+      : apiFetch("/api/web/clients/disconnect", {
+          method: "POST",
+          body: JSON.stringify({ id }),
+        }),
+
+  unblockWebClient: (id: string): Promise<WebClientsSnapshot> =>
+    isTauri()
+      ? tauriInvoke("unblock_web_client", { id })
+      : apiFetch("/api/web/clients/unblock", {
+          method: "POST",
+          body: JSON.stringify({ id }),
+        }),
 
   setAutoSync: (enabled: boolean): Promise<AppSettings> =>
     isTauri()

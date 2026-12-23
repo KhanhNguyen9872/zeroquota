@@ -69,6 +69,15 @@ const PROVIDERS: ProviderConfig[] = [
     expiries: [],
   },
   {
+    id: "temp_sh",
+    name: "temp.sh",
+    domain: "temp.sh",
+    maxMb: 200,
+    descKey: "share.providerTempShDesc",
+    defaultExpiry: "default",
+    expiries: [],
+  },
+  {
     id: "tmpfiles",
     name: "tmpfiles.org",
     domain: "tmpfiles.org",
@@ -89,6 +98,24 @@ const PROVIDERS: ProviderConfig[] = [
     maxMb: 100,
     descKey: "share.providerUguuDesc",
     defaultExpiry: "default",
+    expiries: [],
+  },
+  {
+    id: "pomf",
+    name: "Pomf (lain.la)",
+    domain: "pomf2.lain.la",
+    maxMb: 100,
+    descKey: "share.providerPomfDesc",
+    defaultExpiry: "never",
+    expiries: [],
+  },
+  {
+    id: "quax",
+    name: "qu.ax",
+    domain: "qu.ax",
+    maxMb: 100,
+    descKey: "share.providerQuaxDesc",
+    defaultExpiry: "never",
     expiries: [],
   },
 ];
@@ -241,7 +268,7 @@ export function ShareMediaModal({ target, onClose, onToast }: ShareMediaModalPro
                 <Globe className="h-3.5 w-3.5 text-emerald-400" />
                 <span>{t("share.providerLabel")}</span>
               </div>
-              <div className="grid grid-cols-1 gap-2">
+              <div className="grid grid-cols-1 gap-2 max-h-[50dvh] overflow-y-auto pr-0.5">
                 {PROVIDERS.map((p) => {
                   const selected = p.id === providerId;
                   const tooLarge =
