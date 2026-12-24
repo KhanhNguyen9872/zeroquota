@@ -2130,6 +2130,7 @@ async fn api_upload_multipart(
     }
 
     let mut album: Option<String> = None;
+    let mut lock_after_upload = false;
     let mut saved_paths: Vec<PathBuf> = Vec::new();
     let mut used_names: std::collections::HashSet<String> = std::collections::HashSet::new();
 
@@ -2141,6 +2142,13 @@ async fn api_upload_multipart(
                 if !t.is_empty() {
                     album = Some(t);
                 }
+            }
+            continue;
+        }
+        if field_name == "lockAfterUpload" {
+            if let Ok(txt) = field.text().await {
+                let t = txt.trim();
+                lock_after_upload = t == "1" || t.eq_ignore_ascii_case("true");
             }
             continue;
         }
@@ -2199,7 +2207,14 @@ async fn api_upload_multipart(
         return bad_req("no files received").into_response();
     }
 
-    let snap = state.enqueue_upload_paths(saved_paths, album, "web_upload", None, Some(email));
+    let snap = state.enqueue_upload_paths_to(
+        saved_paths,
+        if lock_after_upload { None } else { album },
+        "web_upload",
+        None,
+        Some(email),
+        lock_after_upload,
+    );
     Json(snap).into_response()
 }
 
@@ -2236,6 +2251,8 @@ async fn api_get_queue(State(state): State<Arc<AppState>>) -> impl IntoResponse 
 struct EnqueueReq {
     paths: Vec<String>,
     album: Option<String>,
+    #[serde(default)]
+    lock_after_upload: bool,
 }
 
 async fn api_enqueue_queue(
@@ -2247,7 +2264,15 @@ async fn api_enqueue_queue(
         Err(e) => return bad_req(e).into_response(),
     };
     let paths: Vec<PathBuf> = req.paths.into_iter().map(PathBuf::from).collect();
-    Json(state.enqueue_upload_paths(paths, req.album, "manual", None, Some(email))).into_response()
+    Json(state.enqueue_upload_paths_to(
+        paths,
+        req.album,
+        "manual",
+        None,
+        Some(email),
+        req.lock_after_upload,
+    ))
+    .into_response()
 }
 
 async fn api_pause_queue(State(state): State<Arc<AppState>>) -> impl IntoResponse {

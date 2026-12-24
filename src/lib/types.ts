@@ -328,6 +328,7 @@ export interface UploadQueueItem {
   source: string;
   album: string | null;
   folderId: string | null;
+  lockAfterUpload?: boolean;
   status: string;
   progressPct: number;
   error: string | null;

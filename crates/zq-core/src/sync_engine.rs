@@ -33,6 +33,8 @@ pub struct UploadQueueItem {
     pub source: String,
     pub album: Option<String>,
     pub folder_id: Option<String>,
+    #[serde(default)]
+    pub lock_after_upload: bool,
     pub status: String,
     pub progress_pct: u8,
     pub error: Option<String>,

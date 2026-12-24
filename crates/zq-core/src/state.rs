@@ -8067,6 +8067,19 @@ impl AppState {
         folder_id: Option<String>,
         account_email: Option<String>,
     ) -> UploadQueueSnapshot {
+        self.enqueue_upload_paths_to(paths, album, source, folder_id, account_email, false)
+    }
+
+    pub fn enqueue_upload_paths_to(
+        self: &Arc<Self>,
+        paths: Vec<PathBuf>,
+        album: Option<String>,
+        source: &str,
+        folder_id: Option<String>,
+        account_email: Option<String>,
+        lock_after_upload: bool,
+    ) -> UploadQueueSnapshot {
+        let effective_album = if lock_after_upload { None } else { album };
         let target_email = account_email
             .filter(|s| !s.trim().is_empty())
             .or_else(|| self.active_email().ok())
@@ -8121,8 +8134,9 @@ impl AppState {
                         is_video: is_video_path(&fp),
                         size_bytes,
                         source: source.to_string(),
-                        album: album.clone(),
+                        album: effective_album.clone(),
                         folder_id: folder_id.clone(),
+                        lock_after_upload,
                         status: "queued".to_string(),
                         progress_pct: 0,
                         error: None,
@@ -9208,6 +9222,7 @@ async fn run_queue_worker(state: Arc<AppState>) {
             if let Some(idx0) = first_pos {
                 let target_email = guard.items[idx0].account_email.clone();
                 let target_album = guard.items[idx0].album.clone();
+                let target_lock = guard.items[idx0].lock_after_upload;
                 let mut picked = Vec::with_capacity(max_batch);
                 let mut picked_bytes: u64 = 0;
                 let now = Database::now_ms();
@@ -9220,6 +9235,7 @@ async fn run_queue_worker(state: Arc<AppState>) {
                     if item.status == "queued"
                         && item.account_email == target_email
                         && item.album == target_album
+                        && item.lock_after_upload == target_lock
                     {
                         let sz = item.size_bytes;
                         if !picked.is_empty() && picked_bytes.saturating_add(sz) > max_batch_bytes {
@@ -9258,23 +9274,51 @@ async fn run_queue_worker(state: Arc<AppState>) {
         state.emit_queue();
 
         let first_item = &batch_items[0];
+        let lock_batch = first_item.lock_after_upload;
         let item_email = if !first_item.account_email.trim().is_empty() {
             first_item.account_email.clone()
         } else {
             state.active_email().unwrap_or_default()
         };
+        if lock_batch {
+            let has_web = !item_email.is_empty()
+                && state
+                    .secrets
+                    .load_web_session(&item_email)
+                    .ok()
+                    .flatten()
+                    .is_some();
+            if !has_web {
+                let err_msg = "Locked Folder upload requires a linked Google Photos web session (Accounts → Link Web).".to_string();
+                if let Ok(mut guard) = state.queue_state.lock() {
+                    let now = Database::now_ms();
+                    for it in &batch_items {
+                        if let Some(slot) = guard.items.iter_mut().find(|i| i.id == it.id) {
+                            slot.status = "failed".to_string();
+                            slot.progress_pct = 0;
+                            slot.error = Some(err_msg.clone());
+                            slot.updated_at = now;
+                            let _ = state.db.upsert_queue_item(slot);
+                        }
+                    }
+                    recompute_queue_stats(&mut guard);
+                }
+                state.emit_queue();
+                continue;
+            }
+        }
         let mut opts = settings.to_upload_options(
             (!item_email.is_empty()).then_some(item_email.clone()),
-            first_item.album.clone(),
+            if lock_batch { None } else { first_item.album.clone() },
         );
         opts.recursive = false;
         opts.threads = threads;
 
-        // Hash auto-sync folder items in parallel on blocking pool to skip already-uploaded SHA-1s
+        // Hash auto-sync folder items and Locked Folder items in parallel on blocking pool
         let hash_targets: Vec<(usize, PathBuf)> = batch_items
             .iter()
             .enumerate()
-            .filter(|(_, it)| it.folder_id.is_some())
+            .filter(|(_, it)| it.folder_id.is_some() || it.lock_after_upload)
             .map(|(i, it)| (i, PathBuf::from(&it.path)))
             .collect();
         let sha1_map: std::collections::HashMap<usize, String> = if hash_targets.is_empty() {
@@ -9302,15 +9346,18 @@ async fn run_queue_worker(state: Arc<AppState>) {
 
         // Partition into instant SHA-1 skips vs paths to send to gotohp-cli
         let mut outcomes: Vec<Option<(String, Option<String>)>> = vec![None; batch_items.len()];
+        let mut uploaded_media_keys: Vec<Option<String>> = vec![None; batch_items.len()];
         let mut to_upload_indices: Vec<usize> = Vec::with_capacity(batch_items.len());
         let mut to_upload_paths: Vec<PathBuf> = Vec::with_capacity(batch_items.len());
         for (idx, it) in batch_items.iter().enumerate() {
-            if let (Some(sha1), Some(_)) = (sha1_map.get(&idx), &it.folder_id) {
-                if !settings.force_upload
-                    && state.db.has_sha1_for_account(&item_email, sha1).unwrap_or(false)
-                {
-                    outcomes[idx] = Some(("skipped".to_string(), None));
-                    continue;
+            if !it.lock_after_upload {
+                if let (Some(sha1), Some(_)) = (sha1_map.get(&idx), &it.folder_id) {
+                    if !settings.force_upload
+                        && state.db.has_sha1_for_account(&item_email, sha1).unwrap_or(false)
+                    {
+                        outcomes[idx] = Some(("skipped".to_string(), None));
+                        continue;
+                    }
                 }
             }
             to_upload_indices.push(idx);
@@ -9422,6 +9469,7 @@ async fn run_queue_worker(state: Arc<AppState>) {
                                 );
                             }
                         }
+                        uploaded_media_keys[idx] = mk_opt;
                         outcomes[idx] = Some((st, err_opt));
                     }
                 }
@@ -9448,11 +9496,199 @@ async fn run_queue_worker(state: Arc<AppState>) {
             }
         }
 
+        if lock_batch {
+            use crate::reclaimer::ReclaimCloudClient;
+            use base64::Engine;
+
+            let lock_indices: Vec<usize> = outcomes
+                .iter()
+                .enumerate()
+                .filter_map(|(idx, o)| {
+                    matches!(o.as_ref().map(|(st, _)| st.as_str()), Some("done" | "skipped"))
+                        .then_some(idx)
+                })
+                .collect();
+
+            if !lock_indices.is_empty() {
+                let cloud = crate::reclaimer::LiveReclaimCloudClient::new(
+                    state.clone(),
+                    item_email.clone(),
+                );
+                let sha1_b64_for = |idx: usize| -> Option<String> {
+                    let h = sha1_map.get(&idx)?;
+                    let raw = hex::decode(h).ok()?;
+                    Some(base64::engine::general_purpose::STANDARD.encode(raw))
+                };
+
+                let mut with_mk: Vec<(usize, String, Option<String>)> = Vec::new();
+                let mut hash_only: Vec<(usize, String)> = Vec::new();
+                for &idx in &lock_indices {
+                    let sha1_b64 = sha1_b64_for(idx);
+                    if let Some(mk) = uploaded_media_keys[idx]
+                        .as_deref()
+                        .filter(|s| !s.trim().is_empty())
+                    {
+                        with_mk.push((idx, mk.to_string(), sha1_b64));
+                    } else if let Some(hb64) = sha1_b64 {
+                        hash_only.push((idx, hb64));
+                    } else {
+                        outcomes[idx] = Some((
+                            "failed".to_string(),
+                            Some("Uploaded to Photos, but could not resolve dedup key to move into Locked Folder.".to_string()),
+                        ));
+                    }
+                }
+
+                let mut resolved_to_move: Vec<(usize, Option<String>, String)> = Vec::new();
+                let mut already_locked_indices: std::collections::HashSet<usize> =
+                    std::collections::HashSet::new();
+
+                if !with_mk.is_empty() {
+                    let pairs: Vec<(String, Option<String>)> = with_mk
+                        .iter()
+                        .map(|(_, mk, h)| (mk.clone(), h.clone()))
+                        .collect();
+                    let found = cloud.resolve_uploaded_batch(&pairs).await;
+                    let mut missing_locked_pairs: Vec<(String, Option<String>)> = Vec::new();
+                    let mut missing_by_mk: HashMap<String, usize> = HashMap::new();
+                    for (idx, mk, h) in &with_mk {
+                        if let Some((dk, _)) = found.get(mk) {
+                            resolved_to_move.push((*idx, Some(mk.clone()), dk.clone()));
+                        } else if h.is_some() {
+                            missing_locked_pairs.push((mk.clone(), h.clone()));
+                            missing_by_mk.insert(mk.clone(), *idx);
+                        } else {
+                            outcomes[*idx] = Some((
+                                "failed".to_string(),
+                                Some("Uploaded to Photos, but could not resolve dedup key to move into Locked Folder.".to_string()),
+                            ));
+                        }
+                    }
+                    if !missing_locked_pairs.is_empty() {
+                        let locked_found = cloud
+                            .resolve_locked_uploaded_batch(&missing_locked_pairs)
+                            .await;
+                        for (mk, idx) in missing_by_mk {
+                            if locked_found.contains_key(&mk) {
+                                already_locked_indices.insert(idx);
+                            } else {
+                                outcomes[idx] = Some((
+                                    "failed".to_string(),
+                                    Some("Uploaded to Photos, but could not resolve dedup key to move into Locked Folder.".to_string()),
+                                ));
+                            }
+                        }
+                    }
+                }
+
+                if !hash_only.is_empty() {
+                    let hashes: Vec<String> = hash_only.iter().map(|(_, h)| h.clone()).collect();
+                    let h_req = hashes.clone();
+                    let normal_matches = state
+                        .rpc_with_refresh(&item_email, move |rpc| {
+                            let req = h_req.clone();
+                            async move { rpc.get_remote_matches_by_hash(&req).await }
+                        })
+                        .await
+                        .unwrap_or_default();
+                    let mut normal_by_hash: HashMap<String, (Option<String>, String)> = HashMap::new();
+                    for m in normal_matches {
+                        if let Some(dk) = m.dedup_key.filter(|s| !s.is_empty()) {
+                            let key = crate::state::dedup_key_to_sha1_b64(&dk).unwrap_or_default();
+                            if !key.is_empty() {
+                                normal_by_hash.entry(key).or_insert((m.media_key, dk));
+                            }
+                        }
+                    }
+                    let mut still_missing: Vec<(usize, String)> = Vec::new();
+                    for (idx, hb64) in hash_only {
+                        if let Some((mk_opt, dk)) = normal_by_hash.get(&hb64) {
+                            resolved_to_move.push((idx, mk_opt.clone(), dk.clone()));
+                        } else {
+                            still_missing.push((idx, hb64));
+                        }
+                    }
+                    if !still_missing.is_empty() {
+                        let lh: Vec<String> = still_missing.iter().map(|(_, h)| h.clone()).collect();
+                        let locked_matches = state
+                            .rpc_with_refresh(&item_email, move |rpc| {
+                                let req = lh.clone();
+                                async move { rpc.get_remote_matches_by_hash_including_locked(&req).await }
+                            })
+                            .await
+                            .unwrap_or_default();
+                        let locked_hashes: std::collections::HashSet<String> = locked_matches
+                            .into_iter()
+                            .filter_map(|m| m.dedup_key)
+                            .filter_map(|dk| crate::state::dedup_key_to_sha1_b64(&dk))
+                            .collect();
+                        for (idx, hb64) in still_missing {
+                            if locked_hashes.contains(&hb64) {
+                                already_locked_indices.insert(idx);
+                            } else {
+                                outcomes[idx] = Some((
+                                    "failed".to_string(),
+                                    Some("Uploaded to Photos, but could not resolve dedup key to move into Locked Folder.".to_string()),
+                                ));
+                            }
+                        }
+                    }
+                }
+
+                for idx in already_locked_indices {
+                    outcomes[idx] = Some(("done".to_string(), None));
+                }
+
+                if !resolved_to_move.is_empty() {
+                    let mut moved_mks: Vec<String> = Vec::new();
+                    for chunk in resolved_to_move.chunks(50) {
+                        let dks: Vec<String> = chunk.iter().map(|(_, _, dk)| dk.clone()).collect();
+                        match cloud.move_to_locked_folder_checked(&dks).await {
+                            Ok(not_found) => {
+                                let nf_set: std::collections::HashSet<String> = not_found
+                                    .into_iter()
+                                    .map(|s| s.trim().to_string())
+                                    .collect();
+                                for (idx, mk_opt, dk) in chunk {
+                                    if nf_set.contains(dk.trim()) {
+                                        outcomes[*idx] = Some((
+                                            "failed".to_string(),
+                                            Some("Uploaded to Photos, but Locked Folder move returned NOT_FOUND.".to_string()),
+                                        ));
+                                    } else {
+                                        outcomes[*idx] = Some(("done".to_string(), None));
+                                        if let Some(mk) = mk_opt.as_deref().filter(|s| !s.is_empty()) {
+                                            moved_mks.push(mk.to_string());
+                                        }
+                                    }
+                                }
+                            }
+                            Err(e) => {
+                                let msg = format!(
+                                    "Uploaded to Photos, but failed moving to Locked Folder: {e}"
+                                );
+                                for (idx, _, _) in chunk {
+                                    outcomes[*idx] = Some(("failed".to_string(), Some(msg.clone())));
+                                }
+                            }
+                        }
+                    }
+                    if !moved_mks.is_empty() {
+                        let _ = state.db.delete_media_by_keys(&moved_mks);
+                        state.invalidate_photo_details(&moved_mks).await;
+                        state.invalidate_locked_folder_cache(&item_email);
+                    }
+                }
+            }
+        }
+
         let any_net_fail = outcomes.iter().any(|o| {
             matches!(
                 o,
                 Some((st, Some(err)))
-                    if st == "failed" && crate::reclaimer::is_network_error_msg(err)
+                    if st == "failed"
+                        && !err.starts_with("Uploaded to Photos,")
+                        && crate::reclaimer::is_network_error_msg(err)
             )
         });
 
@@ -9470,7 +9706,10 @@ async fn run_queue_worker(state: Arc<AppState>) {
                 let requeue_offline = new_status == "failed"
                     && err_msg
                         .as_deref()
-                        .is_some_and(crate::reclaimer::is_network_error_msg);
+                        .is_some_and(|e| {
+                            !e.starts_with("Uploaded to Photos,")
+                                && crate::reclaimer::is_network_error_msg(e)
+                        });
                 if let Some(slot) = guard.items.iter_mut().find(|i| i.id == it.id) {
                     if requeue_offline {
                         slot.status = "queued".to_string();
@@ -9749,6 +9988,7 @@ mod tests {
                 source: "manual".into(),
                 album: None,
                 folder_id: None,
+                lock_after_upload: false,
                 status: "queued".into(),
                 progress_pct: 0,
                 error: None,
@@ -9764,6 +10004,7 @@ mod tests {
                 source: "manual".into(),
                 album: None,
                 folder_id: None,
+                lock_after_upload: false,
                 status: "queued".into(),
                 progress_pct: 0,
                 error: None,
@@ -9812,6 +10053,45 @@ mod tests {
 
         assert_eq!(snap.total, 1);
         tokio::time::sleep(Duration::from_millis(100)).await;
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
+    async fn test_locked_upload_fails_fast_without_web_session() {
+        let base = std::env::temp_dir().join(format!("zq_locked_upload_{}", uuid::Uuid::new_v4()));
+        let paths = AppPaths::from_base_dir(&base);
+        let db = Database::open_in_memory().unwrap();
+        let state = AppState::for_tests(paths, db, Arc::new(crate::uploader::MockUploadEngine));
+        state.set_runtime_handle(tokio::runtime::Handle::current());
+
+        let img = base.join("secret.jpg");
+        std::fs::create_dir_all(&base).unwrap();
+        std::fs::write(&img, b"fake-jpeg").unwrap();
+
+        let snap = state.enqueue_upload_paths_to(
+            vec![img],
+            Some("ShouldBeDropped".to_string()),
+            "manual",
+            None,
+            Some("op@example.com".to_string()),
+            true,
+        );
+        assert_eq!(snap.total, 1);
+        assert!(snap.items[0].lock_after_upload);
+        assert!(snap.items[0].album.is_none());
+
+        tokio::time::sleep(Duration::from_millis(250)).await;
+        let after = state.queue_snapshot_for(Some("op@example.com"));
+        assert_eq!(after.items[0].status, "failed");
+        assert!(
+            after.items[0]
+                .error
+                .as_deref()
+                .unwrap_or("")
+                .contains("web session"),
+            "unexpected error: {:?}",
+            after.items[0].error
+        );
         let _ = std::fs::remove_dir_all(&base);
     }
 

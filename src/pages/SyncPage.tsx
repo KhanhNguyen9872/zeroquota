@@ -7,8 +7,10 @@ import {
   FolderPlus,
   FolderSync,
   History,
+  Image as ImageIcon,
   ListOrdered,
   Loader2,
+  Lock,
   Maximize2,
   MinusCircle,
   Pause,
@@ -84,6 +86,7 @@ interface SyncPageProps {
   onToggleAutoSync?: (enabled: boolean) => void;
   sharedQueue?: UploadQueueSnapshot;
   onQueueChange?: (snap: UploadQueueSnapshot) => void;
+  onUploadTargetChange?: (target: "photos" | "locked") => void;
   activeReclaim?: ActiveReclaimSummary | null;
   onOpenReclaimer?: () => void;
   onToast?: (msg: string) => void;
@@ -106,6 +109,7 @@ export function SyncPage({
   onToggleAutoSync,
   sharedQueue,
   onQueueChange,
+  onUploadTargetChange,
   activeReclaim,
   onOpenReclaimer,
   onToast,
@@ -116,7 +120,13 @@ export function SyncPage({
   const [queue, setQueue] = useState<UploadQueueSnapshot>(sharedQueue || EMPTY_QUEUE);
   const [manualPath, setManualPath] = useState("");
   const [albumName, setAlbumName] = useState("");
+  const [uploadTarget, setUploadTarget] = useState<"photos" | "locked">("photos");
   const webUploadInputRef = useRef<HTMLInputElement>(null);
+
+  const changeUploadTarget = (next: "photos" | "locked") => {
+    setUploadTarget(next);
+    onUploadTargetChange?.(next);
+  };
   const [busy, setBusy] = useState(false);
   const [addingFolder, setAddingFolder] = useState(false);
   const [scanningAll, setScanningAll] = useState(false);
@@ -261,13 +271,22 @@ export function SyncPage({
       if (paths.length === 0) return;
       setBusy(true);
       setError("");
-      const snap = await bridge.enqueueUploads(paths, albumName || undefined);
+      const toLocked = uploadTarget === "locked";
+      const snap = await bridge.enqueueUploads(
+        paths,
+        toLocked ? undefined : albumName || undefined,
+        toLocked
+      );
       applyQueue(snap);
       setQueueOpen(true);
       if (snap.total === 0) {
         onToast?.(t("sync.noSupportedFiles"));
       } else {
-        onToast?.(t("sync.queuedAdded", { count: paths.length }));
+        onToast?.(
+          t(toLocked ? "sync.queuedAddedLocked" : "sync.queuedAdded", {
+            count: paths.length,
+          })
+        );
       }
     } catch (e) {
       const msg = e instanceof Error ? e.message : String(e);
@@ -286,10 +305,19 @@ export function SyncPage({
     setError("");
     onToast?.(t("photos.uploadingBrowserFiles", { count: picked.length }));
     try {
-      const snap = await bridge.uploadBrowserFiles(picked, albumName || undefined);
+      const toLocked = uploadTarget === "locked";
+      const snap = await bridge.uploadBrowserFiles(
+        picked,
+        toLocked ? undefined : albumName || undefined,
+        toLocked
+      );
       applyQueue(snap);
       setQueueOpen(true);
-      onToast?.(t("sync.queuedAdded", { count: picked.length }));
+      onToast?.(
+        t(toLocked ? "sync.queuedAddedLocked" : "sync.queuedAdded", {
+          count: picked.length,
+        })
+      );
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
       setError(msg);
@@ -476,43 +504,90 @@ export function SyncPage({
 
         <Collapsible open={quickOpen}>
           <div className="border-t border-zinc-800/80 p-4 sm:p-5">
-            <div className="rounded-xl border border-dashed border-emerald-500/40 bg-emerald-500/5 p-4 sm:p-5">
-              <div className="flex flex-wrap items-center justify-between gap-3 sm:gap-4">
-                <div className="min-w-0">
+            <div className="rounded-xl border border-dashed border-emerald-500/40 bg-emerald-500/5 p-4 sm:p-5 space-y-3">
+              <div className="flex flex-wrap items-start justify-between gap-3 sm:gap-4">
+                <div className="min-w-0 flex-1">
                   <div className="text-sm font-semibold text-zinc-100">
                     {t("sync.dropTitle")}
                   </div>
-                  <p className="mt-0.5 text-xs text-zinc-400">{t("sync.dropDesc")}</p>
+                  <p className="mt-0.5 text-xs text-zinc-400">
+                    {uploadTarget === "locked"
+                      ? t("sync.dropDescLocked")
+                      : t("sync.dropDesc")}
+                  </p>
                 </div>
-                <div className="flex flex-wrap items-center gap-2 w-full sm:w-auto">
+                <div
+                  role="radiogroup"
+                  aria-label={t("sync.destLabel")}
+                  className="inline-flex shrink-0 items-center rounded-xl border border-zinc-800 bg-zinc-900/90 p-1 text-xs"
+                >
+                  <button
+                    type="button"
+                    role="radio"
+                    aria-checked={uploadTarget === "photos"}
+                    onClick={() => changeUploadTarget("photos")}
+                    className={`inline-flex items-center gap-1.5 rounded-lg px-2.5 py-1.5 font-medium transition cursor-pointer ${
+                      uploadTarget === "photos"
+                        ? "bg-emerald-500/20 text-emerald-300 border border-emerald-500/40"
+                        : "text-zinc-400 hover:text-zinc-200 border border-transparent"
+                    }`}
+                  >
+                    <ImageIcon className="h-3.5 w-3.5 shrink-0" />
+                    <span>{t("sync.destPhotos")}</span>
+                  </button>
+                  <button
+                    type="button"
+                    role="radio"
+                    aria-checked={uploadTarget === "locked"}
+                    onClick={() => changeUploadTarget("locked")}
+                    className={`inline-flex items-center gap-1.5 rounded-lg px-2.5 py-1.5 font-medium transition cursor-pointer ${
+                      uploadTarget === "locked"
+                        ? "bg-amber-500/20 text-amber-300 border border-amber-500/40"
+                        : "text-zinc-400 hover:text-zinc-200 border border-transparent"
+                    }`}
+                  >
+                    <Lock className="h-3.5 w-3.5 shrink-0" />
+                    <span>{t("sync.destLocked")}</span>
+                  </button>
+                </div>
+              </div>
+
+              <div className="flex flex-wrap items-center justify-end gap-2 w-full">
+                {uploadTarget === "photos" && (
                   <input
                     value={albumName}
                     onChange={(e) => setAlbumName(e.target.value)}
                     placeholder={t("sync.albumOptional")}
-                    className="min-w-0 flex-1 sm:flex-initial sm:w-44 rounded-xl border border-zinc-700 bg-zinc-900 px-3 py-2 text-xs text-zinc-200 placeholder-zinc-500 outline-none focus:border-emerald-500/50"
+                    className="min-w-0 flex-1 sm:flex-initial sm:w-52 rounded-xl border border-zinc-700 bg-zinc-900 px-3 py-2 text-xs text-zinc-200 placeholder-zinc-500 outline-none focus:border-emerald-500/50"
                   />
-                  <button
-                    type="button"
-                    onClick={handleManualUpload}
-                    disabled={busy}
-                    className="inline-flex items-center gap-1.5 rounded-xl bg-emerald-500 px-4 py-2 text-xs font-semibold text-zinc-950 hover:bg-emerald-400 disabled:opacity-50 cursor-pointer zq-press"
-                  >
-                    {busy ? (
-                      <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                    ) : (
-                      <UploadCloud className="h-3.5 w-3.5" />
-                    )}
-                    {busy ? t("sync.adding") : t("sync.chooseFiles")}
-                  </button>
-                  <input
-                    ref={webUploadInputRef}
-                    type="file"
-                    multiple
-                    accept="image/*,video/*,.heic,.heif,.dng,.raw,.zip"
-                    className="hidden"
-                    onChange={(e) => void handleBrowserUploadChange(e)}
-                  />
-                </div>
+                )}
+                <button
+                  type="button"
+                  onClick={handleManualUpload}
+                  disabled={busy}
+                  className={`inline-flex items-center gap-1.5 rounded-xl px-4 py-2 text-xs font-semibold disabled:opacity-50 cursor-pointer zq-press ${
+                    uploadTarget === "locked"
+                      ? "bg-amber-400 text-zinc-950 hover:bg-amber-300"
+                      : "bg-emerald-500 text-zinc-950 hover:bg-emerald-400"
+                  }`}
+                >
+                  {busy ? (
+                    <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                  ) : uploadTarget === "locked" ? (
+                    <Lock className="h-3.5 w-3.5" />
+                  ) : (
+                    <UploadCloud className="h-3.5 w-3.5" />
+                  )}
+                  {busy ? t("sync.adding") : t("sync.chooseFiles")}
+                </button>
+                <input
+                  ref={webUploadInputRef}
+                  type="file"
+                  multiple
+                  accept="image/*,video/*,.heic,.heif,.dng,.raw,.zip"
+                  className="hidden"
+                  onChange={(e) => void handleBrowserUploadChange(e)}
+                />
               </div>
             </div>
           </div>
@@ -573,16 +648,25 @@ export function SyncPage({
                   if (failed.length === 0) return;
                   setQueueAction("retrying");
                   try {
-                    const byAlbum = new Map<string, string[]>();
+                    const grouped = new Map<
+                      string,
+                      { album?: string; lock: boolean; paths: string[] }
+                    >();
                     for (const it of failed) {
-                      const key = it.album || "";
-                      const arr = byAlbum.get(key) || [];
-                      arr.push(it.path);
-                      byAlbum.set(key, arr);
+                      const lock = Boolean(it.lockAfterUpload);
+                      const alb = lock ? undefined : it.album || undefined;
+                      const key = `${lock ? "1" : "0"}::${alb || ""}`;
+                      const entry = grouped.get(key) || { album: alb, lock, paths: [] };
+                      entry.paths.push(it.path);
+                      grouped.set(key, entry);
                     }
                     let latest = queue;
-                    for (const [alb, paths] of byAlbum.entries()) {
-                      latest = await bridge.enqueueUploads(paths, alb || undefined);
+                    for (const entry of grouped.values()) {
+                      latest = await bridge.enqueueUploads(
+                        entry.paths,
+                        entry.album,
+                        entry.lock
+                      );
                     }
                     applyQueue(latest);
                   } catch (e) {
@@ -759,6 +843,12 @@ export function SyncPage({
                   <span className="truncate font-medium text-zinc-100">
                     {t("sync.syncingFile", { filename: activeItem.filename })}
                   </span>
+                  {activeItem.lockAfterUpload && (
+                    <span className="inline-flex shrink-0 items-center gap-1 rounded-full border border-amber-500/35 bg-amber-500/15 px-1.5 py-0.5 text-[10px] font-semibold text-amber-300">
+                      <Lock className="h-2.5 w-2.5" />
+                      {t("sync.destLocked")}
+                    </span>
+                  )}
                 </div>
                 <span className="text-[11px] text-zinc-400 shrink-0 ml-2">
                   {formatBytes(activeItem.sizeBytes)}
@@ -784,7 +874,11 @@ export function SyncPage({
                           icon: <RotateCw className="h-3.5 w-3.5 text-emerald-400" />,
                           onSelect: () => {
                             void bridge
-                              .enqueueUploads([it.path], it.album || undefined)
+                              .enqueueUploads(
+                                [it.path],
+                                it.lockAfterUpload ? undefined : it.album || undefined,
+                                Boolean(it.lockAfterUpload)
+                              )
                               .then(applyQueue);
                           },
                         });
@@ -857,8 +951,19 @@ export function SyncPage({
                         alt={it.filename}
                       />
                       <div className="min-w-0">
-                        <div className="truncate font-medium text-zinc-200">
-                          {it.filename}
+                        <div className="flex items-center gap-1.5 min-w-0">
+                          <span className="truncate font-medium text-zinc-200">
+                            {it.filename}
+                          </span>
+                          {it.lockAfterUpload && (
+                            <span
+                              title={t("sync.destLocked")}
+                              className="inline-flex shrink-0 items-center gap-0.5 rounded border border-amber-500/35 bg-amber-500/15 px-1.5 py-0.5 text-[9.5px] font-semibold text-amber-300"
+                            >
+                              <Lock className="h-2.5 w-2.5" />
+                              <span className="hidden sm:inline">{t("sync.destLocked")}</span>
+                            </span>
+                          )}
                         </div>
                         {it.error && (
                           <div className="text-[10px] text-rose-400 truncate">
@@ -881,7 +986,11 @@ export function SyncPage({
                             e.stopPropagation();
                             setRetryingQueueItemId(it.id);
                             void bridge
-                              .enqueueUploads([it.path], it.album || undefined)
+                              .enqueueUploads(
+                                [it.path],
+                                it.lockAfterUpload ? undefined : it.album || undefined,
+                                Boolean(it.lockAfterUpload)
+                              )
                               .then(applyQueue)
                               .catch((err) => setError(String(err)))
                               .finally(() => setRetryingQueueItemId(null));
@@ -1432,7 +1541,11 @@ export function SyncPage({
             ? () => {
                 const retryIt = localPreview.retryQueueItem!;
                 void bridge
-                  .enqueueUploads([retryIt.path], retryIt.album || undefined)
+                  .enqueueUploads(
+                    [retryIt.path],
+                    retryIt.lockAfterUpload ? undefined : retryIt.album || undefined,
+                    Boolean(retryIt.lockAfterUpload)
+                  )
                   .then(applyQueue);
               }
             : undefined

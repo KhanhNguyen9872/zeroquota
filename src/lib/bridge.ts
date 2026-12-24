@@ -623,10 +623,13 @@ export const bridge = {
 
   uploadBrowserFiles: async (
     files: File[],
-    album?: string
+    album?: string,
+    lockAfterUpload = false
   ): Promise<UploadQueueSnapshot> => {
     const form = new FormData();
-    if (album && album.trim()) {
+    if (lockAfterUpload) {
+      form.append("lockAfterUpload", "1");
+    } else if (album && album.trim()) {
       form.append("album", album.trim());
     }
     for (const file of files) {
@@ -1022,12 +1025,24 @@ export const bridge = {
           body: JSON.stringify({ paths, album, dateFromFilename }),
         }),
 
-  enqueueUploads: (paths: string[], album?: string): Promise<UploadQueueSnapshot> =>
+  enqueueUploads: (
+    paths: string[],
+    album?: string,
+    lockAfterUpload = false
+  ): Promise<UploadQueueSnapshot> =>
     isTauri()
-      ? tauriInvoke("enqueue_uploads", { paths, album })
+      ? tauriInvoke("enqueue_uploads", {
+          paths,
+          album: lockAfterUpload ? null : album,
+          lockAfterUpload,
+        })
       : apiFetch("/api/queue/enqueue", {
           method: "POST",
-          body: JSON.stringify({ paths, album }),
+          body: JSON.stringify({
+            paths,
+            album: lockAfterUpload ? null : album,
+            lockAfterUpload,
+          }),
         }),
 
   getUploadQueue: (): Promise<UploadQueueSnapshot> =>

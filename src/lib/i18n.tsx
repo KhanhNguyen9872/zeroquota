@@ -806,6 +806,11 @@ const EN = {
   // SyncPage
   "sync.dropTitle": "Drag & Drop Upload",
   "sync.dropDesc": "Drop photos, videos, or folders anywhere to queue zero-quota backup for this account.",
+  "sync.dropDescLocked": "Uploads zero-quota and moves each item into Locked Folder automatically (requires a linked Web Session; albums are not used).",
+  "sync.destLabel": "Destination",
+  "sync.destPhotos": "Photos",
+  "sync.destLocked": "Locked Folder",
+  "sync.queuedAddedLocked": "Added {count} file(s) to queue for Locked Folder. Run Sync Library after completion to refresh Locked Folder.",
   "sync.albumOptional": "Album (optional)",
   "sync.adding": "Adding...",
   "sync.chooseFiles": "Choose Files",
@@ -2264,6 +2269,11 @@ const VI: Record<TranslationKey, string> = {
   // SyncPage
   "sync.dropTitle": "Kéo & thả để tải lên",
   "sync.dropDesc": "Thả ảnh, video hoặc thư mục bất kỳ đâu để xếp hàng sao lưu không tốn quota cho tài khoản này.",
+  "sync.dropDescLocked": "Tải lên không tốn quota rồi tự động chuyển vào Ảnh bí mật (cần Web Session đã liên kết; không dùng album).",
+  "sync.destLabel": "Đích tải lên",
+  "sync.destPhotos": "Ảnh (Photos)",
+  "sync.destLocked": "Ảnh bí mật",
+  "sync.queuedAddedLocked": "Đã thêm {count} tệp vào hàng đợi tải lên Ảnh bí mật. Sau khi xong hãy bấm Đồng bộ thư viện để làm mới danh sách.",
   "sync.albumOptional": "Album (tùy chọn)",
   "sync.adding": "Đang thêm...",
   "sync.chooseFiles": "Chọn tệp",

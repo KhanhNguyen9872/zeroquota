@@ -931,13 +931,18 @@ export function App() {
                 return;
               }
               try {
+                const toLocked = pageRef.current === "sync" && uploadTargetRef.current === "locked";
                 const targetAlbumTitle =
-                  pageRef.current === "photos" && activeAlbumKeyRef.current
+                  !toLocked && pageRef.current === "photos" && activeAlbumKeyRef.current
                     ? albumsRef.current.find((a) => a.albumKey === activeAlbumKeyRef.current)?.title
                     : undefined;
-                const snap = await bridge.enqueueUploads(paths, targetAlbumTitle);
+                const snap = await bridge.enqueueUploads(paths, targetAlbumTitle, toLocked);
                 setUploadQueue(snap);
-                showToast(tRef.current("app.queuedItems", { count: snap.total }));
+                showToast(
+                  tRef.current(toLocked ? "sync.queuedAddedLocked" : "app.queuedItems", {
+                    count: snap.total,
+                  })
+                );
                 setPage("sync");
               } catch (e) {
                 showToast(tRef.current("app.queueFailed", { error: String(e) }));
@@ -1082,6 +1087,7 @@ export function App() {
 
   const activeAlbumKeyRef = useRef<string | null>(activeAlbumFilter);
   activeAlbumKeyRef.current = activeAlbumFilter;
+  const uploadTargetRef = useRef<"photos" | "locked">("photos");
   const pageRef = useRef<PageId>(page);
   pageRef.current = page;
   const albumsRef = useRef<AlbumRecord[]>(albumsList);
@@ -1751,6 +1757,9 @@ export function App() {
                   onToggleAutoSync={handleToggleAutoSync}
                   sharedQueue={uploadQueue}
                   onQueueChange={setUploadQueue}
+                  onUploadTargetChange={(target) => {
+                    uploadTargetRef.current = target;
+                  }}
                   activeReclaim={activeReclaim}
                   onOpenReclaimer={() => setPage("reclaimer")}
                   onToast={showToast}

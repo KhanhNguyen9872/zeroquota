@@ -1376,12 +1376,14 @@ async fn enqueue_uploads(
     state: State<'_, Arc<AppState>>,
     paths: Vec<String>,
     album: Option<String>,
+    lock_after_upload: Option<bool>,
 ) -> CmdResult<UploadQueueSnapshot> {
     let email = state.active_email()?;
     let pb: Vec<PathBuf> = paths.into_iter().map(PathBuf::from).collect();
     let st = state.inner().clone();
+    let lock = lock_after_upload.unwrap_or(false);
     tokio::task::spawn_blocking(move || {
-        st.enqueue_upload_paths(pb, album, "manual", None, Some(email))
+        st.enqueue_upload_paths_to(pb, album, "manual", None, Some(email), lock)
     })
     .await
     .map_err(|e| e.to_string())

@@ -784,6 +784,7 @@ impl Database {
                 source TEXT NOT NULL,
                 album TEXT,
                 folder_id TEXT,
+                lock_after_upload INTEGER NOT NULL DEFAULT 0,
                 status TEXT NOT NULL,
                 progress_pct INTEGER NOT NULL DEFAULT 0,
                 error TEXT,
@@ -901,6 +902,7 @@ impl Database {
             "ALTER TABLE reclaim_items ADD COLUMN description TEXT NOT NULL DEFAULT ''",
             "ALTER TABLE sync_history ADD COLUMN account_email TEXT NOT NULL DEFAULT ''",
             "ALTER TABLE upload_queue ADD COLUMN account_email TEXT NOT NULL DEFAULT ''",
+            "ALTER TABLE upload_queue ADD COLUMN lock_after_upload INTEGER NOT NULL DEFAULT 0",
         ] {
             let _ = conn.execute(sql, []);
         }
@@ -3175,10 +3177,12 @@ impl Database {
         conn.execute(
             "INSERT INTO upload_queue (
                 id, account_email, path, filename, is_video, size_bytes, source, album, folder_id,
-                status, progress_pct, error, updated_at
-            ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13)
+                lock_after_upload, status, progress_pct, error, updated_at
+            ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14)
             ON CONFLICT(id) DO UPDATE SET
                 account_email = excluded.account_email,
+                album = excluded.album,
+                lock_after_upload = excluded.lock_after_upload,
                 status = excluded.status,
                 progress_pct = excluded.progress_pct,
                 error = excluded.error,
@@ -3193,6 +3197,7 @@ impl Database {
                 item.source,
                 item.album,
                 item.folder_id,
+                item.lock_after_upload as i64,
                 item.status,
                 item.progress_pct as i64,
                 item.error,
@@ -3206,7 +3211,7 @@ impl Database {
         let conn = self.conn.lock().unwrap();
         let mut stmt = conn.prepare(
             "SELECT id, account_email, path, filename, is_video, size_bytes, source, album, folder_id,
-                    status, progress_pct, error, updated_at
+                    lock_after_upload, status, progress_pct, error, updated_at
              FROM upload_queue ORDER BY updated_at ASC, id ASC",
         )?;
         let rows = stmt.query_map([], |r| {
@@ -3220,10 +3225,11 @@ impl Database {
                 source: r.get(6)?,
                 album: r.get(7)?,
                 folder_id: r.get(8)?,
-                status: r.get(9)?,
-                progress_pct: r.get::<_, i64>(10)?.clamp(0, 100) as u8,
-                error: r.get(11)?,
-                updated_at: r.get(12)?,
+                lock_after_upload: r.get::<_, Option<i64>>(9)?.unwrap_or(0) != 0,
+                status: r.get(10)?,
+                progress_pct: r.get::<_, i64>(11)?.clamp(0, 100) as u8,
+                error: r.get(12)?,
+                updated_at: r.get(13)?,
             })
         })?;
         Ok(rows.collect::<Result<Vec<_>, _>>()?)
@@ -3583,6 +3589,7 @@ mod tests {
             source: "manual".into(),
             album: None,
             folder_id: None,
+            lock_after_upload: false,
             status: "uploading".into(),
             progress_pct: 50,
             error: None,
@@ -3595,8 +3602,18 @@ mod tests {
         assert_eq!(loaded.len(), 1);
         assert_eq!(loaded[0].status, "queued");
         assert_eq!(loaded[0].progress_pct, 0);
+        assert!(!loaded[0].lock_after_upload);
+
+        let mut locked_item = item.clone();
+        locked_item.id = "q2".into();
+        locked_item.lock_after_upload = true;
+        db.upsert_queue_item(&locked_item).unwrap();
+        let all = db.load_queue_items().unwrap();
+        let q2 = all.iter().find(|i| i.id == "q2").unwrap();
+        assert!(q2.lock_after_upload);
+
         db.clear_finished_queue_items(Some("acc1@gmail.com")).unwrap();
-        assert_eq!(db.load_queue_items().unwrap().len(), 1);
+        assert_eq!(db.load_queue_items().unwrap().len(), 2);
     }
 
     #[test]
