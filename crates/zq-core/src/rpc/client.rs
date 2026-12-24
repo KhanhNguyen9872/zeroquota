@@ -72,6 +72,7 @@ pub struct GooglePhotosRpcClient {
     cookie_header: String,
     pub wiz: WizSession,
     download_limiter: Option<std::sync::Arc<crate::bandwidth::BandwidthLimiter>>,
+    upload_limiter: Option<std::sync::Arc<crate::bandwidth::BandwidthLimiter>>,
 }
 
 pub(crate) fn build_batch_media_info_payload(media_keys: &[String]) -> Value {
@@ -118,6 +119,7 @@ impl GooglePhotosRpcClient {
             cookie_header,
             wiz,
             download_limiter: None,
+            upload_limiter: None,
         })
     }
 
@@ -126,6 +128,14 @@ impl GooglePhotosRpcClient {
         limiter: std::sync::Arc<crate::bandwidth::BandwidthLimiter>,
     ) -> Self {
         self.download_limiter = Some(limiter);
+        self
+    }
+
+    pub fn with_upload_limiter(
+        mut self,
+        limiter: std::sync::Arc<crate::bandwidth::BandwidthLimiter>,
+    ) -> Self {
+        self.upload_limiter = Some(limiter);
         self
     }
 
@@ -169,6 +179,7 @@ impl GooglePhotosRpcClient {
             cookie_header: cookie_header.to_string(),
             wiz,
             download_limiter: None,
+            upload_limiter: None,
         })
     }
 
@@ -235,6 +246,9 @@ impl GooglePhotosRpcClient {
 
             match res {
                 Ok(resp) => {
+                    if let Some(ref lim) = self.upload_limiter {
+                        lim.record(body.len());
+                    }
                     if !resp.status().is_success() {
                         last_err = Some(RpcError::Api {
                             rpcid: rpcid.to_string(),
@@ -244,6 +258,9 @@ impl GooglePhotosRpcClient {
                         });
                     } else {
                         let text = resp.text().await?;
+                        if let Some(ref lim) = self.download_limiter {
+                            lim.record(text.len());
+                        }
                         match parser::extract_wrb_payload(&text, rpcid) {
                             Ok(val) => return Ok(val),
                             Err((message, code, retryable)) => {

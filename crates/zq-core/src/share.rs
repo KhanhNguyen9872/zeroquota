@@ -239,6 +239,7 @@ pub async fn upload_share_file<F>(
     expiry_raw: &str,
     proxy_url: Option<&str>,
     job_id: &str,
+    bandwidth: Option<Arc<crate::bandwidth::BandwidthManager>>,
     on_progress: F,
 ) -> Result<ShareUploadResult, String>
 where
@@ -292,13 +293,16 @@ where
     });
 
     let stream = futures_util::stream::unfold(
-        (file, sent_counter, last_emit_ms, cb.clone(), jid.clone(), provider_label.clone(), fname.clone()),
-        move |(mut f, sent, last_ms, cb, jid, provider_label, fname)| async move {
+        (file, sent_counter, last_emit_ms, cb.clone(), jid.clone(), provider_label.clone(), fname.clone(), bandwidth.clone()),
+        move |(mut f, sent, last_ms, cb, jid, provider_label, fname, bw)| async move {
             let mut buf = vec![0u8; 64 * 1024];
             match f.read(&mut buf).await {
                 Ok(0) => None,
                 Ok(n) => {
                     buf.truncate(n);
+                    if let Some(ref bwm) = bw {
+                        bwm.upload.consume(n).await;
+                    }
                     let cur = sent.fetch_add(n as u64, Ordering::Relaxed) + n as u64;
                     let elapsed_ms = started.elapsed().as_millis() as u64;
                     let prev_ms = last_ms.load(Ordering::Relaxed);
@@ -319,10 +323,10 @@ where
                     }
                     Some((
                         Ok::<axum::body::Bytes, std::io::Error>(axum::body::Bytes::from(buf)),
-                        (f, sent, last_ms, cb, jid, provider_label, fname),
+                        (f, sent, last_ms, cb, jid, provider_label, fname, bw),
                     ))
                 }
-                Err(e) => Some((Err(e), (f, sent, last_ms, cb, jid, provider_label, fname))),
+                Err(e) => Some((Err(e), (f, sent, last_ms, cb, jid, provider_label, fname, bw))),
             }
         },
     );
@@ -366,6 +370,9 @@ where
         .text()
         .await
         .map_err(|e| format!("Failed reading response from {}: {e}", provider.display_domain()))?;
+    if let Some(ref bwm) = bandwidth {
+        bwm.download.record(resp_body.len());
+    }
     if !status.is_success() {
         return Err(format!(
             "{} returned HTTP {}: {}",

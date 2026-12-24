@@ -2000,7 +2000,10 @@ impl AppState {
         let settings = self.settings();
         let proxy = (!settings.proxy_url.trim().is_empty()).then_some(settings.proxy_url.as_str());
         GooglePhotosRpcClient::new(stored.cookie_header, stored.wiz, proxy)
-            .map(|c| c.with_download_limiter(self.bandwidth.download.clone()))
+            .map(|c| {
+                c.with_download_limiter(self.bandwidth.download.clone())
+                    .with_upload_limiter(self.bandwidth.upload.clone())
+            })
             .map_err(|e| e.to_string())
     }
 
@@ -7053,8 +7056,16 @@ impl AppState {
                 }
                 return Err(format!("Upstream thumbnail HTTP {}", resp.status()));
             }
-            let bytes = resp.bytes().await.map_err(|e| e.to_string())?.to_vec();
-            self.bandwidth.download.record(bytes.len());
+            use futures_util::StreamExt;
+            let mut bytes = Vec::with_capacity(
+                resp.content_length().unwrap_or(0).min(64 * 1024 * 1024) as usize,
+            );
+            let mut stream = resp.bytes_stream();
+            while let Some(chunk_res) = stream.next().await {
+                let chunk = chunk_res.map_err(|e| e.to_string())?;
+                self.bandwidth.download.record(chunk.len());
+                bytes.extend_from_slice(&chunk);
+            }
             let mime = sniff_image_mime(&bytes);
             if !bytes.is_empty() && mime != "application/octet-stream" {
                 if !full || bytes.len() <= MAX_CACHE_SINGLE_PHOTO_BYTES {
@@ -7396,18 +7407,32 @@ impl AppState {
                     .and_then(|v| v.to_str().ok())
                     .map(|s| s.to_string())
                     .or_else(|| Some("bytes".to_string()));
-                let bytes = match resp.bytes().await {
-                    Ok(b) => b.to_vec(),
-                    Err(e) => {
-                        last_err = e.to_string();
-                        continue;
+                use futures_util::StreamExt;
+                let mut bytes = Vec::with_capacity(
+                    resp.content_length().unwrap_or(0).min(150 * 1024 * 1024) as usize,
+                );
+                let mut stream = resp.bytes_stream();
+                let mut stream_err: Option<String> = None;
+                while let Some(chunk_res) = stream.next().await {
+                    match chunk_res {
+                        Ok(chunk) => {
+                            self.bandwidth.download.record(chunk.len());
+                            bytes.extend_from_slice(&chunk);
+                        }
+                        Err(e) => {
+                            stream_err = Some(e.to_string());
+                            break;
+                        }
                     }
-                };
+                }
+                if let Some(err) = stream_err {
+                    last_err = err;
+                    continue;
+                }
                 if bytes.is_empty() {
                     last_err = "empty video chunk".to_string();
                     continue;
                 }
-                self.bandwidth.download.record(bytes.len());
 
                 // Promote working URL to index 0 so subsequent Range requests hit it directly
                 if idx > 0 {
@@ -7724,6 +7749,7 @@ impl AppState {
                     .await
                     .map_err(|e| format!("Failed downloading media for sharing: {e}"))?
                 {
+                    self.bandwidth.download.consume(chunk.len()).await;
                     let next_len = written.saturating_add(chunk.len() as u64);
                     if next_len > max_bytes {
                         return Err(format!(
@@ -7774,6 +7800,7 @@ impl AppState {
             expiry_raw,
             proxy.as_deref(),
             &jid,
+            Some(self.bandwidth.clone()),
             move |ev| {
                 st_ev.emit(
                     "share:progress",

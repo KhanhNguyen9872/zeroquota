@@ -483,8 +483,11 @@ impl UploadEngine for GotohpSidecarEngine {
             self.prepare_config_for_sidecar()?
         };
         let mut effective_opts = opts.clone();
+        let mut used_local_proxy = false;
         if let Some(ref bw) = self.bandwidth {
-            effective_opts.proxy = bw.effective_upload_proxy(opts.proxy.as_deref()).await;
+            let (proxy, local) = bw.effective_upload_proxy_tracked(opts.proxy.as_deref()).await;
+            effective_opts.proxy = proxy;
+            used_local_proxy = local;
         }
         let mut cmd = Command::new(&self.binary_path);
         cmd.args(build_upload_args(cfg_guard.path(), paths, &effective_opts));
@@ -499,10 +502,9 @@ impl UploadEngine for GotohpSidecarEngine {
         // gotohp-cli prints a JSON summary object even when exit code is 1 (partial failures).
         if let Some(start) = stdout.find('{') {
             if let Ok(summary) = serde_json::from_str::<UploadSummary>(&stdout[start..]) {
-                // When upload bandwidth limiting is off (direct upload bypassing local proxy),
-                // record uploaded file bytes so the live Network ↑ meter stays accurate.
+                // Fallback only when uploads bypassed the local metering proxy (e.g. SOCKS/HTTPS upstream proxy).
                 if let Some(ref bw) = self.bandwidth {
-                    if !bw.upload.is_limited() && summary.succeeded > 0 {
+                    if !used_local_proxy && summary.succeeded > 0 {
                         let mut uploaded_bytes: usize = 0;
                         for r in &summary.results {
                             if r.success && !r.path.trim().is_empty() {

@@ -70,16 +70,23 @@ impl BandwidthLimiter {
         if remaining == 0 {
             return;
         }
-        self.total_bytes
-            .fetch_add(remaining as u64, Ordering::Relaxed);
+        if self.bytes_per_sec.load(Ordering::Relaxed) == 0 {
+            self.total_bytes
+                .fetch_add(remaining as u64, Ordering::Relaxed);
+            return;
+        }
         while remaining > 0 {
             let rate = self.bytes_per_sec.load(Ordering::Relaxed);
             if rate == 0 {
+                self.total_bytes
+                    .fetch_add(remaining as u64, Ordering::Relaxed);
                 return;
             }
             // Slice large chunks so live setting changes (e.g. removing the cap) take effect within ~250ms.
             let slice_cap = ((rate / 4).max(16 * 1024) as usize).min(remaining);
             remaining -= slice_cap;
+            self.total_bytes
+                .fetch_add(slice_cap as u64, Ordering::Relaxed);
 
             let wait = {
                 let mut b = self.bucket.lock().await;
@@ -146,34 +153,39 @@ impl BandwidthManager {
     }
 
     /// Returns the `--proxy` URL `gotohp-cli` should use for uploads.
-    /// - When `upload_limit_kbps == 0`: passes through the user's configured proxy (or `None`).
-    /// - When `upload_limit_kbps > 0`: lazily starts a loopback `127.0.0.1` CONNECT proxy backed
-    ///   by the shared `upload` token bucket (chaining through any configured HTTP proxy).
+    /// Always routes through the embedded loopback `127.0.0.1` HTTP proxy (unless an unsupported
+    /// `socks*` or `https://` upstream proxy is configured) so live upload and download bytes are
+    /// metered in real time even when `upload_limit_kbps == 0`.
     pub async fn effective_upload_proxy(&self, configured_proxy: Option<&str>) -> Option<String> {
+        self.effective_upload_proxy_tracked(configured_proxy).await.0
+    }
+
+    /// Same as [`effective_upload_proxy`], also returning whether traffic is routed through the
+    /// local loopback proxy (so callers never double-count post-exit bytes).
+    pub async fn effective_upload_proxy_tracked(
+        &self,
+        configured_proxy: Option<&str>,
+    ) -> (Option<String>, bool) {
         let cfg = configured_proxy
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(ToString::to_string);
-        if !self.upload.is_limited() {
-            return cfg;
-        }
-        // Keep upstream proxy synced with whatever caller passed
+        // Always keep upstream proxy synced so clearing it in Settings takes effect immediately.
         if let Ok(mut guard) = self.upstream_proxy.write() {
-            if cfg.is_some() {
-                *guard = cfg.clone();
-            }
+            *guard = cfg.clone();
         }
-        // If user explicitly configured a SOCKS proxy, don't break SOCKS tunneling.
+        // Only chain over plain HTTP proxies; bypass local CONNECT proxy for SOCKS/HTTPS upstream proxies.
         if let Some(ref p) = cfg {
-            if p.to_lowercase().starts_with("socks") {
-                return cfg;
+            let low = p.to_ascii_lowercase();
+            if low.starts_with("socks") || low.starts_with("https://") {
+                return (cfg, false);
             }
         }
         match self.ensure_upload_proxy().await {
-            Ok(addr) => Some(format!("http://{addr}")),
+            Ok(addr) => (Some(format!("http://{addr}")), true),
             Err(e) => {
-                tracing::warn!("failed starting local upload throttle proxy: {e}");
-                cfg
+                tracing::warn!("failed starting local upload proxy: {e}");
+                (cfg, false)
             }
         }
     }
@@ -186,6 +198,7 @@ impl BandwidthManager {
         let listener = TcpListener::bind("127.0.0.1:0").await?;
         let addr = listener.local_addr()?;
         let upload_limiter = self.upload.clone();
+        let download_limiter = self.download.clone();
         let upstream_proxy = self.upstream_proxy.clone();
 
         tokio::spawn(async move {
@@ -193,11 +206,12 @@ impl BandwidthManager {
                 let Ok((socket, _peer)) = listener.accept().await else {
                     break;
                 };
-                let lim = upload_limiter.clone();
+                let up_lim = upload_limiter.clone();
+                let dl_lim = download_limiter.clone();
                 let up = upstream_proxy.clone();
                 tokio::spawn(async move {
-                    if let Err(e) = handle_proxy_conn(socket, lim, up).await {
-                        tracing::debug!("upload throttle proxy conn closed: {e}");
+                    if let Err(e) = handle_proxy_conn(socket, up_lim, dl_lim, up).await {
+                        tracing::debug!("upload proxy conn closed: {e}");
                     }
                 });
             }
@@ -208,9 +222,50 @@ impl BandwidthManager {
     }
 }
 
+async fn relay_proxy_streams(
+    client_stream: TcpStream,
+    upstream: TcpStream,
+    upload_limiter: Arc<BandwidthLimiter>,
+    download_limiter: Arc<BandwidthLimiter>,
+) {
+    let (mut c_read, mut c_write) = client_stream.into_split();
+    let (mut u_read, mut u_write) = upstream.into_split();
+
+    let c_to_u = async {
+        let mut buf = vec![0u8; 64 * 1024];
+        loop {
+            let n = c_read.read(&mut buf).await?;
+            if n == 0 {
+                break;
+            }
+            upload_limiter.consume(n).await;
+            u_write.write_all(&buf[..n]).await?;
+        }
+        let _ = u_write.shutdown().await;
+        Ok::<(), std::io::Error>(())
+    };
+
+    let u_to_c = async {
+        let mut buf = vec![0u8; 64 * 1024];
+        loop {
+            let n = u_read.read(&mut buf).await?;
+            if n == 0 {
+                break;
+            }
+            download_limiter.record(n);
+            c_write.write_all(&buf[..n]).await?;
+        }
+        let _ = c_write.shutdown().await;
+        Ok::<(), std::io::Error>(())
+    };
+
+    let _ = tokio::join!(c_to_u, u_to_c);
+}
+
 async fn handle_proxy_conn(
     client: TcpStream,
     upload_limiter: Arc<BandwidthLimiter>,
+    download_limiter: Arc<BandwidthLimiter>,
     upstream_proxy: Arc<RwLock<Option<String>>>,
 ) -> Result<(), std::io::Error> {
     let _ = client.set_nodelay(true);
@@ -265,30 +320,7 @@ async fn handle_proxy_conn(
             upstream.write_all(&buffered).await?;
         }
 
-        let (mut c_read, mut c_write) = client_stream.into_split();
-        let (mut u_read, mut u_write) = upstream.into_split();
-
-        let c_to_u = async {
-            let mut buf = vec![0u8; 16 * 1024];
-            loop {
-                let n = c_read.read(&mut buf).await?;
-                if n == 0 {
-                    break;
-                }
-                upload_limiter.consume(n).await;
-                u_write.write_all(&buf[..n]).await?;
-            }
-            let _ = u_write.shutdown().await;
-            Ok::<(), std::io::Error>(())
-        };
-
-        let u_to_c = async {
-            let _ = tokio::io::copy(&mut u_read, &mut c_write).await;
-            let _ = c_write.shutdown().await;
-            Ok::<(), std::io::Error>(())
-        };
-
-        let _ = tokio::join!(c_to_u, u_to_c);
+        relay_proxy_streams(client_stream, upstream, upload_limiter, download_limiter).await;
         return Ok(());
     }
 
@@ -326,27 +358,7 @@ async fn handle_proxy_conn(
         upstream.write_all(&buffered).await?;
     }
 
-    let (mut c_read, mut c_write) = client_stream.into_split();
-    let (mut u_read, mut u_write) = upstream.into_split();
-    let c_to_u = async {
-        let mut buf = vec![0u8; 16 * 1024];
-        loop {
-            let n = c_read.read(&mut buf).await?;
-            if n == 0 {
-                break;
-            }
-            upload_limiter.consume(n).await;
-            u_write.write_all(&buf[..n]).await?;
-        }
-        let _ = u_write.shutdown().await;
-        Ok::<(), std::io::Error>(())
-    };
-    let u_to_c = async {
-        let _ = tokio::io::copy(&mut u_read, &mut c_write).await;
-        let _ = c_write.shutdown().await;
-        Ok::<(), std::io::Error>(())
-    };
-    let _ = tokio::join!(c_to_u, u_to_c);
+    relay_proxy_streams(client_stream, upstream, upload_limiter, download_limiter).await;
     Ok(())
 }
 
@@ -480,5 +492,75 @@ mod tests {
         let mut echoed = vec![0u8; payload.len()];
         stream.read_exact(&mut echoed).await.unwrap();
         assert_eq!(&echoed, payload);
+    }
+
+    #[tokio::test]
+    async fn test_uncapped_upload_proxy_meters_live_tx_and_rx() {
+        let echo_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let echo_addr = echo_listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            if let Ok((mut s, _)) = echo_listener.accept().await {
+                let mut buf = vec![0u8; 64 * 1024];
+                while let Ok(n) = s.read(&mut buf).await {
+                    if n == 0 {
+                        break;
+                    }
+                    if s.write_all(&buf[..n]).await.is_err() {
+                        break;
+                    }
+                }
+            }
+        });
+
+        let mgr = BandwidthManager::new(0, 0, Some("http://stale-proxy:8080".into()));
+        let (proxy_url, used_local) = mgr.effective_upload_proxy_tracked(None).await;
+        assert!(used_local, "expected uncapped mode to meter via local proxy");
+        assert!(mgr.upstream_proxy.read().unwrap().is_none(), "expected stale proxy cleared");
+
+        let (socks_url, socks_local) = mgr
+            .effective_upload_proxy_tracked(Some("socks5://127.0.0.1:1080"))
+            .await;
+        assert!(!socks_local);
+        assert_eq!(socks_url.as_deref(), Some("socks5://127.0.0.1:1080"));
+        let _ = mgr.effective_upload_proxy_tracked(None).await;
+
+        let (https_url, https_local) = mgr
+            .effective_upload_proxy_tracked(Some("https://proxy.example:8443"))
+            .await;
+        assert!(!https_local);
+        assert_eq!(https_url.as_deref(), Some("https://proxy.example:8443"));
+        let _ = mgr.effective_upload_proxy_tracked(None).await;
+
+        let proxy_addr = proxy_url.unwrap().strip_prefix("http://").unwrap().to_string();
+        let mut client = TcpStream::connect(&proxy_addr).await.unwrap();
+        let connect_req = format!("CONNECT {echo_addr} HTTP/1.1\r\nHost: {echo_addr}\r\n\r\n");
+        client.write_all(connect_req.as_bytes()).await.unwrap();
+
+        let mut reader = BufReader::new(client);
+        let mut line = String::new();
+        reader.read_line(&mut line).await.unwrap();
+        assert!(line.contains("200"), "unexpected proxy status: {line}");
+        let mut blank = String::new();
+        reader.read_line(&mut blank).await.unwrap();
+
+        let mut stream = reader.into_inner();
+        let payload = vec![0x42u8; 512 * 1024];
+        stream.write_all(&payload).await.unwrap();
+        let mut echoed = vec![0u8; payload.len()];
+        stream.read_exact(&mut echoed).await.unwrap();
+        assert_eq!(echoed.len(), payload.len());
+        // Connection is still open; live counters must already reflect full transfer.
+        assert!(
+            mgr.upload.total_bytes() >= payload.len() as u64,
+            "expected live tx >= {}, got {}",
+            payload.len(),
+            mgr.upload.total_bytes()
+        );
+        assert!(
+            mgr.download.total_bytes() >= payload.len() as u64,
+            "expected live rx >= {}, got {}",
+            payload.len(),
+            mgr.download.total_bytes()
+        );
     }
 }
