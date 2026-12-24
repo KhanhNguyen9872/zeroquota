@@ -44,6 +44,7 @@ import type {
   PhotoRecord,
 } from "../lib/types";
 import { useCloudDrag } from "../lib/useCloudDrag";
+import { useGridContainerWidth } from "../lib/useGridContainerWidth";
 import { CloudActionDock } from "../components/CloudActionDock";
 import { Collapsible } from "../components/Collapsible";
 import { ShareMediaModal, type ShareMediaTarget } from "../components/ShareMediaModal";
@@ -147,7 +148,10 @@ export function LockedFolderPage({
   const [shareTarget, setShareTarget] = useState<ShareMediaTarget | null>(null);
   const loadedKeyRef = useRef("");
   const gridScrollRef = useRef<HTMLDivElement>(null);
-  const [containerWidth, setContainerWidth] = useState(960);
+  const { containerWidth, scrollRef: setGridScrollRef, scrollEl } = useGridContainerWidth(
+    gridScrollRef,
+    isActive
+  );
 
   const allPhotoRecords = useMemo(
     () => items.map((it) => lockedItemToPhotoRecord(it, activeAccountEmail)),
@@ -797,20 +801,6 @@ export function LockedFolderPage({
     },
   });
 
-  useEffect(() => {
-    const el = gridScrollRef.current;
-    if (!el) return;
-    const update = () => {
-      if (el.clientWidth <= 0) return;
-      const pad = window.innerWidth >= 640 ? 40 : 24;
-      setContainerWidth(Math.max(260, el.clientWidth - pad));
-    };
-    update();
-    const ro = new ResizeObserver(update);
-    ro.observe(el);
-    return () => ro.disconnect();
-  }, []);
-
   const rows = useMemo(
     () =>
       packJustifiedRows(
@@ -838,7 +828,7 @@ export function LockedFolderPage({
     if (isActive && containerWidth > 0) {
       virtualizer.measure();
     }
-  }, [rows, containerWidth, isActive, virtualizer]);
+  }, [rows, containerWidth, isActive, scrollEl, virtualizer]);
 
   const getPreviewUrl = useCallback(
     (p: PhotoRecord) =>
@@ -1448,7 +1438,7 @@ export function LockedFolderPage({
       )}
 
       <div
-        ref={gridScrollRef}
+        ref={setGridScrollRef}
         className="flex-1 min-h-0 overflow-y-auto overflow-x-hidden overscroll-y-contain px-3 sm:px-5 pt-3 pb-[calc(1.25rem+env(safe-area-inset-bottom))] sm:pb-6"
       >
         {(loading || !hasLoaded) && items.length === 0 ? (
@@ -1533,7 +1523,7 @@ export function LockedFolderPage({
                     })()
                   ) : (
                     <div
-                      className="flex"
+                      className="flex w-full max-w-full overflow-hidden"
                       style={{ gap: `${ROW_GAP}px`, height: `${row.height}px` }}
                     >
                       {row.tiles.map((tile) => {

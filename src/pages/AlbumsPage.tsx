@@ -48,6 +48,7 @@ import {
   targetRowHeightFor,
 } from "../lib/justifiedLayout";
 import { useCloudDrag } from "../lib/useCloudDrag";
+import { useGridContainerWidth } from "../lib/useGridContainerWidth";
 import type { AlbumRecord, PhotoFilter, PhotoRecord } from "../lib/types";
 import { isDesktopViewport } from "../lib/viewport";
 import { CloudActionDock, type CloudDockAction } from "../components/CloudActionDock";
@@ -308,7 +309,10 @@ export function AlbumsPage({
   const albumFileInputRef = useRef<HTMLInputElement>(null);
   const albumDropDepthRef = useRef(0);
   const albumLoadingMoreRef = useRef(false);
-  const [containerWidth, setContainerWidth] = useState(960);
+  const { containerWidth, scrollRef: setAlbumScrollRef, scrollEl } = useGridContainerWidth(
+    albumScrollRef,
+    isActive
+  );
 
   const load = async () => {
     setLoading(true);
@@ -385,20 +389,6 @@ export function AlbumsPage({
     void loadAlbumPhotos(selectedAlbum.albumKey, 0, false);
   }, [selectedAlbum?.albumKey, debouncedAlbumSearch, albumSort, refreshSignal, loadAlbumPhotos]);
 
-  useEffect(() => {
-    const el = albumScrollRef.current;
-    if (!el || !selectedAlbum) return;
-    const update = () => {
-      if (el.clientWidth <= 0) return;
-      const pad = window.innerWidth >= 640 ? 40 : 24;
-      setContainerWidth(Math.max(260, el.clientWidth - pad));
-    };
-    update();
-    const ro = new ResizeObserver(update);
-    ro.observe(el);
-    return () => ro.disconnect();
-  }, [selectedAlbum]);
-
   const albumRows = useMemo(
     () =>
       packJustifiedRows(
@@ -430,7 +420,7 @@ export function AlbumsPage({
     if (isActive && selectedAlbum && containerWidth > 0) {
       virtualizer.measure();
     }
-  }, [albumRows, containerWidth, isActive, selectedAlbum, virtualizer]);
+  }, [albumRows, containerWidth, isActive, selectedAlbum, scrollEl, virtualizer]);
 
   const handleAlbumScroll = () => {
     const el = albumScrollRef.current;
@@ -1083,7 +1073,7 @@ export function AlbumsPage({
         )}
 
         <div
-          ref={albumScrollRef}
+          ref={setAlbumScrollRef}
           onScroll={handleAlbumScroll}
           className="flex-1 min-h-0 overflow-y-auto overflow-x-hidden overscroll-y-contain px-3 sm:px-5 pt-3 pb-[calc(1.25rem+env(safe-area-inset-bottom))] sm:pb-6"
         >
@@ -1168,7 +1158,7 @@ export function AlbumsPage({
                       })()
                     ) : (
                       <div
-                        className="flex"
+                        className="flex w-full max-w-full overflow-hidden"
                         style={{ gap: `${ROW_GAP}px`, height: `${row.height}px` }}
                       >
                         {row.tiles.map((tile) => (

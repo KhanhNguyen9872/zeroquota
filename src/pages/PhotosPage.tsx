@@ -39,6 +39,7 @@ import {
   targetRowHeightFor,
 } from "../lib/justifiedLayout";
 import { useCloudDrag } from "../lib/useCloudDrag";
+import { useGridContainerWidth } from "../lib/useGridContainerWidth";
 import type { AlbumRecord, PhotoFilter, PhotoRecord } from "../lib/types";
 import { isDesktopViewport } from "../lib/viewport";
 import { Lightbox, type LightboxOriginRect } from "../components/Lightbox";
@@ -133,7 +134,6 @@ export function PhotosPage({
   const [batchBusy, setBatchBusy] = useState(false);
   const [loading, setLoading] = useState(false);
   const [loadingMore, setLoadingMore] = useState(false);
-  const [containerWidth, setContainerWidth] = useState(960);
   const [menu, setMenu] = useState<ContextMenuState | null>(null);
   const [shareTarget, setShareTarget] = useState<ShareMediaTarget | null>(null);
   const [confirmAction, setConfirmAction] = useState<{
@@ -265,20 +265,10 @@ export function PhotosPage({
   };
 
   const parentRef = useRef<HTMLDivElement>(null);
-
-  useEffect(() => {
-    const el = parentRef.current;
-    if (!el) return;
-    const update = () => {
-      if (el.clientWidth <= 0) return;
-      const pad = window.innerWidth >= 640 ? 40 : 24;
-      setContainerWidth(Math.max(260, el.clientWidth - pad));
-    };
-    update();
-    const ro = new ResizeObserver(update);
-    ro.observe(el);
-    return () => ro.disconnect();
-  }, []);
+  const { containerWidth, scrollRef: setParentRef, scrollEl } = useGridContainerWidth(
+    parentRef,
+    isActive
+  );
 
   const loadPage = useCallback(
     async (offset: number, append: boolean, preserveLoadedWindow = false) => {
@@ -470,7 +460,7 @@ export function PhotosPage({
     if (isActive && containerWidth > 0) {
       virtualizer.measure();
     }
-  }, [rows, containerWidth, isActive]);
+  }, [rows, containerWidth, isActive, scrollEl, virtualizer]);
 
   const toggleDaySelect = useCallback((dayKeys: string[]) => {
     setSelected((prev) => {
@@ -1457,7 +1447,7 @@ export function PhotosPage({
       )}
 
       <div
-        ref={parentRef}
+        ref={setParentRef}
         onScroll={handleScroll}
         className="flex-1 min-h-0 overflow-y-auto overflow-x-hidden overscroll-y-contain px-3 sm:px-5 pt-3 pb-[calc(1.25rem+env(safe-area-inset-bottom))] sm:pb-6"
       >
@@ -1559,7 +1549,7 @@ export function PhotosPage({
                     })()
                   ) : (
                     <div
-                      className="flex"
+                      className="flex w-full max-w-full overflow-hidden"
                       style={{ gap: `${ROW_GAP}px`, height: `${row.height}px` }}
                     >
                       {row.tiles.map((t) => (

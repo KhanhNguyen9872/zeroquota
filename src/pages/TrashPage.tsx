@@ -29,6 +29,7 @@ import {
 } from "../lib/justifiedLayout";
 import type { CloudMediaItem, PhotoRecord } from "../lib/types";
 import { useCloudDrag } from "../lib/useCloudDrag";
+import { useGridContainerWidth } from "../lib/useGridContainerWidth";
 import { CloudActionDock } from "../components/CloudActionDock";
 import { Collapsible } from "../components/Collapsible";
 import { ConfirmDialog } from "../components/ConfirmDialog";
@@ -111,7 +112,10 @@ export function TrashPage({
   const loadedKeyRef = useRef("");
   const loadingMoreRef = useRef(false);
   const gridScrollRef = useRef<HTMLDivElement>(null);
-  const [containerWidth, setContainerWidth] = useState(960);
+  const { containerWidth, scrollRef: setGridScrollRef, scrollEl } = useGridContainerWidth(
+    gridScrollRef,
+    isActive
+  );
 
   const allPhotoRecords = useMemo(
     () => items.map((it) => cloudItemToPhotoRecord(it, activeAccountEmail)),
@@ -375,20 +379,6 @@ export function TrashPage({
     },
   });
 
-  useEffect(() => {
-    const el = gridScrollRef.current;
-    if (!el) return;
-    const update = () => {
-      if (el.clientWidth <= 0) return;
-      const pad = window.innerWidth >= 640 ? 40 : 24;
-      setContainerWidth(Math.max(260, el.clientWidth - pad));
-    };
-    update();
-    const ro = new ResizeObserver(update);
-    ro.observe(el);
-    return () => ro.disconnect();
-  }, []);
-
   const rows = useMemo(
     () =>
       packJustifiedRows(
@@ -416,7 +406,7 @@ export function TrashPage({
     if (isActive && containerWidth > 0) {
       virtualizer.measure();
     }
-  }, [rows, containerWidth, isActive, virtualizer]);
+  }, [rows, containerWidth, isActive, scrollEl, virtualizer]);
 
   const handleScroll = () => {
     const el = gridScrollRef.current;
@@ -734,7 +724,7 @@ export function TrashPage({
       )}
 
       <div
-        ref={gridScrollRef}
+        ref={setGridScrollRef}
         onScroll={handleScroll}
         className="flex-1 min-h-0 overflow-y-auto overflow-x-hidden overscroll-y-contain px-3 sm:px-5 pt-3 pb-[calc(1.25rem+env(safe-area-inset-bottom))] sm:pb-6"
       >
@@ -820,7 +810,7 @@ export function TrashPage({
                     })()
                   ) : (
                     <div
-                      className="flex"
+                      className="flex w-full max-w-full overflow-hidden"
                       style={{ gap: `${ROW_GAP}px`, height: `${row.height}px` }}
                     >
                       {row.tiles.map((tile) => {

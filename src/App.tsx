@@ -126,7 +126,10 @@ function pickActiveReclaim(jobs: ReclaimJobRecord[]): ActiveReclaimSummary | nul
 
 function KeepAlivePane({ active, children }: { active: boolean; children: ReactNode }) {
   return (
-    <div className={active ? "h-full min-h-0 zq-animate-page" : "hidden"} aria-hidden={!active}>
+    <div
+      className={active ? "h-full min-h-0 min-w-0 max-w-full overflow-x-hidden zq-animate-page" : "hidden"}
+      aria-hidden={!active}
+    >
       {children}
     </div>
   );
