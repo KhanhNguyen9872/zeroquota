@@ -464,7 +464,7 @@ export function Lightbox({
     };
   }, []);
 
-  const isVideoNow = photo ? (details?.isVideo ?? photo.isVideo) : false;
+  const isVideoNow = photo ? Boolean(photo.isVideo || details?.isVideo) : false;
   const { stageRef, isInteracting, handlers: gestureHandlers } = useMediaGestures({
     enabled: Boolean(photo && !(isVideoNow && playingVideo)),
     allowZoom: !isVideoNow,
@@ -514,7 +514,10 @@ export function Lightbox({
   const cloudVideoUrl = hasCloudKey ? bridge.mediaStreamUrl(photo.mediaKey) : "";
   const videoUrl = hasLocalSource ? localUrl : cloudVideoUrl;
 
-  const filename = details?.filename || photo.filename || photo.mediaKey;
+  const filename =
+    details?.filename && !(photo.isVideo && !details.isVideo && /\.(jpe?g)$/i.test(details.filename))
+      ? details.filename
+      : photo.filename || photo.mediaKey;
   const width = details?.resWidth || photo.resWidth;
   const height = details?.resHeight || photo.resHeight;
   const sizeBytes = details?.sizeBytes || photo.sizeBytes;
@@ -535,7 +538,7 @@ export function Lightbox({
   const isOriginal = details?.isOriginalQuality ?? photo.isOriginalQuality;
   const capturedMs = details?.timestampMs || photo.timestampMs;
   const uploadMs = details?.uploadTimestampMs || photo.creationTimestampMs;
-  const isVideo = details?.isVideo ?? photo.isVideo;
+  const isVideo = Boolean(photo.isVideo || details?.isVideo);
   const mp = width > 0 && height > 0 ? ((width * height) / 1_000_000).toFixed(1) : null;
   const hasDims = width > 0 && height > 0;
   const effectiveDedupKey = details?.dedupKey || photo.dedupKey;

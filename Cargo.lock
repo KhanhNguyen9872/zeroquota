@@ -5935,7 +5935,7 @@ checksum = "ea6fc2961e4ef194dcbfe56bb845534d0dc8098940c7e5c012a258bfec6701bd"
 
 [[package]]
 name = "xtask"
-version = "0.1.24"
+version = "0.1.25"
 dependencies = [
  "serde",
  "serde_json",
@@ -6148,7 +6148,7 @@ dependencies = [
 
 [[package]]
 name = "zeroquota"
-version = "0.1.24"
+version = "0.1.25"
 dependencies = [
  "arboard",
  "http",
@@ -6262,7 +6262,7 @@ dependencies = [
 
 [[package]]
 name = "zq-core"
-version = "0.1.24"
+version = "0.1.25"
 dependencies = [
  "async-trait",
  "axum",

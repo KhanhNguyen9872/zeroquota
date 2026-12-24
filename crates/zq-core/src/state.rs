@@ -944,6 +944,7 @@ pub struct AppState {
     media_stream_cache: Mutex<HashMap<String, (i64, Vec<String>)>>,
     photo_details_cache: Mutex<HashMap<String, (i64, crate::rpc::types::RichMediaDetails)>>,
     ephemeral_thumbs: Mutex<HashMap<String, (String, String)>>,
+    ephemeral_video_durations: Mutex<HashMap<String, i64>>,
     thumb_write_counter: Arc<AtomicU64>,
     exiftool_ver_cache: std::sync::Mutex<Option<(String, Option<String>)>>,
     pub library_sync_lock: Arc<Mutex<()>>,
@@ -1052,6 +1053,7 @@ impl AppState {
             media_stream_cache: Mutex::new(HashMap::new()),
             photo_details_cache: Mutex::new(HashMap::new()),
             ephemeral_thumbs: Mutex::new(HashMap::new()),
+            ephemeral_video_durations: Mutex::new(HashMap::new()),
             thumb_write_counter: Arc::new(AtomicU64::new(0)),
             exiftool_ver_cache: std::sync::Mutex::new(None),
             library_sync_lock: Arc::new(Mutex::new(())),
@@ -1118,6 +1120,7 @@ impl AppState {
             media_stream_cache: Mutex::new(HashMap::new()),
             photo_details_cache: Mutex::new(HashMap::new()),
             ephemeral_thumbs: Mutex::new(HashMap::new()),
+            ephemeral_video_durations: Mutex::new(HashMap::new()),
             thumb_write_counter: Arc::new(AtomicU64::new(0)),
             exiftool_ver_cache: std::sync::Mutex::new(None),
             library_sync_lock: Arc::new(Mutex::new(())),
@@ -2402,6 +2405,13 @@ impl AppState {
         Ok(client)
     }
 
+    fn is_unverified_locked_details(d: &crate::rpc::types::RichMediaDetails) -> bool {
+        d.upload_source.as_deref() == Some("Locked Folder")
+            && !d.is_video
+            && d.duration_ms == 0
+            && d.size_bytes == 0
+    }
+
     pub async fn get_photo_details_cached(
         &self,
         email: &str,
@@ -2412,7 +2422,9 @@ impl AppState {
         {
             let guard = self.photo_details_cache.lock().await;
             if let Some((cached_at, details)) = guard.get(&cache_key) {
-                if now - *cached_at < PHOTO_DETAILS_TTL_MS {
+                if now - *cached_at < PHOTO_DETAILS_TTL_MS
+                    && !Self::is_unverified_locked_details(details)
+                {
                     return Ok(details.clone());
                 }
             }
@@ -2431,7 +2443,9 @@ impl AppState {
                     if let Ok(entry) =
                         serde_json::from_slice::<CachedJsonEntry<crate::rpc::types::RichMediaDetails>>(&plain)
                     {
-                        if offline || now - entry.cached_at_ms < DISK_PHOTO_DETAILS_TTL_MS {
+                        if (offline || now - entry.cached_at_ms < DISK_PHOTO_DETAILS_TTL_MS)
+                            && !Self::is_unverified_locked_details(&entry.data)
+                        {
                             self.photo_details_cache
                                 .lock()
                                 .await
@@ -2443,14 +2457,14 @@ impl AppState {
             }
         }
         let mk_rpc = media_key.to_string();
-        let details = match self
+        let (details, should_cache) = match self
             .rpc_with_refresh(email, move |rpc| {
                 let mk = mk_rpc.clone();
                 async move { rpc.get_rich_media_details(&mk).await }
             })
             .await
         {
-            Ok(d) => d,
+            Ok(d) => (d, true),
             Err(rpc_err) => {
                 // Fallback for Locked Folder items (Google blocks VrseUb/fDcn4b with error 5):
                 // probe FIFE HEAD on the item's authenticated URL to extract real filename & file size.
@@ -2459,6 +2473,9 @@ impl AppState {
                     .ok_or(rpc_err)?
             }
         };
+        if !should_cache {
+            return Ok(details);
+        }
         {
             let mut guard = self.photo_details_cache.lock().await;
             if guard.len() >= PHOTO_DETAILS_MAX_ENTRIES {
@@ -2494,27 +2511,43 @@ impl AppState {
     /// Fallback metadata probe for Locked Folder items when `VrseUb`/`fDcn4b` reject the key:
     /// merges cached `nMFwOc` item info with an authenticated FIFE `HEAD` request (`=d` / `=dv`)
     /// to extract exact `filename` (`Content-Disposition`) and `size_bytes` (`Content-Length`).
+    /// Returns `(details, should_cache)` so missing-cache probes never poison disk cache as `.jpg`.
     async fn probe_locked_item_details(
         &self,
         email: &str,
         media_key: &str,
-    ) -> Option<crate::rpc::types::RichMediaDetails> {
+    ) -> Option<(crate::rpc::types::RichMediaDetails, bool)> {
         let cached_item = self
             .get_locked_folder_cache()
             .await
             .ok()
             .and_then(|snap| snap.items.into_iter().find(|it| it.media_key == media_key));
+        let has_authoritative_item = cached_item.is_some();
         let thumb_url = cached_item
             .as_ref()
             .and_then(|it| it.thumb.clone())
             .filter(|u| !u.trim().is_empty())
             .or(self.ephemeral_thumb_url(media_key).await)?;
-
-        let is_video = cached_item
+        let eph_dur = self
+            .ephemeral_video_durations
+            .lock()
+            .await
+            .get(media_key)
+            .copied();
+        let known_duration = cached_item
             .as_ref()
             .and_then(|it| it.duration)
-            .unwrap_or(0)
-            > 0;
+            .or(eph_dur)
+            .unwrap_or(0);
+        let name_is_video = cached_item
+            .as_ref()
+            .and_then(|it| it.file_name.as_deref())
+            .is_some_and(|n| is_video_path(Path::new(n)));
+
+        let is_video = known_duration > 0 || name_is_video;
+        // Skip HEAD =d when we have no authoritative nMFwOc record and no known video duration,
+        // otherwise Google returns the video's JPEG cover frame filename and size 0.
+        let can_probe_head = is_video || has_authoritative_item;
         let dl_url = if thumb_url.contains('=') {
             thumb_url.clone()
         } else if is_video {
@@ -2525,24 +2558,26 @@ impl AppState {
 
         let mut probed_filename = String::new();
         let mut probed_size: i64 = 0;
-        if let Ok(client) = self.ensure_media_client(email, false).await {
-            if let Ok(resp) = client
-                .head(&dl_url)
-                .header(USER_AGENT, THUMB_UA)
-                .send()
-                .await
-            {
-                if resp.status().is_success() {
-                    if let Some(cl) = resp.content_length() {
-                        probed_size = cl as i64;
-                    }
-                    if let Some(cd) = resp
-                        .headers()
-                        .get(reqwest::header::CONTENT_DISPOSITION)
-                        .and_then(|v| v.to_str().ok())
-                    {
-                        if let Some(name) = parse_content_disposition_filename(cd) {
-                            probed_filename = name;
+        if can_probe_head {
+            if let Ok(client) = self.ensure_media_client(email, false).await {
+                if let Ok(resp) = client
+                    .head(&dl_url)
+                    .header(USER_AGENT, THUMB_UA)
+                    .send()
+                    .await
+                {
+                    if resp.status().is_success() {
+                        if let Some(cl) = resp.content_length() {
+                            probed_size = cl as i64;
+                        }
+                        if let Some(cd) = resp
+                            .headers()
+                            .get(reqwest::header::CONTENT_DISPOSITION)
+                            .and_then(|v| v.to_str().ok())
+                        {
+                            if let Some(name) = parse_content_disposition_filename(cd) {
+                                probed_filename = name;
+                            }
                         }
                     }
                 }
@@ -2563,7 +2598,7 @@ impl AppState {
             item.size.unwrap_or(0)
         };
         let ts = item.timestamp.or(item.creation_timestamp).unwrap_or(0);
-        Some(crate::rpc::types::RichMediaDetails {
+        let details = crate::rpc::types::RichMediaDetails {
             media_key: media_key.to_string(),
             dedup_key: item.dedup_key,
             filename,
@@ -2578,7 +2613,7 @@ impl AppState {
             space_taken: item.space_taken.unwrap_or(0),
             is_original_quality: item.is_original_quality,
             is_video,
-            duration_ms: item.duration.unwrap_or(0),
+            duration_ms: known_duration,
             is_favorite: false,
             is_archived: false,
             camera_make: None,
@@ -2591,7 +2626,10 @@ impl AppState {
             location_name: None,
             albums: Vec::new(),
             download_url: Some(dl_url),
-        })
+        };
+        let should_cache =
+            (has_authoritative_item || is_video) && !Self::is_unverified_locked_details(&details);
+        Some((details, should_cache))
     }
 
     pub async fn invalidate_photo_details(&self, media_keys: &[String]) {
@@ -3468,6 +3506,7 @@ impl AppState {
         self.photo_details_cache.lock().await.clear();
         self.media_stream_cache.lock().await.clear();
         self.ephemeral_thumbs.lock().await.clear();
+        self.ephemeral_video_durations.lock().await.clear();
         *self.quota_details_cache.lock().await = None;
         if let Ok(mut guard) = self.queue_state.lock() {
             *guard = UploadQueueSnapshot::default();
@@ -3509,6 +3548,7 @@ impl AppState {
         self.photo_details_cache.lock().await.clear();
         self.media_stream_cache.lock().await.clear();
         self.ephemeral_thumbs.lock().await.clear();
+        self.ephemeral_video_durations.lock().await.clear();
         *self.quota_details_cache.lock().await = None;
 
         if was_locked {
@@ -6791,11 +6831,20 @@ impl AppState {
         if guard.len() > 15_000 {
             guard.clear();
         }
+        let mut dur_guard = self.ephemeral_video_durations.lock().await;
+        if dur_guard.len() > 15_000 {
+            dur_guard.clear();
+        }
         for it in items {
             if !it.media_key.is_empty() {
                 if let Some(ref url) = it.thumb {
                     if !url.trim().is_empty() {
                         guard.insert(it.media_key.clone(), (email.to_string(), url.clone()));
+                    }
+                }
+                if let Some(dur) = it.duration {
+                    if dur > 0 {
+                        dur_guard.insert(it.media_key.clone(), dur);
                     }
                 }
             }
@@ -10298,6 +10347,7 @@ mod tests {
             media_stream_cache: Mutex::new(HashMap::new()),
             photo_details_cache: Mutex::new(HashMap::new()),
             ephemeral_thumbs: Mutex::new(HashMap::new()),
+            ephemeral_video_durations: Mutex::new(HashMap::new()),
             thumb_write_counter: Arc::new(AtomicU64::new(0)),
             exiftool_ver_cache: std::sync::Mutex::new(None),
             library_sync_lock: Arc::new(Mutex::new(())),
@@ -10540,6 +10590,7 @@ mod tests {
             media_stream_cache: Mutex::new(HashMap::new()),
             photo_details_cache: Mutex::new(HashMap::new()),
             ephemeral_thumbs: Mutex::new(HashMap::new()),
+            ephemeral_video_durations: Mutex::new(HashMap::new()),
             thumb_write_counter: Arc::new(AtomicU64::new(0)),
             exiftool_ver_cache: std::sync::Mutex::new(None),
             library_sync_lock: Arc::new(Mutex::new(())),
@@ -10664,6 +10715,7 @@ mod tests {
             media_stream_cache: Mutex::new(HashMap::new()),
             photo_details_cache: Mutex::new(HashMap::new()),
             ephemeral_thumbs: Mutex::new(HashMap::new()),
+            ephemeral_video_durations: Mutex::new(HashMap::new()),
             thumb_write_counter: Arc::new(AtomicU64::new(0)),
             exiftool_ver_cache: std::sync::Mutex::new(None),
             library_sync_lock: Arc::new(Mutex::new(())),
@@ -10851,6 +10903,7 @@ mod tests {
             media_stream_cache: Mutex::new(HashMap::new()),
             photo_details_cache: Mutex::new(HashMap::new()),
             ephemeral_thumbs: Mutex::new(HashMap::new()),
+            ephemeral_video_durations: Mutex::new(HashMap::new()),
             thumb_write_counter: Arc::new(AtomicU64::new(0)),
             exiftool_ver_cache: std::sync::Mutex::new(None),
             library_sync_lock: Arc::new(Mutex::new(())),
@@ -10921,6 +10974,55 @@ mod tests {
         assert_eq!(
             st.ensure_locked_folder_unlocked().unwrap_err(),
             LOCKED_FOLDER_PASSWORD_REQUIRED
+        );
+    }
+
+    #[tokio::test]
+    async fn test_locked_video_details_poison_guard_and_ephemeral_duration() {
+        let poisoned = crate::rpc::types::RichMediaDetails {
+            media_key: "AF1QipVID".to_string(),
+            filename: "clip.jpg".to_string(),
+            is_video: false,
+            duration_ms: 0,
+            size_bytes: 0,
+            upload_source: Some("Locked Folder".to_string()),
+            ..Default::default()
+        };
+        assert!(AppState::is_unverified_locked_details(&poisoned));
+
+        let valid_photo = crate::rpc::types::RichMediaDetails {
+            size_bytes: 123_456,
+            ..poisoned.clone()
+        };
+        assert!(!AppState::is_unverified_locked_details(&valid_photo));
+
+        let valid_video = crate::rpc::types::RichMediaDetails {
+            is_video: true,
+            duration_ms: 81_146,
+            ..poisoned.clone()
+        };
+        assert!(!AppState::is_unverified_locked_details(&valid_video));
+
+        let normal_item = crate::rpc::types::RichMediaDetails {
+            upload_source: Some("Mobile · Android".to_string()),
+            ..poisoned.clone()
+        };
+        assert!(!AppState::is_unverified_locked_details(&normal_item));
+
+        let tmp = tempfile::tempdir().unwrap();
+        let paths = AppPaths::from_base_dir(tmp.path());
+        let db = Database::open_in_memory().unwrap();
+        let st = AppState::for_tests(paths, db, Arc::new(crate::uploader::MockUploadEngine));
+        let item = crate::rpc::types::MediaItem {
+            media_key: "AF1QipVID".to_string(),
+            thumb: Some("https://lh3.googleusercontent.com/sample".to_string()),
+            duration: Some(81_146),
+            ..Default::default()
+        };
+        st.register_ephemeral_thumbs("user@gmail.com", &[item]).await;
+        assert_eq!(
+            st.ephemeral_video_durations.lock().await.get("AF1QipVID").copied(),
+            Some(81_146)
         );
     }
 }

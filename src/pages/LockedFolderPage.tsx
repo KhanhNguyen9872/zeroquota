@@ -461,26 +461,21 @@ export function LockedFolderPage({
     try {
       const cached = await bridge.getLockedFolderCache();
       setPendingRelockCount(cached.pendingRelockCount ?? 0);
-      if (cached.items.length > 0) {
-        setItems(cached.items);
-        setQuotaMetaAvailable(cached.quotaMetadataAvailable);
-        setLoading(false);
-        setHasLoaded(true);
-        return;
-      }
+      setItems(cached.items);
+      setQuotaMetaAvailable(cached.quotaMetadataAvailable);
     } catch (e) {
       if (handleLockedGateErr(e)) return;
-      // ignore cache miss and sync fresh
+      // Never auto-sync Locked Folder on unlock/open; wait for explicit Sync Library.
+    } finally {
+      setLoading(false);
+      setHasLoaded(true);
     }
-    await syncFull(true);
-    setHasLoaded(true);
   }, [
     activeAccountEmail,
     accessStatus,
     handleLockedGateErr,
     isGateLocked,
     refreshPendingRelock,
-    syncFull,
   ]);
 
   useEffect(() => {

@@ -185,7 +185,15 @@ pub fn parse_locked_folder_page(data: &Value) -> LockedFolderPage {
             arr.iter()
                 .map(|item| {
                     let media_arr = idx(item, 1);
-                    let tail = item.as_array().and_then(|a| a.last());
+                    let tail = item.as_array().and_then(|arr| {
+                        arr.iter().rev().find(|elem| {
+                            elem.as_object().is_some_and(|obj| {
+                                obj.contains_key("76647426")
+                                    || obj.contains_key("318563170")
+                                    || obj.contains_key("129168200")
+                            })
+                        })
+                    });
                     let duration = tail
                         .and_then(|t| t.get("76647426"))
                         .and_then(|v| get_i64(idx(v, 0)));
@@ -600,5 +608,22 @@ mod tests {
         assert_eq!(page.items[1].dedup_key.as_deref(), Some("DK_LOCK2"));
         assert!(page.items[1].thumb.is_none());
         assert!(page.items[1].duration.is_none());
+
+        // Extension object not at last slot should still yield video duration
+        let shifted = json!([
+            null,
+            [[
+                "AF1QipLOCK3",
+                ["https://lh3.googleusercontent.com/lock3", 720, 1280],
+                1700000020000_i64,
+                "DK_LOCK3",
+                25200000,
+                1700000025000_i64,
+                { "76647426": [81146] },
+                null
+            ]]
+        ]);
+        let shifted_page = parse_locked_folder_page(&shifted);
+        assert_eq!(shifted_page.items[0].duration, Some(81146));
     }
 }
